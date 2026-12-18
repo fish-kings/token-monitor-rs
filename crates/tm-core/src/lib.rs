@@ -2,6 +2,7 @@
 //! desktop app, the collector and (later) the CLI and Hub.
 
 pub mod catalog;
+pub mod currency;
 pub mod demo;
 pub mod device;
 pub mod format;
@@ -52,3 +53,4 @@ impl UsageSummary {
         }
     }
 }
+pub mod theme_presets;

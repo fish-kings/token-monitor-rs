@@ -55,7 +55,7 @@ impl TokenMonitor {
             return div()
                 .flex_1()
                 .pt(px(12.))
-                .text_size(px(11.))
+                .text_size(theme::ts(11.))
                 .text_color(theme::muted())
                 .child(message)
                 .into_any_element();
@@ -111,7 +111,7 @@ impl TokenMonitor {
                     .items_center()
                     .justify_between()
                     .gap(px(10.))
-                    .text_size(px(12.))
+                    .text_size(theme::ts(12.))
                     .child(
                         // `.row-name`
                         div()
@@ -145,7 +145,7 @@ impl TokenMonitor {
                             )
                             .child(
                                 div()
-                                    .text_size(px(10.))
+                                    .text_size(theme::ts(10.))
                                     .text_color(theme::muted())
                                     .child(format::cost_label(totals.cost_usd, totals.unpriced)),
                             ),
@@ -212,8 +212,8 @@ impl TokenMonitor {
                     .justify_between()
                     .items_baseline()
                     .gap(px(12.))
-                    .text_size(px(11.))
-                    .line_height(px(14.85))
+                    .text_size(theme::ts(11.))
+                    .line_height(theme::ts(14.85))
                     .child(
                         div()
                             .flex()
@@ -224,7 +224,7 @@ impl TokenMonitor {
                             .text_color(theme::muted())
                             .child(div().min_w_0().truncate().child(label))
                             .when_some(percent, |el, p| {
-                                el.child(div().text_size(px(10.)).opacity(0.6).child(format::detail_percent(p)))
+                                el.child(div().text_size(theme::ts(10.)).opacity(0.6).child(format::detail_percent(p)))
                             }),
                     )
                     .child(div().flex_none().text_color(theme::text()).opacity(0.85).child(value))
@@ -273,7 +273,7 @@ impl TokenMonitor {
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_size(px(10.))
+                .text_size(theme::ts(10.))
                 .truncate()
                 .cursor_pointer()
                 .map(|el| {

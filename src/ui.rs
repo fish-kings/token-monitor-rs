@@ -35,7 +35,13 @@ pub fn bar(fraction: f32, fill: impl Into<Hsla>) -> Div {
 
 /// A muted one-line message in place of a list (`.breakdown` empty state).
 pub fn empty_message(text: impl Into<SharedString>) -> AnyElement {
-    div().flex_1().pt(px(12.)).text_size(px(11.)).text_color(theme::muted()).child(text.into()).into_any_element()
+    div()
+        .flex_1()
+        .pt(px(12.))
+        .text_size(theme::ts(11.))
+        .text_color(theme::muted())
+        .child(text.into())
+        .into_any_element()
 }
 
 /// `.accordion-row`: label (+ optional percent) on the left, value right.
@@ -45,8 +51,8 @@ pub fn accordion_row(label: impl Into<SharedString>, value: impl Into<SharedStri
         .justify_between()
         .items_baseline()
         .gap(px(12.))
-        .text_size(px(11.))
-        .line_height(px(14.85))
+        .text_size(theme::ts(11.))
+        .line_height(theme::ts(14.85))
         .child(
             div()
                 .flex()
@@ -56,7 +62,7 @@ pub fn accordion_row(label: impl Into<SharedString>, value: impl Into<SharedStri
                 .gap(px(6.))
                 .text_color(theme::muted())
                 .child(div().min_w_0().truncate().child(label.into()))
-                .when_some(percent, |el, p| el.child(div().text_size(px(10.)).opacity(0.6).child(p))),
+                .when_some(percent, |el, p| el.child(div().text_size(theme::ts(10.)).opacity(0.6).child(p))),
         )
         .child(div().flex_none().text_color(theme::text()).opacity(0.85).child(value.into()))
 }

@@ -243,10 +243,10 @@ impl TokenMonitor {
                 .items_center()
                 .justify_center()
                 .gap(px(6.))
-                .child(div().text_size(px(12.)).text_color(theme::text()).child("Home is empty"))
+                .child(div().text_size(theme::ts(12.)).text_color(theme::text()).child("Home is empty"))
                 .child(
                     div()
-                        .text_size(px(10.))
+                        .text_size(theme::ts(10.))
                         .text_color(theme::muted())
                         .child("Show Home modules to build your overview."),
                 )
@@ -304,8 +304,8 @@ impl TokenMonitor {
                         div()
                             .min_w_0()
                             .truncate()
-                            .text_size(px(11.))
-                            .line_height(px(13.2))
+                            .text_size(theme::ts(11.))
+                            .line_height(theme::ts(13.2))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme::text())
                             .child(title.to_uppercase()),
@@ -322,8 +322,8 @@ impl TokenMonitor {
                                     div()
                                         .min_w_0()
                                         .truncate()
-                                        .text_size(px(10.))
-                                        .line_height(px(12.))
+                                        .text_size(theme::ts(10.))
+                                        .line_height(theme::ts(12.))
                                         .text_color(theme::muted())
                                         .font_features(tabular_nums())
                                         .child(meta),
@@ -358,7 +358,9 @@ impl TokenMonitor {
         };
         let rows = (0..count.min(GHOST_ROWS)).map(|i| {
             list_row()
-                .child(mark_cell(div().size(px(6.)).rounded_full().bg(alpha(theme::line_rgb(), 0.14)).into_any_element()))
+                .child(mark_cell(
+                    div().size(px(6.)).rounded_full().bg(alpha(theme::line_rgb(), 0.14)).into_any_element(),
+                ))
                 .child(div().flex_1().min_w_0().child(ghost(if i % 2 == 1 { 68. } else { 92. }, 7.)))
                 .child(div().min_w(px(42.)).flex().justify_end().child(ghost(34., 7.)))
                 .when(kind != "device", |el| el.child(div().min_w(px(31.)).flex().justify_end().child(ghost(24., 6.))))
@@ -444,8 +446,8 @@ impl TokenMonitor {
                         .min_w_0()
                         .items_center()
                         .gap(px(5.))
-                        .text_size(px(11.))
-                        .line_height(px(13.2))
+                        .text_size(theme::ts(11.))
+                        .line_height(theme::ts(13.2))
                         .text_color(name_color)
                         .child(div().min_w_0().truncate().child(d.label()))
                         .when(local, |el| el.child(you_badge())),
@@ -512,7 +514,7 @@ impl TokenMonitor {
                         el.child(
                             div()
                                 .pl(px(17.))
-                                .text_size(px(10.))
+                                .text_size(theme::ts(10.))
                                 .text_color(theme::readable_muted())
                                 .min_w_0()
                                 .truncate()
@@ -545,8 +547,8 @@ impl TokenMonitor {
                         .child(
                             div()
                                 .mb(px(2.))
-                                .text_size(px(9.))
-                                .line_height(px(10.8))
+                                .text_size(theme::ts(9.))
+                                .line_height(theme::ts(10.8))
                                 .text_color(theme::readable_muted())
                                 .child("Recent"),
                         )
@@ -616,8 +618,8 @@ fn list_name(name: impl Into<SharedString>) -> Div {
         .flex_1()
         .min_w_0()
         .truncate()
-        .text_size(px(11.))
-        .line_height(px(13.2))
+        .text_size(theme::ts(11.))
+        .line_height(theme::ts(13.2))
         .text_color(theme::text())
         .child(name.into())
 }
@@ -629,8 +631,8 @@ fn list_value(value: impl Into<SharedString>) -> Div {
         .min_w(px(42.))
         .flex()
         .justify_end()
-        .text_size(px(11.))
-        .line_height(px(11.))
+        .text_size(theme::ts(11.))
+        .line_height(theme::ts(11.))
         .text_color(theme::text())
         .font_features(tabular_nums())
         .child(value.into())
@@ -643,8 +645,8 @@ fn list_aux(value: impl Into<SharedString>) -> Div {
         .min_w(px(31.))
         .flex()
         .justify_end()
-        .text_size(px(10.))
-        .line_height(px(10.))
+        .text_size(theme::ts(10.))
+        .line_height(theme::ts(10.))
         .text_color(theme::readable_muted())
         .font_features(tabular_nums())
         .child(value.into())

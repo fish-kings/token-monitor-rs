@@ -168,7 +168,7 @@ impl TokenMonitor {
                     .items_center()
                     .justify_between()
                     .gap(px(10.))
-                    .text_size(px(12.))
+                    .text_size(theme::ts(12.))
                     .child(
                         // `.row-name` (+ `.row.local .row-name::after`)
                         div()
@@ -196,7 +196,7 @@ impl TokenMonitor {
                                     .font_features(tabular_nums())
                                     .child(format::number(period.total_tokens)),
                             )
-                            .child(div().text_size(px(10.)).text_color(theme::muted()).child(cost)),
+                            .child(div().text_size(theme::ts(10.)).text_color(theme::muted()).child(cost)),
                     ),
             )
             .child(bar(fraction, color))
@@ -215,8 +215,8 @@ pub(crate) fn you_badge() -> Div {
         .border_color(alpha(theme::line_rgb(), 0.13))
         .rounded(px(5.))
         .text_color(theme::muted())
-        .text_size(px(9.))
-        .line_height(px(9.))
+        .text_size(theme::ts(9.))
+        .line_height(theme::ts(9.))
         .child("YOU")
 }
 
@@ -256,7 +256,9 @@ fn render_device_accordion(record: &DeviceRecord, now: i64, icons: bool) -> impl
         .gap(px(6.))
         .pt(px(5.))
         .pb(px(2.))
-        .when(tools.is_empty(), |el| el.child(div().text_size(px(10.)).text_color(theme::muted()).child(empty_text)))
+        .when(tools.is_empty(), |el| {
+            el.child(div().text_size(theme::ts(10.)).text_color(theme::muted()).child(empty_text))
+        })
         .children(tools.into_iter().enumerate().map(|(index, tool)| render_device_tool(tool, index > 0, icons)))
         .when(!meta.is_empty(), |el| {
             // `.device-meta`
@@ -265,8 +267,8 @@ fn render_device_accordion(record: &DeviceRecord, now: i64, icons: bool) -> impl
                     .pt(px(6.))
                     .border_t_1()
                     .border_color(theme::row_divider())
-                    .text_size(px(9.))
-                    .line_height(px(12.15))
+                    .text_size(theme::ts(9.))
+                    .line_height(theme::ts(12.15))
                     .text_color(theme::muted())
                     .child(meta.join(" · ")),
             )
@@ -289,7 +291,7 @@ fn render_device_tool(tool: DeviceTool, divided: bool, icons: bool) -> impl Into
                 .items_baseline()
                 .justify_between()
                 .gap(px(12.))
-                .text_size(px(11.))
+                .text_size(theme::ts(11.))
                 .child(
                     div()
                         .flex()
@@ -303,7 +305,7 @@ fn render_device_tool(tool: DeviceTool, divided: bool, icons: bool) -> impl Into
                         .child(
                             div()
                                 .flex_none()
-                                .text_size(px(10.))
+                                .text_size(theme::ts(10.))
                                 .opacity(0.6)
                                 .child(format!("{}%", tool.percent.round() as i64)),
                         ),
@@ -328,8 +330,8 @@ fn render_device_tool(tool: DeviceTool, divided: bool, icons: bool) -> impl Into
                         .items_baseline()
                         .justify_between()
                         .gap(px(10.))
-                        .text_size(px(10.))
-                        .line_height(px(13.))
+                        .text_size(theme::ts(10.))
+                        .line_height(theme::ts(13.))
                         .text_color(theme::muted())
                         .child(div().min_w_0().truncate().child(model))
                         .child(

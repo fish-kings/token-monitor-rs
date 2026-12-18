@@ -14,6 +14,7 @@ use tm_core::{PeriodKind, UsageSummary, demo, format};
 
 use crate::assets::ui_icon;
 use crate::settings::Settings;
+use crate::settings_panel::{FullScan, SettingsPanelState};
 use crate::theme::{self, alpha};
 use crate::ui::tabular_nums;
 use crate::views::View;
@@ -57,6 +58,7 @@ pub struct TokenMonitor {
     pub(crate) projects: ProjectsState,
     pub(crate) devices: DevicesState,
     pub(crate) trends: TrendsState,
+    pub(crate) settings_panel: SettingsPanelState,
     _collector: Task<()>,
 }
 
@@ -71,7 +73,16 @@ impl TokenMonitor {
             Some(tokscale) => Self::spawn_collector(tokscale, &settings, cx),
             None => Task::ready(()),
         };
-        Self {
+        crate::i18n::set_language(&settings.language);
+        let projects = ProjectsState {
+            share_by: if settings.project_breakdown_mode == "model" {
+                tm_core::projects::ShareBy::Model
+            } else {
+                tm_core::projects::ShareBy::Tool
+            },
+            ..ProjectsState::default()
+        };
+        let mut this = Self {
             settings,
             tokscale,
             summary,
@@ -87,17 +98,33 @@ impl TokenMonitor {
             tools: ToolsState::default(),
             models: ModelsState::default(),
             sessions: SessionsState::default(),
-            projects: ProjectsState::default(),
+            projects,
             devices: DevicesState::default(),
             trends: TrendsState::default(),
+            settings_panel: SettingsPanelState {
+                exchange_rates: crate::settings::cached_exchange_rates(),
+                ..SettingsPanelState::default()
+            },
             _collector: collector,
+        };
+        this.apply_currency();
+        this.ensure_view_visible();
+        this
+    }
+
+    /// Restart the collection loop with the current settings (it collects
+    /// immediately, then on the new schedule).
+    pub(crate) fn restart_collector(&mut self, cx: &mut Context<Self>) {
+        if let Some(tokscale) = self.tokscale.clone() {
+            self._collector = Self::spawn_collector(tokscale, &self.settings, cx);
         }
     }
 
-    /// Full collection every `refreshMs` (upstream interval mode).
+    /// Full collection on the `collectionMode` schedule
+    /// (`Settings::collection_period_ms`).
     fn spawn_collector(tokscale: Arc<Tokscale>, settings: &Settings, cx: &mut Context<Self>) -> Task<()> {
         let options = settings.collect.clone();
-        let interval = Duration::from_millis(settings.refresh_ms);
+        let interval = Duration::from_millis(settings.collection_period_ms());
         cx.spawn(async move |this, cx| {
             loop {
                 let tokscale = tokscale.clone();
@@ -113,6 +140,10 @@ impl TokenMonitor {
                                 this.error = None;
                             }
                             Err(error) => this.error = Some(format!("{error:#}").into()),
+                        }
+                        if this.settings_panel.full_scan == FullScan::Running {
+                            this.settings_panel.full_scan =
+                                if this.error.is_some() { FullScan::Failed } else { FullScan::Idle };
                         }
                         cx.notify();
                     })
@@ -277,8 +308,8 @@ impl TokenMonitor {
             .h(px(30.))
             .flex()
             .items_center()
-            .child(tabs)
-            .when(self.window_actions_visible, |el| el.child(self.render_window_actions(cx)))
+            .when(!self.settings_open, |el| el.child(tabs))
+            .when(self.window_actions_visible || self.settings_open, |el| el.child(self.render_window_actions(cx)))
     }
 
     /// `.window-actions`: minimize and close. The pin button cycles window
@@ -382,45 +413,6 @@ impl TokenMonitor {
             .child(format!("Planned for milestone {} (see docs/PORTING_PLAN.md).", view.milestone().unwrap_or("")))
     }
 
-    fn render_settings(&self) -> impl IntoElement {
-        let scanner = match &self.tokscale {
-            Some(t) => t.path().display().to_string(),
-            None if demo_mode_requested() => "TOKEN_MONITOR_DEMO is set: showing demo data".into(),
-            None => "tokscale not found: showing demo data".into(),
-        };
-        let source = match &self.settings.source {
-            Some(path) => path.display().to_string(),
-            None => "defaults (no saved Token Monitor settings)".into(),
-        };
-        let line = |label: &'static str, value: String| {
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(2.))
-                .child(div().text_color(theme::muted()).child(label))
-                .child(div().text_color(theme::text()).child(value))
-        };
-        div()
-            .id("settings")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .flex()
-            .flex_col()
-            .gap(px(10.))
-            .text_size(px(11.))
-            .child(
-                div()
-                    .text_color(theme::muted())
-                    .child("The settings panel arrives in milestone M3. Current configuration:"),
-            )
-            .child(line("Scanner", scanner))
-            .child(line("Settings read from", source))
-            .child(line("Refresh interval", format!("{} s", self.settings.refresh_ms / 1000)))
-            .child(line("All time since", self.settings.collect.all_time_since.clone()))
-            .child(line("Tracked tools", self.settings.collect.clients.join(", ")))
-    }
-
     // ---------------------------------------------------------------- footer
 
     /// `.footer`
@@ -457,8 +449,14 @@ impl TokenMonitor {
                         }
                     })
                     .hover(|s| s.border_color(theme::line_strong()).bg(alpha(theme::overlay_rgb(), 0.072)))
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                         this.settings_open = !this.settings_open;
+                        if this.settings_open {
+                            this.view_menu_open = false;
+                            this.open_settings_panel(window, cx);
+                        } else {
+                            this.settings_panel.open_select = None;
+                        }
                         cx.notify();
                     }))
                     .child(
@@ -517,7 +515,14 @@ impl TokenMonitor {
             } else {
                 theme::muted()
             }))
-            .child(div().min_w_0().truncate().text_size(px(11.)).line_height(px(14.)).child(self.view.label()));
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(11.))
+                    .line_height(px(14.))
+                    .child(crate::settings_panel::main_screen::view_label(self.view)),
+            );
         let disclosure = segment("view-switcher-disclosure")
             .test_support()
             .w(px(24.))
@@ -570,8 +575,7 @@ impl TokenMonitor {
                         this.view_menu_open = false;
                         cx.notify();
                     }))
-                    .children(View::ALL.iter().map(|view| {
-                        let view = *view;
+                    .children(self.switcher_views().into_iter().map(|view| {
                         let current = view == self.view;
                         let ported = view.milestone().is_none();
                         div()
@@ -602,7 +606,7 @@ impl TokenMonitor {
                             } else {
                                 theme::muted()
                             }))
-                            .child(div().flex_1().child(view.label()))
+                            .child(div().flex_1().child(crate::settings_panel::main_screen::view_label(view)))
                             .when_some(view.milestone(), |el, m| {
                                 el.child(div().text_size(px(9.)).opacity(0.6).child(m))
                             })
@@ -615,7 +619,7 @@ impl TokenMonitor {
 impl Render for TokenMonitor {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let body: AnyElement =
-            if self.settings_open { self.render_settings().into_any_element() } else { self.render_view_body(cx) };
+            if self.settings_open { self.render_settings_panel(cx) } else { self.render_view_body(cx) };
         let total = (!self.settings_open && self.view_shows_total()).then(|| self.render_total(cx).into_any_element());
         let back_row = (!self.settings_open && self.view != View::Home && self.home_return_visible)
             .then(|| self.render_back_row(cx).into_any_element());

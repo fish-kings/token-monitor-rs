@@ -5,9 +5,12 @@
 //! theme preset, accent or light mode means calling [`set_tokens`] and
 //! re-rendering. The defaults are the upstream dark glass theme.
 
+// Some tokens (chart ramp, palette colours) are not used by a view yet.
+#![allow(dead_code)]
+
 use std::sync::{LazyLock, RwLock};
 
-use gpui_kit::{Rgba, SharedString, rgb, rgba};
+use gpui_kit::{Pixels, Rgba, SharedString, px, rgb, rgba};
 
 /// `rgba(var(--x-rgb), alpha)` with a 0xRRGGBB triplet.
 pub fn alpha(triplet: u32, a: f32) -> Rgba {
@@ -37,6 +40,14 @@ pub struct Tokens {
     pub yellow: u32,
     pub purple: u32,
     pub blue: u32,
+    /// `--chart-rgb` (custom chart colour, else the default blue).
+    pub chart_rgb: u32,
+    /// `--chart-bar`
+    pub chart_bar_rgb: u32,
+    /// `--chart-heat-1..4-rgb`
+    pub chart_heat: [u32; 4],
+    /// `color-scheme: light` (a pale background flips the surfaces).
+    pub light: bool,
     /// `--ui-text-scale`: multiplies every text size.
     pub text_scale: f32,
     pub ui_font: SharedString,
@@ -67,6 +78,10 @@ impl Default for Tokens {
             yellow: 0xf1d973,
             purple: 0xb394f4,
             blue: 0x73bdf5,
+            chart_rgb: 0x73bdf5,
+            chart_bar_rgb: 0x6ab4f0,
+            chart_heat: [0x5aaaff, 0x78beff, 0x96d2ff, 0xb4e6ff],
+            light: false,
             text_scale: 1.0,
             // SF Mono has no public family name, so Menlo stands in for
             // `ui-monospace`.
@@ -115,6 +130,24 @@ pub fn control_alpha() -> f32 {
 }
 pub fn text_scale() -> f32 {
     with(|t| t.text_scale)
+}
+/// A text size or line height from upstream CSS (`rem`-based, so it follows
+/// `--ui-text-scale`): `n` px at the standard text size.
+pub fn ts(n: f32) -> Pixels {
+    px(n * text_scale())
+}
+pub fn chart_rgb() -> u32 {
+    with(|t| t.chart_rgb)
+}
+pub fn chart_bar_rgb() -> u32 {
+    with(|t| t.chart_bar_rgb)
+}
+/// `--chart-heat-<level>-rgb`, level 1–4.
+pub fn chart_heat_rgb(level: usize) -> u32 {
+    with(|t| t.chart_heat[level.clamp(1, 4) - 1])
+}
+pub fn is_light() -> bool {
+    with(|t| t.light)
 }
 pub fn ui_font() -> SharedString {
     with(|t| t.ui_font.clone())
@@ -167,4 +200,10 @@ pub fn row_divider() -> Rgba {
 }
 pub fn glass() -> Rgba {
     with(|t| alpha(t.glass_rgb, t.glass_alpha))
+}
+pub fn chart() -> Rgba {
+    rgb(chart_rgb())
+}
+pub fn chart_bar() -> Rgba {
+    rgb(chart_bar_rgb())
 }

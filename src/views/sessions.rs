@@ -175,7 +175,12 @@ impl TokenMonitor {
             None => div().size(px(8.)).mt(px(3.)).flex_none().rounded_full().bg(fill).into_any_element(),
         };
         let line = |text: String| {
-            div().text_size(px(10.)).line_height(px(12.)).text_color(theme::muted()).truncate().child(text)
+            div()
+                .text_size(theme::ts(10.))
+                .line_height(theme::ts(12.))
+                .text_color(theme::muted())
+                .truncate()
+                .child(text)
         };
 
         div()
@@ -214,7 +219,7 @@ impl TokenMonitor {
                     .flex()
                     .items_start()
                     .gap(px(8.))
-                    .text_size(px(12.))
+                    .text_size(theme::ts(12.))
                     .child(
                         // `.row-name`
                         div().flex().flex_1().min_w_0().items_start().gap(px(7.)).child(mark).child(
@@ -242,15 +247,15 @@ impl TokenMonitor {
                             .gap(px(2.))
                             .child(
                                 div()
-                                    .line_height(px(13.8))
+                                    .line_height(theme::ts(13.8))
                                     .text_color(theme::text())
                                     .font_features(tabular_nums())
                                     .child(format::number(row.value)),
                             )
                             .child(
                                 div()
-                                    .text_size(px(10.))
-                                    .line_height(px(11.))
+                                    .text_size(theme::ts(10.))
+                                    .line_height(theme::ts(11.))
                                     .text_color(theme::muted())
                                     .child(row_cost(row.cost, row.unpriced)),
                             ),
@@ -284,7 +289,7 @@ impl TokenMonitor {
             .pb(px(10.))
             .border_b_1()
             .border_color(theme::row_divider())
-            .text_size(px(12.))
+            .text_size(theme::ts(12.))
             .child(
                 div()
                     .flex()
@@ -293,7 +298,7 @@ impl TokenMonitor {
                     .gap(px(2.))
                     .child(div().text_color(theme::readable_muted()).truncate().child(subtotal.label))
                     .when(!subtotal.share.is_empty(), |el| {
-                        el.child(div().text_size(px(10.)).text_color(theme::muted()).child(subtotal.share))
+                        el.child(div().text_size(theme::ts(10.)).text_color(theme::muted()).child(subtotal.share))
                     }),
             )
             .child(
@@ -305,7 +310,7 @@ impl TokenMonitor {
                     .gap(px(2.))
                     .font_features(tabular_nums())
                     .child(div().text_color(theme::text()).child(format::number(subtotal.tokens)))
-                    .child(div().text_size(px(10.)).text_color(theme::muted()).child(subtotal.cost_label)),
+                    .child(div().text_size(theme::ts(10.)).text_color(theme::muted()).child(subtotal.cost_label)),
             )
     }
 
@@ -330,7 +335,7 @@ impl TokenMonitor {
                 .h(px(28.))
                 .px(px(4.))
                 .rounded(px(4.))
-                .text_size(px(10.))
+                .text_size(theme::ts(10.))
                 .text_color(color)
                 .cursor_pointer()
                 .hover(|s| if pressed { s } else { s.text_color(theme::text()) })
@@ -400,7 +405,7 @@ impl TokenMonitor {
                         .flex_1()
                         .min_w_0()
                         .text_center()
-                        .text_size(px(10.))
+                        .text_size(theme::ts(10.))
                         .font_weight(FontWeight::MEDIUM)
                         .font_features(tabular_nums())
                         .text_color(theme::muted())
@@ -476,9 +481,9 @@ impl TokenMonitor {
                 .rounded(px(8.))
                 .bg(alpha(theme::sunken_rgb(), 0.34))
                 .child(svg().path(ui_icon("actions", "search")).size(px(12.)).flex_none().text_color(theme::muted()))
-                .child(div().flex_1().min_w_0().text_size(px(11.)).text_color(theme::text()).children(
+                .child(div().flex_1().min_w_0().text_size(theme::ts(11.)).text_color(theme::text()).children(
                     self.sessions.search_input.as_ref().map(|input| {
-                        Input::new(input).appearance(false).bordered(false).text_size(px(11.)).px_0().py_0()
+                        Input::new(input).appearance(false).bordered(false).text_size(theme::ts(11.)).px_0().py_0()
                     }),
                 ))
                 .when(has_query, |el| {
@@ -513,7 +518,12 @@ impl TokenMonitor {
             .py(px(14.))
             .px(px(2.))
             .text_color(theme::muted())
-            .child(div().text_size(px(11.)).line_height(px(16.)).child(format!("No sessions match “{query}”")))
+            .child(
+                div()
+                    .text_size(theme::ts(11.))
+                    .line_height(theme::ts(16.))
+                    .child(format!("No sessions match “{query}”")),
+            )
             .child(
                 div()
                     .id("session-search-empty-clear")
@@ -525,7 +535,7 @@ impl TokenMonitor {
                     .border_1()
                     .border_color(alpha(theme::accent_rgb(), 0.24))
                     .rounded(px(6.))
-                    .text_size(px(10.))
+                    .text_size(theme::ts(10.))
                     .text_color(theme::accent())
                     .cursor_pointer()
                     .hover(|s| s.bg(alpha(theme::accent_rgb(), 0.08)))
@@ -586,7 +596,8 @@ impl TokenMonitor {
             } else {
                 title
             }));
-        let head = div().flex().flex_none().items_center().justify_between().gap(px(8.)).text_size(px(12.)).child(back);
+        let head =
+            div().flex().flex_none().items_center().justify_between().gap(px(8.)).text_size(theme::ts(12.)).child(back);
 
         let mut body = div()
             .id("session-detail")
@@ -596,7 +607,7 @@ impl TokenMonitor {
             .flex_col()
             .gap(px(6.))
             .overflow_y_scroll()
-            .text_size(px(12.));
+            .text_size(theme::ts(12.));
         if !id_label.is_empty() {
             let copy_id = id_label.clone();
             body = body.child(
@@ -606,7 +617,7 @@ impl TokenMonitor {
                     .items_center()
                     .gap(px(6.))
                     .min_w_0()
-                    .text_size(px(10.))
+                    .text_size(theme::ts(10.))
                     .text_color(theme::muted())
                     .child(div().min_w_0().truncate().child(id_label.clone()))
                     .child(
@@ -628,7 +639,7 @@ impl TokenMonitor {
             );
         }
         // `.detail-session-source`: everything we collect is this machine's.
-        body = body.child(div().text_size(px(10.)).text_color(theme::readable_muted()).child("This device"));
+        body = body.child(div().text_size(theme::ts(10.)).text_color(theme::readable_muted()).child("This device"));
 
         if session.is_none() || lines.is_empty() {
             // `detailEmpty`
@@ -642,7 +653,7 @@ impl TokenMonitor {
             );
         } else {
             let max = lines.iter().map(|l| l.tokens).max().unwrap_or(0);
-            let fill = rgb(0x73bdf5); // `--blue`
+            let fill = theme::blue(); // `--blue`
             for line in lines {
                 let fraction = rules::bar_fraction(line.tokens, max);
                 // `.detail-exchange`
@@ -668,7 +679,12 @@ impl TokenMonitor {
                                         .min_w_0()
                                         .gap(px(2.))
                                         .child(div().text_color(theme::text()).truncate().child(line.model))
-                                        .child(div().text_size(px(10.)).text_color(theme::muted()).child(line.split)),
+                                        .child(
+                                            div()
+                                                .text_size(theme::ts(10.))
+                                                .text_color(theme::muted())
+                                                .child(line.split),
+                                        ),
                                 )
                                 .child(
                                     div()
@@ -679,7 +695,10 @@ impl TokenMonitor {
                                         .font_features(tabular_nums())
                                         .child(div().text_color(theme::text()).child(format::number(line.tokens)))
                                         .child(
-                                            div().text_size(px(10.)).text_color(theme::muted()).child(line.cost_label),
+                                            div()
+                                                .text_size(theme::ts(10.))
+                                                .text_color(theme::muted())
+                                                .child(line.cost_label),
                                         ),
                                 ),
                         )
@@ -732,7 +751,7 @@ impl TokenMonitor {
             .items_center()
             .gap(px(4.))
             .rounded(px(7.))
-            .text_size(px(11.))
+            .text_size(theme::ts(11.))
             .text_color(theme::muted())
             .cursor_pointer()
             .hover(|s| s.bg(alpha(theme::overlay_rgb(), 0.08)).text_color(theme::text()))

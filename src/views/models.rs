@@ -79,7 +79,14 @@ pub(crate) fn row_fraction(value: u64, max: u64) -> f32 {
 }
 
 impl TokenMonitor {
-    /// `modelRowsForPeriod` ranked by tokens (`rankRowsWithValues`).
+    /// `effectiveRankingMetric(rows, metric) === 'cost'`.
+    fn models_rank_by_cost(&self, rows: &[(String, Totals)]) -> bool {
+        self.settings.model_ranking_metric == "cost"
+            && rows.iter().any(|(k, t)| k != UNATTRIBUTED_KEY && t.cost_usd > 0.0)
+    }
+
+    /// `modelRowsForPeriod` ranked by the Model ranking setting
+    /// (`rankRowsWithValues`).
     fn models_rows(&self) -> Vec<ModelRow> {
         let period = self.current_period();
         let mut rows: Vec<(String, Totals)> = period
@@ -101,7 +108,13 @@ impl TokenMonitor {
         if rest.tokens > 0 || rest.cost_usd > 0.0 || rest.unpriced > 0 {
             rows.push((UNATTRIBUTED_KEY.into(), rest));
         }
-        rows.sort_by(|a, b| b.1.tokens.cmp(&a.1.tokens).then_with(|| locale_cmp(&a.0, &b.0)));
+        // `rankRowsWithValues(rows, settings.modelRankingMetric)`: cost only
+        // when some attributed row has a known cost.
+        let by_cost = self.models_rank_by_cost(&rows);
+        rows.sort_by(|a, b| {
+            let cost = if by_cost { b.1.cost_usd.total_cmp(&a.1.cost_usd) } else { std::cmp::Ordering::Equal };
+            cost.then(b.1.tokens.cmp(&a.1.tokens)).then_with(|| locale_cmp(&a.0, &b.0))
+        });
 
         let unknown_source = unknown_model_source(period);
         rows.into_iter()
@@ -135,7 +148,11 @@ impl TokenMonitor {
                 _ => "No model usage in this period",
             });
         }
-        let max = rows.iter().map(|r| r.totals.tokens).max().unwrap_or(0);
+        // `barValue`: the ranking metric (cost in micro-dollars).
+        let by_cost = self.settings.model_ranking_metric == "cost"
+            && rows.iter().any(|r| r.key != UNATTRIBUTED_KEY && r.totals.cost_usd > 0.0);
+        let bar_value = move |t: &Totals| if by_cost { (t.cost_usd.max(0.0) * 1e6) as u64 } else { t.tokens };
+        let max = rows.iter().map(|r| bar_value(&r.totals)).max().unwrap_or(0);
         div()
             .id("breakdown")
             .flex_1()
@@ -145,12 +162,19 @@ impl TokenMonitor {
             .gap(px(10.))
             .overflow_y_scroll()
             .pr(px(2.))
-            .children(rows.into_iter().map(|row| self.render_model_row(row, max, cx)).collect::<Vec<_>>())
+            .children(
+                rows.into_iter()
+                    .map(|row| {
+                        let value = bar_value(&row.totals);
+                        self.render_model_row(row, value, max, cx)
+                    })
+                    .collect::<Vec<_>>(),
+            )
             .into_any_element()
     }
 
     /// `.row` (model variant) with its token accordion.
-    fn render_model_row(&self, row: ModelRow, max: u64, cx: &mut Context<Self>) -> AnyElement {
+    fn render_model_row(&self, row: ModelRow, value: u64, max: u64, cx: &mut Context<Self>) -> AnyElement {
         let has_accordion = row.totals.tokens > 0;
         let expanded = has_accordion && self.models.expanded_model.as_deref() == Some(row.key.as_str());
         let toggle_key = row.key.clone();
@@ -189,7 +213,7 @@ impl TokenMonitor {
                     .items_center()
                     .justify_between()
                     .gap(px(10.))
-                    .text_size(px(12.))
+                    .text_size(theme::ts(12.))
                     .child(
                         div()
                             .flex()
@@ -217,13 +241,13 @@ impl TokenMonitor {
                             )
                             .child(
                                 div()
-                                    .text_size(px(10.))
+                                    .text_size(theme::ts(10.))
                                     .text_color(theme::muted())
                                     .child(row_cost_label(row.totals.cost_usd, row.totals.unpriced)),
                             ),
                     ),
             )
-            .child(bar(row_fraction(row.totals.tokens, max), row.fill))
+            .child(bar(row_fraction(value, max), row.fill))
             .when(expanded, |el| el.child(model_token_accordion(&row.totals)))
             .into_any_element()
     }

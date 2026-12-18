@@ -30,6 +30,7 @@ anyhow.workspace = true
 chrono.workspace = true
 gpui-kit = "1.0.0"
 rust-embed = "8"
+sys-locale = "0.3"
 serde_json.workspace = true
 tm-collector.workspace = true
 tm-core.workspace = true

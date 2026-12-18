@@ -1,12 +1,18 @@
-//! Reads the settings the upstream app already saved, so the rewrite tracks
-//! the same clients on the same schedule. Writing settings arrives with the
-//! settings panel (M3).
+//! Settings persistence.
+//!
+//! The installed upstream app owns `settings.json`; the rewrite must never
+//! write it. On load the upstream file is the base and this app's own
+//! `rs-settings.json` (same data directory, same key names and value formats)
+//! is overlaid on it key by key. `save` writes every key this app manages
+//! into `rs-settings.json`, keeping any other key already in that file, via a
+//! temporary file and a rename so a crash never leaves a half-written file.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use serde_json::Value;
+use serde_json::{Map, Value, json};
 pub mod appearance;
 
+use tm_collector::graph::normalize_history_interval_ms;
 use tm_collector::{CollectOptions, DEFAULT_ALL_TIME_SINCE};
 
 /// Upstream default `refreshMs`.
@@ -19,6 +25,23 @@ pub const DEFAULT_HIDDEN_HOME_MODULES: &str = "tool,device";
 const HOME_MODULE_COUNT_MAX: i64 = 50;
 /// `HOME_MODULE_COUNT_DEFAULTS`
 const HOME_MODULE_COUNT_DEFAULTS: [(&str, usize); 4] = [("tool", 5), ("model", 5), ("session", 5), ("device", 4)];
+/// `defaultViewDisplayPreferences().hiddenViews`
+pub const DEFAULT_HIDDEN_VIEWS: &str = "status";
+/// `collection.mts` fixed intervals.
+pub const COLLECTION_INTERVALS_MS: [u64; 3] = [300_000, 900_000, 1_800_000];
+/// Upstream's file, read only.
+pub const UPSTREAM_FILE: &str = "settings.json";
+/// This app's overlay.
+pub const RS_FILE: &str = "rs-settings.json";
+
+/// Upstream `resettableSettingsDefaults` for the keys the panel can reset.
+pub mod defaults {
+    pub const LANGUAGE: &str = "auto";
+    pub const CURRENCY: &str = "USD";
+    pub const COLLECTION_MODE: &str = "live";
+    pub const HISTORY_INTERVAL_MS: u64 = 900_000;
+    pub const MODEL_RANKING_METRIC: &str = "tokens";
+}
 
 #[derive(Debug, Clone)]
 pub struct Settings {
@@ -34,8 +57,37 @@ pub struct Settings {
     pub hidden_home_modules: String,
     /// `homeModuleCounts`, already normalized (`normalizeHomeModuleCounts`).
     pub home_module_counts: [(&'static str, usize); 4],
+    /// `language`: `auto` or a locale code.
+    pub language: String,
+    /// `currency`: a `tm_core::currency` code.
+    pub currency: String,
+    /// `currencyRates`: manual USD rate overrides by currency code.
+    pub currency_rates: Map<String, Value>,
+    /// `collectionMode`: `live` | `smart` | `interval`.
+    pub collection_mode: String,
+    /// `collectionIntervalMs`: one of [`COLLECTION_INTERVALS_MS`].
+    pub collection_interval_ms: u64,
+    /// `historyEnabled`: collect trend history (the Trends view).
+    pub history_enabled: bool,
+    /// `historyIntervalMs` (5–60 minutes).
+    pub history_interval_ms: u64,
+    /// `viewDisplayOrder`: comma-separated view ids; empty = default order.
+    pub view_display_order: String,
+    /// `hiddenViews`: comma-separated view ids kept out of the switcher.
+    pub hidden_views: String,
+    /// `projectBreakdownMode`: `tool` | `model`.
+    pub project_breakdown_mode: String,
+    /// `modelRankingMetric`: `tokens` | `cost`.
+    pub model_ranking_metric: String,
+    /// `hiddenClients` / `pinnedClients` (read for the Collection summary
+    /// only; the Tools list does not apply them yet, so they are not written).
+    pub hidden_clients: String,
+    pub pinned_clients: String,
     pub appearance: appearance::AppearanceSettings,
+    /// The upstream `settings.json`, when one was read.
     pub source: Option<PathBuf>,
+    /// Where `save` writes (`<data dir>/rs-settings.json`).
+    pub rs_path: Option<PathBuf>,
 }
 
 /// `sharedDataDir()` in upstream `src/shared/config.js`.
@@ -50,14 +102,17 @@ pub fn shared_data_dir() -> Option<PathBuf> {
     })
 }
 
-impl Settings {
-    pub fn load() -> Self {
-        let path = shared_data_dir().map(|d| d.join("settings.json"));
-        let saved = path
-            .as_ref()
-            .and_then(|p| std::fs::read(p).ok())
-            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
-        let mut settings = Settings {
+fn read_object(path: &Path) -> Option<Map<String, Value>> {
+    let bytes = std::fs::read(path).ok()?;
+    match serde_json::from_slice::<Value>(&bytes).ok()? {
+        Value::Object(map) => Some(map),
+        _ => None,
+    }
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
             collect: CollectOptions::default(),
             refresh_ms: DEFAULT_REFRESH_MS,
             device_id: None,
@@ -65,34 +120,72 @@ impl Settings {
             home_module_order: DEFAULT_HOME_MODULE_ORDER.into(),
             hidden_home_modules: DEFAULT_HIDDEN_HOME_MODULES.into(),
             home_module_counts: HOME_MODULE_COUNT_DEFAULTS,
+            language: defaults::LANGUAGE.into(),
+            currency: defaults::CURRENCY.into(),
+            currency_rates: Map::new(),
+            collection_mode: defaults::COLLECTION_MODE.into(),
+            collection_interval_ms: COLLECTION_INTERVALS_MS[0],
+            history_enabled: true,
+            history_interval_ms: defaults::HISTORY_INTERVAL_MS,
+            view_display_order: String::new(),
+            hidden_views: DEFAULT_HIDDEN_VIEWS.into(),
+            project_breakdown_mode: "tool".into(),
+            model_ranking_metric: defaults::MODEL_RANKING_METRIC.into(),
+            hidden_clients: String::new(),
+            pinned_clients: String::new(),
             appearance: appearance::AppearanceSettings::default(),
             source: None,
-        };
-        let Some(saved) = saved else { return settings };
-        settings.source = path;
-        if let Some(clients) = saved.get("clients").and_then(Value::as_str) {
+            rs_path: None,
+        }
+    }
+}
+
+impl Settings {
+    pub fn load() -> Self {
+        match shared_data_dir() {
+            Some(dir) => Self::load_from(&dir),
+            None => Self::default(),
+        }
+    }
+
+    /// Upstream `settings.json` overlaid with `rs-settings.json` from `dir`.
+    pub fn load_from(dir: &Path) -> Self {
+        let upstream_path = dir.join(UPSTREAM_FILE);
+        let upstream = read_object(&upstream_path);
+        let overlay = read_object(&dir.join(RS_FILE)).unwrap_or_default();
+        let mut merged = upstream.clone().unwrap_or_default();
+        for (key, value) in overlay {
+            merged.insert(key, value);
+        }
+        let mut settings = Self::from_json(&Value::Object(merged));
+        settings.source = upstream.map(|_| upstream_path);
+        settings.rs_path = Some(dir.join(RS_FILE));
+        settings
+    }
+
+    /// Read every managed key from a saved settings object.
+    pub fn from_json(saved: &Value) -> Self {
+        let mut settings = Settings::default();
+        let str_of = |key: &str| saved.get(key).and_then(Value::as_str);
+        let bool_of = |key: &str| saved.get(key).and_then(Value::as_bool);
+        if let Some(clients) = str_of("clients") {
             let list: Vec<String> =
                 clients.split(',').map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect();
             if !list.is_empty() {
                 settings.collect.clients = list;
             }
         }
-        settings.collect.all_time_since = saved
-            .get("allTimeSince")
-            .and_then(Value::as_str)
-            .filter(|s| is_day_key(s))
-            .unwrap_or(DEFAULT_ALL_TIME_SINCE)
-            .to_string();
+        settings.collect.all_time_since =
+            str_of("allTimeSince").filter(|s| is_day_key(s)).unwrap_or(DEFAULT_ALL_TIME_SINCE).to_string();
         if let Some(ms) = saved.get("refreshMs").and_then(Value::as_u64).filter(|ms| *ms >= 1_000) {
             settings.refresh_ms = ms;
         }
-        if let Some(projects) = saved.get("projectsEnabled").and_then(Value::as_bool) {
+        if let Some(projects) = bool_of("projectsEnabled") {
             settings.collect.projects = projects;
         }
-        settings.device_id =
-            saved.get("deviceId").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(String::from);
+        settings.device_id = str_of("deviceId").map(str::trim).filter(|s| !s.is_empty()).map(String::from);
         // `toolIconsEnabled`: on unless explicitly turned off.
-        settings.show_tool_icons = saved.get("showToolIcons").and_then(Value::as_bool) != Some(false);
+        settings.show_tool_icons = bool_of("showToolIcons") != Some(false);
         if let Some(order) = saved.get("homeModuleOrder").and_then(id_list) {
             settings.home_module_order = order;
         }
@@ -100,14 +193,137 @@ impl Settings {
             settings.hidden_home_modules = hidden;
         }
         settings.home_module_counts = normalize_home_module_counts(saved.get("homeModuleCounts"));
-        settings.appearance = appearance::AppearanceSettings::from_json(&saved);
+        settings.language = crate::i18n::normalize_language(str_of("language").unwrap_or("auto")).to_string();
+        settings.currency = tm_core::currency::normalize(str_of("currency").unwrap_or("USD")).to_string();
+        settings.currency_rates = saved
+            .get("currencyRates")
+            .and_then(Value::as_object)
+            .map(|rates| {
+                rates
+                    .iter()
+                    .filter(|(_, v)| v.as_f64().is_some_and(tm_core::currency::is_valid_rate))
+                    .map(|(k, v)| (tm_core::currency::normalize(k).to_string(), v.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        // `normalizeCollectionPreferences`
+        if let Some(mode) =
+            str_of("collectionMode").map(str::trim).filter(|m| ["live", "smart", "interval"].contains(m))
+        {
+            settings.collection_mode = mode.into();
+        }
+        if let Some(ms) =
+            saved.get("collectionIntervalMs").and_then(Value::as_u64).filter(|ms| COLLECTION_INTERVALS_MS.contains(ms))
+        {
+            settings.collection_interval_ms = ms;
+        }
+        settings.history_enabled = bool_of("historyEnabled") != Some(false);
+        settings.history_interval_ms =
+            normalize_history_interval_ms(saved.get("historyIntervalMs").and_then(Value::as_u64));
+        if let Some(order) = saved.get("viewDisplayOrder").and_then(id_list) {
+            settings.view_display_order = order;
+        }
+        if let Some(hidden) = saved.get("hiddenViews").and_then(id_list) {
+            settings.hidden_views = hidden;
+        }
+        settings.project_breakdown_mode =
+            if str_of("projectBreakdownMode") == Some("model") { "model" } else { "tool" }.into();
+        settings.model_ranking_metric =
+            if str_of("modelRankingMetric") == Some("cost") { "cost" } else { "tokens" }.into();
+        settings.hidden_clients = saved.get("hiddenClients").and_then(id_list).unwrap_or_default();
+        settings.pinned_clients = saved.get("pinnedClients").and_then(id_list).unwrap_or_default();
+        settings.appearance = appearance::AppearanceSettings::from_json(saved);
         settings
+    }
+
+    /// Every managed key, in upstream names and formats.
+    pub fn write_json(&self, out: &mut Map<String, Value>) {
+        out.insert("clients".into(), json!(self.collect.clients.join(",")));
+        out.insert("allTimeSince".into(), json!(self.collect.all_time_since));
+        out.insert("refreshMs".into(), json!(self.refresh_ms));
+        out.insert("projectsEnabled".into(), json!(self.collect.projects));
+        if let Some(id) = &self.device_id {
+            out.insert("deviceId".into(), json!(id));
+        }
+        out.insert("showToolIcons".into(), json!(self.show_tool_icons));
+        out.insert("homeModuleOrder".into(), json!(self.home_module_order));
+        out.insert("hiddenHomeModules".into(), json!(self.hidden_home_modules));
+        let counts: Map<String, Value> =
+            self.home_module_counts.iter().map(|(id, n)| (id.to_string(), json!(n))).collect();
+        out.insert("homeModuleCounts".into(), Value::Object(counts));
+        out.insert("language".into(), json!(self.language));
+        out.insert("currency".into(), json!(self.currency));
+        out.insert("currencyRates".into(), Value::Object(self.currency_rates.clone()));
+        out.insert("collectionMode".into(), json!(self.collection_mode));
+        out.insert("collectionIntervalMs".into(), json!(self.collection_interval_ms));
+        out.insert("historyEnabled".into(), json!(self.history_enabled));
+        out.insert("historyIntervalMs".into(), json!(self.history_interval_ms));
+        out.insert("viewDisplayOrder".into(), json!(self.view_display_order));
+        out.insert("hiddenViews".into(), json!(self.hidden_views));
+        out.insert("projectBreakdownMode".into(), json!(self.project_breakdown_mode));
+        out.insert("modelRankingMetric".into(), json!(self.model_ranking_metric));
+        self.appearance.write_json(out);
+    }
+
+    /// Write `rs-settings.json` (never the upstream `settings.json`).
+    pub fn save(&self) -> std::io::Result<()> {
+        let Some(path) = self.rs_path.clone().or_else(|| shared_data_dir().map(|d| d.join(RS_FILE))) else {
+            return Err(std::io::Error::other("no settings directory"));
+        };
+        let mut out = read_object(&path).unwrap_or_default();
+        self.write_json(&mut out);
+        write_atomic(&path, &serde_json::to_vec_pretty(&Value::Object(out)).map_err(std::io::Error::other)?)
     }
 
     /// `homeModuleCount(settings, id)`; unknown ids get 5.
     pub fn home_module_count(&self, id: &str) -> usize {
         self.home_module_counts.iter().find(|(k, _)| *k == id).map(|(_, n)| *n).unwrap_or(5)
     }
+
+    /// The manual rate override for `code`, if one is saved.
+    pub fn currency_override(&self, code: &str) -> Option<f64> {
+        self.currency_rates.get(code).and_then(Value::as_f64).filter(|r| tm_core::currency::is_valid_rate(*r))
+    }
+
+    /// How often the collector runs (`collectionSchedule`). Live watch has
+    /// no file watcher here, so it polls every `refreshMs`; Smart runs every
+    /// 10 minutes.
+    pub fn collection_period_ms(&self) -> u64 {
+        match self.collection_mode.as_str() {
+            "smart" => 600_000,
+            "interval" => self.collection_interval_ms,
+            _ => self.refresh_ms,
+        }
+    }
+}
+
+/// The upstream app's cached live exchange rates (`exchange-rates.json`):
+/// `(rates by code, date)`. Read only.
+pub fn cached_exchange_rates() -> Option<(Map<String, Value>, String)> {
+    let cache = read_object(&shared_data_dir()?.join("exchange-rates.json"))?;
+    let rates = cache.get("rates")?.as_object()?.clone();
+    let date = cache.get("date").and_then(Value::as_str).unwrap_or("").to_string();
+    Some((rates, date))
+}
+
+/// Write via a sibling temporary file and a rename.
+fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let dir = path.parent().ok_or_else(|| std::io::Error::other("settings path has no parent"))?;
+    std::fs::create_dir_all(dir)?;
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or(RS_FILE);
+    let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
+    let result = (|| {
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(bytes)?;
+        file.write_all(b"\n")?;
+        file.sync_all()?;
+        std::fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
 }
 
 /// A module id list saved as a comma-separated string or an array.
@@ -154,5 +370,36 @@ mod tests {
             [("tool", 1), ("model", 12), ("session", 50), ("device", 4)]
         );
         assert_eq!(normalize_home_module_counts(None), HOME_MODULE_COUNT_DEFAULTS);
+    }
+
+    #[::core::prelude::v1::test]
+    fn overlay_round_trip_keeps_upstream_untouched() {
+        let dir = std::env::temp_dir().join(format!("tm-settings-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let upstream = r#"{"language":"ja","currency":"EUR","modelRankingMetric":"cost","secret":"x"}"#;
+        std::fs::write(dir.join(UPSTREAM_FILE), upstream).unwrap();
+        std::fs::write(dir.join(RS_FILE), r#"{"currency":"TWD","futureKey":[1,2]}"#).unwrap();
+
+        let mut settings = Settings::load_from(&dir);
+        assert_eq!(settings.language, "ja");
+        assert_eq!(settings.currency, "TWD");
+        assert_eq!(settings.model_ranking_metric, "cost");
+        settings.hidden_views = "status,device".into();
+        settings.save().unwrap();
+
+        assert_eq!(std::fs::read_to_string(dir.join(UPSTREAM_FILE)).unwrap(), upstream);
+        let written: Value = serde_json::from_slice(&std::fs::read(dir.join(RS_FILE)).unwrap()).unwrap();
+        assert_eq!(written["futureKey"], json!([1, 2]));
+        assert_eq!(written["hiddenViews"], "status,device");
+        assert!(written.get("secret").is_none());
+        let reloaded = Settings::load_from(&dir);
+        assert_eq!(reloaded.hidden_views, "status,device");
+        assert_eq!(reloaded.currency, "TWD");
+        let leftovers = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().ends_with(".tmp"));
+        assert_eq!(leftovers.count(), 0);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

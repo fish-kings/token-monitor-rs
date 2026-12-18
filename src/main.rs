@@ -34,6 +34,7 @@ fn main() {
         gpui_kit::open_window(options, cx, move |window, cx| {
             // The widget draws its own title row and window buttons.
             window.set_native_titlebar_visibility(false);
+            settings.appearance.install(window, cx);
             cx.new(|cx| app::TokenMonitor::new(settings, window, cx))
         })
         .detach_and_log_err(cx);

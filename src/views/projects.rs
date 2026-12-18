@@ -18,7 +18,7 @@ use crate::views::models::{row_cost_label, row_fraction};
 #[derive(Debug, Default)]
 pub struct ProjectsState {
     pub expanded_project: Option<String>,
-    /// `settings.projectBreakdownMode` (session-only until settings land).
+    /// `settings.projectBreakdownMode` (seeded from settings, saved on change).
     pub share_by: ShareBy,
 }
 
@@ -119,7 +119,7 @@ impl TokenMonitor {
                     .items_center()
                     .justify_between()
                     .gap(px(10.))
-                    .text_size(px(12.))
+                    .text_size(theme::ts(12.))
                     .child(
                         div()
                             .flex()
@@ -156,7 +156,7 @@ impl TokenMonitor {
                             )
                             .child(
                                 div()
-                                    .text_size(px(10.))
+                                    .text_size(theme::ts(10.))
                                     .text_color(theme::muted())
                                     .child(row_cost_label(row.cost, row.unpriced_tokens)),
                             ),
@@ -199,7 +199,7 @@ impl TokenMonitor {
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_size(px(10.))
+                .text_size(theme::ts(10.))
                 .truncate()
                 .cursor_pointer()
                 .map(|el| {
@@ -212,6 +212,9 @@ impl TokenMonitor {
                 .hover(|s| s.text_color(theme::text()))
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     this.projects.share_by = mode;
+                    // `saveSettings({ projectBreakdownMode })`
+                    this.settings.project_breakdown_mode = if mode == ShareBy::Model { "model" } else { "tool" }.into();
+                    this.save_settings();
                     cx.notify();
                 }))
                 .child(label)
@@ -250,8 +253,8 @@ fn project_share_accordion(row: &ProjectRow, share_by: ShareBy, project_color: R
                 .justify_between()
                 .items_center()
                 .gap(px(12.))
-                .text_size(px(11.))
-                .line_height(px(14.85))
+                .text_size(theme::ts(11.))
+                .line_height(theme::ts(14.85))
                 .child(
                     div()
                         .flex()
@@ -272,7 +275,7 @@ fn project_share_accordion(row: &ProjectRow, share_by: ShareBy, project_color: R
                         .child(
                             div()
                                 .flex_none()
-                                .text_size(px(10.))
+                                .text_size(theme::ts(10.))
                                 .opacity(0.6)
                                 .child(format!("{}%", share.percent.round() as i64)),
                         ),

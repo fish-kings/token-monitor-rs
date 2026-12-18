@@ -19,11 +19,6 @@ use crate::app::{DataState, TokenMonitor};
 use crate::theme::{self, alpha};
 use crate::ui::tabular_nums;
 
-/// `--chart-bar`
-const CHART_BAR_RGB: u32 = 0x6ab4f0;
-/// `--panel-rgb`
-const PANEL_RGB: u32 = 0x10151e;
-
 #[derive(Default)]
 pub struct TrendsState {
     /// Normalized history, once the first graph run (or the demo) finished.
@@ -37,9 +32,16 @@ pub struct TrendsState {
 }
 
 impl TokenMonitor {
+    /// Drop the history loop so the next render starts it again with the
+    /// current settings (History interval, tracked tools, full scan).
+    pub(crate) fn restart_trends_history(&mut self) {
+        self.trends.fetcher = None;
+    }
+
     /// Start the history fetch loop (or load the demo history) once.
     fn ensure_trends_history(&mut self, cx: &mut Context<Self>) {
-        if self.trends.fetcher.is_some() {
+        // `historyEnabled: false` stops trend collection.
+        if self.trends.fetcher.is_some() || !self.settings.history_enabled {
             return;
         }
         let Some(tokscale) = self.tokscale.clone() else {
@@ -124,12 +126,17 @@ impl TokenMonitor {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .text_size(px(11.))
+                    .text_size(theme::ts(11.))
                     .opacity(0.6)
                     .child(TrendSeries::range_label(self.period).to_uppercase())
                     .child(
                         // `.trends-open-hint`
-                        div().id("trends-open-hint").opacity(0.75).text_size(px(13.)).cursor_pointer().child("↗"),
+                        div()
+                            .id("trends-open-hint")
+                            .opacity(0.75)
+                            .text_size(theme::ts(13.))
+                            .cursor_pointer()
+                            .child("↗"),
                     ),
             )
             .child(self.render_trends_spark(&series, cx))
@@ -140,7 +147,7 @@ impl TokenMonitor {
                     .flex()
                     .justify_between()
                     .px(px(4.))
-                    .text_size(px(10.))
+                    .text_size(theme::ts(10.))
                     .opacity(0.45)
                     .font_features(tabular_nums())
                     .child(first)
@@ -169,7 +176,7 @@ impl TokenMonitor {
                 div()
                     .w(relative(0.7))
                     .h(px(1.))
-                    .bg(alpha(CHART_BAR_RGB, if last { 0.32 } else { 0.24 }))
+                    .bg(alpha(theme::chart_bar_rgb(), if last { 0.32 } else { 0.24 }))
                     .into_any_element()
             } else {
                 // `.spark-bar` (opacity 0.5; the last and the hovered bar 1)
@@ -178,7 +185,7 @@ impl TokenMonitor {
                     .h(relative(fraction))
                     .rounded_t(px(2.))
                     .rounded_b(px(1.))
-                    .bg(alpha(CHART_BAR_RGB, if active { 1.0 } else { 0.5 }))
+                    .bg(alpha(theme::chart_bar_rgb(), if active { 1.0 } else { 0.5 }))
                     .into_any_element()
             };
             let tooltip = (hovered == Some(i)).then(|| {
@@ -233,17 +240,9 @@ impl TokenMonitor {
     }
 }
 
-/// Upstream `historyIntervalMs` (5–60 minutes, default 15), read from the
-/// saved settings file the app was started with.
+/// Upstream `historyIntervalMs` (5–60 minutes, default 15), from settings.
 fn history_interval_ms(app: &TokenMonitor) -> u64 {
-    let saved = app
-        .settings
-        .source
-        .as_ref()
-        .and_then(|p| std::fs::read(p).ok())
-        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-        .and_then(|v| v.get("historyIntervalMs").and_then(serde_json::Value::as_u64));
-    normalize_history_interval_ms(saved)
+    normalize_history_interval_ms(Some(app.settings.history_interval_ms))
 }
 
 /// `.home-activity-tooltip`: compact count + "tokens", then the date.
@@ -259,10 +258,10 @@ fn trends_tooltip(count: String, date: String) -> impl IntoElement {
         .border_1()
         .border_color(alpha(theme::line_rgb(), 0.16))
         .rounded(px(8.))
-        .bg(alpha(PANEL_RGB, 0.9))
+        .bg(alpha(theme::panel_rgb(), 0.9))
         .shadow_md()
-        .text_size(px(10.))
-        .line_height(px(11.))
+        .text_size(theme::ts(10.))
+        .line_height(theme::ts(11.))
         .whitespace_nowrap()
         .child(
             div()
@@ -273,7 +272,7 @@ fn trends_tooltip(count: String, date: String) -> impl IntoElement {
                 .child(div().text_color(theme::number()).font_features(tabular_nums()).child(count))
                 .child(div().text_color(theme::muted()).font_weight(FontWeight::MEDIUM).child("tokens")),
         )
-        .child(div().text_size(px(9.)).text_color(theme::muted()).font_weight(FontWeight::MEDIUM).child(date))
+        .child(div().text_size(theme::ts(9.)).text_color(theme::muted()).font_weight(FontWeight::MEDIUM).child(date))
 }
 
 /// `.trends-stats`: a 2×2 grid.
@@ -298,15 +297,15 @@ fn stat_card(value: AnyElement, label: &'static str) -> AnyElement {
         .child(
             // `.trends-stat-v`
             div()
-                .text_size(px(16.))
-                .line_height(px(20.))
+                .text_size(theme::ts(16.))
+                .line_height(theme::ts(20.))
                 .font_weight(FontWeight::SEMIBOLD)
                 .font_features(tabular_nums())
                 .child(value),
         )
         .child(
             // `.trends-stat-k`
-            div().text_size(px(10.)).opacity(0.55).child(label),
+            div().text_size(theme::ts(10.)).opacity(0.55).child(label),
         )
         .into_any_element()
 }
@@ -323,7 +322,7 @@ fn trends_ghost(reason: SharedString) -> Vec<AnyElement> {
         .id("trends-reason")
         .test_support()
         .flex_none()
-        .text_size(px(11.))
+        .text_size(theme::ts(11.))
         .opacity(0.6)
         .truncate()
         .child(reason)

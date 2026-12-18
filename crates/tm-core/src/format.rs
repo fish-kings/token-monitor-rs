@@ -13,11 +13,11 @@ pub fn number(value: u64) -> String {
     out
 }
 
-/// `currency.formatCurrencyFromUsd(value, 'USD')`: two decimals from $10,
+/// `currency.formatCurrencyFromUsd(value, currency)` in the active display
+/// currency (USD unless the settings chose another): two decimals from $10,
 /// four below so small costs stay readable.
 pub fn usd(value: f64) -> String {
-    let digits = if value.abs() >= 10.0 { 2 } else { 4 };
-    format!("${value:.digits$}")
+    crate::currency::format_active(value)
 }
 
 /// `usageAttributionRows.usageCostLabel` for USD.

@@ -1,0 +1,36 @@
+#!/usr/bin/env node
+// Regenerate assets/locales/*.json from upstream Token Monitor's
+// src/electron/renderer/i18n.js (a UMD/browser IIFE).
+//
+// Usage: node scripts/extract-locales.mjs <path-to-upstream-repo-or-i18n.js>
+// Defaults to $TOKEN_MONITOR_UPSTREAM or ../token-monitor.
+import fs from 'node:fs';
+import path from 'node:path';
+import vm from 'node:vm';
+import { fileURLToPath } from 'node:url';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const outDir = path.join(here, '..', 'assets', 'locales');
+
+let src = process.argv[2] || process.env.TOKEN_MONITOR_UPSTREAM || path.join(here, '..', '..', 'token-monitor');
+if (fs.statSync(src).isDirectory()) src = path.join(src, 'src', 'electron', 'renderer', 'i18n.js');
+const code = fs.readFileSync(src, 'utf8');
+
+// Evaluate in a sandbox with CommonJS `module` (the IIFE exports through it)
+// and no `window`/`document`, so nothing touches the DOM.
+const sandbox = { module: { exports: {} } };
+sandbox.exports = sandbox.module.exports;
+vm.runInNewContext(code, sandbox, { filename: src });
+const api = sandbox.module.exports;
+if (!api || !api.MESSAGES || !api.LANGUAGE_OPTIONS) throw new Error(`${src}: unexpected i18n.js shape`);
+
+fs.mkdirSync(outDir, { recursive: true });
+const codes = api.LANGUAGE_OPTIONS.map((o) => o.value).filter((v) => v !== 'auto');
+for (const code of codes) {
+  const messages = api.MESSAGES[code];
+  if (!messages) throw new Error(`no dictionary for ${code}`);
+  // Sort keys so regenerations diff cleanly.
+  const sorted = Object.fromEntries(Object.keys(messages).sort().map((k) => [k, String(messages[k])]));
+  fs.writeFileSync(path.join(outDir, `${code}.json`), JSON.stringify(sorted, null, 2) + '\n');
+  console.log(`${code}: ${Object.keys(sorted).length} keys`);
+}

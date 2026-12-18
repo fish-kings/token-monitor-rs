@@ -1,12 +1,1378 @@
-//! Appearance section of the settings panel. Placeholder: owned by the M3
-//! appearance work.
+//! Appearance section of the settings panel (upstream
+//! `#appearanceSettingsDetails` in `index.html`; behaviour from
+//! `renderThemePresetChips`, `renderThemeColorGrid`, the theme code handlers,
+//! `appearanceColorPicker.js` and the glass/text/font controls in `app.js`).
+//!
+//! The section keeps its transient UI state (open accordions, the open
+//! dropdown, the colour picker, text fields) in a thread-local: the app has
+//! a single window and the section is rendered without a `Window`.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+use gpui_kit::base::ObservedElement;
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::prelude::*;
 use gpui_kit::*;
+use tm_core::theme_presets::{self as presets, FontRole, Hsv, PaletteSlot, ThemeCodeError};
 
 use crate::app::TokenMonitor;
+use crate::assets::ui_icon;
+use crate::i18n::t;
+use crate::settings::appearance::{AppearanceSettings, applied_scheme};
+use crate::theme::{self, alpha, ts};
+use crate::ui::tabular_nums;
+
+// ------------------------------------------------------------------ UI state
+
+struct Picker {
+    slot: PaletteSlot,
+    key: &'static str,
+    hsv: Hsv,
+    hex_input: Entity<InputState>,
+    invalid: bool,
+}
+
+#[derive(Default)]
+struct Ui {
+    colors_open: bool,
+    advanced_open: bool,
+    open_select: Option<&'static str>,
+    /// When a dropdown was closed by a click outside it (so the click that
+    /// closed it on its own trigger does not reopen it).
+    select_closed: Option<(&'static str, Instant)>,
+    picker: Option<Picker>,
+    /// "Custom…" chosen for the interface / display font.
+    custom_font: [bool; 2],
+    font_inputs: [Option<Entity<InputState>>; 2],
+    subscriptions: Vec<Subscription>,
+    code_status: Option<(&'static str, bool)>,
+    bounds: HashMap<&'static str, Bounds<Pixels>>,
+    dragging: Option<&'static str>,
+}
+
+thread_local! {
+    static UI: RefCell<Ui> = RefCell::new(Ui::default());
+}
+
+fn ui<R>(f: impl FnOnce(&mut Ui) -> R) -> R {
+    UI.with(|cell| f(&mut cell.borrow_mut()))
+}
+
+/// The drag payload of a slider, the colour plane or the hue bar.
+#[derive(Clone)]
+struct AreaDrag(&'static str);
+
+struct DragGhost;
+
+impl Render for DragGhost {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        Empty
+    }
+}
+
+fn role_index(role: FontRole) -> usize {
+    if role == FontRole::Interface { 0 } else { 1 }
+}
+
+fn appearance_defaults() -> AppearanceSettings {
+    AppearanceSettings::default()
+}
+
+// ------------------------------------------------------------------ section
 
 impl TokenMonitor {
-    pub(crate) fn render_appearance_section(&mut self, _cx: &mut Context<Self>) -> AnyElement {
-        div().into_any_element()
+    pub(crate) fn render_appearance_section(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        // The appearance cards (`.settings-subgroup`): 6px above the first,
+        // 10px below the last, inside the host's `.settings-section-details-inner`.
+        div()
+            .id("appearance-section")
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .pt(px(6.))
+            .pb(px(10.))
+            .text_size(ts(11.))
+            .child(self.render_appearance_theme(cx))
+            .child(self.render_appearance_material(cx))
+            .child(self.render_appearance_type(cx))
+            .child(self.render_appearance_advanced(cx))
+            .into_any_element()
     }
+
+    /// Apply the edited appearance, persist it and re-render.
+    fn appearance_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings.appearance.apply(window, cx);
+        self.save_settings();
+        cx.notify();
+    }
+
+    /// Apply without saving (slider drags, picker previews).
+    fn appearance_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings.appearance.apply(window, cx);
+        cx.notify();
+    }
+
+    // -------------------------------------------------------------- theme
+
+    /// `.settings-theme-group`
+    fn render_appearance_theme(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let a = &self.settings.appearance;
+        let active = a.active_preset();
+        let colors_open = ui(|u| u.colors_open);
+        let chips = std::iter::once(("system", None))
+            .chain(presets::THEME_PRESETS.iter().map(|p| (p.id, Some(p.swatch))))
+            .map(|(id, swatch)| {
+                let selected = active == Some(id);
+                let label = if id == "system" {
+                    t("settings.appearance.followSystem")
+                } else {
+                    t(&format!("settings.appearance.preset.{id}"))
+                };
+                // `.theme-preset-chip`
+                div()
+                    .id(SharedString::from(format!("theme-preset-{id}")))
+                    .test_support()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .px(px(7.))
+                    .py(px(4.))
+                    .border_1()
+                    .rounded_full()
+                    .text_size(ts(11.))
+                    .cursor_pointer()
+                    .map(|el| {
+                        if selected {
+                            el.border_color(alpha(theme::accent_rgb(), 0.58))
+                                .bg(alpha(theme::accent_rgb(), 0.08))
+                                .text_color(theme::accent())
+                        } else {
+                            el.border_color(theme::line())
+                                .bg(alpha(theme::overlay_rgb(), theme::control_alpha()))
+                                .text_color(theme::muted())
+                                .hover(|s| s.border_color(theme::line_strong()).text_color(theme::text()))
+                        }
+                    })
+                    .child(match swatch {
+                        // `.theme-preset-system-icon`
+                        None => svg()
+                            .path(ui_icon("settings", "contrast"))
+                            .size(px(14.))
+                            .flex_none()
+                            .text_color(theme::text())
+                            .into_any_element(),
+                        // `.theme-preset-dot`
+                        Some(c) => div()
+                            .size(px(10.))
+                            .flex_none()
+                            .rounded_full()
+                            .border_1()
+                            .border_color(rgba(0x00000040))
+                            .bg(rgb(c))
+                            .into_any_element(),
+                    })
+                    .child(label)
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        ui(|u| u.picker = None);
+                        this.settings.appearance.select_preset(id);
+                        this.appearance_changed(window, cx);
+                    }))
+            });
+
+        card()
+            .child(
+                // `.settings-note-row`: header + reset all
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(group_header(t("settings.appearance.themeTitle")))
+                    .child(header_action("theme-reset-all", "↺").on_click(cx.listener(
+                        |this, _: &ClickEvent, window, cx| {
+                            ui(|u| u.picker = None);
+                            let a = &mut this.settings.appearance;
+                            let slot = a.slot(applied_scheme());
+                            let next = if slot == PaletteSlot::Manual {
+                                presets::stored_theme_colors(&slot.base_colors(&a.theme_base))
+                            } else {
+                                Default::default()
+                            };
+                            a.commit_colors(slot, next);
+                            this.appearance_changed(window, cx);
+                        },
+                    ))),
+            )
+            .child(div().mt(px(4.)).flex().flex_wrap().gap(px(4.)).children(chips))
+            .child(
+                // `.theme-color-accordion`
+                div()
+                    .mt(px(8.))
+                    .pt(px(9.))
+                    .border_t_1()
+                    .border_color(theme::line())
+                    .flex()
+                    .flex_col()
+                    .child(accordion_toggle(
+                        "theme-colors-toggle",
+                        t("settings.appearance.customizeTheme"),
+                        colors_open,
+                        cx.listener(|_, _: &ClickEvent, _, cx| {
+                            ui(|u| {
+                                u.colors_open = !u.colors_open;
+                                u.picker = None;
+                            });
+                            cx.notify();
+                        }),
+                    ))
+                    .when(colors_open, |el| {
+                        el.child(self.render_appearance_color_grid(cx)).child(self.render_appearance_theme_code(cx))
+                    }),
+            )
+    }
+
+    /// `#themeColorGrid`
+    fn render_appearance_color_grid(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let a = &self.settings.appearance;
+        let slot = a.slot(applied_scheme());
+        let colors = presets::merge_theme_colors(&a.palette(slot));
+        let base = slot.base_colors(&a.theme_base);
+        let picker_key = ui(|u| u.picker.as_ref().map(|p| p.key));
+        div().mt(px(8.)).flex().flex_col().children(presets::COLOR_GRID_KEYS.iter().enumerate().map(|(i, &key)| {
+            let value = colors.get(key).unwrap_or(0);
+            let overridden = value != base.get(key).unwrap_or(0);
+            let open = picker_key == Some(key);
+            div()
+                .flex()
+                .flex_col()
+                .when(i > 0, |el| el.border_t_1().border_color(theme::row_divider()))
+                .child(
+                    // `.color-picker-row`
+                    div()
+                        .min_h(px(32.))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .text_color(theme::text())
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(2.))
+                                .min_w_0()
+                                .child(div().min_w_0().truncate().child(t(&format!("settings.appearance.color.{key}"))))
+                                .when(overridden, |el| {
+                                    el.child(
+                                        reset_button(SharedString::from(format!("theme-color-reset-{key}"))).on_click(
+                                            cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                                ui(|u| u.picker = None);
+                                                let a = &mut this.settings.appearance;
+                                                a.reset_color(a.slot(applied_scheme()), key);
+                                                this.appearance_changed(window, cx);
+                                            }),
+                                        ),
+                                    )
+                                }),
+                        )
+                        .child(
+                            // `.color-picker-swatch`
+                            div()
+                                .id(SharedString::from(format!("theme-color-{key}")))
+                                .test_support()
+                                .w(px(32.))
+                                .h(px(24.))
+                                .p(px(3.))
+                                .border_1()
+                                .rounded(px(6.))
+                                .cursor_pointer()
+                                .border_color(if open { theme::line_strong() } else { theme::line() })
+                                .hover(|s| s.border_color(theme::line_strong()))
+                                .bg(alpha(theme::overlay_rgb(), theme::control_alpha()))
+                                .child(
+                                    div()
+                                        .size_full()
+                                        .border_1()
+                                        .border_color(alpha(theme::line_rgb(), 0.18))
+                                        .rounded(px(3.))
+                                        .bg(rgb(value)),
+                                )
+                                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                    this.appearance_toggle_color_picker(slot, key, value, window, cx);
+                                })),
+                        ),
+                )
+                .when(open, |el| el.child(self.render_appearance_color_picker(cx)))
+        }))
+    }
+
+    fn appearance_toggle_color_picker(
+        &mut self,
+        slot: PaletteSlot,
+        key: &'static str,
+        value: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if ui(|u| u.picker.as_ref().is_some_and(|p| p.key == key)) {
+            self.appearance_close_color_picker(cx);
+            return;
+        }
+        self.appearance_close_color_picker(cx);
+        let hex = presets::hex(value).to_uppercase();
+        let input = cx.new(|cx| InputState::new(window, cx).default_value(hex));
+        let sub = cx.subscribe_in(&input, window, |this, input, event: &InputEvent, window, cx| match event {
+            InputEvent::Change => {
+                let text = input.read(cx).value().to_string();
+                let parsed = presets::parse_hex_lenient(&text);
+                ui(|u| {
+                    if let Some(p) = &mut u.picker {
+                        p.invalid = parsed.is_none() && !text.trim().is_empty();
+                        if let Some(c) = parsed {
+                            p.hsv = presets::to_hsv(c);
+                        }
+                    }
+                });
+                if let Some(c) = parsed {
+                    this.appearance_picker_set_color(c, false, window, cx);
+                }
+            }
+            InputEvent::PressEnter { .. } => {
+                this.save_settings();
+                cx.notify();
+            }
+            _ => {}
+        });
+        ui(|u| {
+            u.picker = Some(Picker { slot, key, hsv: presets::to_hsv(value), hex_input: input, invalid: false });
+            u.subscriptions.push(sub);
+        });
+        cx.notify();
+    }
+
+    fn appearance_close_color_picker(&mut self, cx: &mut Context<Self>) {
+        if ui(|u| u.picker.take()).is_some() {
+            // The picker commits on close (`commit()`).
+            self.save_settings();
+            cx.notify();
+        }
+    }
+
+    /// Set the picked colour; `sync_hex` rewrites the HEX field.
+    fn appearance_picker_set_color(&mut self, color: u32, sync_hex: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((slot, key, input)) = ui(|u| u.picker.as_ref().map(|p| (p.slot, p.key, p.hex_input.clone()))) else {
+            return;
+        };
+        self.settings.appearance.set_color(slot, key, color);
+        if sync_hex {
+            input.update(cx, |state, cx| state.set_value(presets::hex(color).to_uppercase(), window, cx));
+        }
+        self.appearance_preview(window, cx);
+    }
+
+    /// `.appearance-color-picker`, shown under its swatch row.
+    fn render_appearance_color_picker(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let Some((key, hsv, input, invalid)) =
+            ui(|u| u.picker.as_ref().map(|p| (p.key, p.hsv, p.hex_input.clone(), p.invalid)))
+        else {
+            return Empty.into_any_element();
+        };
+        let current = presets::from_hsv(hsv);
+        let hue_color = presets::from_hsv(Hsv { hue: hsv.hue, saturation: 1.0, value: 1.0 });
+        let plane = drag_area("picker-plane", cx, |this, x, y, window, cx| {
+            let next = ui(|u| {
+                let p = u.picker.as_mut()?;
+                p.hsv.saturation = x as f64;
+                p.hsv.value = 1.0 - y as f64;
+                Some(presets::from_hsv(p.hsv))
+            });
+            if let Some(c) = next {
+                this.appearance_picker_set_color(c, true, window, cx);
+            }
+        })
+        .relative()
+        .h(px(100.))
+        .border_1()
+        .border_color(theme::line())
+        .rounded(px(7.))
+        .overflow_hidden()
+        .cursor_crosshair()
+        .child(div().absolute().inset_0().rounded(px(6.)).bg(rgb(hue_color)))
+        .child(div().absolute().inset_0().bg(linear_gradient(
+            90.,
+            linear_color_stop(rgb(0xffffff), 0.),
+            linear_color_stop(rgba(0xffffff00), 1.),
+        )))
+        .child(div().absolute().inset_0().bg(linear_gradient(
+            0.,
+            linear_color_stop(rgb(0x000000), 0.),
+            linear_color_stop(rgba(0x00000000), 1.),
+        )))
+        .child(
+            div()
+                .absolute()
+                .left(relative(hsv.saturation as f32))
+                .top(relative(1.0 - hsv.value as f32))
+                .ml(px(-6.))
+                .mt(px(-6.))
+                .size(px(12.))
+                .rounded_full()
+                .border_2()
+                .border_color(rgb(0xffffff))
+                .shadow(vec![BoxShadow {
+                    color: hsla(0., 0., 0., 1.),
+                    offset: point(px(0.), px(0.)),
+                    blur_radius: px(0.),
+                    spread_radius: px(1.),
+                    inset: false,
+                }]),
+        );
+        // `.appearance-color-hue`: six gradient segments for the hue wheel.
+        let stops = [0xff0000, 0xffff00, 0x00ff00, 0x00ffff, 0x0000ff, 0xff00ff, 0xff0000];
+        let hue = drag_area("picker-hue", cx, |this, x, _, window, cx| {
+            let next = ui(|u| {
+                let p = u.picker.as_mut()?;
+                p.hsv.hue = (x as f64 * 359.0).floor();
+                Some(presets::from_hsv(p.hsv))
+            });
+            if let Some(c) = next {
+                this.appearance_picker_set_color(c, true, window, cx);
+            }
+        })
+        .relative()
+        .h(px(9.))
+        .my(px(2.))
+        .flex()
+        .children(stops.windows(2).enumerate().map(|(i, w)| {
+            div()
+                .flex_1()
+                .h_full()
+                .when(i == 0, |el| el.rounded_l(px(8.)))
+                .when(i == 5, |el| el.rounded_r(px(8.)))
+                .bg(linear_gradient(90., linear_color_stop(rgb(w[0]), 0.), linear_color_stop(rgb(w[1]), 1.)))
+        }))
+        .child(
+            div()
+                .absolute()
+                .top(px(-1.5))
+                .left(relative(hsv.hue as f32 / 359.0))
+                .ml(px(-6.))
+                .size(px(12.))
+                .rounded_full()
+                .border_2()
+                .border_color(rgb(0xffffff))
+                .bg(rgb(hue_color))
+                .shadow(vec![BoxShadow {
+                    color: hsla(0., 0., 0., 1.),
+                    offset: point(px(0.), px(0.)),
+                    blur_radius: px(0.),
+                    spread_radius: px(1.),
+                    inset: false,
+                }]),
+        );
+        let field = |label: &'static str, child: AnyElement, bad: bool| {
+            div().flex().flex_col().gap(px(4.)).text_size(ts(10.)).text_color(theme::muted()).child(label).child(
+                div()
+                    .px(px(6.))
+                    .py(px(5.))
+                    .border_1()
+                    .border_color(if bad { theme::red() } else { theme::line() })
+                    .rounded(px(6.))
+                    .bg(alpha(theme::sunken_rgb(), 0.48))
+                    .text_color(theme::text())
+                    .font_family("Menlo")
+                    .text_size(ts(11.))
+                    .child(child),
+            )
+        };
+        // `.select-control-popup`-style surface.
+        popup_surface()
+            .id("appearance-color-picker")
+            .mb(px(8.))
+            .p(px(10.))
+            .flex()
+            .flex_col()
+            .gap(px(9.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .text_size(ts(12.))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(theme::text())
+                            .child(t(&format!("settings.appearance.color.{key}"))),
+                    )
+                    .child(
+                        div()
+                            .w(px(22.))
+                            .h(px(16.))
+                            .border_1()
+                            .border_color(alpha(theme::line_rgb(), 0.18))
+                            .rounded(px(3.))
+                            .bg(rgb(current)),
+                    ),
+            )
+            .child(plane)
+            .child(hue)
+            .child(
+                div()
+                    .flex()
+                    .gap(px(8.))
+                    .child(
+                        field(
+                            "HEX",
+                            Input::new(&input)
+                                .appearance(false)
+                                .bordered(false)
+                                .px_0()
+                                .py_0()
+                                .h(ts(14.))
+                                .text_size(ts(11.))
+                                .into_any_element(),
+                            invalid,
+                        )
+                        .flex_1()
+                        .min_w_0(),
+                    )
+                    .child(
+                        field("RGB", div().child(presets::rgb_triplet(current)).into_any_element(), false)
+                            .flex_1()
+                            .min_w_0(),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// `.theme-code-field`
+    fn render_appearance_theme_code(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let a = &self.settings.appearance;
+        let code = presets::encode_theme_code(&a.palette(a.slot(applied_scheme())));
+        let status = ui(|u| u.code_status);
+        div()
+            .mt(px(8.))
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(div().text_color(theme::muted()).child(t("settings.appearance.themeCodeLabel")))
+            .child(
+                // `.hub-secret-row`
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .id("theme-code")
+                            .test_support()
+                            .flex_1()
+                            .min_w_0()
+                            .px(px(8.))
+                            .py(px(7.))
+                            .border_1()
+                            .border_color(theme::line())
+                            .rounded(px(6.))
+                            .bg(alpha(theme::sunken_rgb(), 0.48))
+                            .font_family("Menlo")
+                            .text_size(ts(10.))
+                            .text_color(theme::text())
+                            .truncate()
+                            .child(code.clone()),
+                    )
+                    .child(icon_button("theme-code-copy", "⧉").on_click(cx.listener(
+                        move |_, _: &ClickEvent, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(code.clone()));
+                            ui(|u| u.code_status = Some(("settings.appearance.themeCodeCopied", true)));
+                            cx.notify();
+                        },
+                    )))
+                    .child(icon_button("theme-code-apply", "⎘").on_click(cx.listener(
+                        |this, _: &ClickEvent, window, cx| {
+                            let text = cx.read_from_clipboard().and_then(|item| item.text());
+                            let status = match text.as_deref().map(presets::decode_theme_code) {
+                                None => ("settings.appearance.themeCodeCopyFailed", false),
+                                Some(Err(ThemeCodeError::UnsupportedVersion)) => {
+                                    ("settings.appearance.themeCodeUnsupported", false)
+                                }
+                                Some(Err(ThemeCodeError::Invalid)) => ("settings.appearance.themeCodeInvalid", false),
+                                Some(Ok((colors, _))) => {
+                                    ui(|u| u.picker = None);
+                                    let a = &mut this.settings.appearance;
+                                    a.commit_colors(a.slot(applied_scheme()), colors);
+                                    this.appearance_changed(window, cx);
+                                    ("settings.appearance.themeCodeApplied", true)
+                                }
+                            };
+                            ui(|u| u.code_status = Some(status));
+                            cx.notify();
+                        },
+                    ))),
+            )
+            .child(note(t("settings.appearance.themeCodeNote")))
+            .when_some(status, |el, (key, ok)| {
+                el.child(
+                    div()
+                        .text_size(ts(10.))
+                        .line_height(ts(13.5))
+                        .text_color(if ok { theme::success() } else { theme::red() })
+                        .child(t(key)),
+                )
+            })
+    }
+
+    // -------------------------------------------------------------- glass
+
+    /// `.settings-appearance-material`
+    fn render_appearance_material(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let a = &self.settings.appearance;
+        let d = appearance_defaults();
+        let system_glass = a.system_glass;
+        let options = [
+            ("system", "settings.appearance.glassEffectSystem"),
+            ("off", "settings.appearance.glassEffectTransparent"),
+        ];
+        card().child(group_header(t("settings.appearance.group.material"))).child(
+            div()
+                .mt(px(4.))
+                .flex()
+                .flex_col()
+                .child(settings_row().child(row_title(t("settings.appearance.systemGlass"))).child(
+                    div().flex().items_center().gap(px(2.)).children(options.map(|(value, key)| {
+                        let checked = (value == "system") == system_glass;
+                        // `.inline-option`
+                        div()
+                            .id(SharedString::from(format!("system-glass-{value}")))
+                            .test_support()
+                            .px(px(10.))
+                            .py(px(4.))
+                            .rounded_full()
+                            .text_size(ts(11.))
+                            .cursor_pointer()
+                            .map(|el| {
+                                if checked {
+                                    el.bg(alpha(theme::overlay_rgb(), 0.12)).text_color(theme::text())
+                                } else {
+                                    el.text_color(theme::muted()).hover(|s| s.text_color(theme::text()))
+                                }
+                            })
+                            .child(t(key))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                this.settings.appearance.system_glass = value == "system";
+                                this.appearance_changed(window, cx);
+                            }))
+                    })),
+                ))
+                .child(self.appearance_slider_row(
+                    "glass",
+                    t("settings.appearance.glass"),
+                    a.glass_opacity,
+                    a.glass_opacity != d.glass_opacity,
+                    |a, v| a.glass_opacity = v,
+                    cx,
+                ))
+                .child(self.appearance_slider_row(
+                    "depth",
+                    t("settings.appearance.depth"),
+                    a.glass_blur,
+                    a.glass_blur != d.glass_blur,
+                    |a, v| a.glass_blur = v,
+                    cx,
+                )),
+        )
+    }
+
+    /// `.settings-slider-item`: title (+ reset), range (0–100), readout.
+    fn appearance_slider_row(
+        &self,
+        id: &'static str,
+        title: SharedString,
+        value: f64,
+        changed: bool,
+        set: fn(&mut AppearanceSettings, f64),
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let fraction = (value / 100.0).clamp(0.0, 1.0) as f32;
+        let track = drag_area(id, cx, move |this, x, _, window, cx| {
+            set(&mut this.settings.appearance, (x * 100.0).round() as f64);
+            this.appearance_preview(window, cx);
+        })
+        .relative()
+        .flex_none()
+        .w(relative(0.42))
+        .h(px(20.))
+        .cursor_pointer()
+        .child(
+            // Track: a thin faint→full accent line.
+            div().absolute().left_0().right_0().top(px(9.)).h(px(2.)).rounded_full().bg(linear_gradient(
+                90.,
+                linear_color_stop(alpha(theme::accent_rgb(), 0.22), 0.),
+                linear_color_stop(theme::accent(), 1.),
+            )),
+        )
+        .child(
+            div()
+                .absolute()
+                .top(px(3.5))
+                .left(relative(fraction))
+                .ml(px(-6.5 + 13.0 * (0.5 - fraction)))
+                .size(px(13.))
+                .rounded_full()
+                .bg(theme::accent())
+                .shadow(vec![BoxShadow {
+                    color: hsla(0., 0., 0., 0.4),
+                    offset: point(px(0.), px(1.)),
+                    blur_radius: px(3.),
+                    spread_radius: px(0.),
+                    inset: false,
+                }]),
+        );
+        let default = match id {
+            "glass" => appearance_defaults().glass_opacity,
+            _ => appearance_defaults().glass_blur,
+        };
+        settings_row()
+            .border_t_1()
+            .child(div().flex_1().min_w_0().flex().items_center().gap(px(6.)).child(row_title(title).flex_none()).when(
+                changed,
+                |el| {
+                    el.child(reset_button(SharedString::from(format!("{id}-reset"))).on_click(cx.listener(
+                        move |this, _: &ClickEvent, window, cx| {
+                            set(&mut this.settings.appearance, default);
+                            this.appearance_changed(window, cx);
+                        },
+                    )))
+                },
+            ))
+            .child(track)
+            .child(
+                div()
+                    .flex_none()
+                    .min_w(px(24.))
+                    .text_right()
+                    .text_size(ts(10.5))
+                    .text_color(theme::muted())
+                    .font_features(tabular_nums())
+                    .child(format!("{}", value.round() as i64)),
+            )
+    }
+
+    // -------------------------------------------------------------- text
+
+    /// `.settings-appearance-type`
+    fn render_appearance_type(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let a = &self.settings.appearance;
+        let sizes = presets::TEXT_SIZES.map(|(id, _)| {
+            let key = format!("settings.appearance.textSize{}{}", id[..1].to_uppercase(), &id[1..]);
+            (id, t(&key))
+        });
+        card().child(group_header(t("settings.appearance.group.type"))).child(
+            div()
+                .mt(px(4.))
+                .flex()
+                .flex_col()
+                .child(
+                    settings_row()
+                        .child(row_title(t("settings.appearance.textSize")))
+                        .child(self.appearance_select(
+                            "text-size",
+                            &a.text_size,
+                            &sizes,
+                            false,
+                            |this, value, window, cx| {
+                                this.settings.appearance.text_size = value.into();
+                                this.appearance_changed(window, cx);
+                            },
+                            cx,
+                        ))
+                        .child(row_desc(t("settings.appearance.textSizeNote"))),
+                )
+                .child(self.appearance_font_field(FontRole::Interface, cx))
+                .child(self.appearance_font_field(FontRole::Display, cx)),
+        )
+    }
+
+    /// `.settings-font-field`: preset select, then the custom family field.
+    fn appearance_font_field(&mut self, role: FontRole, cx: &mut Context<Self>) -> impl IntoElement {
+        let index = role_index(role);
+        let a = &self.settings.appearance;
+        let saved = if role == FontRole::Interface { &a.interface_font_family } else { &a.display_font_family };
+        let custom_forced = ui(|u| u.custom_font[index]);
+        let preset = if custom_forced { "custom" } else { presets::preset_for_font_family(saved, role) };
+        let mut options: Vec<(&'static str, SharedString)> = Vec::new();
+        if role == FontRole::Display {
+            options.push(("follow", t("settings.appearance.fontPresetFollow")));
+        }
+        options.extend([
+            ("app", t("settings.appearance.fontPresetApp")),
+            ("system", t("settings.appearance.fontPresetSystem")),
+            ("mono", t("settings.appearance.fontPresetMono")),
+            ("custom", t("settings.appearance.fontPresetCustom")),
+        ]);
+        let (id, label) = match role {
+            FontRole::Interface => ("interface-font", t("settings.appearance.fontInterface")),
+            FontRole::Display => ("display-font", t("settings.appearance.fontDisplay")),
+        };
+        let custom = preset == "custom";
+        let input = ui(|u| u.font_inputs[index].clone());
+        let saved_text = saved.clone();
+        let font_preview: SharedString =
+            if role == FontRole::Interface { theme::ui_font() } else { theme::display_font() };
+        div()
+            .py(px(4.))
+            .border_t_1()
+            .border_color(theme::row_divider())
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .text_color(theme::muted())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(div().flex_1().min_w_0().text_color(theme::text()).child(label))
+                    .child(div().w(relative(0.57)).flex_none().child(self.appearance_select(
+                        id,
+                        preset,
+                        &options,
+                        true,
+                        move |this, value, window, cx| this.appearance_pick_font_preset(role, value, window, cx),
+                        cx,
+                    ))),
+            )
+            .when(custom, |el| {
+                el.child(
+                    // `.settings-font-custom-row`
+                    div()
+                        .mt(px(2.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .text_size(ts(10.))
+                        .child(t("settings.appearance.fontCustomLabel"))
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("{id}-input")))
+                                .test_support()
+                                .px(px(8.))
+                                .py(px(7.))
+                                .border_1()
+                                .border_color(theme::line())
+                                .rounded(px(6.))
+                                .h(px(30.))
+                                .flex()
+                                .items_center()
+                                .overflow_hidden()
+                                .bg(alpha(theme::sunken_rgb(), 0.48))
+                                .text_color(theme::text())
+                                .text_size(ts(11.))
+                                .map(|el| match input {
+                                    Some(input) => el.child(
+                                        Input::new(&input)
+                                            .appearance(false)
+                                            .bordered(false)
+                                            .px_0()
+                                            .py_0()
+                                            .h(ts(14.))
+                                            .text_size(ts(11.)),
+                                    ),
+                                    // Created on first click (needs the window).
+                                    None => el
+                                        .cursor_text()
+                                        .child(if saved_text.is_empty() {
+                                            div()
+                                                .text_color(theme::muted())
+                                                .child(t("settings.appearance.fontPlaceholder"))
+                                        } else {
+                                            div().child(saved_text.clone())
+                                        })
+                                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                            this.appearance_ensure_font_input(role, window, cx);
+                                        })),
+                                }),
+                        )
+                        .child(
+                            // `.settings-font-preview`
+                            div()
+                                .flex()
+                                .items_baseline()
+                                .gap(px(8.))
+                                .min_h(px(28.))
+                                .px(px(8.))
+                                .py(px(4.))
+                                .border_1()
+                                .border_color(theme::line())
+                                .rounded(px(6.))
+                                .bg(alpha(theme::overlay_rgb(), theme::control_alpha()))
+                                .child(div().text_size(ts(9.)).child(t("settings.appearance.fontPreview")))
+                                .child(
+                                    div()
+                                        .text_size(ts(14.))
+                                        .line_height(ts(16.8))
+                                        .text_color(theme::text())
+                                        .font_family(font_preview)
+                                        .child("Aa 中文 0123"),
+                                ),
+                        ),
+                )
+            })
+    }
+
+    fn appearance_ensure_font_input(
+        &mut self,
+        role: FontRole,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<InputState> {
+        let index = role_index(role);
+        if let Some(input) = ui(|u| u.font_inputs[index].clone()) {
+            input.update(cx, |state, cx| state.focus(window, cx));
+            return input;
+        }
+        let a = &self.settings.appearance;
+        let saved = if role == FontRole::Interface { &a.interface_font_family } else { &a.display_font_family };
+        let initial =
+            if presets::preset_for_font_family(saved, role) == "custom" { saved.clone() } else { String::new() };
+        let input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(t("settings.appearance.fontPlaceholder")).default_value(initial)
+        });
+        let sub = cx.subscribe_in(&input, window, move |this, input, event: &InputEvent, window, cx| {
+            if matches!(event, InputEvent::Change) {
+                let family = presets::normalize_font_family(&input.read(cx).value());
+                if family.is_empty() {
+                    return;
+                }
+                let a = &mut this.settings.appearance;
+                match role {
+                    FontRole::Interface => a.interface_font_family = family,
+                    FontRole::Display => a.display_font_family = family,
+                }
+                this.appearance_changed(window, cx);
+            }
+        });
+        input.update(cx, |state, cx| state.focus(window, cx));
+        ui(|u| {
+            u.font_inputs[index] = Some(input.clone());
+            u.subscriptions.push(sub);
+        });
+        cx.notify();
+        input
+    }
+
+    /// `handleFontPresetChange`
+    fn appearance_pick_font_preset(
+        &mut self,
+        role: FontRole,
+        preset: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let index = role_index(role);
+        ui(|u| u.custom_font[index] = preset == "custom");
+        let family = if preset == "custom" {
+            let input = self.appearance_ensure_font_input(role, window, cx);
+            let family = presets::normalize_font_family(&input.read(cx).value());
+            if family.is_empty() {
+                cx.notify();
+                return;
+            }
+            family
+        } else {
+            presets::font_family_for_preset(preset, "", role)
+        };
+        let a = &mut self.settings.appearance;
+        match role {
+            FontRole::Interface => a.interface_font_family = family,
+            FontRole::Display => a.display_font_family = family,
+        }
+        self.appearance_changed(window, cx);
+    }
+
+    // -------------------------------------------------------------- advanced
+
+    /// `#appearanceLegacyGroup`: only Tool Icons is honoured so far.
+    fn render_appearance_advanced(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let open = ui(|u| u.advanced_open);
+        let icons = self.settings.show_tool_icons;
+        card()
+            .child(accordion_toggle(
+                "appearance-advanced-toggle",
+                t("settings.advanced.title"),
+                open,
+                cx.listener(|_, _: &ClickEvent, _, cx| {
+                    ui(|u| u.advanced_open = !u.advanced_open);
+                    cx.notify();
+                }),
+            ))
+            .when(open, |el| {
+                el.child(settings_row().mt(px(8.)).child(row_title(t("settings.appearance.toolIcons"))).child(
+                    switch("tool-icons-switch", icons).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.settings.show_tool_icons = !this.settings.show_tool_icons;
+                        this.save_settings();
+                        cx.notify();
+                    })),
+                ))
+            })
+    }
+
+    // -------------------------------------------------------------- select
+
+    /// A `.select-control-trigger` with its popup of options.
+    fn appearance_select(
+        &self,
+        id: &'static str,
+        value: &str,
+        options: &[(&'static str, SharedString)],
+        full: bool,
+        on_pick: impl Fn(&mut Self, &'static str, &mut Window, &mut Context<Self>) + Clone + 'static,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let open = ui(|u| u.open_select == Some(id));
+        let label = options.iter().find(|(v, _)| *v == value).map(|(_, l)| l.clone()).unwrap_or_default();
+        let trigger = div()
+            .id(SharedString::from(format!("{id}-select")))
+            .test_support()
+            .flex()
+            .items_center()
+            .gap(px(7.))
+            .px(px(9.))
+            .py(px(5.))
+            .border_1()
+            .rounded(px(8.))
+            .cursor_pointer()
+            .text_color(theme::text())
+            .text_size(ts(11.))
+            .map(|el| {
+                if open {
+                    el.border_color(theme::line_strong()).bg(alpha(theme::overlay_rgb(), 0.08))
+                } else {
+                    el.border_color(theme::line()).bg(alpha(theme::overlay_rgb(), 0.05))
+                }
+            })
+            .hover(|s| s.border_color(theme::line_strong()).bg(alpha(theme::overlay_rgb(), 0.08)))
+            .child(div().flex_1().min_w_0().truncate().child(label))
+            .child(svg().path(ui_icon("actions", "chevron-down")).size(px(12.)).flex_none().text_color(theme::muted()))
+            .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                ui(|u| {
+                    let just_closed = u
+                        .select_closed
+                        .take()
+                        .is_some_and(|(s, at)| s == id && at.elapsed() < Duration::from_millis(400));
+                    u.open_select = if u.open_select == Some(id) || just_closed { None } else { Some(id) };
+                });
+                cx.notify();
+            }));
+        let popup = open.then(|| {
+            let items = options.iter().map(|(v, l)| {
+                let v = *v;
+                let selected = v == value;
+                let on_pick = on_pick.clone();
+                // `.select-control-option`
+                div()
+                    .id(SharedString::from(format!("{id}-option-{v}")))
+                    .test_support()
+                    .min_h(px(26.))
+                    .flex()
+                    .items_center()
+                    .px(px(8.))
+                    .py(px(4.))
+                    .rounded(px(5.))
+                    .cursor_pointer()
+                    .text_size(ts(11.))
+                    .map(|el| {
+                        if selected {
+                            el.bg(alpha(theme::accent_rgb(), 0.12)).text_color(theme::accent())
+                        } else {
+                            el.text_color(theme::text()).hover(|s| s.bg(alpha(theme::overlay_rgb(), 0.07)))
+                        }
+                    })
+                    .child(l.clone())
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        ui(|u| u.open_select = None);
+                        on_pick(this, v, window, cx);
+                        cx.notify();
+                    }))
+            });
+            deferred(
+                div().absolute().top_full().right_0().child(
+                    popup_surface()
+                        .id(SharedString::from(format!("{id}-popup")))
+                        .occlude()
+                        .mt(px(4.))
+                        .min_w(px(150.))
+                        .p(px(4.))
+                        .flex()
+                        .flex_col()
+                        .children(items)
+                        .on_mouse_down_out(cx.listener(move |_, _: &MouseDownEvent, _, cx| {
+                            ui(|u| {
+                                if u.open_select == Some(id) {
+                                    u.open_select = None;
+                                    u.select_closed = Some((id, Instant::now()));
+                                }
+                            });
+                            cx.notify();
+                        })),
+                ),
+            )
+            .with_priority(1)
+        });
+        div()
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .map(|el| if full { el.w_full() } else { el.max_w(relative(0.58)).min_w(px(96.)) })
+            .child(trigger)
+            .children(popup)
+    }
+}
+
+// ------------------------------------------------------------------ helpers
+
+/// A pointer area reporting the pointer as fractions (0–1) of its bounds on
+/// press and drag; the settings are saved when the drag ends.
+fn drag_area(
+    id: &'static str,
+    cx: &mut Context<TokenMonitor>,
+    on_move: impl Fn(&mut TokenMonitor, f32, f32, &mut Window, &mut Context<TokenMonitor>) + Clone + 'static,
+) -> ObservedElement<Stateful<Div>> {
+    let fractions = |bounds: Bounds<Pixels>, position: Point<Pixels>| {
+        let x = ((position.x - bounds.left()) / bounds.size.width.max(px(1.))).clamp(0.0, 1.0);
+        let y = ((position.y - bounds.top()) / bounds.size.height.max(px(1.))).clamp(0.0, 1.0);
+        (x, y)
+    };
+    let on_down = on_move.clone();
+    div()
+        .id(id)
+        .test_support()
+        .child(canvas(move |bounds, _, _| ui(|u| u.bounds.insert(id, bounds)), |_, _, _, _| {}).absolute().size_full())
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                let Some(bounds) = ui(|u| {
+                    u.dragging = Some(id);
+                    u.bounds.get(id).copied()
+                }) else {
+                    return;
+                };
+                let (x, y) = fractions(bounds, event.position);
+                on_down(this, x, y, window, cx);
+            }),
+        )
+        .on_drag(AreaDrag(id), |_, _, _, cx| cx.new(|_| DragGhost))
+        .on_drag_move(cx.listener(move |this, event: &DragMoveEvent<AreaDrag>, window, cx| {
+            if event.drag(cx).0 != id {
+                return;
+            }
+            let (x, y) = fractions(event.bounds, event.event.position);
+            on_move(this, x, y, window, cx);
+        }))
+        .on_mouse_up(MouseButton::Left, cx.listener(move |this, _: &MouseUpEvent, _, cx| end_drag(this, id, cx)))
+        .on_mouse_up_out(MouseButton::Left, cx.listener(move |this, _: &MouseUpEvent, _, cx| end_drag(this, id, cx)))
+}
+
+fn end_drag(this: &mut TokenMonitor, id: &'static str, cx: &mut Context<TokenMonitor>) {
+    if ui(|u| u.dragging.take_if(|d| *d == id)).is_some() {
+        this.save_settings();
+        cx.notify();
+    }
+}
+
+/// `.settings-subgroup` as an appearance card.
+fn card() -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .px(px(10.))
+        .py(px(8.))
+        .border_1()
+        .border_color(theme::line())
+        .rounded(px(12.))
+        .bg(alpha(theme::panel_rgb(), 0.22))
+}
+
+/// `.settings-group-header` (small uppercase label).
+fn group_header(text: SharedString) -> Div {
+    div().text_size(ts(9.)).text_color(theme::muted()).opacity(0.9).child(text.to_uppercase())
+}
+
+/// `.settings-item`; consecutive rows are separated by a hairline.
+fn settings_row() -> Div {
+    div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap_x(px(12.))
+        .gap_y(px(3.))
+        .min_h(px(32.))
+        .py(px(5.))
+        .text_color(theme::text())
+        .text_size(ts(11.))
+        .border_color(theme::row_divider())
+}
+
+fn row_title(text: SharedString) -> Div {
+    div().flex_1().min_w_0().text_color(theme::text()).child(text)
+}
+
+/// `.settings-item-desc`: a full-width second line.
+fn row_desc(text: SharedString) -> Div {
+    div().w_full().pb(px(2.)).text_size(ts(9.5)).line_height(ts(14.25)).text_color(theme::muted()).child(text)
+}
+
+/// `.settings-note`
+fn note(text: SharedString) -> Div {
+    div().text_size(ts(10.)).line_height(ts(14.5)).text_color(theme::muted()).child(text)
+}
+
+/// `.cursor-settings-toggle`: label + chevron.
+fn accordion_toggle(
+    id: &'static str,
+    label: SharedString,
+    open: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> ObservedElement<Stateful<Div>> {
+    div()
+        .id(id)
+        .test_support()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(8.))
+        .cursor_pointer()
+        .text_size(ts(11.))
+        .line_height(ts(14.85))
+        .text_color(theme::muted())
+        .hover(|s| s.text_color(theme::text()))
+        .child(label)
+        .child(
+            svg()
+                .path(ui_icon("actions", "chevron-down"))
+                .size(px(12.))
+                .flex_none()
+                .text_color(theme::muted())
+                .with_transformation(Transformation::rotate(radians(if open { std::f32::consts::PI } else { 0. }))),
+        )
+        .on_click(on_click)
+}
+
+/// `.tool-header-action`: a 24px glyph button.
+fn header_action(id: &'static str, glyph: &'static str) -> ObservedElement<Stateful<Div>> {
+    div()
+        .id(id)
+        .test_support()
+        .size(px(24.))
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .border_1()
+        .border_color(transparent_black())
+        .rounded(px(6.))
+        .cursor_pointer()
+        .text_size(px(16.))
+        .text_color(theme::muted())
+        .hover(|s| {
+            s.border_color(theme::line_strong())
+                .bg(alpha(theme::overlay_rgb(), theme::control_alpha()))
+                .text_color(theme::text())
+        })
+        .child(glyph)
+}
+
+/// `.hub-secret-row .icon-button`
+fn icon_button(id: &'static str, glyph: &'static str) -> ObservedElement<Stateful<Div>> {
+    div()
+        .id(id)
+        .test_support()
+        .size(px(30.))
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .border_1()
+        .border_color(theme::line())
+        .rounded(px(7.))
+        .bg(alpha(theme::overlay_rgb(), theme::control_alpha()))
+        .cursor_pointer()
+        .text_size(px(13.))
+        .text_color(theme::text())
+        .hover(|s| s.border_color(theme::line_strong()).bg(alpha(theme::overlay_rgb(), 0.072)))
+        .child(glyph)
+}
+
+/// `.settings-reset-button`: the undo mark.
+fn reset_button(id: SharedString) -> ObservedElement<Stateful<Div>> {
+    div()
+        .id(id)
+        .test_support()
+        .size(px(20.))
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .rounded(px(4.))
+        .cursor_pointer()
+        .text_color(theme::muted())
+        .hover(|s| s.text_color(theme::text()))
+        .child(svg().path(ui_icon("actions", "undo-2")).size(px(10.)).text_color(theme::muted()))
+}
+
+/// The iOS-style switch (`.checkbox-label > input[type=checkbox]`).
+fn switch(id: &'static str, on: bool) -> ObservedElement<Stateful<Div>> {
+    div()
+        .id(id)
+        .test_support()
+        .relative()
+        .flex_none()
+        .w(px(34.))
+        .h(px(20.))
+        .border_1()
+        .rounded_full()
+        .cursor_pointer()
+        .map(|el| {
+            if on {
+                el.border_color(alpha(theme::accent_rgb(), 0.5)).bg(alpha(theme::accent_rgb(), 0.88))
+            } else {
+                el.border_color(alpha(theme::line_rgb(), 0.16)).bg(alpha(theme::sunken_rgb(), 0.55))
+            }
+        })
+        .child(
+            div()
+                .absolute()
+                .top(px(2.))
+                .left(px(if on { 16. } else { 2. }))
+                .size(px(14.))
+                .rounded_full()
+                .bg(if on { rgb(theme::panel_rgb()) } else { theme::muted() })
+                .shadow(vec![BoxShadow {
+                    color: hsla(0., 0., 0., 0.35),
+                    offset: point(px(0.), px(1.)),
+                    blur_radius: px(2.),
+                    spread_radius: px(0.),
+                    inset: false,
+                }]),
+        )
+}
+
+/// The shared popup surface (`.select-control-popup`, `.appearance-color-picker`).
+fn popup_surface() -> Div {
+    div()
+        .border_1()
+        .border_color(alpha(theme::line_rgb(), 0.22))
+        .rounded(px(7.))
+        .bg(alpha(theme::glass_rgb(), 0.96))
+        .shadow(vec![BoxShadow {
+            color: hsla(0., 0., 0., 0.2),
+            offset: point(px(0.), px(10.)),
+            blur_radius: px(28.),
+            spread_radius: px(0.),
+            inset: false,
+        }])
 }
