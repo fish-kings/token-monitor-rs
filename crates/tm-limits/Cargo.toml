@@ -8,6 +8,6 @@ version.workspace = true
 [dependencies]
 anyhow.workspace = true
 chrono.workspace = true
-serde.workspace = true
+serde = { version = "1", features = ["derive"] }
 serde_json.workspace = true
 tm-core.workspace = true
