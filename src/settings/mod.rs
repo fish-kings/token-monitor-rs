@@ -5,6 +5,8 @@
 use std::path::PathBuf;
 
 use serde_json::Value;
+pub mod appearance;
+
 use tm_collector::{CollectOptions, DEFAULT_ALL_TIME_SINCE};
 
 /// Upstream default `refreshMs`.
@@ -32,6 +34,7 @@ pub struct Settings {
     pub hidden_home_modules: String,
     /// `homeModuleCounts`, already normalized (`normalizeHomeModuleCounts`).
     pub home_module_counts: [(&'static str, usize); 4],
+    pub appearance: appearance::AppearanceSettings,
     pub source: Option<PathBuf>,
 }
 
@@ -62,6 +65,7 @@ impl Settings {
             home_module_order: DEFAULT_HOME_MODULE_ORDER.into(),
             hidden_home_modules: DEFAULT_HIDDEN_HOME_MODULES.into(),
             home_module_counts: HOME_MODULE_COUNT_DEFAULTS,
+            appearance: appearance::AppearanceSettings::default(),
             source: None,
         };
         let Some(saved) = saved else { return settings };
@@ -96,6 +100,7 @@ impl Settings {
             settings.hidden_home_modules = hidden;
         }
         settings.home_module_counts = normalize_home_module_counts(saved.get("homeModuleCounts"));
+        settings.appearance = appearance::AppearanceSettings::from_json(&saved);
         settings
     }
 

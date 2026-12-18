@@ -241,9 +241,9 @@ impl TokenMonitor {
             .p(px(3.))
             .w_full()
             .border_1()
-            .border_color(alpha(theme::LINE_RGB, 0.09))
+            .border_color(alpha(theme::line_rgb(), 0.09))
             .rounded(px(10.))
-            .bg(alpha(theme::OVERLAY_RGB, 0.026))
+            .bg(alpha(theme::overlay_rgb(), 0.026))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .children(PeriodKind::ALL.iter().enumerate().map(|(i, period)| {
                 let period = *period;
@@ -261,7 +261,7 @@ impl TokenMonitor {
                     .text_color(if active { theme::accent() } else { theme::muted() })
                     .when(active, |el| {
                         // `.tab-indicator`
-                        el.border_1().border_color(alpha(theme::LINE_RGB, 0.13)).bg(alpha(theme::OVERLAY_RGB, 0.06))
+                        el.border_1().border_color(alpha(theme::line_rgb(), 0.13)).bg(alpha(theme::overlay_rgb(), 0.06))
                     })
                     .when(!active, |el| el.border_1().border_color(transparent_black()))
                     .cursor_pointer()
@@ -299,7 +299,7 @@ impl TokenMonitor {
                 .text_size(px(14.))
                 .text_color(theme::text())
                 .cursor_pointer()
-                .hover(|s| s.border_color(theme::line_strong()).bg(alpha(theme::OVERLAY_RGB, 0.072)))
+                .hover(|s| s.border_color(theme::line_strong()).bg(alpha(theme::overlay_rgb(), 0.072)))
                 .child(glyph)
         };
         div()
@@ -341,7 +341,7 @@ impl TokenMonitor {
                 // `.total-number`
                 div()
                     .mt(px(8.))
-                    .font_family(theme::DISPLAY_FONT)
+                    .font_family(theme::display_font())
                     .font_weight(FontWeight::MEDIUM)
                     .text_size(px(46.))
                     .line_height(px(48.3))
@@ -451,12 +451,12 @@ impl TokenMonitor {
                     .cursor_pointer()
                     .map(|el| {
                         if self.settings_open {
-                            el.border_color(alpha(theme::ACCENT_RGB, 0.58)).bg(alpha(theme::ACCENT_RGB, 0.08))
+                            el.border_color(alpha(theme::accent_rgb(), 0.58)).bg(alpha(theme::accent_rgb(), 0.08))
                         } else {
-                            el.border_color(theme::line()).bg(alpha(theme::OVERLAY_RGB, theme::CONTROL_ALPHA))
+                            el.border_color(theme::line()).bg(alpha(theme::overlay_rgb(), theme::control_alpha()))
                         }
                     })
-                    .hover(|s| s.border_color(theme::line_strong()).bg(alpha(theme::OVERLAY_RGB, 0.072)))
+                    .hover(|s| s.border_color(theme::line_strong()).bg(alpha(theme::overlay_rgb(), 0.072)))
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.settings_open = !this.settings_open;
                         cx.notify();
@@ -484,18 +484,18 @@ impl TokenMonitor {
                 .cursor_pointer()
                 .map(|el| {
                     if open {
-                        el.border_color(alpha(theme::ACCENT_RGB, 0.24))
-                            .bg(alpha(theme::ACCENT_RGB, 0.08))
+                        el.border_color(alpha(theme::accent_rgb(), 0.24))
+                            .bg(alpha(theme::accent_rgb(), 0.08))
                             .text_color(theme::text())
                     } else {
-                        el.border_color(alpha(theme::LINE_RGB, 0.18))
-                            .bg(alpha(theme::OVERLAY_RGB, theme::CONTROL_ALPHA))
+                        el.border_color(alpha(theme::line_rgb(), 0.18))
+                            .bg(alpha(theme::overlay_rgb(), theme::control_alpha()))
                             .text_color(theme::muted())
                     }
                 })
                 .hover(|s| {
-                    s.border_color(alpha(theme::ACCENT_RGB, 0.24))
-                        .bg(alpha(theme::ACCENT_RGB, 0.08))
+                    s.border_color(alpha(theme::accent_rgb(), 0.24))
+                        .bg(alpha(theme::accent_rgb(), 0.08))
                         .text_color(theme::text())
                 })
         };
@@ -563,8 +563,8 @@ impl TokenMonitor {
                     .gap(px(2.))
                     .rounded(px(11.))
                     .border_1()
-                    .border_color(alpha(theme::LINE_RGB, 0.18))
-                    .bg(alpha(theme::GLASS_RGB, 0.96))
+                    .border_color(alpha(theme::line_rgb(), 0.18))
+                    .bg(alpha(theme::glass_rgb(), 0.96))
                     .shadow_lg()
                     .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                         this.view_menu_open = false;
@@ -591,9 +591,9 @@ impl TokenMonitor {
                             } else {
                                 theme::muted()
                             })
-                            .when(current, |el| el.bg(alpha(theme::ACCENT_RGB, 0.08)))
+                            .when(current, |el| el.bg(alpha(theme::accent_rgb(), 0.08)))
                             .cursor_pointer()
-                            .hover(|s| s.bg(alpha(theme::OVERLAY_RGB, 0.06)))
+                            .hover(|s| s.bg(alpha(theme::overlay_rgb(), 0.06)))
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                 this.set_view(view, false, cx);
                             }))
@@ -636,7 +636,7 @@ impl Render for TokenMonitor {
             .overflow_hidden()
             .rounded(px(14.))
             .bg(theme::glass())
-            .font_family(theme::UI_FONT)
+            .font_family(theme::ui_font())
             .text_size(px(11.))
             .line_height(relative(1.2))
             .text_color(theme::text())

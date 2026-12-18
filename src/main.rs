@@ -1,6 +1,8 @@
 mod app;
 mod assets;
+mod i18n;
 mod settings;
+mod settings_panel;
 mod theme;
 mod ui;
 mod views;

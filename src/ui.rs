@@ -29,7 +29,7 @@ pub fn bar(fraction: f32, fill: impl Into<Hsla>) -> Div {
         .h(px(6.))
         .rounded(px(3.))
         .overflow_hidden()
-        .bg(alpha(theme::SUNKEN_RGB, 0.46))
+        .bg(alpha(theme::sunken_rgb(), 0.46))
         .child(div().h_full().w(relative(fraction.clamp(0.0, 1.0))).rounded(px(3.)).bg(fill.into()))
 }
 
@@ -67,7 +67,7 @@ pub fn accordion() -> Div {
         .ml(px(4.))
         .pl(px(12.))
         .border_l_1()
-        .border_color(alpha(theme::OVERLAY_RGB, 0.08))
+        .border_color(alpha(theme::overlay_rgb(), 0.08))
         .flex()
         .flex_col()
         .gap(px(3.))

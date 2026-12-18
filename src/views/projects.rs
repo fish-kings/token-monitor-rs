@@ -169,7 +169,7 @@ impl TokenMonitor {
                     .h(px(6.))
                     .rounded(px(3.))
                     .overflow_hidden()
-                    .bg(alpha(theme::SUNKEN_RGB, 0.46))
+                    .bg(alpha(theme::sunken_rgb(), 0.46))
                     .child(fill),
             )
             .when(expanded, |el| el.child(project_share_accordion(&row, share_by, color)))
@@ -204,7 +204,7 @@ impl TokenMonitor {
                 .cursor_pointer()
                 .map(|el| {
                     if pressed {
-                        el.bg(alpha(theme::OVERLAY_RGB, 0.08)).text_color(theme::text())
+                        el.bg(alpha(theme::overlay_rgb(), 0.08)).text_color(theme::text())
                     } else {
                         el.text_color(theme::muted())
                     }
@@ -223,9 +223,9 @@ impl TokenMonitor {
             .h(px(30.))
             .overflow_hidden()
             .border_1()
-            .border_color(alpha(theme::LINE_RGB, 0.18))
+            .border_color(alpha(theme::line_rgb(), 0.18))
             .rounded(px(7.))
-            .bg(alpha(theme::OVERLAY_RGB, theme::CONTROL_ALPHA))
+            .bg(alpha(theme::overlay_rgb(), theme::control_alpha()))
             .child(option("project-breakdown-tools", "Tools", ShareBy::Tool))
             .child(option("project-breakdown-models", "Models", ShareBy::Model))
     }
@@ -237,7 +237,7 @@ fn project_share_accordion(row: &ProjectRow, share_by: ShareBy, project_color: R
         .ml(px(4.))
         .pl(px(12.))
         .border_l_1()
-        .border_color(alpha(theme::OVERLAY_RGB, 0.08))
+        .border_color(alpha(theme::overlay_rgb(), 0.08))
         .flex()
         .flex_col()
         .gap(px(5.))

@@ -90,7 +90,7 @@ fn age_short(ms: i64, now: i64) -> String {
 
 /// `homeListMarkColor` with vendor colours off.
 fn neutral_mark() -> Rgba {
-    alpha(theme::OVERLAY_RGB, 0.5)
+    alpha(theme::overlay_rgb(), 0.5)
 }
 
 /// `iconKindFor(…, 'tool')` on Home.
@@ -354,11 +354,11 @@ impl TokenMonitor {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let ghost = |width: f32, height: f32| {
-            div().flex_none().w(px(width)).h(px(height)).rounded(px(4.)).bg(alpha(theme::LINE_RGB, 0.09))
+            div().flex_none().w(px(width)).h(px(height)).rounded(px(4.)).bg(alpha(theme::line_rgb(), 0.09))
         };
         let rows = (0..count.min(GHOST_ROWS)).map(|i| {
             list_row()
-                .child(mark_cell(div().size(px(6.)).rounded_full().bg(alpha(theme::LINE_RGB, 0.14)).into_any_element()))
+                .child(mark_cell(div().size(px(6.)).rounded_full().bg(alpha(theme::line_rgb(), 0.14)).into_any_element()))
                 .child(div().flex_1().min_w_0().child(ghost(if i % 2 == 1 { 68. } else { 92. }, 7.)))
                 .child(div().min_w(px(42.)).flex().justify_end().child(ghost(34., 7.)))
                 .when(kind != "device", |el| el.child(div().min_w(px(31.)).flex().justify_end().child(ghost(24., 6.))))
@@ -583,7 +583,7 @@ fn state_glyph(running: bool) -> Div {
     if running {
         cell.child(div().size(px(9.)).rounded_full().border(px(1.5)).border_color(theme::text()))
     } else {
-        cell.child(div().size(px(5.)).rounded_full().bg(alpha(theme::OVERLAY_RGB, 0.22)))
+        cell.child(div().size(px(5.)).rounded_full().bg(alpha(theme::overlay_rgb(), 0.22)))
     }
 }
 

@@ -228,7 +228,7 @@ impl TokenMonitor {
             .py(px(6.))
             .px(px(4.))
             .cursor_pointer()
-            .when(hovered.is_some(), |el| el.bg(alpha(theme::OVERLAY_RGB, 0.05)))
+            .when(hovered.is_some(), |el| el.bg(alpha(theme::overlay_rgb(), 0.05)))
             .child(div().size_full().flex().children(columns.collect::<Vec<_>>()))
     }
 }
@@ -257,7 +257,7 @@ fn trends_tooltip(count: String, date: String) -> impl IntoElement {
         .py(px(6.))
         .px(px(9.))
         .border_1()
-        .border_color(alpha(theme::LINE_RGB, 0.16))
+        .border_color(alpha(theme::line_rgb(), 0.16))
         .rounded(px(8.))
         .bg(alpha(PANEL_RGB, 0.9))
         .shadow_md()
@@ -294,7 +294,7 @@ fn stat_card(value: AnyElement, label: &'static str) -> AnyElement {
         .py(px(8.))
         .px(px(10.))
         .rounded(px(8.))
-        .bg(alpha(theme::OVERLAY_RGB, 0.04))
+        .bg(alpha(theme::overlay_rgb(), 0.04))
         .child(
             // `.trends-stat-v`
             div()
@@ -313,7 +313,7 @@ fn stat_card(value: AnyElement, label: &'static str) -> AnyElement {
 
 /// `ghostBar`: a placeholder reading.
 fn ghost_bar(width: f32, height: f32) -> AnyElement {
-    div().w(px(width)).h(px(height)).my(px(2.)).rounded(px(3.)).bg(alpha(theme::OVERLAY_RGB, 0.07)).into_any_element()
+    div().w(px(width)).h(px(height)).my(px(2.)).rounded(px(3.)).bg(alpha(theme::overlay_rgb(), 0.07)).into_any_element()
 }
 
 /// `trendsGhostNodes`: the populated layout with the reason in the caption,
@@ -334,11 +334,11 @@ fn trends_ghost(reason: SharedString) -> Vec<AnyElement> {
         .my(px(6.))
         .mx(px(4.))
         .border_b_1()
-        .border_color(alpha(theme::LINE_RGB, 0.12))
+        .border_color(alpha(theme::line_rgb(), 0.12))
         .bg(linear_gradient(
             0.,
-            linear_color_stop(alpha(theme::LINE_RGB, 0.06), 0.),
-            linear_color_stop(alpha(theme::LINE_RGB, 0.0), 0.7),
+            linear_color_stop(alpha(theme::line_rgb(), 0.06), 0.),
+            linear_color_stop(alpha(theme::line_rgb(), 0.0), 0.7),
         ))
         .into_any_element();
     let axis = div()

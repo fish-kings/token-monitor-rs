@@ -200,7 +200,7 @@ impl TokenMonitor {
                             .right(px(-6.))
                             .bottom(px(3.))
                             .rounded(px(8.))
-                            .group_hover(group.clone(), |s| s.bg(alpha(theme::OVERLAY_RGB, 0.06))),
+                            .group_hover(group.clone(), |s| s.bg(alpha(theme::overlay_rgb(), 0.06))),
                     )
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.sessions.open_session = Some(OpenSession { key: key.clone(), period: this.period });
@@ -263,7 +263,7 @@ impl TokenMonitor {
                     .h(px(5.))
                     .rounded(px(3.))
                     .overflow_hidden()
-                    .bg(alpha(theme::SUNKEN_RGB, 0.46))
+                    .bg(alpha(theme::sunken_rgb(), 0.46))
                     .child(div().h_full().w(relative(fraction)).rounded(px(3.)).bg(fill)),
             )
             .into_any_element()
@@ -472,9 +472,9 @@ impl TokenMonitor {
                 .pl(px(9.))
                 .pr(px(4.))
                 .border_1()
-                .border_color(alpha(theme::ACCENT_RGB, 0.45))
+                .border_color(alpha(theme::accent_rgb(), 0.45))
                 .rounded(px(8.))
-                .bg(alpha(theme::SUNKEN_RGB, 0.34))
+                .bg(alpha(theme::sunken_rgb(), 0.34))
                 .child(svg().path(ui_icon("actions", "search")).size(px(12.)).flex_none().text_color(theme::muted()))
                 .child(div().flex_1().min_w_0().text_size(px(11.)).text_color(theme::text()).children(
                     self.sessions.search_input.as_ref().map(|input| {
@@ -493,7 +493,7 @@ impl TokenMonitor {
                             .justify_center()
                             .rounded(px(5.))
                             .cursor_pointer()
-                            .hover(|s| s.bg(alpha(theme::OVERLAY_RGB, 0.08)))
+                            .hover(|s| s.bg(alpha(theme::overlay_rgb(), 0.08)))
                             .on_click(
                                 cx.listener(|this, _: &ClickEvent, window, cx| this.clear_session_search(window, cx)),
                             )
@@ -523,12 +523,12 @@ impl TokenMonitor {
                     .flex()
                     .items_center()
                     .border_1()
-                    .border_color(alpha(theme::ACCENT_RGB, 0.24))
+                    .border_color(alpha(theme::accent_rgb(), 0.24))
                     .rounded(px(6.))
                     .text_size(px(10.))
                     .text_color(theme::accent())
                     .cursor_pointer()
-                    .hover(|s| s.bg(alpha(theme::ACCENT_RGB, 0.08)))
+                    .hover(|s| s.bg(alpha(theme::accent_rgb(), 0.08)))
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.clear_session_search(window, cx)))
                     .child("Clear search"),
             )
@@ -689,7 +689,7 @@ impl TokenMonitor {
                                 .h(px(3.))
                                 .rounded(px(3.))
                                 .overflow_hidden()
-                                .bg(alpha(theme::SUNKEN_RGB, 0.46))
+                                .bg(alpha(theme::sunken_rgb(), 0.46))
                                 .child(div().h_full().w(relative(fraction)).rounded(px(3.)).bg(fill)),
                         ),
                 );
@@ -735,7 +735,7 @@ impl TokenMonitor {
             .text_size(px(11.))
             .text_color(theme::muted())
             .cursor_pointer()
-            .hover(|s| s.bg(alpha(theme::OVERLAY_RGB, 0.08)).text_color(theme::text()))
+            .hover(|s| s.bg(alpha(theme::overlay_rgb(), 0.08)).text_color(theme::text()))
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.sessions.sort = this.sessions.sort.toggled();
                 this.sessions.page = 0;
@@ -756,7 +756,7 @@ impl TokenMonitor {
             .justify_center()
             .rounded(px(7.))
             .cursor_pointer()
-            .hover(|s| s.bg(alpha(theme::OVERLAY_RGB, 0.08)))
+            .hover(|s| s.bg(alpha(theme::overlay_rgb(), 0.08)))
             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.toggle_session_search(window, cx)))
             .child(svg().path(ui_icon("actions", "search")).size(px(13.)).text_color(if search_open {
                 theme::accent()
