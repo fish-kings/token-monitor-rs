@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/tm-core", "crates/tm-collector"]
+members = ["crates/tm-core", "crates/tm-collector", "crates/tm-limits"]
 resolver = "2"
 
 [workspace.package]
@@ -13,6 +13,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 serde_json = "1"
 tm-core = { path = "crates/tm-core" }
 tm-collector = { path = "crates/tm-collector" }
+tm-limits = { path = "crates/tm-limits" }
 
 [package]
 name = "token-monitor"

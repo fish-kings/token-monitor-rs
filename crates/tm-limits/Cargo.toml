@@ -1,0 +1,13 @@
+[package]
+name = "tm-limits"
+description = "Token Monitor limits runtime: provider registry, scheduling, credentials, history"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tm-core.workspace = true
