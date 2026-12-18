@@ -9,5 +9,12 @@ version.workspace = true
 anyhow.workspace = true
 chrono.workspace = true
 iana-time-zone = "0.1"
+notify = "9"
+async-channel = "2"
 serde_json.workspace = true
 tm-core.workspace = true
+rusqlite = { version = "0.37", features = ["bundled"] }
+regex = "1"
+libc = "0.2"
+sha2 = "0.11"
+serde = { version = "1", features = ["derive"] }

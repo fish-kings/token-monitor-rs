@@ -290,17 +290,6 @@ impl Settings {
     pub fn currency_override(&self, code: &str) -> Option<f64> {
         self.currency_rates.get(code).and_then(Value::as_f64).filter(|r| tm_core::currency::is_valid_rate(*r))
     }
-
-    /// How often the collector runs (`collectionSchedule`). Live watch has
-    /// no file watcher here, so it polls every `refreshMs`; Smart runs every
-    /// 10 minutes.
-    pub fn collection_period_ms(&self) -> u64 {
-        match self.collection_mode.as_str() {
-            "smart" => 600_000,
-            "interval" => self.collection_interval_ms,
-            _ => self.refresh_ms,
-        }
-    }
 }
 
 /// The upstream app's cached live exchange rates (`exchange-rates.json`):

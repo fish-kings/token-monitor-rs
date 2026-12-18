@@ -4,11 +4,11 @@
 //! block reproduces is named beside it so the two can be diffed.
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use gpui_kit::prelude::*;
 use gpui_kit::*;
-use tm_collector::{Tokscale, collect_once};
+use tm_collector::Tokscale;
+use tm_collector::runtime::{CollectorEvent, CollectorHandle, RuntimeConfig, TickKind};
 use tm_core::usage::Period;
 use tm_core::{PeriodKind, UsageSummary, demo, format};
 
@@ -61,6 +61,8 @@ pub struct TokenMonitor {
     pub(crate) trends: TrendsState,
     pub(crate) settings_panel: SettingsPanelState,
     _collector: Task<()>,
+    /// The resident collector runtime (watching, delta ticks, anchor).
+    collector: Option<CollectorHandle>,
 }
 
 impl TokenMonitor {
@@ -70,9 +72,12 @@ impl TokenMonitor {
             Some(_) => (UsageSummary::default(), DataState::Loading),
             None => (demo::summary(), DataState::Demo),
         };
-        let collector = match tokscale.clone() {
-            Some(tokscale) => Self::spawn_collector(tokscale, &settings, cx),
-            None => Task::ready(()),
+        let (collector_task, collector) = match tokscale.clone() {
+            Some(tokscale) => {
+                let (task, handle) = Self::spawn_collector(tokscale, &settings, None, false, cx);
+                (task, Some(handle))
+            }
+            None => (Task::ready(()), None),
         };
         crate::i18n::set_language(&settings.language);
         crate::i18n::install_core_translator();
@@ -107,7 +112,8 @@ impl TokenMonitor {
                 exchange_rates: crate::settings::cached_exchange_rates(),
                 ..SettingsPanelState::default()
             },
-            _collector: collector,
+            _collector: collector_task,
+            collector,
         };
         this.apply_currency();
         this.apply_compact_units();
@@ -138,38 +144,66 @@ impl TokenMonitor {
         );
     }
 
-    /// Restart the collection loop with the current settings (it collects
-    /// immediately, then on the new schedule).
+    /// Restart the collector with the current settings. The predecessor is
+    /// stopped and finishes its anchor write before the new one restores it;
+    /// a running Settings → Full scan forces the first tick to be full.
     pub(crate) fn restart_collector(&mut self, cx: &mut Context<Self>) {
         if let Some(tokscale) = self.tokscale.clone() {
-            self._collector = Self::spawn_collector(tokscale, &self.settings, cx);
+            let force_full = self.settings_panel.full_scan == FullScan::Running;
+            let (task, handle) = Self::spawn_collector(tokscale, &self.settings, self.collector.take(), force_full, cx);
+            self._collector = task;
+            self.collector = Some(handle);
         }
     }
 
-    /// Full collection on the `collectionMode` schedule
-    /// (`Settings::collection_period_ms`).
-    fn spawn_collector(tokscale: Arc<Tokscale>, settings: &Settings, cx: &mut Context<Self>) -> Task<()> {
-        let options = settings.collect.clone();
-        let interval = Duration::from_millis(settings.collection_period_ms());
-        cx.spawn(async move |this, cx| {
-            loop {
-                let tokscale = tokscale.clone();
-                let options = options.clone();
-                let result = cx.background_executor().spawn(async move { collect_once(&tokscale, &options) }).await;
+    /// Start the collector runtime (`tm_collector::runtime`) on the
+    /// `collectionMode` schedule and publish its results: a cold-start
+    /// preview from the saved anchor, then full and delta ticks.
+    fn spawn_collector(
+        tokscale: Arc<Tokscale>,
+        settings: &Settings,
+        predecessor: Option<CollectorHandle>,
+        force_full_scan: bool,
+        cx: &mut Context<Self>,
+    ) -> (Task<()>, CollectorHandle) {
+        let mut config =
+            RuntimeConfig::new(settings.collect.clone(), &settings.collection_mode, settings.collection_interval_ms)
+                .with_anchor_dir(crate::settings::shared_data_dir());
+        config.force_full_scan = force_full_scan;
+        let handle = CollectorHandle::start(tokscale, config, Vec::new(), predecessor);
+        let events = handle.events();
+        let task = cx.spawn(async move |this, cx| {
+            while let Ok(event) = events.recv().await {
                 let alive = this
                     .update(cx, |this, cx| {
-                        match result {
-                            Ok(summary) => {
+                        match event {
+                            CollectorEvent::Preview { summary, full_scan_at } => {
+                                if !matches!(this.data, DataState::Loading) {
+                                    return;
+                                }
                                 this.summary = summary;
                                 this.data = DataState::Live;
-                                this.collected_at = Some(chrono::Local::now());
-                                this.error = None;
+                                this.collected_at = full_scan_at;
                             }
-                            Err(error) => this.error = Some(format!("{error:#}").into()),
-                        }
-                        if this.settings_panel.full_scan == FullScan::Running {
-                            this.settings_panel.full_scan =
-                                if this.error.is_some() { FullScan::Failed } else { FullScan::Idle };
+                            CollectorEvent::Tick(report) => {
+                                this.summary = report.summary;
+                                this.data = DataState::Live;
+                                this.collected_at = Some(report.collected_at);
+                                this.error = None;
+                                if report.kind == TickKind::Full && this.settings_panel.full_scan == FullScan::Running {
+                                    this.settings_panel.full_scan = FullScan::Idle;
+                                }
+                            }
+                            CollectorEvent::Error { reason, message } => {
+                                if reason == "watch" {
+                                    return;
+                                }
+                                this.error = Some(message.into());
+                                if this.settings_panel.full_scan == FullScan::Running {
+                                    this.settings_panel.full_scan = FullScan::Failed;
+                                }
+                            }
+                            CollectorEvent::Watch(_) => return,
                         }
                         cx.notify();
                     })
@@ -177,9 +211,9 @@ impl TokenMonitor {
                 if !alive {
                     break;
                 }
-                cx.background_executor().timer(interval).await;
             }
-        })
+        });
+        (task, handle)
     }
 
     pub(crate) fn current_period(&self) -> &Period {

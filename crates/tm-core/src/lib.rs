@@ -56,4 +56,5 @@ impl UsageSummary {
         }
     }
 }
+pub mod archive;
 pub mod theme_presets;

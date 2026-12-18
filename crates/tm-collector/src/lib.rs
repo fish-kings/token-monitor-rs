@@ -3,10 +3,17 @@
 //! Drives the vendored `tokscale` scanner the same way upstream
 //! `src/shared/collector.js` does for a full tick: one `--window` scan that
 //! reports Today, Month and All Time, falling back to three serial scans for a
-//! binary without windowed mode. Watching, anchors and archives arrive in M4.
+//! binary without windowed mode. The resident runtime ([`runtime`]) adds
+//! file watching, Today-only delta ticks against the full-scan anchor and
+//! the anchor's restart file.
 
+pub mod anchor;
+pub mod delta;
 pub mod graph;
+pub mod runtime;
+pub mod sources;
 pub mod tokscale;
+pub mod watch;
 
 use anyhow::Result;
 use chrono::{Datelike, Local};
@@ -52,3 +59,11 @@ pub fn collect_once(tokscale: &Tokscale, options: &CollectOptions) -> Result<Usa
         all_time: period_from_report(&reports[2]),
     })
 }
+pub mod archive;
+pub mod pricing;
+pub mod project_root;
+pub mod scan_paths;
+pub mod selfsync;
+pub mod subprocess;
+pub mod tokscale_config;
+pub mod wsl;

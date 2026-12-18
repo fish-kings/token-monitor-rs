@@ -652,15 +652,255 @@ pub fn period_from_report(report: &Value) -> Period {
     let mut period = Period::default();
     let meta = session_metadata(report);
     let workspaces = workspace_paths(report);
+    for row in report_rows(report) {
+        add_row(&mut period, row, &meta, &workspaces);
+    }
+    period
+}
+
+fn report_rows(report: &Value) -> Vec<&Map<String, Value>> {
     let mut rows = Vec::new();
     match report.get("entries") {
         Some(entries) => collect_usage_rows(entries, &mut rows),
         None => collect_usage_rows(report, &mut rows),
     }
-    for row in rows {
-        add_row(&mut period, row, &meta, &workspaces);
+    rows
+}
+
+/// Partition key for rows no client could be detected for
+/// (`UNATTRIBUTED_USAGE_CLIENT`).
+pub const UNATTRIBUTED_USAGE_CLIENT: &str = "__unattributed";
+
+/// One report split by canonical client id, the `byClient` half of
+/// `extractUsageBundleFromTokscale`. Merging the partitions yields
+/// [`period_from_report`]. A report without usage rows is one empty
+/// unattributed partition, as upstream.
+pub fn partitions_from_report(report: &Value) -> BTreeMap<String, Period> {
+    let meta = session_metadata(report);
+    let workspaces = workspace_paths(report);
+    let rows = report_rows(report);
+    let mut partitions: BTreeMap<String, Period> = BTreeMap::new();
+    if rows.is_empty() {
+        partitions.insert(UNATTRIBUTED_USAGE_CLIENT.into(), Period::default());
+        return partitions;
     }
-    period
+    for row in rows {
+        let key = detect_client(row).unwrap_or_else(|| UNATTRIBUTED_USAGE_CLIENT.into());
+        add_row(partitions.entry(key).or_default(), row, &meta, &workspaces);
+    }
+    partitions
+}
+
+/// `periodHasUsage`: tokens, cost or any session row.
+pub fn period_has_usage(period: Option<&Period>) -> bool {
+    period.is_some_and(|p| p.totals.tokens > 0 || p.totals.cost_usd > 0.0 || !p.sessions.is_empty())
+}
+
+/// `mergePeriods`: the sum of several periods.
+pub fn merge_periods<'a>(periods: impl IntoIterator<Item = &'a Period>) -> Period {
+    let mut target = Period::default();
+    for period in periods {
+        target.add_period(period);
+    }
+    target
+}
+
+impl Totals {
+    /// Component-wise sum (`addPeriodInto`'s numeric fields).
+    pub fn add_totals(&mut self, other: &Totals) {
+        self.tokens += other.tokens;
+        self.cost_usd += other.cost_usd;
+        self.cache_read += other.cache_read;
+        self.cache_write += other.cache_write;
+        self.output += other.output;
+        self.unpriced += other.unpriced;
+    }
+
+    fn is_zero(&self) -> bool {
+        self.tokens == 0 && self.cost_usd == 0.0
+    }
+
+    /// `max(0, base + fresh − anchor)` per component.
+    fn delta(base: Option<&Totals>, fresh: Option<&Totals>, anchor: Option<&Totals>) -> Totals {
+        let d = Totals::default();
+        let (b, f, a) = (base.unwrap_or(&d), fresh.unwrap_or(&d), anchor.unwrap_or(&d));
+        let n = |b: u64, f: u64, a: u64| (b + f).saturating_sub(a);
+        Totals {
+            tokens: n(b.tokens, f.tokens, a.tokens),
+            cost_usd: (b.cost_usd + f.cost_usd - a.cost_usd).max(0.0),
+            cache_read: n(b.cache_read, f.cache_read, a.cache_read),
+            cache_write: n(b.cache_write, f.cache_write, a.cache_write),
+            output: n(b.output, f.output, a.output),
+            unpriced: n(b.unpriced, f.unpriced, a.unpriced),
+        }
+    }
+}
+
+fn first_nonempty(a: &str, b: &str) -> String {
+    if a.is_empty() { b.to_string() } else { a.to_string() }
+}
+
+fn min_ms(a: Option<i64>, b: Option<i64>) -> Option<i64> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+impl Session {
+    /// Merge another observation of the same session (`addPeriodInto`).
+    pub fn add_session(&mut self, other: &Session) {
+        if self.client.is_empty() {
+            self.client = other.client.clone();
+        }
+        if self.session_id.is_empty() {
+            self.session_id = other.session_id.clone();
+        }
+        for (field, value) in [
+            (&mut self.title, &other.title),
+            (&mut self.project_key, &other.project_key),
+            (&mut self.project_label, &other.project_label),
+            (&mut self.project_path, &other.project_path),
+        ] {
+            if field.is_empty() {
+                field.clone_from(value);
+            }
+        }
+        self.totals.add_totals(&other.totals);
+        self.message_count += other.message_count;
+        for (model, totals) in &other.models {
+            self.models.entry(model.clone()).or_default().add_totals(totals);
+        }
+        for (provider, tokens) in &other.providers {
+            *self.providers.entry(provider.clone()).or_default() += tokens;
+        }
+        self.first_active_ms = min_ms(self.first_active_ms, other.first_active_ms);
+        self.last_active_ms = self.last_active_ms.max(other.last_active_ms);
+        self.timed_output_tokens += other.timed_output_tokens;
+        self.timed_duration_ms += other.timed_duration_ms;
+    }
+
+    /// One session of [`apply_period_delta`]. Text fields keep the retained
+    /// (base) value, start/last-active take the earliest/latest, numbers move
+    /// by the Today delta; a model or provider withdrawn from Today with no
+    /// earlier usage left is dropped (`removeWithdrawnSessionEntries`).
+    fn delta(base: Option<&Session>, fresh: Option<&Session>, anchor: Option<&Session>) -> Session {
+        if let (Some(base), None, None) = (base, fresh, anchor) {
+            return base.clone();
+        }
+        let empty = Session::default();
+        let (b, f, a) = (base.unwrap_or(&empty), fresh.unwrap_or(&empty), anchor.unwrap_or(&empty));
+        let n = |b: u64, f: u64, a: u64| (b + f).saturating_sub(a);
+        let text = |pick: fn(&Session) -> &String| {
+            let value = first_nonempty(pick(b), pick(f));
+            if value.is_empty() { pick(a).clone() } else { value }
+        };
+        let mut models = map_delta(&b.models, &f.models, &a.models, Totals::delta);
+        let mut providers = map_delta(&b.providers, &f.providers, &a.providers, |b, f, a| {
+            n(b.copied().unwrap_or(0), f.copied().unwrap_or(0), a.copied().unwrap_or(0))
+        });
+        if anchor.is_some() {
+            models.retain(|id, t| {
+                !(t.is_zero() && a.models.get(id).is_some_and(|x| x.tokens > 0) && !f.models.contains_key(id))
+            });
+            providers.retain(|id, t| {
+                !(*t == 0 && a.providers.get(id).is_some_and(|x| *x > 0) && !f.providers.contains_key(id))
+            });
+        }
+        Session {
+            client: text(|s| &s.client),
+            session_id: text(|s| &s.session_id),
+            title: text(|s| &s.title),
+            project_key: text(|s| &s.project_key),
+            project_label: text(|s| &s.project_label),
+            project_path: text(|s| &s.project_path),
+            totals: Totals::delta(Some(&b.totals), Some(&f.totals), Some(&a.totals)),
+            message_count: n(b.message_count, f.message_count, a.message_count),
+            models,
+            providers,
+            first_active_ms: min_ms(b.first_active_ms, f.first_active_ms),
+            last_active_ms: b.last_active_ms.max(f.last_active_ms),
+            timed_output_tokens: n(b.timed_output_tokens, f.timed_output_tokens, a.timed_output_tokens),
+            timed_duration_ms: n(b.timed_duration_ms, f.timed_duration_ms, a.timed_duration_ms),
+        }
+    }
+}
+
+impl Period {
+    /// Add every total, breakdown and session of `other` (`addPeriodInto`).
+    pub fn add_period(&mut self, other: &Period) {
+        self.totals.add_totals(&other.totals);
+        self.timed_output_tokens += other.timed_output_tokens;
+        self.timed_duration_ms += other.timed_duration_ms;
+        for (client, totals) in &other.clients {
+            self.clients.entry(client.clone()).or_default().add_totals(totals);
+        }
+        for (model, totals) in &other.models {
+            self.models.entry(model.clone()).or_default().add_totals(totals);
+        }
+        for (client, models) in &other.client_models {
+            let target = self.client_models.entry(client.clone()).or_default();
+            for (model, totals) in models {
+                target.entry(model.clone()).or_default().add_totals(totals);
+            }
+        }
+        for (key, session) in &other.sessions {
+            match self.sessions.get_mut(key) {
+                Some(existing) => existing.add_session(session),
+                None => {
+                    self.sessions.insert(key.clone(), session.clone());
+                }
+            }
+        }
+    }
+}
+
+/// Union of keys; an entry only the base holds is reused as is.
+fn map_delta<V: Clone>(
+    base: &BTreeMap<String, V>,
+    fresh: &BTreeMap<String, V>,
+    anchor: &BTreeMap<String, V>,
+    delta: impl Fn(Option<&V>, Option<&V>, Option<&V>) -> V,
+) -> BTreeMap<String, V> {
+    let mut out = base.clone();
+    for key in fresh.keys().chain(anchor.keys()) {
+        if out.contains_key(key) && !fresh.contains_key(key) && !anchor.contains_key(key) {
+            continue;
+        }
+        let value = delta(base.get(key), fresh.get(key), anchor.get(key));
+        out.insert(key.clone(), value);
+    }
+    out
+}
+
+/// `applyPeriodDelta`: the exact broader-period update from a fresh Today
+/// scan. Usage written since the anchor's full scan belongs to Today and every
+/// broader window at once, and session logs are append-only, so
+/// `base + (freshToday − anchorToday)` is an identity, not an estimate. Only
+/// valid on the anchor's own local day; callers run a full scan after that.
+pub fn apply_period_delta(base: &Period, fresh_today: &Period, anchor_today: &Period) -> Period {
+    let n = |b: u64, f: u64, a: u64| (b + f).saturating_sub(a);
+    Period {
+        totals: Totals::delta(Some(&base.totals), Some(&fresh_today.totals), Some(&anchor_today.totals)),
+        timed_output_tokens: n(
+            base.timed_output_tokens,
+            fresh_today.timed_output_tokens,
+            anchor_today.timed_output_tokens,
+        ),
+        timed_duration_ms: n(base.timed_duration_ms, fresh_today.timed_duration_ms, anchor_today.timed_duration_ms),
+        clients: map_delta(&base.clients, &fresh_today.clients, &anchor_today.clients, Totals::delta),
+        models: map_delta(&base.models, &fresh_today.models, &anchor_today.models, Totals::delta),
+        client_models: map_delta(
+            &base.client_models,
+            &fresh_today.client_models,
+            &anchor_today.client_models,
+            |b, f, a| {
+                let e = BTreeMap::new();
+                map_delta(b.unwrap_or(&e), f.unwrap_or(&e), a.unwrap_or(&e), Totals::delta)
+            },
+        ),
+        sessions: map_delta(&base.sessions, &fresh_today.sessions, &anchor_today.sessions, Session::delta),
+    }
 }
 
 /// Cache hit / miss / output split for a detail row
@@ -730,6 +970,73 @@ mod tests {
         assert_eq!(n("micode"), "mimo");
         assert_eq!(n("OpenCode Review"), "opencodereview");
         assert_eq!(n("Some New Tool!"), "some-new-tool");
+    }
+
+    fn row(client: &str, session: &str, model: &str, input: u64, output: u64, cost: f64, ts: i64) -> Value {
+        json!({ "client": client, "sessionId": session, "model": model, "provider": "p",
+                "input": input, "output": output, "cacheRead": input * 2, "cost": cost,
+                "messageCount": 1, "lastActiveMs": ts })
+    }
+
+    fn report(rows: &[Value]) -> Value {
+        json!({ "entries": rows })
+    }
+
+    #[test]
+    fn partitions_merge_back_to_the_report_period() {
+        let r = report(&[
+            row("claude", "a", "opus", 10, 2, 0.5, 1),
+            row("codex", "b", "gpt-5", 4, 1, 0.25, 2),
+            row("claude", "a", "sonnet", 3, 1, 0.1, 3),
+            json!({ "model": "x", "input": 7 }),
+        ]);
+        let parts = partitions_from_report(&r);
+        assert_eq!(parts.keys().collect::<Vec<_>>(), ["__unattributed", "claude", "codex"]);
+        assert_eq!(merge_periods(parts.values()), period_from_report(&r));
+        let empty = partitions_from_report(&json!({ "entries": [] }));
+        assert!(!period_has_usage(empty.get(UNATTRIBUTED_USAGE_CLIENT)));
+    }
+
+    /// Appending to a session log: base + (fresh − anchor) equals a fresh
+    /// scan of the broader window.
+    #[test]
+    fn delta_equals_a_fresh_broader_scan() {
+        let old = [row("claude", "old", "opus", 100, 10, 1.0, 1), row("codex", "c", "gpt-5", 50, 5, 0.5, 1)];
+        let today_v1 = [row("claude", "t", "opus", 10, 1, 0.1, 5)];
+        let today_v2 = [
+            row("claude", "t", "opus", 10, 1, 0.1, 5),
+            row("claude", "t", "sonnet", 6, 2, 0.2, 6),
+            row("gemini", "g", "gemini-3", 9, 3, 0.3, 7),
+        ];
+        let anchor_today = period_from_report(&report(&today_v1));
+        let anchor_month = period_from_report(&report(&[&old[..], &today_v1[..]].concat()));
+        let fresh_today = merge_periods(partitions_from_report(&report(&today_v2)).values());
+        let delta = apply_period_delta(&anchor_month, &fresh_today, &anchor_today);
+        let expected = period_from_report(&report(&[&old[..], &today_v2[..]].concat()));
+        assert_eq!(delta.totals.tokens, expected.totals.tokens);
+        assert!((delta.totals.cost_usd - expected.totals.cost_usd).abs() < 1e-9);
+        assert_eq!(delta.clients.keys().collect::<Vec<_>>(), expected.clients.keys().collect::<Vec<_>>());
+        for (k, v) in &expected.clients {
+            assert_eq!(delta.clients[k].tokens, v.tokens, "{k}");
+        }
+        assert_eq!(delta.sessions["claude:t"].models.len(), 2);
+        assert_eq!(delta.sessions["claude:t"].totals.tokens, expected.sessions["claude:t"].totals.tokens);
+        assert_eq!(delta.sessions["claude:t"].last_active_ms, expected.sessions["claude:t"].last_active_ms);
+        assert_eq!(delta.sessions["claude:old"], anchor_month.sessions["claude:old"]);
+        assert_eq!(delta.client_models["claude"]["sonnet"].tokens, expected.client_models["claude"]["sonnet"].tokens);
+    }
+
+    #[test]
+    fn delta_drops_withdrawn_session_models_and_clamps_at_zero() {
+        let anchor_today = period_from_report(&report(&[row("claude", "t", "opus", 10, 1, 0.1, 5)]));
+        let fresh = period_from_report(&report(&[row("claude", "t", "sonnet", 4, 1, 0.1, 6)]));
+        let d = apply_period_delta(&anchor_today, &fresh, &anchor_today);
+        let s = &d.sessions["claude:t"];
+        assert!(!s.models.contains_key("opus"));
+        assert!(s.models.contains_key("sonnet"));
+        assert_eq!(d.totals.tokens, fresh.totals.tokens);
+        let shrunk = apply_period_delta(&Period::default(), &Period::default(), &anchor_today);
+        assert_eq!(shrunk.totals.tokens, 0);
     }
 
     #[test]

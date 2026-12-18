@@ -195,6 +195,35 @@ impl Tokscale {
     }
 }
 
+/// Side-task subprocesses (self-sync, pricing, WSL): added for M4 by the
+/// self-sync/pricing modules; existing scan methods are unchanged.
+impl Tokscale {
+    /// A `Command` for this binary with the collector's environment: the CLI's
+    /// implicit Cursor desktop import is off, and blank XDG/headless roots are
+    /// not inherited (upstream `tokscaleCommand()`).
+    pub fn command(&self) -> Command {
+        let mut cmd = Command::new(&self.bin);
+        cmd.env("TOKSCALE_CURSOR_SKIP_DESKTOP_IMPORT", "1");
+        for name in crate::tokscale_config::blank_env_removals() {
+            cmd.env_remove(name);
+        }
+        cmd
+    }
+
+    /// Run `tokscale <args>` with a deadline and cancellation (blocking).
+    pub fn run_subcommand(
+        &self,
+        args: &[&str],
+        timeout: std::time::Duration,
+        cancel: &crate::subprocess::CancelToken,
+        kill_tree: bool,
+    ) -> std::result::Result<crate::subprocess::ProcessOutput, crate::subprocess::RunError> {
+        let mut cmd = self.command();
+        cmd.args(args);
+        crate::subprocess::run(cmd, timeout, cancel, kill_tree)
+    }
+}
+
 #[derive(Debug)]
 pub struct TokscaleError {
     pub stderr: String,
