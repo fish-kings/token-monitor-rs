@@ -16,6 +16,7 @@ use tm_core::PeriodKind;
 use tm_core::history::{self, History, TrendSeries};
 
 use crate::app::{DataState, TokenMonitor};
+use crate::i18n::t;
 use crate::theme::{self, alpha};
 use crate::ui::tabular_nums;
 
@@ -103,8 +104,8 @@ impl TokenMonitor {
             let pending = self.trends.pending || matches!(self.data, DataState::Loading);
             let reason: SharedString = match (&self.trends.error, pending) {
                 (Some(error), false) => error.clone(),
-                (_, true) => "Scanning usage history...".into(),
-                _ => "No usage history yet".into(),
+                (_, true) => t("home.historyLoading"),
+                _ => t("trends.empty"),
             };
             return panel.children(trends_ghost(reason)).into_any_element();
         };
@@ -112,10 +113,10 @@ impl TokenMonitor {
         let first = history::trend_short_label(&series.points[0].key, series.monthly);
         let last = history::trend_short_label(&series.points[series.points.len() - 1].key, series.monthly);
         let cards = [
-            (tm_core::format::number(stats.active_days), "Active days"),
-            (tm_core::format::number(stats.current_streak), "Current streak"),
-            (history::format_active_duration(stats.active_time_ms), "Active time"),
-            (history::format_compact(stats.peak_day_tokens as f64), "Peak day"),
+            (tm_core::format::number(stats.active_days), t("trends.activeDays")),
+            (tm_core::format::number(stats.current_streak), t("trends.currentStreak")),
+            (history::format_active_duration(stats.active_time_ms), t("trends.activeTime")),
+            (history::format_compact(stats.peak_day_tokens as f64), t("trends.peakDay")),
         ];
 
         panel
@@ -283,7 +284,7 @@ fn stat_grid(mut cards: Vec<AnyElement>) -> impl IntoElement {
 }
 
 /// `.trends-stat`: value over label.
-fn stat_card(value: AnyElement, label: &'static str) -> AnyElement {
+fn stat_card(value: AnyElement, label: SharedString) -> AnyElement {
     div()
         .flex_1()
         .min_w_0()
@@ -348,7 +349,7 @@ fn trends_ghost(reason: SharedString) -> Vec<AnyElement> {
         .child(ghost_bar(24., 8.))
         .child(ghost_bar(24., 8.))
         .into_any_element();
-    let labels = ["Active days", "Current streak", "Active time", "Peak day"];
-    let stats = stat_grid(labels.iter().map(|k| stat_card(ghost_bar(44., 16.), k)).collect()).into_any_element();
+    let labels = ["trends.activeDays", "trends.currentStreak", "trends.activeTime", "trends.peakDay"];
+    let stats = stat_grid(labels.iter().map(|k| stat_card(ghost_bar(44., 16.), t(k))).collect()).into_any_element();
     vec![cap, plot, axis, stats]
 }

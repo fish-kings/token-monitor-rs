@@ -25,7 +25,8 @@ pub fn cost_label(cost: f64, unpriced_tokens: u64) -> String {
     if unpriced_tokens == 0 {
         return usd(cost);
     }
-    let missing = format!("{} unpriced tokens", number(unpriced_tokens));
+    let missing =
+        format!("{} {}", number(unpriced_tokens), crate::l10n::tr("usage.unpricedTokens", "unpriced tokens", &[]));
     if cost > 0.0 { format!("{} + {missing}", usd(cost)) } else { format!("— ({missing})") }
 }
 

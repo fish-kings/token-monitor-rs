@@ -221,8 +221,8 @@ pub fn project_rows(projects: &BTreeMap<String, ProjectRollup>, share_by: ShareB
                     name: match (key, share_by) {
                         (Some(k), ShareBy::Model) => k.clone(),
                         (Some(k), ShareBy::Tool) => catalog::client_label(k),
-                        (None, ShareBy::Model) => UNKNOWN_MODEL_LABEL.to_string(),
-                        (None, ShareBy::Tool) => UNKNOWN_TOOL_LABEL.to_string(),
+                        (None, ShareBy::Model) => crate::l10n::tr("projects.unknownModel", UNKNOWN_MODEL_LABEL, &[]),
+                        (None, ShareBy::Tool) => crate::l10n::tr("projects.unknownTool", UNKNOWN_TOOL_LABEL, &[]),
                     },
                     key: key.clone(),
                     value: *value,

@@ -2,11 +2,14 @@
 //! desktop app, the collector and (later) the CLI and Hub.
 
 pub mod catalog;
+pub mod client_prefs;
+pub mod compact;
 pub mod currency;
 pub mod demo;
 pub mod device;
 pub mod format;
 pub mod history;
+pub mod l10n;
 pub mod model_vendor;
 pub mod projects;
 pub mod sessions;

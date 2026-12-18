@@ -79,10 +79,11 @@ pub struct Settings {
     pub project_breakdown_mode: String,
     /// `modelRankingMetric`: `tokens` | `cost`.
     pub model_ranking_metric: String,
-    /// `hiddenClients` / `pinnedClients` (read for the Collection summary
-    /// only; the Tools list does not apply them yet, so they are not written).
+    /// `hiddenClients` / `pinnedClients` / `clientDisplayOrder`: the Tools
+    /// list's visibility, pins and order (`tm_core::client_prefs`).
     pub hidden_clients: String,
     pub pinned_clients: String,
+    pub client_display_order: String,
     pub appearance: appearance::AppearanceSettings,
     /// The upstream `settings.json`, when one was read.
     pub source: Option<PathBuf>,
@@ -133,6 +134,7 @@ impl Default for Settings {
             model_ranking_metric: defaults::MODEL_RANKING_METRIC.into(),
             hidden_clients: String::new(),
             pinned_clients: String::new(),
+            client_display_order: String::new(),
             appearance: appearance::AppearanceSettings::default(),
             source: None,
             rs_path: None,
@@ -232,6 +234,7 @@ impl Settings {
             if str_of("modelRankingMetric") == Some("cost") { "cost" } else { "tokens" }.into();
         settings.hidden_clients = saved.get("hiddenClients").and_then(id_list).unwrap_or_default();
         settings.pinned_clients = saved.get("pinnedClients").and_then(id_list).unwrap_or_default();
+        settings.client_display_order = saved.get("clientDisplayOrder").and_then(id_list).unwrap_or_default();
         settings.appearance = appearance::AppearanceSettings::from_json(saved);
         settings
     }
@@ -262,6 +265,9 @@ impl Settings {
         out.insert("hiddenViews".into(), json!(self.hidden_views));
         out.insert("projectBreakdownMode".into(), json!(self.project_breakdown_mode));
         out.insert("modelRankingMetric".into(), json!(self.model_ranking_metric));
+        out.insert("hiddenClients".into(), json!(self.hidden_clients));
+        out.insert("pinnedClients".into(), json!(self.pinned_clients));
+        out.insert("clientDisplayOrder".into(), json!(self.client_display_order));
         self.appearance.write_json(out);
     }
 

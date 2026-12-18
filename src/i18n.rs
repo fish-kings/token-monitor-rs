@@ -7,9 +7,6 @@
 //! `{name}` placeholders are replaced from the arguments; unknown ones become
 //! empty, except the platform parameters (`{devtoolsKeys}`) upstream supplies.
 
-// Views adopt `t(...)` in a later step; until then parts of the API are unused.
-#![allow(dead_code)]
-
 use std::collections::HashMap;
 use std::sync::{OnceLock, RwLock};
 
@@ -135,6 +132,7 @@ pub fn resolve_locale(language: &str, preferred: &[String]) -> &'static str {
 
 /// Regional locale for calendar rules (upstream `resolveRegionalLocale`): the
 /// first well-formed preferred tag, canonicalised (`en_gb` → `en-GB`).
+#[allow(dead_code)] // calendar rules arrive with the fixed period ranges (M4)
 pub fn resolve_regional_locale(preferred: &[String]) -> String {
     preferred
         .iter()
@@ -146,6 +144,7 @@ pub fn resolve_regional_locale(preferred: &[String]) -> String {
 
 /// Minimal `new Intl.Locale(tag).toString()`: language-Script-REGION casing;
 /// `None` for malformed tags.
+#[allow(dead_code)]
 fn canonical_tag(tag: &str) -> Option<String> {
     let mut parts = tag.split('-');
     let language = parts.next()?;
@@ -274,6 +273,7 @@ pub fn translate(locale: &str, key: &str, args: &[(&str, &str)], platform: Optio
 // Active language
 
 struct Active {
+    #[allow(dead_code)]
     /// Normalised setting: `auto` or a locale code.
     language: &'static str,
     /// Resolved dictionary locale.
@@ -296,6 +296,7 @@ pub fn set_language(code: &str) {
 }
 
 /// The normalised language setting (`auto` or a locale code).
+#[allow(dead_code)]
 pub fn current_language() -> &'static str {
     active().read().map(|a| a.language).unwrap_or("auto")
 }
@@ -307,6 +308,7 @@ pub fn resolved_language() -> &'static str {
 
 /// Regional locale for calendar rules such as the first weekday
 /// (upstream `currentCalendarLocale`, without the hidden settings overrides).
+#[allow(dead_code)] // week starts for the fixed period ranges (M4)
 pub fn calendar_locale() -> String {
     resolve_regional_locale(system_languages())
 }
@@ -319,6 +321,12 @@ pub fn t(key: &str) -> SharedString {
 /// Translate with `{name}` placeholders replaced.
 pub fn t_with(key: &str, args: &[(&str, &str)]) -> SharedString {
     translate(resolved_language(), key, args, Some(PLATFORM))
+}
+
+/// Let tm-core's own labels (relative ages, page ranges, …) follow the
+/// active language.
+pub fn install_core_translator() {
+    tm_core::l10n::set_translator(|key, args| Some(t_with(key, args).to_string()));
 }
 
 #[cfg(test)]

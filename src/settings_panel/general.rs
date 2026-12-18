@@ -40,10 +40,10 @@ impl TokenMonitor {
     }
 
     /// `languageInput` change: apply and save.
-    fn set_language_setting(&mut self, code: &str, _window: &mut Window, cx: &mut Context<Self>) {
+    fn set_language_setting(&mut self, code: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.settings.language = i18n::normalize_language(code).to_string();
         i18n::set_language(&self.settings.language);
         self.save_settings();
-        cx.notify();
+        self.language_changed(window, cx);
     }
 }

@@ -14,6 +14,7 @@ use tm_core::{PeriodKind, catalog, format};
 
 use crate::app::{DataState, TokenMonitor};
 use crate::assets::{brand_icon, ui_icon};
+use crate::i18n::{t, t_with};
 use crate::theme::{self, alpha};
 use crate::ui::{empty_message, tabular_nums, vendor_fill};
 
@@ -99,10 +100,10 @@ impl TokenMonitor {
             if self.sessions.search_open && !query.is_empty() {
                 self.render_search_empty(&query, cx)
             } else {
-                empty_message(match self.data {
-                    DataState::Loading => "Collecting usage…",
-                    _ => "No sessions in this period",
-                })
+                empty_message(t(match self.data {
+                    DataState::Loading => "home.usageCollecting",
+                    _ => "home.noSessions",
+                }))
             }
         } else {
             let max = model.rows.iter().map(|r| r.value).max().unwrap_or(0);
@@ -322,7 +323,8 @@ impl TokenMonitor {
             let color = if pressed { theme::accent() } else { theme::muted() };
             let id = format!("session-tool-{}", client.as_deref().unwrap_or("all"));
             let icon = client.as_deref().and_then(catalog::client).map(|v| v.icon);
-            let label = client.as_deref().map(catalog::client_label).unwrap_or_else(|| "All".into());
+            let label =
+                client.as_deref().map(catalog::client_label).unwrap_or_else(|| t("sessions.allTools").to_string());
             let target = client.clone();
             div()
                 .id(SharedString::from(id))
@@ -419,6 +421,13 @@ impl TokenMonitor {
 
     // ---------------------------------------------------------------- search
 
+    /// The search field's placeholder after a language change.
+    pub(crate) fn relocalize_session_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(input) = self.sessions.search_input.clone() {
+            input.update(cx, |state, cx| state.set_placeholder(t("sessions.search"), window, cx));
+        }
+    }
+
     fn toggle_session_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.sessions.page = 0;
         if self.sessions.search_open {
@@ -435,7 +444,7 @@ impl TokenMonitor {
         let input = match &self.sessions.search_input {
             Some(input) => input.clone(),
             None => {
-                let input = cx.new(|cx| InputState::new(window, cx).placeholder("Search sessions"));
+                let input = cx.new(|cx| InputState::new(window, cx).placeholder(t("sessions.search")));
                 self.sessions._search_subscription =
                     Some(cx.subscribe(&input, |this, input, event: &InputEvent, cx| {
                         if matches!(event, InputEvent::Change) {
@@ -522,7 +531,7 @@ impl TokenMonitor {
                 div()
                     .text_size(theme::ts(11.))
                     .line_height(theme::ts(16.))
-                    .child(format!("No sessions match “{query}”")),
+                    .child(t_with("sessions.searchNoResults", &[("query", query)])),
             )
             .child(
                 div()
@@ -540,7 +549,7 @@ impl TokenMonitor {
                     .cursor_pointer()
                     .hover(|s| s.bg(alpha(theme::accent_rgb(), 0.08)))
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.clear_session_search(window, cx)))
-                    .child("Clear search"),
+                    .child(t("sessions.searchClear")),
             )
             .into_any_element()
     }
@@ -592,7 +601,7 @@ impl TokenMonitor {
                     .with_transformation(Transformation::rotate(percentage(0.25))),
             )
             .child(div().flex_1().min_w_0().truncate().child(if title.is_empty() {
-                "Sessions".to_string()
+                t("views.session").to_string()
             } else {
                 title
             }));
@@ -639,18 +648,17 @@ impl TokenMonitor {
             );
         }
         // `.detail-session-source`: everything we collect is this machine's.
-        body = body.child(div().text_size(theme::ts(10.)).text_color(theme::readable_muted()).child("This device"));
+        body = body.child(
+            div()
+                .text_size(theme::ts(10.))
+                .text_color(theme::readable_muted())
+                .child(t("settings.sync.panel.thisDevice")),
+        );
 
         if session.is_none() || lines.is_empty() {
             // `detailEmpty`
-            body = body.child(
-                div()
-                    .py(px(16.))
-                    .px(px(4.))
-                    .text_center()
-                    .text_color(theme::muted())
-                    .child("No activity in this period."),
-            );
+            body = body
+                .child(div().py(px(16.)).px(px(4.)).text_center().text_color(theme::muted()).child(t("detailEmpty")));
         } else {
             let max = lines.iter().map(|l| l.tokens).max().unwrap_or(0);
             let fill = theme::blue(); // `--blue`

@@ -11,6 +11,7 @@ use tm_core::projects::{ProjectRow, ShareBy, project_rollup_from_sessions, proje
 
 use crate::app::{DataState, TokenMonitor};
 use crate::assets::ui_icon;
+use crate::i18n::t;
 use crate::theme::{self, alpha};
 use crate::ui::{empty_message, tabular_nums, vendor_fill};
 use crate::views::models::{row_cost_label, row_fraction};
@@ -44,10 +45,10 @@ impl TokenMonitor {
     pub(crate) fn render_projects(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let rows = self.projects_rows();
         if rows.is_empty() {
-            return empty_message(match self.data {
-                DataState::Loading => "Collecting usage…",
-                _ => "No project usage in this period",
-            });
+            return empty_message(t(match self.data {
+                DataState::Loading => "home.usageCollecting",
+                _ => "projects.empty",
+            }));
         }
         let max = rows.iter().map(|r| r.value).max().unwrap_or(0);
         div()
@@ -187,7 +188,7 @@ impl TokenMonitor {
 
     /// `#projectBreakdownFooter` (`.tool-detail-footer`): Tools / Models.
     fn render_project_breakdown_footer(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let option = |id: &'static str, label: &'static str, mode: ShareBy| {
+        let option = |id: &'static str, label: SharedString, mode: ShareBy| {
             let pressed = self.projects.share_by == mode;
             div()
                 .id(id)
@@ -229,8 +230,8 @@ impl TokenMonitor {
             .border_color(alpha(theme::line_rgb(), 0.18))
             .rounded(px(7.))
             .bg(alpha(theme::overlay_rgb(), theme::control_alpha()))
-            .child(option("project-breakdown-tools", "Tools", ShareBy::Tool))
-            .child(option("project-breakdown-models", "Models", ShareBy::Model))
+            .child(option("project-breakdown-tools", t("views.tool"), ShareBy::Tool))
+            .child(option("project-breakdown-models", t("views.model"), ShareBy::Model))
     }
 }
 

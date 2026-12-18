@@ -11,6 +11,7 @@
 
 use std::process::Command;
 
+use crate::l10n::tr;
 use crate::usage::Period;
 
 /// Key of the remainder of a period's tokens not attributed to any client.
@@ -84,18 +85,19 @@ impl DeviceKind {
         }
     }
 
-    /// `devices.kind.*` (English).
-    pub fn label(self) -> &'static str {
-        match self {
-            DeviceKind::Linux => "Linux/WSL",
-            DeviceKind::Computer => "Computer",
-            DeviceKind::Desktop => "Desktop",
-            DeviceKind::Laptop => "Laptop",
-            DeviceKind::Mini => "Mini PC",
-            DeviceKind::Workstation => "Workstation",
-            DeviceKind::Server => "Server",
-            DeviceKind::Cloud => "Cloud VM",
-        }
+    /// `devices.kind.*`
+    pub fn label(self) -> String {
+        let (key, english) = match self {
+            DeviceKind::Linux => ("devices.kind.linux", "Linux/WSL"),
+            DeviceKind::Computer => ("devices.kind.computer", "Computer"),
+            DeviceKind::Desktop => ("devices.kind.desktop", "Desktop"),
+            DeviceKind::Laptop => ("devices.kind.laptop", "Laptop"),
+            DeviceKind::Mini => ("devices.kind.mini", "Mini PC"),
+            DeviceKind::Workstation => ("devices.kind.workstation", "Workstation"),
+            DeviceKind::Server => ("devices.kind.server", "Server"),
+            DeviceKind::Cloud => ("devices.kind.cloud", "Cloud VM"),
+        };
+        tr(key, english, &[])
     }
 }
 
@@ -306,25 +308,30 @@ pub fn linux_os_info(os_release: &str, kernel: &str) -> (String, String) {
 
 // ---------------------------------------------------------------- labels
 
-/// `relativeAgeLabel` (English) for an age in milliseconds.
+/// `relativeAgeLabel` for an age in milliseconds.
 pub fn relative_age_label(age_ms: i64) -> String {
     let diff = age_ms.max(0);
     if diff < 45_000 {
-        return "just now".into();
+        return tr("settings.age.justNow", "just now", &[]);
     }
     let minutes = (diff as f64 / 60_000.0).round() as i64;
     if minutes < 60 {
-        return format!("{minutes}m ago");
+        return tr("settings.age.minutesAgo", "{minutes}m ago", &[("minutes", &minutes.to_string())]);
     }
     let hours = (minutes as f64 / 60.0).round() as i64;
-    if hours < 24 { format!("{hours}h ago") } else { format!("{}d ago", (hours as f64 / 24.0).round() as i64) }
+    if hours < 24 {
+        tr("settings.age.hoursAgo", "{hours}h ago", &[("hours", &hours.to_string())])
+    } else {
+        let days = (hours as f64 / 24.0).round() as i64;
+        tr("settings.age.daysAgo", "{days}d ago", &[("days", &days.to_string())])
+    }
 }
 
 /// `deviceRuntimeLabel`.
 pub fn runtime_label(runtime: &str) -> String {
     match runtime {
-        "electron-widget" => "Widget".into(),
-        "headless-agent" => "Agent".into(),
+        "electron-widget" => tr("devices.runtime.widget", "Widget", &[]),
+        "headless-agent" => tr("devices.runtime.agent", "Agent", &[]),
         other => other.to_string(),
     }
 }
@@ -347,22 +354,9 @@ pub fn default_device_id(hostname: &str) -> String {
     if trimmed.is_empty() { "device".into() } else { trimmed.to_string() }
 }
 
-/// `compactTokens.formatCompactTokens` with western units (`1.2K`, `3.4M`).
+/// Upstream `formatCompact` (`1.2K`, `3.4M`, or `1.23万` with localized units).
 pub fn compact_tokens(value: u64) -> String {
-    const UNITS: [(f64, &str); 3] = [(1e3, "K"), (1e6, "M"), (1e9, "B")];
-    let num = value as f64;
-    let Some(mut index) = UNITS.iter().rposition(|(divisor, _)| num >= *divisor) else {
-        return value.to_string();
-    };
-    let scaled = |i: usize| format!("{:.1}", num / UNITS[i].0);
-    let mut display = scaled(index);
-    if display.parse::<f64>().unwrap_or(0.0) >= 1000.0 && index < UNITS.len() - 1 {
-        index += 1;
-        display = scaled(index);
-    }
-    let display =
-        if display.contains('.') { display.trim_end_matches('0').trim_end_matches('.').to_string() } else { display };
-    format!("{display}{}", UNITS[index].1)
+    crate::compact::format(value as f64)
 }
 
 // ---------------------------------------------------------------- records
@@ -434,8 +428,10 @@ impl DeviceRecord {
         } else {
             format!("{runtime} v{}", self.agent_version)
         };
-        let synced =
-            self.updated_at_ms.map(|at| format!("Synced {}", relative_age_label(now_ms - at))).unwrap_or_default();
+        let synced = self
+            .updated_at_ms
+            .map(|at| tr("devices.synced", "Synced {age}", &[("age", &relative_age_label(now_ms - at))]))
+            .unwrap_or_default();
         [platform_label(&self.platform, &self.os_name, &self.os_version), version, synced]
             .into_iter()
             .filter(|s| !s.is_empty())

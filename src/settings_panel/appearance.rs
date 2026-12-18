@@ -72,6 +72,14 @@ impl Render for DragGhost {
     }
 }
 
+/// The custom font fields' placeholder after a language change.
+pub(crate) fn relocalize_inputs(window: &mut Window, cx: &mut App) {
+    let inputs: Vec<Entity<InputState>> = ui(|u| u.font_inputs.iter().flatten().cloned().collect());
+    for input in inputs {
+        input.update(cx, |state, cx| state.set_placeholder(t("settings.appearance.fontPlaceholder"), window, cx));
+    }
+}
+
 fn role_index(role: FontRole) -> usize {
     if role == FontRole::Interface { 0 } else { 1 }
 }
@@ -97,6 +105,7 @@ impl TokenMonitor {
             .child(self.render_appearance_theme(cx))
             .child(self.render_appearance_material(cx))
             .child(self.render_appearance_type(cx))
+            .child(self.render_appearance_usage(cx))
             .child(self.render_appearance_advanced(cx))
             .into_any_element()
     }
@@ -993,12 +1002,62 @@ impl TokenMonitor {
         self.appearance_changed(window, cx);
     }
 
+    // -------------------------------------------------------------- usage
+
+    /// `.settings-appearance-usage`: the compact total chip and, in Chinese,
+    /// Japanese and Korean, the compact unit family. Compact detail tokens and
+    /// the live token rate arrive with M8.
+    fn render_appearance_usage(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let a = &self.settings.appearance;
+        let localizable = tm_core::compact::supports_localized(crate::i18n::resolved_language());
+        let units = [
+            ("western", t("settings.appearance.compactTokenUnitsWestern")),
+            ("localized", t("settings.appearance.compactTokenUnitsLocalized")),
+        ];
+        card().child(group_header(t("settings.appearance.group.usage"))).child(
+            div()
+                .mt(px(4.))
+                .flex()
+                .flex_col()
+                .child(settings_row().child(row_title(t("settings.appearance.compactTotalTokens"))).child(
+                    switch("compact-total-switch", a.show_compact_total_tokens).on_click(cx.listener(
+                        |this, _: &ClickEvent, window, cx| {
+                            let a = &mut this.settings.appearance;
+                            a.show_compact_total_tokens = !a.show_compact_total_tokens;
+                            this.appearance_changed(window, cx);
+                        },
+                    )),
+                ))
+                .when(localizable, |el| {
+                    el.child(
+                        settings_row().border_t_1().child(row_title(t("settings.appearance.compactTokenUnits"))).child(
+                            self.appearance_select(
+                                "compact-units",
+                                &a.compact_token_units,
+                                &units,
+                                false,
+                                |this, value, window, cx| {
+                                    this.settings.appearance.compact_token_units = value.into();
+                                    this.apply_compact_units();
+                                    this.appearance_changed(window, cx);
+                                },
+                                cx,
+                            ),
+                        ),
+                    )
+                }),
+        )
+    }
+
     // -------------------------------------------------------------- advanced
 
-    /// `#appearanceLegacyGroup`: only Tool Icons is honoured so far.
+    /// `#appearanceLegacyGroup`: Live Indicator, Tool Icons and Use Title
+    /// Icon (Swap Settings & Refresh waits for the refresh button, M7).
     fn render_appearance_advanced(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let open = ui(|u| u.advanced_open);
         let icons = self.settings.show_tool_icons;
+        let live_dot = self.settings.appearance.show_live_dot;
+        let title_icon = self.settings.appearance.title_icon_only;
         card()
             .child(accordion_toggle(
                 "appearance-advanced-toggle",
@@ -1010,13 +1069,31 @@ impl TokenMonitor {
                 }),
             ))
             .when(open, |el| {
-                el.child(settings_row().mt(px(8.)).child(row_title(t("settings.appearance.toolIcons"))).child(
+                el.child(settings_row().mt(px(8.)).child(row_title(t("settings.appearance.liveIndicator"))).child(
+                    switch("live-dot-switch", live_dot).on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        let a = &mut this.settings.appearance;
+                        a.show_live_dot = !a.show_live_dot;
+                        this.appearance_changed(window, cx);
+                    })),
+                ))
+                .child(settings_row().border_t_1().child(row_title(t("settings.appearance.toolIcons"))).child(
                     switch("tool-icons-switch", icons).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.settings.show_tool_icons = !this.settings.show_tool_icons;
                         this.save_settings();
                         cx.notify();
                     })),
                 ))
+                .child(
+                    settings_row().border_t_1().child(row_title(t("settings.appearance.titleIcon"))).child(
+                        switch("title-icon-switch", title_icon).on_click(cx.listener(
+                            |this, _: &ClickEvent, window, cx| {
+                                let a = &mut this.settings.appearance;
+                                a.title_icon_only = !a.title_icon_only;
+                                this.appearance_changed(window, cx);
+                            },
+                        )),
+                    ),
+                )
             })
     }
 

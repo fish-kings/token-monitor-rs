@@ -17,6 +17,7 @@ use tm_core::usage::{Period, Session};
 
 use crate::app::{DataState, TokenMonitor};
 use crate::assets::brand_icon;
+use crate::i18n::{t, t_with};
 use crate::theme::{self, alpha};
 use crate::ui::{tabular_nums, vendor_fill};
 use crate::views::View;
@@ -224,8 +225,8 @@ impl TokenMonitor {
         let mut modules: Vec<AnyElement> = Vec::new();
         for id in &ids {
             let module = match *id {
-                "tool" => Some(self.home_split_module("tool", "Tools", View::Tools, loading, cx)),
-                "model" => Some(self.home_split_module("model", "Models", View::Models, loading, cx)),
+                "tool" => Some(self.home_split_module("tool", "home.tools", View::Tools, loading, cx)),
+                "model" => Some(self.home_split_module("model", "home.models", View::Models, loading, cx)),
                 "session" => Some(self.home_session_module(loading, cx)),
                 "device" => Some(self.home_device_module(loading, cx)),
                 // Limits (M5), Trends' heatmap and Subscriptions (M8) are not
@@ -243,13 +244,8 @@ impl TokenMonitor {
                 .items_center()
                 .justify_center()
                 .gap(px(6.))
-                .child(div().text_size(theme::ts(12.)).text_color(theme::text()).child("Home is empty"))
-                .child(
-                    div()
-                        .text_size(theme::ts(10.))
-                        .text_color(theme::muted())
-                        .child("Show Home modules to build your overview."),
-                )
+                .child(div().text_size(theme::ts(12.)).text_color(theme::text()).child(t("home.emptyTitle")))
+                .child(div().text_size(theme::ts(10.)).text_color(theme::muted()).child(t("home.emptyBody")))
                 .into_any_element();
         }
         div()
@@ -265,7 +261,8 @@ impl TokenMonitor {
             .into_any_element()
     }
 
-    /// `homeModuleShell`: a clickable section that opens its view.
+    /// `homeModuleShell`: a clickable section that opens its view (`title`
+    /// is the heading's i18n key).
     fn home_module_shell(
         &self,
         kind: &'static str,
@@ -308,7 +305,7 @@ impl TokenMonitor {
                             .line_height(theme::ts(13.2))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme::text())
-                            .child(title.to_uppercase()),
+                            .child(t(title).to_uppercase()),
                     )
                     .child(
                         // `.home-module-head-end`: meta, then the view's icon.
@@ -381,13 +378,13 @@ impl TokenMonitor {
         let icons = self.settings.show_tool_icons;
         let count = self.settings.home_module_count(kind);
         if loading {
-            return self.home_ghost_module(kind, title, view, "Collecting usage…", count, cx);
+            return self.home_ghost_module(kind, title, view, &t("home.usageCollecting"), count, cx);
         }
         let period = self.current_period();
         let rows = if kind == "tool" { tool_rows(period, count, icons) } else { model_rows(period, count, icons) };
         if rows.is_empty() {
-            let reason = if kind == "tool" { "No tool usage in this period" } else { "No model usage in this period" };
-            return self.home_ghost_module(kind, title, view, reason, count, cx);
+            let reason = t(if kind == "tool" { "home.noTools" } else { "home.noModels" });
+            return self.home_ghost_module(kind, title, view, &reason, count, cx);
         }
         let body = module_body().children(rows.into_iter().map(|row| {
             list_row()
@@ -405,7 +402,14 @@ impl TokenMonitor {
         let icons = self.settings.show_tool_icons;
         let count = self.settings.home_module_count("device");
         if loading {
-            return self.home_ghost_module("device", "Devices", View::Devices, "Collecting usage…", count, cx);
+            return self.home_ghost_module(
+                "device",
+                "home.devices",
+                View::Devices,
+                &t("home.usageCollecting"),
+                count,
+                cx,
+            );
         }
         let local_id = self.settings.device_id.clone().or_else(|| local_device().map(|d| d.record(None).device_id));
         // `homeDeviceRows`: devices with usage, local and online first on ties.
@@ -422,7 +426,7 @@ impl TokenMonitor {
                 .then(ia.cmp(ib))
         });
         if all.is_empty() {
-            return self.home_ghost_module("device", "Devices", View::Devices, "No devices yet", count, cx);
+            return self.home_ghost_module("device", "home.devices", View::Devices, &t("home.noDevices"), count, cx);
         }
         let total: u64 = all.iter().map(|(_, d)| d.period.total_tokens).sum();
         // A lone device owns 100%, which says nothing: shares need two.
@@ -461,7 +465,7 @@ impl TokenMonitor {
                     })))
                 })
         }));
-        self.home_module_shell("device", "Devices", View::Devices, None, body, cx)
+        self.home_module_shell("device", "home.devices", View::Devices, None, body, cx)
     }
 
     /// `renderHomeSessionModule` (compact layout): live sessions first with
@@ -470,22 +474,30 @@ impl TokenMonitor {
         let icons = self.settings.show_tool_icons;
         let count = self.settings.home_module_count("session");
         if loading {
-            return self.home_ghost_module("session", "Sessions", View::Sessions, "Collecting usage…", count, cx);
+            return self.home_ghost_module(
+                "session",
+                "home.sessions",
+                View::Sessions,
+                &t("home.usageCollecting"),
+                count,
+                cx,
+            );
         }
         let now = now_ms();
         let rows = self.home_session_rows(count, now);
         if rows.is_empty() {
             return self.home_ghost_module(
                 "session",
-                "Sessions",
+                "home.sessions",
                 View::Sessions,
-                "No sessions in this period",
+                &t("home.noSessions"),
                 count,
                 cx,
             );
         }
         let running = rows.iter().filter(|r| r.running).count();
-        let meta = (running > 0).then(|| format!("{running} running"));
+        let meta =
+            (running > 0).then(|| t_with("home.runningSessions", &[("count", &running.to_string())]).to_string());
         let (live, quiet): (Vec<_>, Vec<_>) = rows.into_iter().partition(|r| r.running);
         let has_live = !live.is_empty();
         let mut children: Vec<AnyElement> = Vec::new();
@@ -550,7 +562,7 @@ impl TokenMonitor {
                                 .text_size(theme::ts(9.))
                                 .line_height(theme::ts(10.8))
                                 .text_color(theme::readable_muted())
-                                .child("Recent"),
+                                .child(t("session.recent")),
                         )
                         .child(line)
                         .into_any_element(),
@@ -559,7 +571,7 @@ impl TokenMonitor {
                 children.push(line.into_any_element());
             }
         }
-        self.home_module_shell("session", "Sessions", View::Sessions, meta, module_body().children(children), cx)
+        self.home_module_shell("session", "home.sessions", View::Sessions, meta, module_body().children(children), cx)
     }
 }
 

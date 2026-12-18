@@ -13,9 +13,10 @@ use tm_core::usage::Period;
 use tm_core::{PeriodKind, UsageSummary, demo, format};
 
 use crate::assets::ui_icon;
+use crate::i18n::t;
 use crate::settings::Settings;
 use crate::settings_panel::{FullScan, SettingsPanelState};
-use crate::theme::{self, alpha};
+use crate::theme::{self, alpha, ts};
 use crate::ui::tabular_nums;
 use crate::views::View;
 use crate::views::devices::DevicesState;
@@ -74,6 +75,7 @@ impl TokenMonitor {
             None => Task::ready(()),
         };
         crate::i18n::set_language(&settings.language);
+        crate::i18n::install_core_translator();
         let projects = ProjectsState {
             share_by: if settings.project_breakdown_mode == "model" {
                 tm_core::projects::ShareBy::Model
@@ -108,8 +110,32 @@ impl TokenMonitor {
             _collector: collector,
         };
         this.apply_currency();
+        this.apply_compact_units();
         this.ensure_view_visible();
         this
+    }
+
+    /// `applySettingsTranslations`: everything rendered from translated
+    /// text re-renders on the next frame; text fields keep their placeholder
+    /// until told, and compact units depend on the locale.
+    pub(crate) fn language_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.apply_compact_units();
+        if let Some(input) = self.settings_panel.tool_search.clone() {
+            input.update(cx, |state, cx| state.set_placeholder(t("settings.tools.search"), window, cx));
+        }
+        self.relocalize_session_search(window, cx);
+        crate::settings_panel::appearance::relocalize_inputs(window, cx);
+        cx.notify();
+    }
+
+    /// `effectiveCompactTokenUnits` + `currentLocale()` for every compact
+    /// count (`tm_core::compact`); re-applied when the language or the
+    /// units setting changes.
+    pub(crate) fn apply_compact_units(&self) {
+        tm_core::compact::set_active(
+            tm_core::compact::Units::from_setting(&self.settings.appearance.compact_token_units),
+            crate::i18n::resolved_language(),
+        );
     }
 
     /// Restart the collection loop with the current settings (it collects
@@ -185,7 +211,7 @@ impl TokenMonitor {
                 .gap(px(6.))
                 .pr(px(6.))
                 .rounded(px(6.))
-                .text_size(px(11.))
+                .text_size(ts(11.))
                 .text_color(theme::muted())
                 .cursor_pointer()
                 .hover(|s| s.text_color(theme::text()))
@@ -200,7 +226,7 @@ impl TokenMonitor {
                         .text_color(theme::muted())
                         .group_hover("back-home", |s| s.text_color(theme::text())),
                 )
-                .child("Back to Home"),
+                .child(t("views.backHome")),
         )
     }
 
@@ -211,34 +237,64 @@ impl TokenMonitor {
 
     // ---------------------------------------------------------------- title
 
+    /// `.app-title` font size: `clamp(13px, 4.5vw, 16px)` (not text-scaled).
+    fn title_font_size(window: &Window) -> Pixels {
+        (window.viewport_size().width * 0.045).clamp(px(13.), px(16.))
+    }
+
+    /// `updateTitleFit`: whether "Token Monitor" would truncate beside the
+    /// period tabs, so the title collapses to Σ (`title-collapsed`).
+    fn title_collapsed(window: &Window) -> bool {
+        const TITLE: &str = "Token Monitor";
+        let text = text_width(window, TITLE, font(theme::ui_font()).bold(), Self::title_font_size(window));
+        // The title's share of `.titlebar`: the shell's 14px padding on each
+        // side, the 12px gap and the 148px `.title-controls`.
+        let container = window.viewport_size().width - px(14. * 2. + 12. + 148.);
+        // `dotSpace` (live dot + margin) and the 4px buffer before clipping.
+        let dot_space = px(4. + 5.);
+        text + px(4.) > container - dot_space
+    }
+
     /// `.titlebar`
-    fn render_titlebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_titlebar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let live = matches!(self.data, DataState::Live) && self.error.is_none();
+        let appearance = &self.settings.appearance;
+        // `title-icon-only` (the setting) or `title-collapsed` (no room).
+        let icon_only = appearance.title_icon_only || Self::title_collapsed(window);
+        let size = Self::title_font_size(window);
         let title = div()
             .flex()
             .flex_col()
             .child(
-                // `.app-title` in its `title-icon-only` state: Σ plus the live dot.
+                // `.app-title`: "Token Monitor" (or Σ) plus the live dot.
                 div()
                     .flex()
                     .items_end()
-                    .text_size(px(16.))
+                    .min_w_0()
+                    .text_size(size)
                     .font_weight(FontWeight::BOLD)
-                    .line_height(px(16.))
+                    .line_height(size)
                     .text_color(theme::text())
-                    .child("Σ")
-                    .child(
-                        // `.live-dot`
-                        div().ml(px(5.)).mb(px(2.)).size(px(4.)).rounded_full().bg(if live {
-                            theme::accent()
-                        } else {
-                            rgb(0x5b6471)
-                        }),
-                    ),
+                    .child(if icon_only {
+                        div().flex_none().child("Σ")
+                    } else {
+                        // `.app-title-text`
+                        div().min_w_0().truncate().child("Token Monitor")
+                    })
+                    .when(appearance.show_live_dot, |el| {
+                        el.child(
+                            // `.live-dot`
+                            div().flex_none().ml(px(5.)).mb(px(2.)).size(px(4.)).rounded_full().bg(if live {
+                                theme::accent()
+                            } else {
+                                rgb(0x5b6471)
+                            }),
+                        )
+                    }),
             )
             .when_some(self.error.clone(), |el, error| {
                 // `.status.error`
-                el.child(div().mt(px(4.)).text_size(px(11.)).text_color(theme::red()).truncate().child(error))
+                el.child(div().mt(px(4.)).text_size(ts(11.)).text_color(theme::red()).truncate().child(error))
             });
 
         div()
@@ -288,7 +344,7 @@ impl TokenMonitor {
                     .items_center()
                     .justify_center()
                     .rounded(px(6.))
-                    .text_size(px(9.))
+                    .text_size(ts(9.))
                     .text_color(if active { theme::accent() } else { theme::muted() })
                     .when(active, |el| {
                         // `.tab-indicator`
@@ -353,11 +409,40 @@ impl TokenMonitor {
 
     // ---------------------------------------------------------------- total
 
+    /// `fitTotalNumber`: the total's font size (46px, shrunk to as little as
+    /// half so the digits and the compact chip fit the row without an
+    /// ellipsis).
+    fn total_font_size(window: &Window, number: &str, compact: Option<&str>) -> f32 {
+        const BASE: f32 = 46.;
+        let mut display = font(theme::display_font());
+        display.weight = FontWeight::MEDIUM;
+        display.features = tabular_nums();
+        let natural = text_width(window, number, display, px(BASE));
+        // `.shell` padding (14px each side) and `.total-panel` padding (2px).
+        let mut available = window.viewport_size().width - px(14. * 2. + 2. * 2.);
+        if let Some(chip) = compact {
+            let mut chip_font = font(theme::ui_font());
+            chip_font.weight = FontWeight::MEDIUM;
+            available -= text_width(window, chip, chip_font, ts(13.)) + px(8.);
+        }
+        let scale = if natural > px(0.) && available > px(0.) { (available / natural).clamp(0.5, 1.) } else { 1. };
+        if scale < 1. { (BASE * scale).floor() } else { BASE }
+    }
+
     /// `.total-panel`
-    fn render_total(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_total(&mut self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let actions = self.render_total_actions(cx);
         let period = self.current_period();
         let loading = matches!(self.data, DataState::Loading);
+        let total = if loading { 0 } else { period.totals.tokens };
+        // `updateTotalCompact`: `≈ 1.2M` beside the total once it has a unit.
+        let compact = {
+            let (units, locale) = tm_core::compact::active();
+            (self.settings.appearance.show_compact_total_tokens && total >= tm_core::compact::threshold(units, &locale))
+                .then(|| format!("≈ {}", tm_core::compact::format_tokens(total as f64, units, &locale)))
+        };
+        let number = format::number(total);
+        let size = Self::total_font_size(window, &number, compact.as_deref());
         div()
             .flex()
             .flex_col()
@@ -365,21 +450,41 @@ impl TokenMonitor {
             .pt(px(2.))
             .pb(px(12.))
             .child(
-                // `.label-row`
-                div().text_size(px(11.)).text_color(theme::muted()).child("TOTAL TOKENS"),
+                // `.label-row` (upstream leaves this label untranslated).
+                div().text_size(ts(11.)).text_color(theme::muted()).child("TOTAL TOKENS"),
             )
             .child(
-                // `.total-number`
+                // `.total-number-row`
                 div()
                     .mt(px(8.))
-                    .font_family(theme::display_font())
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_size(px(46.))
-                    .line_height(px(48.3))
-                    .text_color(theme::number())
-                    .font_features(tabular_nums())
-                    .truncate()
-                    .child(if loading { "0".to_string() } else { format::number(period.totals.tokens) }),
+                    .flex()
+                    .items_baseline()
+                    .gap(px(8.))
+                    .min_w_0()
+                    .child(
+                        // `.total-number`
+                        div()
+                            .flex_shrink(1.)
+                            .min_w_0()
+                            .font_family(theme::display_font())
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_size(px(size))
+                            .line_height(px(size * 1.05))
+                            .text_color(theme::number())
+                            .font_features(tabular_nums())
+                            .truncate()
+                            .child(number),
+                    )
+                    .children(compact.map(|text| {
+                        // `.total-compact`
+                        div()
+                            .flex_none()
+                            .text_size(ts(13.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::muted())
+                            .whitespace_nowrap()
+                            .child(text)
+                    })),
             )
             .child(
                 // `.total-cost-row`
@@ -392,7 +497,7 @@ impl TokenMonitor {
                     .child(
                         // `.cost`
                         div()
-                            .text_size(px(12.))
+                            .text_size(ts(12.))
                             .text_color(theme::readable_muted())
                             .child(format::cost_label(period.totals.cost_usd, period.totals.unpriced)),
                     )
@@ -407,7 +512,7 @@ impl TokenMonitor {
             .flex()
             .flex_col()
             .gap(px(6.))
-            .text_size(px(11.))
+            .text_size(ts(11.))
             .text_color(theme::muted())
             .child(format!("The {} view has not been ported yet.", view.label()))
             .child(format!("Planned for milestone {} (see docs/PORTING_PLAN.md).", view.milestone().unwrap_or("")))
@@ -423,7 +528,7 @@ impl TokenMonitor {
             .flex()
             .items_center()
             .gap(px(8.))
-            .text_size(px(11.))
+            .text_size(ts(11.))
             .text_color(theme::muted())
             .child(self.render_view_switcher(cx))
             .children(view_footer)
@@ -519,8 +624,8 @@ impl TokenMonitor {
                 div()
                     .min_w_0()
                     .truncate()
-                    .text_size(px(11.))
-                    .line_height(px(14.))
+                    .text_size(ts(11.))
+                    .line_height(ts(14.))
                     .child(crate::settings_panel::main_screen::view_label(self.view)),
             );
         let disclosure = segment("view-switcher-disclosure")
@@ -587,7 +692,7 @@ impl TokenMonitor {
                             .items_center()
                             .gap(px(8.))
                             .rounded(px(7.))
-                            .text_size(px(11.))
+                            .text_size(ts(11.))
                             .text_color(if current {
                                 theme::accent()
                             } else if ported {
@@ -608,7 +713,7 @@ impl TokenMonitor {
                             }))
                             .child(div().flex_1().child(crate::settings_panel::main_screen::view_label(view)))
                             .when_some(view.milestone(), |el, m| {
-                                el.child(div().text_size(px(9.)).opacity(0.6).child(m))
+                                el.child(div().text_size(ts(9.)).opacity(0.6).child(m))
                             })
                     })),
             ),
@@ -616,14 +721,28 @@ impl TokenMonitor {
     }
 }
 
+/// The rendered width of one line of `text`.
+fn text_width(window: &Window, text: &str, font: Font, size: Pixels) -> Pixels {
+    let run = TextRun {
+        len: text.len(),
+        font,
+        color: theme::text().into(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    window.text_system().shape_line(SharedString::from(text.to_string()), size, &[run], None).width
+}
+
 impl Render for TokenMonitor {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let body: AnyElement =
             if self.settings_open { self.render_settings_panel(cx) } else { self.render_view_body(cx) };
-        let total = (!self.settings_open && self.view_shows_total()).then(|| self.render_total(cx).into_any_element());
+        let total =
+            (!self.settings_open && self.view_shows_total()).then(|| self.render_total(window, cx).into_any_element());
         let back_row = (!self.settings_open && self.view != View::Home && self.home_return_visible)
             .then(|| self.render_back_row(cx).into_any_element());
-        let titlebar = self.render_titlebar(cx).into_any_element();
+        let titlebar = self.render_titlebar(window, cx).into_any_element();
         let footer = self.render_footer(cx).into_any_element();
 
         // `.shell`
@@ -641,7 +760,7 @@ impl Render for TokenMonitor {
             .rounded(px(14.))
             .bg(theme::glass())
             .font_family(theme::ui_font())
-            .text_size(px(11.))
+            .text_size(ts(11.))
             .line_height(relative(1.2))
             .text_color(theme::text())
             .child(titlebar)

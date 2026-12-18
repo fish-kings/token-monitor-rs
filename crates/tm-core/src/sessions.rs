@@ -44,11 +44,12 @@ impl SortOrder {
 
     /// `sortNewest` / `sortMostTokens` without the `↕ ` prefix (the toggle
     /// draws its own arrow icon).
-    pub fn label(self) -> &'static str {
-        match self {
-            SortOrder::Newest => "Newest",
-            SortOrder::MostTokens => "Most tokens",
-        }
+    pub fn label(self) -> String {
+        let text = match self {
+            SortOrder::Newest => crate::l10n::tr("sortNewest", "↕ Newest", &[]),
+            SortOrder::MostTokens => crate::l10n::tr("sortMostTokens", "↕ Most tokens", &[]),
+        };
+        text.trim_start_matches('↕').trim_start().to_string()
     }
 }
 
@@ -310,12 +311,12 @@ pub fn tool_subtotal(period: &Period, rows: &[SessionRow], client: &str) -> Tool
         } else {
             format!("{}%", (share * 100.0).round() as i64)
         };
-        format!("{percent} of total")
+        crate::l10n::tr("sessions.toolSubtotalShare", "{percent} of total", &[("percent", &percent)])
     } else {
         String::new()
     };
     ToolSubtotal {
-        label: format!("{} subtotal", catalog::client_label(client)),
+        label: crate::l10n::tr("sessions.toolSubtotal", "{tool} subtotal", &[("tool", &catalog::client_label(client))]),
         share,
         tokens: totals.tokens,
         cost_label: format::cost_label(totals.cost_usd, totals.unpriced),
@@ -341,7 +342,11 @@ impl Page {
 
     /// `sessions.pageRange`
     pub fn label(&self) -> String {
-        format!("{}–{} of {}", self.start, self.end, self.total)
+        crate::l10n::tr(
+            "sessions.pageRange",
+            "{start}–{end} of {total}",
+            &[("start", &self.start.to_string()), ("end", &self.end.to_string()), ("total", &self.total.to_string())],
+        )
     }
 }
 

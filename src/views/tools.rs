@@ -3,12 +3,13 @@
 
 use gpui_kit::prelude::*;
 use gpui_kit::*;
-use tm_core::catalog;
 use tm_core::format;
 use tm_core::usage::{TokenBreakdown, Totals};
+use tm_core::{catalog, client_prefs};
 
 use crate::app::{DataState, TokenMonitor};
 use crate::assets::brand_icon;
+use crate::i18n::t;
 use crate::theme::{self, alpha};
 use crate::ui::{tabular_nums, vendor_fill};
 
@@ -26,8 +27,11 @@ pub struct ToolsState {
 }
 
 impl TokenMonitor {
-    /// `toolRowsForPeriod`: tracked clients with usage, largest first.
+    /// `toolRowsForPeriod`: clients with usage minus `hiddenClients`,
+    /// largest first, then `clientDisplayOrder` or `pinnedClients` applied.
     fn tool_rows(&self) -> Vec<(String, Totals)> {
+        let known: Vec<&str> = catalog::CLIENTS.iter().map(|v| v.id).collect();
+        let s = &self.settings;
         let mut rows: Vec<(String, Totals)> = self
             .current_period()
             .clients
@@ -41,17 +45,18 @@ impl TokenMonitor {
                 .then(b.1.cost_usd.total_cmp(&a.1.cost_usd))
                 .then(catalog::display_index(&a.0).cmp(&catalog::display_index(&b.0)))
         });
-        rows
+        let rows = client_prefs::apply(rows, |r| r.0.as_str(), "", &s.hidden_clients, &known, "");
+        client_prefs::apply(rows, |r| r.0.as_str(), &s.client_display_order, "", &known, &s.pinned_clients)
     }
 
     /// `.breakdown` for the Tools view.
     pub(crate) fn render_tools(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let rows = self.tool_rows();
         if rows.is_empty() {
-            let message = match self.data {
-                DataState::Loading => "Collecting usage…",
-                _ => "No usage in this period",
-            };
+            let message = t(match self.data {
+                DataState::Loading => "home.usageCollecting",
+                _ => "home.noTools",
+            });
             return div()
                 .flex_1()
                 .pt(px(12.))
@@ -173,14 +178,14 @@ impl TokenMonitor {
         } else {
             ToolDetailMode::Tokens
         };
-        let mut rows: Vec<(String, String, Option<f64>)> = Vec::new();
+        let mut rows: Vec<(SharedString, String, Option<f64>)> = Vec::new();
         match mode {
             ToolDetailMode::Tokens => {
                 let parts = TokenBreakdown::from_totals(totals);
                 let (hit, miss) = parts.input_percentages();
-                rows.push(("Input (Cache Hit)".into(), format::number(parts.cache_read), Some(hit)));
-                rows.push(("Input (Cache Miss)".into(), format::number(parts.cache_miss), Some(miss)));
-                rows.push(("Output".into(), format::number(parts.output), None));
+                rows.push((t("dashboard.tooltip.inputCacheHit"), format::number(parts.cache_read), Some(hit)));
+                rows.push((t("dashboard.tooltip.inputCacheMiss"), format::number(parts.cache_miss), Some(miss)));
+                rows.push((t("dashboard.tooltip.output"), format::number(parts.output), None));
             }
             ToolDetailMode::Models => {
                 for (name, model_totals, percent) in models {
@@ -189,7 +194,7 @@ impl TokenMonitor {
                     } else {
                         format::usd(model_totals.cost_usd)
                     };
-                    rows.push((name, metric, (model_totals.tokens > 0).then_some(percent)));
+                    rows.push((name.into(), metric, (model_totals.tokens > 0).then_some(percent)));
                 }
             }
         }
@@ -261,7 +266,7 @@ impl TokenMonitor {
 
     /// `#toolDetailFooter`: Tokens / Models for the expanded tool row.
     fn render_tool_detail_footer(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let option = |id: &'static str, label: &'static str, mode: ToolDetailMode| {
+        let option = |id: &'static str, label: SharedString, mode: ToolDetailMode| {
             let pressed = self.tools.detail_mode == mode;
             div()
                 .id(id)
@@ -300,7 +305,7 @@ impl TokenMonitor {
             .border_color(alpha(theme::line_rgb(), 0.18))
             .rounded(px(7.))
             .bg(alpha(theme::overlay_rgb(), theme::control_alpha()))
-            .child(option("detail-tokens", "Tokens", ToolDetailMode::Tokens))
-            .child(option("detail-models", "Models", ToolDetailMode::Models))
+            .child(option("detail-tokens", t("dashboard.heatmap.tokens"), ToolDetailMode::Tokens))
+            .child(option("detail-models", t("views.model"), ToolDetailMode::Models))
     }
 }

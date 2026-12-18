@@ -12,6 +12,7 @@ use tm_core::usage::{Period, TokenBreakdown, Totals};
 
 use crate::app::{DataState, TokenMonitor};
 use crate::assets::brand_icon;
+use crate::i18n::t;
 use crate::theme;
 use crate::ui::{accordion, accordion_row, bar, empty_message, tabular_nums, vendor_fill};
 
@@ -130,7 +131,8 @@ impl TokenMonitor {
                         None => (ModelMark::Icon("token-monitor"), paint(model_vendor::model_paint(&key))),
                     }
                 };
-                let name = if key == UNATTRIBUTED_KEY { "Unclassified".to_string() } else { key.clone() };
+                let name =
+                    if key == UNATTRIBUTED_KEY { t("dashboard.tooltip.unclassified").to_string() } else { key.clone() };
                 ModelRow { key, name, totals, mark, fill }
             })
             .collect()
@@ -143,10 +145,10 @@ impl TokenMonitor {
             if self.current_period().totals.tokens > 0 {
                 return self.render_tools(cx);
             }
-            return empty_message(match self.data {
-                DataState::Loading => "Collecting usage…",
-                _ => "No model usage in this period",
-            });
+            return empty_message(t(match self.data {
+                DataState::Loading => "home.usageCollecting",
+                _ => "home.noModels",
+            }));
         }
         // `barValue`: the ranking metric (cost in micro-dollars).
         let by_cost = self.settings.model_ranking_metric == "cost"
@@ -258,14 +260,18 @@ fn model_token_accordion(totals: &Totals) -> Div {
     let parts = TokenBreakdown::from_totals(totals);
     let (hit, miss) = parts.input_percentages();
     accordion()
-        .child(accordion_row("Input (Cache Hit)", format::number(parts.cache_read), Some(format::detail_percent(hit))))
         .child(accordion_row(
-            "Input (Cache Miss)",
+            t("dashboard.tooltip.inputCacheHit"),
+            format::number(parts.cache_read),
+            Some(format::detail_percent(hit)),
+        ))
+        .child(accordion_row(
+            t("dashboard.tooltip.inputCacheMiss"),
             format::number(parts.cache_miss),
             Some(format::detail_percent(miss)),
         ))
-        .child(accordion_row("Output", format::number(parts.output), None))
+        .child(accordion_row(t("dashboard.tooltip.output"), format::number(parts.output), None))
         .when(parts.unclassified > 0, |el| {
-            el.child(accordion_row("Unclassified", format::number(parts.unclassified), None))
+            el.child(accordion_row(t("dashboard.tooltip.unclassified"), format::number(parts.unclassified), None))
         })
 }

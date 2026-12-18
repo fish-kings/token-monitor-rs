@@ -17,6 +17,7 @@ use tm_core::format;
 
 use crate::app::{DataState, TokenMonitor};
 use crate::assets::brand_icon;
+use crate::i18n::t;
 use crate::theme::{self, alpha};
 use crate::ui::{bar, empty_message, tabular_nums, vendor_fill};
 
@@ -50,7 +51,7 @@ pub(crate) fn local_device() -> Option<&'static LocalDevice> {
 
 /// Client name in a device breakdown (`clientLabels`, Unclassified).
 pub(crate) fn device_client_label(client: &str) -> String {
-    if client == UNATTRIBUTED_KEY { "Unclassified".into() } else { catalog::client_label(client) }
+    if client == UNATTRIBUTED_KEY { t("dashboard.tooltip.unclassified").into() } else { catalog::client_label(client) }
 }
 
 impl TokenMonitor {
@@ -79,10 +80,10 @@ impl TokenMonitor {
     pub(crate) fn render_devices(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let devices = self.device_records();
         if devices.is_empty() {
-            return empty_message(match self.data {
-                DataState::Loading => "Collecting usage…",
-                _ => "No devices yet",
-            });
+            return empty_message(t(match self.data {
+                DataState::Loading => "home.usageCollecting",
+                _ => "home.noDevices",
+            }));
         }
         let max = devices.iter().map(|d| d.period.total_tokens).max().unwrap_or(0).max(1);
         let local_id = self.settings.device_id.clone().or_else(|| local_device().map(|d| d.record(None).device_id));
@@ -239,11 +240,7 @@ fn tool_mark(client: &str, icons: bool) -> AnyElement {
 fn render_device_accordion(record: &DeviceRecord, now: i64, icons: bool) -> impl IntoElement {
     let tools = device::device_breakdown(&record.period, device_client_label);
     let meta = record.meta_parts(now);
-    let empty_text = if record.period.total_tokens > 0 {
-        "Tool details are unavailable from this device."
-    } else {
-        "No tool usage in this period"
-    };
+    let empty_text = t(if record.period.total_tokens > 0 { "devices.detailsUnavailable" } else { "home.noTools" });
 
     // `.row-accordion-inner` > `.accordion-content.device-breakdown`
     div()

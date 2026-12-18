@@ -1,24 +1,65 @@
 //! Collection section (`#toolsSettingsDetails`): the tracked tools list with
 //! its search filter (`settingsListFilter.js`) and the Usage collection card.
 //!
-//! Not ported here: per-tool eye / pin / drag order (the Tools view does not
-//! apply `hiddenClients`, `pinnedClients` or `clientDisplayOrder` yet), the
-//! health drill-down, WSL, data retention, export and model pricing.
+//! Each tracked tool has the eye (`hiddenClients`) and pin (`pinnedClients`)
+//! buttons and drags to reorder (`clientDisplayOrder`), which the Tools view
+//! applies (`tm_core::client_prefs`).
+//!
+//! Not ported here: the health drill-down, WSL, data retention, export and
+//! model pricing.
 
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use tm_collector::graph::HISTORY_INTERVAL_VALUES_MS;
 use tm_core::catalog::{self, Vendor};
+use tm_core::client_prefs;
 
 use super::FullScan;
 use super::controls::{
     OnAct, SelectOption, group_header, item_desc, item_title, note, page_card, settings_item, switch,
 };
+use super::main_screen::tool_header_action;
 use crate::app::TokenMonitor;
 use crate::assets::{brand_icon, ui_icon};
 use crate::i18n::{t, t_with};
 use crate::settings::defaults;
 use crate::theme::{self, alpha};
+
+/// `KNOWN_CLIENTS`: every catalog client id, in display order.
+pub fn known_clients() -> Vec<&'static str> {
+    catalog::CLIENTS.iter().map(|v| v.id).collect()
+}
+
+/// The tracked-tools row being dragged (also its drag preview).
+#[derive(Clone)]
+pub(crate) struct DraggedClient {
+    id: &'static str,
+    label: &'static str,
+}
+
+impl Render for DraggedClient {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        // `.tool-preference-row.dragging`
+        let vendor = catalog::client(self.id);
+        div()
+            .h(px(30.))
+            .w(px(200.))
+            .px(px(8.))
+            .flex()
+            .items_center()
+            .gap(px(7.))
+            .rounded(px(6.))
+            .bg(alpha(theme::panel_rgb(), 0.96))
+            .border_1()
+            .border_color(alpha(theme::accent_rgb(), 0.62))
+            .text_size(theme::ts(11.))
+            .font_family(theme::ui_font())
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(theme::text())
+            .children(vendor.map(|v| list_icon(v, 14., theme::text())))
+            .child(div().min_w_0().truncate().child(self.label))
+    }
+}
 
 /// `normalizeListQuery` + `listTextMatches` over `${label} ${id}`.
 pub fn list_text_matches(text: &str, query: &str) -> bool {
@@ -44,17 +85,25 @@ impl TokenMonitor {
         let tracked_ids = self.settings.collect.clients.clone();
         let is_tracked = |id: &str| tracked_ids.iter().any(|c| c == id);
         let matches = |v: &Vendor| list_text_matches(&format!("{} {}", v.label, v.id), &query);
-        // Tracked tools in the saved order, then the rest in catalog order.
-        let mut tracked: Vec<&'static Vendor> = tracked_ids.iter().filter_map(|id| catalog::client(id)).collect();
-        tracked.dedup_by_key(|v| v.id);
-        let untracked: Vec<&'static Vendor> = catalog::CLIENTS.iter().filter(|v| !is_tracked(v.id)).collect();
-        let any_match = tracked.iter().chain(untracked.iter()).any(|v| matches(v));
+        // `toolPreferenceRows`: every tool in display order (custom order, or
+        // pinned first then catalog order), split into tracked and not.
+        let ordered: Vec<&'static Vendor> =
+            self.client_display_ids().iter().filter_map(|id| catalog::client(id)).collect();
+        let tracked: Vec<&'static Vendor> = ordered.iter().copied().filter(|v| is_tracked(v.id)).collect();
+        let untracked: Vec<&'static Vendor> = ordered.iter().copied().filter(|v| !is_tracked(v.id)).collect();
+        let any_match = ordered.iter().any(|v| matches(v));
+        // Reordering is off while filtering: a filtered list is only part of the order.
+        let orderable = !filtering && tracked.len() > 1;
 
         let mut list: Vec<AnyElement> = Vec::new();
-        let tracked_rows: Vec<AnyElement> =
-            tracked.iter().filter(|v| matches(v)).map(|v| self.render_tool_pref_row(v, true, cx)).collect();
+        let tracked_rows: Vec<AnyElement> = tracked
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| matches(v))
+            .map(|(i, v)| self.render_tool_pref_row(v, true, orderable.then_some(i), cx))
+            .collect();
         let untracked_rows: Vec<AnyElement> =
-            untracked.iter().filter(|v| matches(v)).map(|v| self.render_tool_pref_row(v, false, cx)).collect();
+            untracked.iter().filter(|v| matches(v)).map(|v| self.render_tool_pref_row(v, false, None, cx)).collect();
         // `renderSettingsListGroups`: flat while filtering or one side is empty.
         if filtering || tracked.is_empty() || untracked.is_empty() {
             list.extend(tracked_rows);
@@ -79,11 +128,31 @@ impl TokenMonitor {
             list.push(note(t("settings.search.noMatches")).px(px(2.)).py(px(4.)).into_any_element());
         }
 
+        let known = known_clients();
+        let resettable = client_prefs::has_custom_order(&self.settings.client_display_order)
+            || !client_prefs::normalize_selected(&self.settings.pinned_clients, &known).is_empty();
         div()
             .flex()
             .flex_col()
             .min_w_0()
-            .child(note(t("settings.tools.note")))
+            .child(
+                // `.settings-note-row` with `#resetClientDisplayOrderButton`
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .min_w_0()
+                    .child(note(t("settings.tools.note")).flex_1().min_w_0())
+                    .child(tool_header_action("reset-client-order", !resettable).when(resettable, |el| {
+                        el.on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            // `resetClientDisplayOrder`
+                            this.settings.client_display_order.clear();
+                            this.settings.pinned_clients.clear();
+                            this.save_settings();
+                            cx.notify();
+                        }))
+                    })),
+            )
             .child(
                 // `.settings-list-search`
                 div()
@@ -114,6 +183,15 @@ impl TokenMonitor {
                     )),
             )
             .child(div().id("client-display-list").mt(px(8.)).flex().flex_col().gap(px(6.)).children(list))
+    }
+
+    /// Every catalog client in the tracked-tools list's display order.
+    fn client_display_ids(&self) -> Vec<String> {
+        client_prefs::ordered_clients(
+            &known_clients(),
+            &self.settings.client_display_order,
+            &self.settings.pinned_clients,
+        )
     }
 
     /// `.settings-list-group-toggle` for the Not tracked group.
@@ -183,11 +261,24 @@ impl TokenMonitor {
             .into_any_element()
     }
 
-    /// `.tool-preference-row`
-    fn render_tool_pref_row(&self, vendor: &'static Vendor, tracked: bool, cx: &mut Context<Self>) -> AnyElement {
+    /// `.tool-preference-row`: icon and name, then the eye / pin (tracked
+    /// tools; shown on hover unless set), the status and the Track switch.
+    /// Tracked rows drag to reorder (`index` is the row's place in the
+    /// tracked group, `None` when it cannot move).
+    fn render_tool_pref_row(
+        &self,
+        vendor: &'static Vendor,
+        tracked: bool,
+        index: Option<usize>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let id = vendor.id;
+        let known = known_clients();
+        let hidden = client_prefs::normalize_selected(&self.settings.hidden_clients, &known).iter().any(|h| h == id);
+        let pinned = client_prefs::normalize_selected(&self.settings.pinned_clients, &known).iter().any(|p| p == id);
         let has_data = self.summary.all_time.clients.get(id).is_some_and(|t| t.tokens > 0);
         let ink = if tracked { theme::text() } else { theme::muted() };
+        let group = SharedString::from(format!("tool-pref-{id}"));
         // `clientStatusTag`: a dot while collecting, words otherwise.
         let status: Option<AnyElement> = tracked.then(|| {
             if has_data {
@@ -204,8 +295,86 @@ impl TokenMonitor {
                     .into_any_element()
             }
         });
-        div()
+        // `.tool-visibility-button` / `.tool-pin-button`: 22px with a 13px
+        // glyph. Out of the way until the row is hovered unless set (hidden /
+        // pinned), so the state reads at a glance; the slot always stays.
+        let action = |action_id: String, icon: SharedString, set: bool, pin: bool| {
+            let pinned_look = pin && set;
+            div()
+                .id(SharedString::from(action_id))
+                .test_support()
+                .size(px(22.))
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .border_1()
+                .rounded(px(6.))
+                .cursor_pointer()
+                .map(|el| {
+                    if pinned_look {
+                        el.border_color(alpha(theme::accent_rgb(), 0.28)).bg(alpha(theme::accent_rgb(), 0.06))
+                    } else {
+                        el.border_color(transparent_black())
+                    }
+                })
+                .when(!set, |el| el.opacity(0.).group_hover(group.clone(), |s| s.opacity(1.)))
+                .map(|el| {
+                    if pin {
+                        el.hover(|s| {
+                            s.border_color(theme::line_strong()).bg(alpha(theme::overlay_rgb(), theme::control_alpha()))
+                        })
+                    } else if set {
+                        el.hover(|s| s.border_color(theme::line_strong()))
+                    } else {
+                        el.hover(|s| {
+                            s.border_color(alpha(theme::accent_rgb(), 0.28)).bg(alpha(theme::accent_rgb(), 0.06))
+                        })
+                    }
+                })
+                .child(svg().path(icon).size(px(13.)).text_color(if pinned_look {
+                    theme::accent()
+                } else {
+                    theme::muted()
+                }))
+        };
+        let actions = tracked.then(|| {
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(4.))
+                .child(
+                    // Hidden reads as the muted eye-off; shown is an accent eye on hover.
+                    action(
+                        format!("tool-visibility-{id}"),
+                        ui_icon("actions", if hidden { "eye-off" } else { "eye" }),
+                        hidden,
+                        false,
+                    )
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        // `onClientVisibilityToggle`
+                        this.settings.hidden_clients =
+                            client_prefs::toggle_hidden(&this.settings.hidden_clients, &known_clients(), id);
+                        this.save_settings();
+                        cx.notify();
+                    })),
+                )
+                .child(action(format!("tool-pin-{id}"), ui_icon("actions", "pin"), pinned, true).on_click(cx.listener(
+                    move |this, _: &ClickEvent, _, cx| {
+                        // `onClientPinnedToggle`: pins replace a custom order.
+                        this.settings.pinned_clients =
+                            client_prefs::toggle_pinned(&this.settings.pinned_clients, &known_clients(), id);
+                        this.settings.client_display_order.clear();
+                        this.save_settings();
+                        cx.notify();
+                    },
+                )))
+        });
+        let row = div()
             .id(SharedString::from(format!("tool-pref-{id}")))
+            .test_support()
+            .group(group.clone())
             .flex()
             .items_center()
             .gap(px(4.))
@@ -213,6 +382,8 @@ impl TokenMonitor {
             .px(px(2.))
             .py(px(1.))
             .rounded(px(6.))
+            .border_1()
+            .border_color(transparent_black())
             .min_w_0()
             .child(
                 // `.tool-preference-main`: chevron slot, icon, name.
@@ -232,16 +403,57 @@ impl TokenMonitor {
                             .text_size(theme::ts(11.))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(ink)
+                            .when(hidden && tracked, |el| el.opacity(0.58))
                             .child(vendor.label),
                     ),
             )
+            .children(actions)
             .children(status)
             .child(div().ml(px(2.)).h(px(22.)).flex().items_center().child(
                 switch(SharedString::from(format!("tool-track-{id}")), tracked, false).on_click(
                     cx.listener(move |this, _: &ClickEvent, _, cx| this.set_client_tracked(id, !tracked, cx)),
                 ),
-            ))
-            .into_any_element()
+            ));
+        match index {
+            Some(index) => row
+                .cursor_grab()
+                .on_drag(DraggedClient { id, label: vendor.label }, |dragged, _, _, cx| cx.new(|_| dragged.clone()))
+                .drag_over::<DraggedClient>(|s, _, _, _| s.border_color(alpha(theme::accent_rgb(), 0.62)))
+                .on_drop(cx.listener(move |this, dragged: &DraggedClient, _, cx| {
+                    this.reorder_client(dragged.id, index, cx);
+                }))
+                .into_any_element(),
+            None => row.into_any_element(),
+        }
+    }
+
+    /// A tracked row dropped onto the row at `target` (its place in the
+    /// tracked group): the drop becomes a pin reshuffle or an explicit order
+    /// (`clientPreferenceRowDrag.mirrorOrder` + `clientDisplayOrderCommit`).
+    fn reorder_client(&mut self, id: &str, target: usize, cx: &mut Context<Self>) {
+        let full = self.client_display_ids();
+        let tracked: Vec<String> =
+            full.iter().filter(|c| self.settings.collect.clients.iter().any(|t| t == *c)).cloned().collect();
+        let Some(from) = tracked.iter().position(|c| c == id) else { return };
+        let target = target.min(tracked.len().saturating_sub(1));
+        if from == target {
+            return;
+        }
+        let mut moved = tracked;
+        let item = moved.remove(from);
+        moved.insert(target, item);
+        let merged = client_prefs::merge_subset_order(&full, &moved);
+        let (order, pinned) = client_prefs::order_commit(
+            &merged,
+            &known_clients(),
+            &self.settings.client_display_order,
+            &self.settings.pinned_clients,
+            id,
+        );
+        self.settings.client_display_order = order;
+        self.settings.pinned_clients = pinned;
+        self.save_settings();
+        cx.notify();
     }
 
     /// `onToolTrackingToggle`: the tracked list in display order.

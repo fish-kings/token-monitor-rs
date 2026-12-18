@@ -547,12 +547,13 @@ pub struct TrendSeries {
 
 impl TrendSeries {
     /// `trends.range.*`
-    pub fn range_label(period: PeriodKind) -> &'static str {
-        match period {
-            PeriodKind::Today => "Last 7 days",
-            PeriodKind::Month => "This month",
-            PeriodKind::AllTime => "By month",
-        }
+    pub fn range_label(period: PeriodKind) -> String {
+        let (key, english) = match period {
+            PeriodKind::Today => ("trends.range.week", "Last 7 days"),
+            PeriodKind::Month => ("trends.range.month", "This month"),
+            PeriodKind::AllTime => ("trends.range.year", "By month"),
+        };
+        crate::l10n::tr(key, english, &[])
     }
 }
 
@@ -639,24 +640,9 @@ pub fn activity_stats(history: &History, period: PeriodKind, today_key: &str) ->
 
 // ------------------------------------------------------------------ formats
 
-/// `compactTokens.formatCompactTokens` (western units, en locale).
+/// Upstream `formatCompact` (active units and locale).
 pub fn format_compact(value: f64) -> String {
-    const UNITS: [(f64, &str); 3] = [(1e3, "K"), (1e6, "M"), (1e9, "B")];
-    let num = value.round();
-    let abs = num.abs();
-    let Some(mut index) = UNITS.iter().rposition(|(divisor, _)| abs >= *divisor) else {
-        return format!("{num}");
-    };
-    let scaled = |i: usize| format!("{:.1}", num / UNITS[i].0);
-    let mut display = scaled(index);
-    if display.parse::<f64>().unwrap_or(0.0).abs() >= 1000.0 && index < UNITS.len() - 1 {
-        index += 1;
-        display = scaled(index);
-    }
-    if display.contains('.') {
-        display = display.trim_end_matches('0').trim_end_matches('.').to_string();
-    }
-    format!("{display}{}", UNITS[index].1)
+    crate::compact::format(value)
 }
 
 /// `formatActiveDuration`
