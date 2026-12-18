@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Mutex;
+use std::sync::{Mutex, RwLock};
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::Value;
@@ -37,6 +37,9 @@ pub struct Tokscale {
     supported: Mutex<Option<Vec<String>>>,
     /// `Some(false)` once the binary rejected `--window`.
     windows: Mutex<Option<bool>>,
+    /// Extra environment for every scanner run (`TOKSCALE_EXTRA_DIRS` from
+    /// the custom scan paths).
+    extra_env: RwLock<Vec<(String, String)>>,
 }
 
 impl Tokscale {
@@ -53,7 +56,13 @@ impl Tokscale {
 
     pub fn new(bin: PathBuf) -> Self {
         let time_zone = iana_time_zone::get_timezone().unwrap_or_else(|_| "UTC".into());
-        Self { bin, time_zone, supported: Mutex::new(None), windows: Mutex::new(None) }
+        Self {
+            bin,
+            time_zone,
+            supported: Mutex::new(None),
+            windows: Mutex::new(None),
+            extra_env: RwLock::new(Vec::new()),
+        }
     }
 
     pub fn path(&self) -> &Path {
@@ -101,9 +110,9 @@ impl Tokscale {
             args.extend(extra.iter().cloned());
             args.push("--client".into());
             args.push(filter);
-            let output = Command::new(&self.bin)
+            let output = self
+                .command()
                 .args(&args)
-                .env("TOKSCALE_CURSOR_SKIP_DESKTOP_IMPORT", "1")
                 .output()
                 .with_context(|| format!("failed to start {}", self.bin.display()))?;
             if output.status.success() {
@@ -140,9 +149,9 @@ impl Tokscale {
             if filter.is_empty() {
                 return Ok(None);
             }
-            let output = Command::new(&self.bin)
+            let output = self
+                .command()
                 .args(args_for(&filter))
-                .env("TOKSCALE_CURSOR_SKIP_DESKTOP_IMPORT", "1")
                 .output()
                 .with_context(|| format!("failed to start {}", self.bin.display()))?;
             if output.status.success() {
@@ -159,6 +168,45 @@ impl Tokscale {
             bail!(TokscaleError { stderr });
         }
         Err(anyhow!("tokscale rejected the client list twice"))
+    }
+
+    /// Replace the extra scanner environment (custom scan paths). Applies to
+    /// every later run, including the side tasks.
+    pub fn set_extra_env(&self, env: Vec<(String, String)>) {
+        *self.extra_env.write().unwrap_or_else(|e| e.into_inner()) = env;
+    }
+
+    pub fn extra_env(&self) -> Vec<(String, String)> {
+        self.extra_env.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// `false` once this binary rejected `--window` (serial scans only).
+    pub fn windows_supported(&self) -> bool {
+        *self.windows.lock().unwrap() != Some(false)
+    }
+
+    /// One `--window` run, or `Ok(None)` when the binary has no windowed
+    /// mode (never falls back to serial scans: the caller decides).
+    pub fn try_scan_windows(
+        &self,
+        windows: &[(&str, &str, &str)],
+        options: &CollectOptions,
+    ) -> Result<Option<Vec<Value>>> {
+        if !self.windows_supported() {
+            return Ok(None);
+        }
+        let flags: Vec<String> = windows
+            .iter()
+            .flat_map(|(name, since, until)| ["--window".to_string(), format!("{name}:{since}:{until}")])
+            .collect();
+        match self.run_json(&flags, options) {
+            Ok(json) => read_windows(json, windows).map(Some),
+            Err(error) if is_unknown_window_error(&error) => {
+                *self.windows.lock().unwrap() = Some(false);
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Reports for each `(name, since, until)` window, in order.
@@ -206,6 +254,9 @@ impl Tokscale {
         cmd.env("TOKSCALE_CURSOR_SKIP_DESKTOP_IMPORT", "1");
         for name in crate::tokscale_config::blank_env_removals() {
             cmd.env_remove(name);
+        }
+        for (key, value) in self.extra_env.read().unwrap_or_else(|e| e.into_inner()).iter() {
+            cmd.env(key, value);
         }
         cmd
     }

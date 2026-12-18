@@ -92,6 +92,13 @@ pub struct SettingsPanelState {
     pub rate_input: Option<Entity<InputState>>,
     /// The upstream app's cached live rates (`exchange-rates.json`) and date.
     pub exchange_rates: Option<(serde_json::Map<String, serde_json::Value>, String)>,
+    /// The tool whose health drill-down (custom sources) is open.
+    pub health_open: Option<&'static str>,
+    /// `state.customScanPathErrors`: tool → i18n key.
+    pub custom_path_errors: std::collections::BTreeMap<String, &'static str>,
+    /// Clearing the session archive is running / failed.
+    pub archive_clearing: bool,
+    pub archive_clear_failed: bool,
     pub(crate) _subscriptions: Vec<Subscription>,
 }
 

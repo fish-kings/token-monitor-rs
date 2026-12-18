@@ -1,20 +1,22 @@
 //! The resident collector: watching, scheduling, delta ticks against the
-//! full-scan anchor, and the restart file.
+//! full-scan anchor, the restart file, native ranges, History
+//! reconciliation, pricing authority and the Cursor/Amp self-syncs.
 //!
 //! Port of upstream `startCollector` (`collector.js`: `loop`, `runTick`,
 //! `performTick`, `scheduleTick`, `setupWatchers`, `handleWatchEvent`,
-//! `handleWatchError`, `restoreAnchor`, `queueAnchorWrite`, `stop`) with the
-//! publication guard of `usage/deviceRuntime.js` (a stopped runtime never
-//! publishes) and the schedule of `settings/collection.mts`.
+//! `handleWatchError`, `restoreAnchor`, `queueAnchorWrite`, `startAmpImport`,
+//! the History baseline and `stop`) with the publication guard of
+//! `usage/deviceRuntime.js` (a stopped runtime never publishes) and the
+//! schedule of `settings/collection.mts`.
 //!
 //! One control thread owns all state and never blocks on a scan; each tick
 //! runs on its own worker thread and reports back. Results reach the owner
 //! through an async channel ([`CollectorHandle::events`]).
 //!
-//! Extension points for the modules wired in later (session archive,
-//! self-sync, pricing, WSL, project roots) are the [`CollectorHook`] trait
-//! and [`RuntimeConfig::pricing_revision`].
+//! The usage transform (session archive, project roots, WSL) plugs in
+//! through [`CollectorHook`]s (see [`crate::hooks`]).
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
@@ -23,10 +25,19 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Local};
 use tm_core::UsageSummary;
+use tm_core::history::{self, Graph, History};
+use tm_core::ranges::{NativePastRanges, compose_native_ranges};
+use tm_core::usage::Period;
 
 use crate::anchor::{ANCHOR_FILE, Anchor, AnchorWriter, Trust, anchor_trust, read_anchor};
 use crate::delta::{CalendarChanged, Partitions, TickCalendar, can_target, delta_scan, full_scan};
-use crate::sources::{SourceEnv, WatchRoots};
+use crate::pricing::{PricingCatalogRefresher, pricing_revision};
+use crate::selfsync::{
+    AmpFollowUp, AmpImporter, AmpSyncResult, CursorSyncOptions, SelfSyncKind, SelfSyncThrottle, SyncSelection,
+    sync_cursor,
+};
+use crate::sources::{SourceEnv, WatchRoots, self_sync_roots};
+use crate::subprocess::CancelToken;
 use crate::watch::{
     Debounce, WATCH_DEBOUNCE, WATCH_MAX_WAIT, WATCH_POLLING_ENTRY_LIMIT, WatchBackend, WatchBatch, WatchHost,
     WatchRefusal, WatchSignal, open_watch,
@@ -38,6 +49,9 @@ use crate::{CollectOptions, Tokscale};
 pub const FULL_SCAN_INTERVAL: Duration = Duration::from_secs(60 * 60);
 /// Smart mode's batch interval (`collectionSchedule`).
 pub const SMART_INTERVAL: Duration = Duration::from_secs(10 * 60);
+/// Upstream `FULL_HISTORY_INTERVAL_MS`: the History baseline is reconciled
+/// with a full graph at least every six hours.
+pub const FULL_HISTORY_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 
 /// `collectionMode`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,15 +84,22 @@ pub struct RuntimeConfig {
     pub watch_max_wait: Duration,
     /// `rs-collector-anchor.json`; `None` disables anchor persistence.
     pub anchor_path: Option<PathBuf>,
-    /// Extra pricing / binary revision from the pricing module; any change
-    /// invalidates the anchor (pricing authority).
-    pub pricing_revision: String,
-    /// Start with a full scan even when a fresh anchor exists (Settings →
-    /// Collection → Full scan).
+    /// Extra configuration folded into the anchor fingerprint (custom scan
+    /// paths). The pricing revision is computed by the runtime itself.
+    pub extra_fingerprint: String,
+    /// Start with a full scan even when a fresh anchor exists.
     pub force_full_scan: bool,
     /// Explicit polling preference (`watchUsePolling`); `None` = native.
     pub watch_use_polling: bool,
     pub source_env: Option<SourceEnv>,
+    /// `historyEnabled`: reconcile the History graph inside the ticks.
+    pub history_enabled: bool,
+    /// `historyIntervalMs`.
+    pub history_interval: Duration,
+    /// Run the Cursor / Amp self-syncs (the app; off in examples/tests).
+    pub self_sync: bool,
+    /// Keep the pricing catalogs fresh in the background.
+    pub pricing_refresh: bool,
 }
 
 impl RuntimeConfig {
@@ -97,10 +118,14 @@ impl RuntimeConfig {
             watch_debounce: WATCH_DEBOUNCE,
             watch_max_wait: WATCH_MAX_WAIT,
             anchor_path: None,
-            pricing_revision: String::new(),
+            extra_fingerprint: String::new(),
             force_full_scan: false,
             watch_use_polling: false,
             source_env: SourceEnv::current(),
+            history_enabled: false,
+            history_interval: Duration::from_millis(crate::graph::DEFAULT_HISTORY_INTERVAL_MS),
+            self_sync: false,
+            pricing_refresh: false,
         }
     }
 
@@ -109,15 +134,17 @@ impl RuntimeConfig {
         self
     }
 
-    /// `configFingerprint`: clients, window, projects and pricing.
-    fn fingerprint(&self, binary_revision: &str) -> String {
+    /// `configFingerprint`: clients, window, projects, custom scan paths and
+    /// pricing (binary + catalogs + custom pricing).
+    fn fingerprint(&self, binary_revision: &str, pricing: &str) -> String {
         format!(
-            "{}|{}|projects:{}|pricing:{}{}",
+            "{}|{}|projects:{}|pricing:{}{}|{}",
             self.options.clients.join(","),
             self.options.all_time_since,
             if self.options.projects { "on" } else { "off" },
             binary_revision,
-            self.pricing_revision,
+            pricing,
+            self.extra_fingerprint,
         )
     }
 }
@@ -141,18 +168,25 @@ pub struct TickInfo {
     pub calendar_key: String,
     /// An explicit full scan (forces self-sync upstream, #717).
     pub explicit_full: bool,
+    /// When the tick's calendar was captured (the archive's clock).
+    pub collected_at: DateTime<Local>,
+    /// A full tick's past days (`nativeRangeDays`), for the session archive.
+    pub native_days: Option<Arc<BTreeMap<String, Period>>>,
 }
 
-/// Plug-in points for the modules wired into the engine later. Every method
-/// runs on the tick's worker thread, so blocking work is fine.
+/// Plug-in points for the usage transform. Every method runs on a worker
+/// or the control thread, never the UI thread, so blocking work is fine.
 pub trait CollectorHook: Send + Sync {
-    /// Before the tick's scans (self-sync of Cursor/Antigravity/Amp).
+    /// Before the tick's scans.
     fn before_scan(&self, _tick: &TickInfo) {}
     /// After the scans, before publication: may transform the published
-    /// summary (session archive retention, WSL merge, project roots). The
+    /// summary (WSL merge, project roots, session archive retention). The
     /// anchor keeps the untransformed scan.
     fn after_scan(&self, _tick: &TickInfo, _summary: &mut UsageSummary) {}
-    /// Extra watch roots (native self-sync sources, custom scan paths).
+    /// The restored anchor's summary before the first scan: read-only
+    /// projection (no capture).
+    fn preview(&self, _summary: &mut UsageSummary) {}
+    /// Extra watch roots (custom scan paths).
     fn watch_roots(&self, _roots: &mut WatchRoots) {}
 }
 
@@ -191,6 +225,12 @@ pub enum CollectorEvent {
         full_scan_at: Option<DateTime<Local>>,
     },
     Tick(TickReport),
+    /// A History graph: `full` is a reconciliation, otherwise Today's bucket
+    /// refreshed over the baseline.
+    History {
+        history: History,
+        full: bool,
+    },
     Error {
         reason: String,
         message: String,
@@ -201,7 +241,10 @@ pub enum CollectorEvent {
 enum Command {
     Watch(WatchSignal),
     TickDone(u64, Box<TickOutcome>),
+    HistoryDone(u64, Box<HistoryOutcome>),
     Refresh { full: bool },
+    PricingChanged,
+    AmpDone(u64, Option<AmpSyncResult>),
     Stop,
 }
 
@@ -209,6 +252,9 @@ struct TickOutcome {
     kind: TickKind,
     reason: String,
     watch_tick: bool,
+    /// A History run follows on the same worker (the tick stays in flight).
+    history_follows: bool,
+    amp_snapshot: Option<crate::selfsync::AmpCacheState>,
     result: anyhow::Result<TickSuccess>,
 }
 
@@ -217,6 +263,28 @@ struct TickSuccess {
     /// New anchor (full ticks).
     anchor: Option<Arc<Anchor>>,
     partitions: Partitions,
+}
+
+/// What a tick's History run should do (`includeHistory` /
+/// `refreshTodayHistory`).
+#[derive(Clone)]
+enum HistoryPlan {
+    Full,
+    Today(Arc<HistoryBaseline>),
+}
+
+/// The last full graph (`historyBaseline`): Today-only runs replace its
+/// Today bucket until the next reconciliation.
+struct HistoryBaseline {
+    graph: Graph,
+    day_key: String,
+    reconciled_at_ms: i64,
+}
+
+struct HistoryOutcome {
+    full: bool,
+    day_key: String,
+    result: anyhow::Result<(Graph, History)>,
 }
 
 /// A queued request, coalesced while a tick is in flight (`runTick`'s
@@ -230,13 +298,30 @@ struct TickRequest {
     targets: Option<Vec<String>>,
     explicit_full: bool,
     from_interval: bool,
+    force_history: bool,
+    /// Self-synced clients that saw a source event (`sourceSelfSync`).
+    source_sync: SyncSelection,
 }
 
 impl TickRequest {
+    fn new(reason: &str, today_only: bool, targets: Option<Vec<String>>) -> Self {
+        Self {
+            reason: reason.into(),
+            today_only,
+            targets,
+            explicit_full: false,
+            from_interval: false,
+            force_history: false,
+            source_sync: SyncSelection::None,
+        }
+    }
+
     fn merge(&mut self, other: TickRequest) {
         self.today_only &= other.today_only;
         self.explicit_full |= other.explicit_full;
         self.from_interval |= other.from_interval;
+        self.force_history |= other.force_history;
+        self.source_sync = self.source_sync.merge(&other.source_sync);
         self.targets = match (self.targets.take(), other.targets) {
             (Some(mut a), Some(b)) if !a.is_empty() && !b.is_empty() => {
                 a.extend(b);
@@ -290,7 +375,8 @@ impl CollectorHandle {
         self.events.clone()
     }
 
-    /// Manual refresh: `full` rescans every window, otherwise a Today tick
+    /// Manual refresh: `full` rescans every window, reconciles History and
+    /// forces the self-syncs (Settings → Full scan); otherwise a Today tick
     /// reusing a valid anchor (App/tray refresh).
     pub fn refresh(&self, full: bool) {
         let _ = self.commands.send(Command::Refresh { full });
@@ -335,6 +421,19 @@ fn now_ms() -> i64 {
     Local::now().timestamp_millis()
 }
 
+fn log_enabled() -> bool {
+    std::env::var_os("TOKEN_MONITOR_COLLECTOR_LOG").is_some()
+}
+
+/// Graph rows of `day` from a fresh Today-only run over the baseline
+/// (`withLocalHistory`'s baseline branch).
+fn merge_today_graph(baseline: &Graph, fresh: Graph, day: &str) -> Graph {
+    let mut contributions: Vec<_> = baseline.contributions.iter().filter(|d| d.date != day).cloned().collect();
+    contributions.extend(fresh.contributions.into_iter().filter(|d| d.date == day));
+    contributions.sort_by(|a, b| a.date.cmp(&b.date));
+    Graph { contributions, time_metrics: baseline.time_metrics }
+}
+
 struct Control {
     tokscale: Arc<Tokscale>,
     config: RuntimeConfig,
@@ -343,6 +442,9 @@ struct Control {
     events: async_channel::Sender<CollectorEvent>,
     writer: Option<AnchorWriter>,
     binary_revision: String,
+    pricing_revision: String,
+    cancel: CancelToken,
+    pricing_refresher: Option<PricingCatalogRefresher>,
 
     anchor: Option<Arc<Anchor>>,
     partitions: Option<Arc<Partitions>>,
@@ -367,6 +469,16 @@ struct Control {
     polling_sticky: bool,
     interval_fallback: bool,
     last_watch_status: Option<WatchStatus>,
+
+    history_baseline: Option<Arc<HistoryBaseline>>,
+    /// Last full / Today-only History run (wall ms).
+    last_history_at: i64,
+    last_today_history_at: i64,
+    history_failed: bool,
+    force_history: bool,
+
+    amp: Option<Arc<AmpImporter>>,
+    amp_in_flight: bool,
 }
 
 impl Control {
@@ -380,13 +492,18 @@ impl Control {
         let debounce = Debounce::new(config.watch_debounce, config.watch_max_wait);
         let writer = config.anchor_path.clone().map(AnchorWriter::new);
         let binary_revision = binary_revision(&tokscale);
+        let pricing_revision = pricing_revision(&tokscale);
+        let amp = (config.self_sync && config.options.clients.iter().any(|c| c == "amp"))
+            .then(|| Arc::new(AmpImporter::new()));
         Self {
-            tokscale,
             hooks: Arc::new(hooks),
             commands,
             events,
             writer,
             binary_revision,
+            pricing_revision,
+            cancel: CancelToken::new(),
+            pricing_refresher: None,
             anchor: None,
             partitions: None,
             last_full_scan_at: 0,
@@ -405,7 +522,15 @@ impl Control {
             polling_sticky: config.watch_use_polling,
             interval_fallback: false,
             last_watch_status: None,
+            history_baseline: None,
+            last_history_at: 0,
+            last_today_history_at: 0,
+            history_failed: false,
+            force_history: false,
+            amp,
+            amp_in_flight: false,
             config,
+            tokscale,
         }
     }
 
@@ -420,12 +545,26 @@ impl Control {
     }
 
     fn fingerprint(&self) -> String {
-        self.config.fingerprint(&self.binary_revision)
+        self.config.fingerprint(&self.binary_revision, &self.pricing_revision)
     }
 
     fn run(mut self, rx: Receiver<Command>) {
         self.restore_anchor();
         self.setup_watchers();
+        if self.config.pricing_refresh {
+            let tx = self.commands.clone();
+            self.pricing_refresher = Some(PricingCatalogRefresher::start(
+                self.tokscale.clone(),
+                move || {
+                    let _ = tx.send(Command::PricingChanged);
+                },
+                |error| {
+                    if log_enabled() {
+                        eprintln!("[collector] pricing refresh failed: {error:#}");
+                    }
+                },
+            ));
+        }
         self.interval_loop();
         loop {
             let wake = [self.debounce.due(), self.next_interval].into_iter().flatten().min();
@@ -446,14 +585,23 @@ impl Control {
                 Some(Command::TickDone(generation, outcome)) if generation == self.generation => {
                     self.finish_tick(*outcome)
                 }
-                Some(Command::TickDone(..)) => {}
-                Some(Command::Refresh { full }) => self.request(TickRequest {
-                    reason: if full { "full-scan".into() } else { "refresh".into() },
-                    today_only: !full,
-                    targets: None,
-                    explicit_full: full,
-                    from_interval: false,
-                }),
+                Some(Command::HistoryDone(generation, outcome)) if generation == self.generation => {
+                    self.finish_history(*outcome)
+                }
+                Some(Command::TickDone(..) | Command::HistoryDone(..)) => {}
+                Some(Command::Refresh { full }) => {
+                    let mut request = TickRequest::new(if full { "full-scan" } else { "refresh" }, !full, None);
+                    request.explicit_full = full;
+                    request.force_history = full;
+                    self.request(request);
+                }
+                Some(Command::PricingChanged) => {
+                    let mut request = TickRequest::new("pricing-change", false, None);
+                    request.force_history = true;
+                    self.request(request);
+                }
+                Some(Command::AmpDone(generation, result)) if generation == self.generation => self.finish_amp(result),
+                Some(Command::AmpDone(..)) => {}
                 None => self.fire_timers(),
             }
         }
@@ -461,15 +609,35 @@ impl Control {
     }
 
     /// `stop()`: flush a deferred anchor write and close the watcher. A tick
-    /// still running finishes on its own thread; its result is discarded.
+    /// still running finishes on its own thread; its result is discarded and
+    /// its side subprocesses are cancelled.
     fn stop(&mut self) {
         self.generation += 1;
+        self.cancel.cancel();
         self.watcher = None;
+        if let Some(mut refresher) = self.pricing_refresher.take() {
+            refresher.stop();
+        }
         if self.deferred_anchor_write {
             self.queue_anchor_write();
         }
         if let Some(writer) = &self.writer {
             writer.close();
+        }
+    }
+
+    fn compose_ranges(&self, summary: &mut UsageSummary, past: Option<&NativePastRanges>, day_key: &str) {
+        summary.ranges.clear();
+        summary.range_windows.clear();
+        let options = &self.config.options;
+        if !options.native_ranges {
+            return;
+        }
+        if let Some(past) = past.filter(|p| p.matches(day_key, options.week_starts_on))
+            && let Some((ranges, windows)) = compose_native_ranges(past, &summary.today, &options.all_time_since)
+        {
+            summary.ranges = ranges;
+            summary.range_windows = windows;
         }
     }
 
@@ -487,7 +655,12 @@ impl Control {
                 }
                 let full_scan_at =
                     DateTime::from_timestamp_millis(saved.full_scan_at_ms).map(|d| d.with_timezone(&Local));
-                self.emit(CollectorEvent::Preview { summary: saved.summary(), full_scan_at });
+                let mut summary = saved.summary();
+                self.compose_ranges(&mut summary, saved.native_past.as_ref(), &cal.day_key);
+                for hook in self.hooks.iter() {
+                    hook.preview(&mut summary);
+                }
+                self.emit(CollectorEvent::Preview { summary, full_scan_at });
                 // Partitions are rebuilt by the first all-client Today tick.
                 self.anchor = Some(Arc::new(saved));
                 self.partitions = None;
@@ -517,6 +690,9 @@ impl Control {
             return;
         };
         let mut roots = WatchRoots::for_clients(&self.config.options.clients, env);
+        for root in self_sync_roots(&self.config.options.clients, env) {
+            roots.add_root(&root.client, root.dir, root.policy);
+        }
         for hook in self.hooks.iter() {
             hook.watch_roots(&mut roots);
         }
@@ -621,18 +797,20 @@ impl Control {
 
     // ---- scheduling ----
 
+    /// Self-synced clients among a watch batch's targets (`sourceSelfSync`).
+    fn source_sync_for(targets: &[String]) -> SyncSelection {
+        let kinds: Vec<SelfSyncKind> = targets.iter().filter_map(|c| SelfSyncKind::from_id(c)).collect();
+        if kinds.is_empty() { SyncSelection::None } else { SyncSelection::Kinds(kinds) }
+    }
+
     fn fire_timers(&mut self) {
         let now = Instant::now();
         if self.debounce.due().is_some_and(|due| due <= now) && self.debounce.on_timer(now, self.in_flight.is_some()) {
             let targets = self.live_batch.targets(&[]);
             self.live_batch.claim(&[]);
-            self.request(TickRequest {
-                reason: "watch".into(),
-                today_only: true,
-                targets: Some(targets),
-                explicit_full: false,
-                from_interval: false,
-            });
+            let mut request = TickRequest::new("watch", true, Some(targets.clone()));
+            request.source_sync = Self::source_sync_for(&targets);
+            self.request(request);
         }
         if self.next_interval.is_some_and(|at| at <= now) {
             self.next_interval = None;
@@ -651,8 +829,11 @@ impl Control {
 
     /// `loop()`: the interval tick — a Today tick against a valid anchor, a
     /// full scan when one is due; Smart skips it without pending activity.
+    /// Amp's import starts here on its own, independent of local activity.
     fn interval_loop(&mut self) {
-        let full_due = self.full_scan_due() || self.config.force_full_scan;
+        self.start_amp_import();
+        let amp_changed = !self.amp_in_flight && self.amp.as_ref().is_some_and(|a| a.history_changed());
+        let full_due = self.full_scan_due() || self.config.force_full_scan || (self.initial_complete && amp_changed);
         let smart_gated = self.config.mode == CollectionMode::Smart && !self.interval_fallback;
         if smart_gated && self.initial_complete && !full_due && !self.interval_activity.has_activity() {
             self.next_interval = Some(Instant::now() + self.config.interval);
@@ -662,13 +843,12 @@ impl Control {
         let anchor_today = !full_due && self.anchor.as_ref().is_some_and(|a| a.date_key == today_key);
         let targets = if smart_gated { self.interval_activity.targets(&[]) } else { Vec::new() };
         let explicit_full = std::mem::take(&mut self.config.force_full_scan);
-        self.request(TickRequest {
-            reason: if explicit_full { "full-scan".into() } else { "interval".into() },
-            today_only: anchor_today,
-            targets: Some(targets),
-            explicit_full,
-            from_interval: true,
-        });
+        let mut request =
+            TickRequest::new(if explicit_full { "full-scan" } else { "interval" }, anchor_today, Some(targets));
+        request.explicit_full = explicit_full;
+        request.force_history = explicit_full || amp_changed;
+        request.from_interval = true;
+        self.request(request);
     }
 
     fn request(&mut self, request: TickRequest) {
@@ -682,13 +862,90 @@ impl Control {
         self.start_tick(request);
     }
 
+    // ---- Amp ----
+
+    /// `startAmpImport` from the loop: one import at a time on its own thread.
+    fn start_amp_import(&mut self) {
+        let Some(amp) = self.amp.clone() else { return };
+        if self.amp_in_flight {
+            return;
+        }
+        self.amp_in_flight = true;
+        let tokscale = self.tokscale.clone();
+        let cancel = self.cancel.clone();
+        let tx = self.commands.clone();
+        let generation = self.generation;
+        let spawned = std::thread::Builder::new().name("tm-amp-sync".into()).spawn(move || {
+            let throttle = SelfSyncThrottle::global();
+            let result =
+                amp.run(&tokscale, throttle, &SyncSelection::None, &SyncSelection::None, &cancel).and_then(Result::ok);
+            let _ = tx.send(Command::AmpDone(generation, result.flatten()));
+        });
+        if spawned.is_err() {
+            self.amp_in_flight = false;
+        }
+    }
+
+    /// The loop's follow-up: threads written → full usage + History scan;
+    /// otherwise a Today tick targeted at Amp publishes its sync health.
+    fn finish_amp(&mut self, result: Option<AmpSyncResult>) {
+        self.amp_in_flight = false;
+        let Some(amp) = self.amp.clone() else { return };
+        if log_enabled() {
+            eprintln!("[collector] amp sync: {:?}", result.as_ref().map(|r| r.changed));
+        }
+        match amp.follow_up(result.as_ref()) {
+            AmpFollowUp::FullScan => {
+                let mut request = TickRequest::new("source-sync", false, None);
+                request.force_history = true;
+                self.request(request);
+            }
+            AmpFollowUp::TargetedToday => {
+                self.request(TickRequest::new("client:amp", true, Some(vec!["amp".into()])));
+            }
+            AmpFollowUp::Nothing => {}
+        }
+    }
+
     // ---- ticks ----
+
+    /// `includeHistory` / `refreshTodayHistory` for a tick starting now.
+    fn plan_history(&mut self, request: &TickRequest, day_key: &str, pricing_changed: bool) -> Option<HistoryPlan> {
+        if !self.config.history_enabled {
+            return None;
+        }
+        let now = now_ms();
+        let rolled_over = self.history_baseline.as_ref().is_some_and(|b| b.day_key != day_key);
+        let force =
+            request.force_history || request.explicit_full || self.force_history || pricing_changed || rolled_over;
+        if force {
+            self.history_baseline = None;
+        }
+        let needs_reconcile = self.history_baseline.as_ref().is_none_or(|b| {
+            self.history_failed || now - b.reconciled_at_ms >= FULL_HISTORY_INTERVAL.as_millis() as i64
+        });
+        let interval = self.config.history_interval.as_millis() as i64;
+        if force || (needs_reconcile && now - self.last_history_at >= interval) {
+            self.force_history = false;
+            self.last_history_at = now;
+            return Some(HistoryPlan::Full);
+        }
+        let baseline = self.history_baseline.clone()?;
+        if now - self.last_today_history_at >= interval || request.reason == "refresh" {
+            self.last_today_history_at = now;
+            return Some(HistoryPlan::Today(baseline));
+        }
+        None
+    }
 
     fn start_tick(&mut self, request: TickRequest) {
         // Pricing / binary changes and calendar changes drop the anchor.
         let revision = binary_revision(&self.tokscale);
-        if revision != self.binary_revision {
+        let pricing = pricing_revision(&self.tokscale);
+        let pricing_changed = pricing != self.pricing_revision;
+        if revision != self.binary_revision || pricing_changed {
             self.binary_revision = revision;
+            self.pricing_revision = pricing;
             self.anchor = None;
             self.partitions = None;
             self.last_full_scan_at = 0;
@@ -697,7 +954,9 @@ impl Control {
         let zone = iana_time_zone::get_timezone().unwrap_or_else(|_| "UTC".into());
         if zone != self.tokscale.bucket_time_zone() {
             // The scanner's `--bucket-timezone` is fixed per instance.
-            self.tokscale = Arc::new(Tokscale::new(self.tokscale.path().to_path_buf()));
+            let fresh = Tokscale::new(self.tokscale.path().to_path_buf());
+            fresh.set_extra_env(self.tokscale.extra_env());
+            self.tokscale = Arc::new(fresh);
         }
         let cal = TickCalendar::capture(self.tokscale.bucket_time_zone());
         if self.anchor.as_ref().is_some_and(|a| a.calendar_key != cal.calendar_key) {
@@ -706,9 +965,18 @@ impl Control {
             self.last_full_scan_at = 0;
             self.deferred_anchor_write = false;
         }
+        // An anchor without past ranges for this calendar (another week
+        // start, or saved by a collector without ranges) cannot compose them:
+        // rescan once rather than serve History-derived ranges all day.
+        let options = &self.config.options;
+        let ranges_stale = |a: &Anchor| {
+            options.native_ranges
+                && self.tokscale.windows_supported()
+                && a.native_past.as_ref().is_none_or(|p| !p.matches(&cal.day_key, options.week_starts_on))
+        };
         let anchored = request.today_only
             && !request.explicit_full
-            && self.anchor.as_ref().is_some_and(|a| a.date_key == cal.day_key);
+            && self.anchor.as_ref().is_some_and(|a| a.date_key == cal.day_key && !ranges_stale(a));
         let requested = request.targets.clone().unwrap_or_default();
         let targets =
             if anchored && can_target(self.partitions.as_deref(), &requested) { requested } else { Vec::new() };
@@ -716,13 +984,16 @@ impl Control {
             self.claimed_activity = self.interval_activity.claim(&targets);
         }
         let kind = if anchored { TickKind::Delta } else { TickKind::Full };
-        let info = TickInfo {
+        let history = self.plan_history(&request, &cal.day_key, pricing_changed);
+        let mut info = TickInfo {
             kind,
             reason: request.reason.clone(),
             targets: targets.clone(),
             day_key: cal.day_key.clone(),
             calendar_key: cal.calendar_key.clone(),
             explicit_full: request.explicit_full,
+            collected_at: Local::now(),
+            native_days: None,
         };
         let watch_tick = request.reason == "watch";
         let generation = self.generation;
@@ -733,21 +1004,37 @@ impl Control {
         let partitions = self.partitions.clone();
         let hooks = self.hooks.clone();
         let fingerprint = self.fingerprint();
+        let self_sync = self.config.self_sync;
+        let cancel = self.cancel.clone();
+        let amp = self.amp.clone();
+        let amp_snapshot =
+            (kind == TickKind::Full && !self.amp_in_flight).then(|| self.amp.as_ref().map(|a| a.snapshot())).flatten();
+        let force_sync = if request.explicit_full { SyncSelection::All } else { SyncSelection::None };
+        let source_sync = request.source_sync.clone();
+        let native_ranges = options.native_ranges;
+        let week_starts_on = options.week_starts_on;
+        let all_time_since = options.all_time_since.clone();
         self.in_flight = Some(request);
         let spawned = std::thread::Builder::new().name("tm-collector-tick".into()).spawn(move || {
             let started = Instant::now();
-            let collected_at = Local::now();
+            let collected_at = info.collected_at;
+            if self_sync {
+                run_self_syncs(&tokscale, &options, &info, &force_sync, &source_sync, amp.as_deref(), &cancel);
+            }
             for hook in hooks.iter() {
                 hook.before_scan(&info);
             }
             let result = (|| -> anyhow::Result<TickSuccess> {
-                let (mut summary, new_anchor, partitions, scanned) = match &anchor {
+                let (mut summary, new_anchor, partitions, scanned, past) = match &anchor {
                     Some(anchor) => {
                         let scan = delta_scan(&tokscale, &options, &cal, anchor, partitions.as_deref(), &info.targets)?;
-                        (scan.summary, None, scan.partitions, scan.scanned)
+                        (scan.summary, None, scan.partitions, scan.scanned, anchor.native_past.clone())
                     }
                     None => {
                         let scan = full_scan(&tokscale, &options, &cal)?;
+                        let past =
+                            scan.days.as_ref().map(|d| NativePastRanges::from_days(d, &cal.day_key, week_starts_on));
+                        info.native_days = scan.days.map(Arc::new);
                         let anchor = Anchor {
                             date_key: cal.day_key.clone(),
                             calendar_key: cal.calendar_key.clone(),
@@ -756,10 +1043,18 @@ impl Control {
                             all_time: scan.summary.all_time.clone(),
                             config_fingerprint: fingerprint,
                             full_scan_at_ms: now_ms(),
+                            native_past: past.clone(),
                         };
-                        (scan.summary, Some(Arc::new(anchor)), scan.partitions, Vec::new())
+                        (scan.summary, Some(Arc::new(anchor)), scan.partitions, Vec::new(), past)
                     }
                 };
+                if native_ranges
+                    && let Some(past) = past.as_ref().filter(|p| p.matches(&cal.day_key, week_starts_on))
+                    && let Some((ranges, windows)) = compose_native_ranges(past, &summary.today, &all_time_since)
+                {
+                    summary.ranges = ranges;
+                    summary.range_windows = windows;
+                }
                 for hook in hooks.iter() {
                     hook.after_scan(&info, &mut summary);
                 }
@@ -776,8 +1071,21 @@ impl Control {
                     partitions,
                 })
             })();
-            let outcome = TickOutcome { kind: info.kind, reason: info.reason.clone(), watch_tick, result };
+            let scan_ok = result.is_ok();
+            let history = history.filter(|_| scan_ok);
+            let outcome = TickOutcome {
+                kind: info.kind,
+                reason: info.reason.clone(),
+                watch_tick,
+                history_follows: history.is_some(),
+                amp_snapshot,
+                result,
+            };
             let _ = tx.send(Command::TickDone(generation, Box::new(outcome)));
+            if let Some(plan) = history {
+                let outcome = run_history(&tokscale, &options.clients, &cal.day_key, plan);
+                let _ = tx.send(Command::HistoryDone(generation, Box::new(outcome)));
+            }
         });
         if let Err(error) = spawned {
             self.in_flight = None;
@@ -786,7 +1094,6 @@ impl Control {
     }
 
     fn finish_tick(&mut self, outcome: TickOutcome) {
-        self.in_flight = None;
         let mut retry_full = false;
         match outcome.result {
             Ok(success) => {
@@ -794,20 +1101,29 @@ impl Control {
                 if let Some(anchor) = success.anchor {
                     self.anchor = Some(anchor);
                     self.last_full_scan_at = now_ms();
+                    if let (Some(amp), Some(snapshot)) = (&self.amp, outcome.amp_snapshot) {
+                        amp.mark_published(snapshot);
+                    }
                 }
                 self.partitions = Some(Arc::new(success.partitions));
                 self.initial_complete = true;
-                if std::env::var_os("TOKEN_MONITOR_COLLECTOR_LOG").is_some() {
+                if log_enabled() {
                     let r = &success.report;
                     eprintln!(
-                        "[collector] {:?} {} {}ms scope={} today={} month={} allTime={}",
+                        "[collector] {:?} {} {}ms scope={} today={} month={} allTime={} ranges={}",
                         r.kind,
                         r.reason,
                         r.duration.as_millis(),
                         if r.scanned.is_empty() { "all".to_string() } else { r.scanned.join(",") },
                         r.summary.today.totals.tokens,
                         r.summary.month.totals.tokens,
-                        r.summary.all_time.totals.tokens
+                        r.summary.all_time.totals.tokens,
+                        r.summary
+                            .ranges
+                            .iter()
+                            .map(|(k, p)| format!("{}:{}", k.id(), p.totals.tokens))
+                            .collect::<Vec<_>>()
+                            .join(","),
                     );
                 }
                 self.emit(CollectorEvent::Tick(success.report));
@@ -839,18 +1155,46 @@ impl Control {
             self.setup_watchers();
         }
         if retry_full {
-            let retry = TickRequest {
-                reason: "calendar-change".into(),
-                today_only: false,
-                targets: None,
-                explicit_full: false,
-                from_interval: false,
-            };
+            let retry = TickRequest::new("calendar-change", false, None);
             match &mut self.pending {
                 Some(pending) => pending.merge(retry),
                 None => self.pending = Some(retry),
             }
         }
+        if !outcome.history_follows {
+            self.complete_tick();
+        }
+    }
+
+    fn finish_history(&mut self, outcome: HistoryOutcome) {
+        match outcome.result {
+            Ok((graph, history)) => {
+                self.history_failed = false;
+                if outcome.full {
+                    self.history_baseline =
+                        Some(Arc::new(HistoryBaseline { graph, day_key: outcome.day_key, reconciled_at_ms: now_ms() }));
+                }
+                if log_enabled() {
+                    eprintln!(
+                        "[collector] history {} days={} total={}",
+                        if outcome.full { "full" } else { "today" },
+                        history.daily.len(),
+                        history.summary.total_tokens
+                    );
+                }
+                self.emit(CollectorEvent::History { history, full: outcome.full });
+            }
+            Err(error) => {
+                self.history_failed = true;
+                self.emit(CollectorEvent::Error { reason: "history".into(), message: format!("{error:#}") });
+            }
+        }
+        self.complete_tick();
+    }
+
+    /// The tick (and its History run) is over: start what queued meanwhile.
+    fn complete_tick(&mut self) {
+        self.in_flight = None;
         if let Some(next) = self.pending.take() {
             self.start_tick(next);
         }
@@ -861,9 +1205,68 @@ impl Control {
     }
 }
 
+/// `maybeSyncCursor` (and the explicit Amp import of a full scan) before a
+/// tick's scans, on the shared throttle: forced by an explicit full scan,
+/// at the source floor after a source event, else on the idle cadence.
+fn run_self_syncs(
+    tokscale: &Tokscale,
+    options: &CollectOptions,
+    info: &TickInfo,
+    force: &SyncSelection,
+    source: &SyncSelection,
+    amp: Option<&AmpImporter>,
+    cancel: &CancelToken,
+) {
+    let throttle = SelfSyncThrottle::global();
+    let tracked = |id: &str| options.clients.iter().any(|c| c == id);
+    let scoped = |id: &str| info.targets.is_empty() || info.targets.iter().any(|c| c == id);
+    if tracked("amp")
+        && force.selects(SelfSyncKind::Amp)
+        && let Some(amp) = amp
+    {
+        // `runTick` joins the import a manual refresh asked for.
+        let _ = amp.run(tokscale, throttle, force, source, cancel);
+    }
+    if tracked("cursor") && scoped("cursor") {
+        let kind = SelfSyncKind::Cursor;
+        let explicit = force.selects(kind);
+        let sync = CursorSyncOptions {
+            min_interval_ms: throttle.min_interval_for_tick(force, source, kind),
+            explicit,
+            backfill: matches!(force, SyncSelection::All),
+            timeout: None,
+        };
+        let outcome = sync_cursor(tokscale, throttle, sync, cancel);
+        if log_enabled() {
+            eprintln!("[collector] cursor sync: {outcome:?}");
+        }
+    }
+}
+
+/// One History graph: the whole history, or Today's bucket over the
+/// baseline (`collectHistoryOnce`).
+fn run_history(tokscale: &Tokscale, clients: &[String], day_key: &str, plan: HistoryPlan) -> HistoryOutcome {
+    let full = matches!(plan, HistoryPlan::Full);
+    let result = (|| {
+        let raw = crate::graph::run_graph(tokscale, clients, (!full).then_some(day_key))?;
+        if !full && !raw.get("contributions").is_some_and(serde_json::Value::is_array) {
+            anyhow::bail!("Tokscale graph is missing contributions");
+        }
+        let fresh = history::parse_graph(&raw);
+        let graph = match &plan {
+            HistoryPlan::Full => fresh,
+            HistoryPlan::Today(baseline) => merge_today_graph(&baseline.graph, fresh, day_key),
+        };
+        let normalized = history::normalize_history(&graph, day_key, history::DEFAULT_CAP_DAYS);
+        Ok((graph, normalized))
+    })();
+    HistoryOutcome { full, day_key: day_key.to_string(), result }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tm_core::history::Day;
 
     #[test]
     fn schedule_follows_collection_mode() {
@@ -877,12 +1280,8 @@ mod tests {
 
     #[test]
     fn coalesced_requests_stay_full_unless_all_today_only() {
-        let req = |today_only, targets: Option<Vec<&str>>| TickRequest {
-            reason: "watch".into(),
-            today_only,
-            targets: targets.map(|t| t.into_iter().map(String::from).collect()),
-            explicit_full: false,
-            from_interval: false,
+        let req = |today_only, targets: Option<Vec<&str>>| {
+            TickRequest::new("watch", today_only, targets.map(|t| t.into_iter().map(String::from).collect()))
         };
         let mut a = req(true, Some(vec!["claude"]));
         a.merge(req(true, Some(vec!["codex"])));
@@ -890,16 +1289,43 @@ mod tests {
         assert_eq!(a.targets, Some(vec!["claude".to_string(), "codex".to_string()]));
         a.merge(req(true, Some(vec![])));
         assert_eq!(a.targets, None);
-        a.merge(req(false, Some(vec!["claude"])));
+        let mut forced = req(false, Some(vec!["claude"]));
+        forced.force_history = true;
+        forced.source_sync = SyncSelection::Kinds(vec![SelfSyncKind::Cursor]);
+        a.merge(forced);
         assert!(!a.today_only);
+        assert!(a.force_history);
+        assert!(a.source_sync.selects(SelfSyncKind::Cursor));
     }
 
     #[test]
     fn fingerprint_covers_clients_window_projects_and_pricing() {
         let mut c = RuntimeConfig::new(CollectOptions::default(), "live", 300_000);
-        let a = c.fingerprint("bin:1");
-        assert_ne!(a, c.fingerprint("bin:2"));
+        let a = c.fingerprint("bin:1", "p1");
+        assert_ne!(a, c.fingerprint("bin:2", "p1"));
+        assert_ne!(a, c.fingerprint("bin:1", "p2"));
+        c.extra_fingerprint = "custom".into();
+        assert_ne!(a, c.fingerprint("bin:1", "p1"));
+        c.extra_fingerprint.clear();
         c.options.projects = false;
-        assert_ne!(a, c.fingerprint("bin:1"));
+        assert_ne!(a, c.fingerprint("bin:1", "p1"));
+    }
+
+    #[test]
+    fn today_history_replaces_only_todays_bucket() {
+        let day = |date: &str, tokens| Day { date: date.into(), tokens, ..Day::default() };
+        let baseline = Graph { contributions: vec![day("2026-12-16", 5), day("2026-12-18", 1)], time_metrics: None };
+        let fresh = Graph { contributions: vec![day("2026-12-18", 9), day("2026-12-17", 99)], time_metrics: None };
+        let merged = merge_today_graph(&baseline, fresh, "2026-12-18");
+        let rows: Vec<(&str, u64)> = merged.contributions.iter().map(|d| (d.date.as_str(), d.tokens)).collect();
+        assert_eq!(rows, vec![("2026-12-16", 5), ("2026-12-18", 9)]);
+    }
+
+    #[test]
+    fn watch_batches_name_their_self_synced_clients() {
+        let s = Control::source_sync_for(&["claude".into(), "cursor".into()]);
+        assert!(s.selects(SelfSyncKind::Cursor));
+        assert!(!s.selects(SelfSyncKind::Amp));
+        assert_eq!(Control::source_sync_for(&["claude".into()]), SyncSelection::None);
     }
 }

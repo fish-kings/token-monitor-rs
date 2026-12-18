@@ -414,7 +414,12 @@ mod tests {
     }
 
     fn summary(tokens: u64) -> UsageSummary {
-        UsageSummary { today: period("one", tokens), month: period("one", tokens), all_time: period("one", tokens) }
+        UsageSummary {
+            today: period("one", tokens),
+            month: period("one", tokens),
+            all_time: period("one", tokens),
+            ..Default::default()
+        }
     }
 
     fn tokens(store: &SessionUsageArchive, kind: PeriodKind) -> Option<u64> {
@@ -496,8 +501,12 @@ mod tests {
         let mut store = SessionUsageArchive::open(&dir.db()).unwrap();
         let initial = summary(500);
         store.capture(&ScanRecord::summary(ScanKind::Full, &initial), &stamp(0)).unwrap();
-        let zero =
-            UsageSummary { today: Period::default(), month: Period::default(), all_time: initial.all_time.clone() };
+        let zero = UsageSummary {
+            today: Period::default(),
+            month: Period::default(),
+            all_time: initial.all_time.clone(),
+            ..Default::default()
+        };
         store.capture(&ScanRecord::summary(ScanKind::Full, &zero), &stamp(1)).unwrap();
         let row = |conn: &Connection| -> (String, i64) {
             conn.query_row("SELECT entry_json, revision FROM sessions WHERE session_key = 'codex:one'", [], |r| {

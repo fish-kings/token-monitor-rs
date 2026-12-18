@@ -12,8 +12,9 @@ use std::sync::{Arc, Condvar, Mutex};
 
 use chrono::{DateTime, Local, Offset};
 use serde_json::{Map, Value, json};
-use tm_core::UsageSummary;
+use tm_core::ranges::NativePastRanges;
 use tm_core::usage::{Period, Session, Totals};
+use tm_core::{PeriodKind, UsageSummary};
 
 /// This app's restart file (upstream's is `collector-anchor.json`).
 pub const ANCHOR_FILE: &str = "rs-collector-anchor.json";
@@ -33,11 +34,19 @@ pub struct Anchor {
     pub config_fingerprint: String,
     /// When the full scan finished (ms since the epoch).
     pub full_scan_at_ms: i64,
+    /// The past part of the native ranges for `date_key` (`nativePastRanges`),
+    /// when the full scan reported day windows.
+    pub native_past: Option<NativePastRanges>,
 }
 
 impl Anchor {
     pub fn summary(&self) -> UsageSummary {
-        UsageSummary { today: self.today.clone(), month: self.month.clone(), all_time: self.all_time.clone() }
+        UsageSummary {
+            today: self.today.clone(),
+            month: self.month.clone(),
+            all_time: self.all_time.clone(),
+            ..Default::default()
+        }
     }
 
     pub fn to_json(&self) -> Value {
@@ -52,6 +61,7 @@ impl Anchor {
             "fullScanAt": DateTime::from_timestamp_millis(self.full_scan_at_ms)
                 .map(|d| d.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
                 .unwrap_or_default(),
+            "nativePastRanges": self.native_past.as_ref().map(past_to_json).unwrap_or(Value::Null),
         })
     }
 
@@ -71,8 +81,34 @@ impl Anchor {
                 .and_then(|t| DateTime::parse_from_rfc3339(&t).ok())
                 .map(|d| d.timestamp_millis())
                 .unwrap_or(0),
+            native_past: saved.get("nativePastRanges").and_then(past_from_json),
         })
     }
+}
+
+/// `nativePastRanges` in upstream's anchor shape: `todayKey`, `weekStartsOn`,
+/// `starts` and `periods` keyed by range name.
+fn past_to_json(past: &NativePastRanges) -> Value {
+    json!({
+        "todayKey": past.today_key,
+        "weekStartsOn": past.week_starts_on,
+        "starts": Value::Object(past.starts.iter().map(|(k, v)| (k.id().to_string(), json!(v))).collect()),
+        "periods": Value::Object(past.periods.iter().map(|(k, p)| (k.id().to_string(), period_to_json(p))).collect()),
+    })
+}
+
+fn past_from_json(v: &Value) -> Option<NativePastRanges> {
+    let obj = v.as_object()?;
+    let mut past = NativePastRanges {
+        today_key: obj.get("todayKey")?.as_str()?.to_string(),
+        week_starts_on: obj.get("weekStartsOn")?.as_u64()? as u32,
+        ..Default::default()
+    };
+    for kind in PeriodKind::RANGES {
+        past.starts.insert(kind, obj.get("starts")?.get(kind.id())?.as_str()?.to_string());
+        past.periods.insert(kind, period_from_json(obj.get("periods")?.get(kind.id())?)?);
+    }
+    Some(past)
 }
 
 /// `collectionCalendarKey`: `<IANA zone>|<getTimezoneOffset()>` (minutes,
@@ -303,6 +339,7 @@ fn session_from_json(v: &Value) -> Session {
         last_active_ms: v.get("lastActiveMs").and_then(Value::as_i64),
         timed_output_tokens: n("timedOutputTokens"),
         timed_duration_ms: n("timedDurationMs"),
+        archived: false,
     }
 }
 
@@ -358,6 +395,7 @@ mod tests {
             all_time: p,
             config_fingerprint: "claude|2024-01-01|projects:on".into(),
             full_scan_at_ms: 1_700_000_000_123,
+            native_past: None,
         }
     }
 
@@ -369,6 +407,17 @@ mod tests {
         assert_eq!(a.all_time, b.all_time);
         assert_eq!(b.full_scan_at_ms, a.full_scan_at_ms);
         assert_eq!(b.calendar_key, a.calendar_key);
+    }
+
+    #[test]
+    fn native_past_ranges_round_trip() {
+        let mut a = sample();
+        let mut days = BTreeMap::new();
+        days.insert("2026-12-17".to_string(), a.today.clone());
+        a.native_past = Some(NativePastRanges::from_days(&days, "2026-12-18", 1));
+        let b = Anchor::from_json(&a.to_json()).unwrap();
+        assert_eq!(b.native_past, a.native_past);
+        assert!(b.native_past.unwrap().matches("2026-12-18", 1));
     }
 
     #[test]

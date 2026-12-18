@@ -62,6 +62,9 @@ pub enum Policy {
     Hermes,
     /// A root the user added: prune dependency / VCS trees.
     Custom,
+    /// Antigravity's data roots: `annotations/`, `conversations/` and the
+    /// first level of `brain/` (`ANTIGRAVITY_SOURCE_DIRS`).
+    Antigravity,
 }
 
 /// `CUSTOM_ROOT_PRUNED_DIRS`
@@ -109,6 +112,15 @@ impl Policy {
                 _ => true,
             },
             Policy::Custom => parts.iter().any(|p| CUSTOM_ROOT_PRUNED_DIRS.contains(p)),
+            Policy::Antigravity => {
+                const SOURCE_DIRS: [&str; 3] = ["annotations", "brain", "conversations"];
+                match parts {
+                    [first] => !SOURCE_DIRS.contains(first),
+                    [first, ..] if !SOURCE_DIRS.contains(first) => true,
+                    ["brain", ..] => parts.len() > 2,
+                    _ => false,
+                }
+            }
         }
     }
 }
@@ -240,6 +252,44 @@ pub fn client_source_roots(clients: &[String], env: &SourceEnv) -> Vec<SourceRoo
     add("prime-agent", home.join(".prime/agent/sessions"), Policy::All);
     add("prime-agent", home.join(".prime/agent/session-artifacts"), Policy::All);
     add("mcode", home.join(".minimax/v2/sessions"), Policy::All);
+    roots
+}
+
+/// Native source roots of the self-synced clients (`watchPolicy.js`
+/// `cursorDesktopWatchRoots` / `antigravityDataRoots`): an event there means
+/// the client wrote new usage that a self-sync must import.
+pub fn self_sync_roots(clients: &[String], env: &SourceEnv) -> Vec<SourceRoot> {
+    let home = &env.home;
+    let mut roots = Vec::new();
+    if clients.iter().any(|c| c == "cursor") {
+        let mut dirs = Vec::new();
+        if cfg!(target_os = "macos") {
+            dirs.push(home.join("Library/Application Support/Cursor/User/globalStorage"));
+        } else if cfg!(windows) {
+            if let Some(app_data) = env.vars.get("APPDATA") {
+                dirs.push(PathBuf::from(app_data).join("Cursor/User/globalStorage"));
+            }
+            dirs.push(home.join("AppData/Roaming/Cursor/User/globalStorage"));
+        } else {
+            dirs.push(home.join(".config/Cursor/User/globalStorage"));
+        }
+        dirs.dedup();
+        // Only `state.vscdb` and its WAL; never extension storage.
+        roots.extend(dirs.into_iter().map(|dir| SourceRoot {
+            client: "cursor".into(),
+            dir,
+            policy: Policy::DirectDb("state.vscdb"),
+        }));
+    }
+    if clients.iter().any(|c| c == "antigravity") {
+        for name in ["antigravity", "antigravity-ide", "antigravity-backup"] {
+            roots.push(SourceRoot {
+                client: "antigravity".into(),
+                dir: home.join(".gemini").join(name),
+                policy: Policy::Antigravity,
+            });
+        }
+    }
     roots
 }
 

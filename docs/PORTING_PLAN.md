@@ -58,24 +58,36 @@ token-monitor-rs/
 ## 4. 进度
 
 - **M1：已完成。** 主窗口骨架和 Tools 视图都已实现，数据来自真实的 tokscale 扫描。已与上游的 `collector-anchor.json` 核对：除 Claude 外各客户端数字完全一致，Claude 的差值正好等于快照之后新增的用量。
-  - 尚未实现：置顶按钮（M7）、数字滚动动画、文件监听（M4，目前是按 `refreshMs` 定时全量扫描）。主题/浅色模式已在 M3 完成。
+  - 尚未实现：置顶按钮（M7）、数字滚动动画。文件监听已在 M4 完成。主题/浅色模式已在 M3 完成。
 - **M2：已完成。** Home、Models、Sessions（含会话详情）、Projects、Devices、Trends 六个视图都已移植，真实数据和演示数据（`TOKEN_MONITOR_DEMO=1`）下都用 GPUI Kit driver 截图核对过。
   - 外壳：从 Home 模块打开的视图会显示 “Back to Home” 返回行（上游 `#viewBackRow`，`homeReturnVisible` 逻辑）；视图菜单会遮挡下层点击；`collected_at` 记录最近一次成功采集的时间，Devices 的 “Synced …” 用它计算。
   - 设置：`deviceId`、`showToolIcons`、`homeModuleOrder`、`hiddenHomeModules`、`homeModuleCounts` 已并入 `Settings`（默认值与上游 `homeModulePreferences.js` 一致）。`showToolIcons` 关闭时，Tools/Models/Sessions/Projects/Devices/Home 的行标记都退回为彩色圆点，与上游 `iconKindFor` 一致。
   - **Models**：按 token 排行、厂商图标与颜色、未归属余量行、按工具展开明细。排行指标已在 M3 的主画面设置中持久化。尚未实现：模型名的 NFC 规范化。
   - **Projects**：项目行、按工具/模型的渐变进度条和占比展开、底部切换。Tools/Models 明细模式已在 M3 持久化（`projectBreakdownMode`）。尚未实现：标签的 NFC 规范化。
-  - **Sessions**：排序（Newest/Tokens）、搜索、工具过滤与小计、分页、会话详情（模型、token 构成、速率、复制 id）。尚未实现：逐条 prompt 的交互详情（需要 transcript 读取器，M4）、reasoning effort / 子代理 / 实时上下文仪表（M4）、归档会话（M4，依赖 SQLite 归档）。
+  - **Sessions**：排序（Newest/Tokens）、搜索、工具过滤与小计、分页、会话详情（模型、token 构成、速率、复制 id）。尚未实现：逐条 prompt 的交互详情（需要 transcript 读取器，M4）、reasoning effort / 子代理 / 实时上下文仪表（M4）。归档会话已在 M4 完成。
   - **Trends**：日/月柱状图、悬停提示、活跃天数/连续天数/活跃时长/峰值卡片，历史来自 `tokscale graph`。尚未实现：点击图表打开 Dashboard（Dashboard 窗口不在当前范围内）、柱子入场动画。
   - **Devices**：本机记录（系统图标、“you” 标记、按工具/模型展开、系统版本、Synced 时间）。尚未实现：多设备（需要同步，M6）。
   - **Home**：Tools/Models/Sessions/Devices 模块，按保存的顺序/隐藏/数量渲染，点击模块进入对应视图。尚未实现：Limits 模块（M5）、Subscriptions 模块（M8）、Trends 热力图模块（随 Dashboard）、会话的 waiting/ended 状态（M4）。
-  - 计划内但顺延：Status（服务状态）视图移到 M8；MONTH 下拉里的固定区间（昨天/本周/近 7 天/近 30 天）移到 M4（需要窗口扫描与历史对账）。
+  - 计划内但顺延：Status（服务状态）视图移到 M8；MONTH 下拉里的固定区间（昨天/本周/近 7 天/近 30 天）已在 M4 完成。
 - **M3：已完成。** 设置面板（通用 / 主画面 / 外观 / 采集四个分区）、主题与外观、7 种界面语言（另有“跟随系统”）的 i18n 都已移植，并用 GPUI Kit driver 在简体中文和日本語下逐个视图与设置面板截图核对过（CJK 文字没有溢出）。
   - **i18n**：`assets/locales/*.json` 由上游 `i18n.js` 生成，`crate::i18n::t` / `t_with` 使用与上游完全相同的 key（`key@<platform>` 变体、`{name}` 占位、西语复数单位都一致）。外壳、所有视图（空状态、明细行、Tokens/模型切换、Home 模块标题与“N 个运行中”、Sessions 搜索/小计/分页、Devices 相对时间与 “Synced …”、Trends 区间与统计卡）和设置面板都已翻译；tm-core 自己格式化的文案通过 `tm_core::l10n` 钩子跟随当前语言。上游本身没有翻译的文字保持英文：DAY/MONTH/TOTAL 分段标签、TOTAL TOKENS、`calls`、`tok/s`、`you` 标记、图表提示里的 `tokens`。数字用 `en-US` 千分位（与上游 `formatNumber` 一致）；切换语言后整个窗口重新渲染，输入框的占位文字同步更新。
   - **外观**：主题预设/自定义配色/主题代码、玻璃不透明度与深度、文字大小（`theme::ts`，总数大字与图标按钮不缩放，与上游一致）、界面/显示字体；“用量显示”卡片的简写总 Token（`#totalTokensCompact`，`tm_core::compact` 移植 `compactTokens.js`，中日韩语言下可选万/億单位）；高级里的实时指示器、工具图标、标题改用图标（关闭时标题显示 “Token Monitor”，放不下时与上游一样收成 Σ）。总数字号按上游 `fitTotalNumber` 自动缩小，避免和简写徽标挤出省略号。
   - **采集 / Tools 偏好**：已追踪工具列表按上游 `orderedClients` 排序，每行有眼睛（`hiddenClients`）、图钉（`pinnedClients`）和拖拽排序（`clientDisplayOrder`，拖动只在置顶块内时仍是置顶调整，否则转为显式顺序并清空置顶，与 `clientDisplayOrderCommit` 一致），以及重置顺序按钮；Tools 视图按 `toolRowsForPeriod` 应用这三项（`tm_core::client_prefs`）。上游 Home 的工具模块不应用这些偏好，这里也一样。
   - **持久化**：上游 `settings.json` 对重写版只读——启动时读它作为基础，再叠加本应用自己的 `rs-settings.json`（同目录、同样的 key 名和格式），保存只写 `rs-settings.json`，并保留其中未知的 key。这样不会影响用户已安装的 Electron 版。
-  - 顺延的设置：固定区间标签页（periodTabOrder 等）→ M4；开机自启、窗口行为、托盘、快捷键、“交换设置与刷新按钮” → M7；Limits → M5；同步/Hub → M6；订阅、导出、Discord、诊断、模型定价、紧凑明细数字、live token rate → M8。
+  - 顺延的设置：固定区间标签页布局（periodTabOrder）→ M4 之后（默认统计范围已在 M4 完成）；开机自启、窗口行为、托盘、快捷键、“交换设置与刷新按钮” → M7；Limits → M5；同步/Hub → M6；订阅、导出、Discord、诊断、模型定价、紧凑明细数字、live token rate → M8。
   - GPUI 无法照搬的外观项（不渲染控件）：macOS vibrancy / Liquid Glass 与 Windows Acrylic/Mica 等原生玻璃样式及其着色（tint）、背景图片、数字滚动动画、减少动态效果。
+- **M4：已完成。** 常驻采集器（`tm_collector::runtime`）对齐上游 `collector.js`：文件监听 + Live/Smart/Interval 三种模式、全量/增量锚点（`rs-collector-anchor.json`）、会话归档、项目根、定价权威、Cursor/Amp 自同步、自定义扫描路径、WSL 钩子、历史对账都已接入应用；MONTH 下拉的固定区间（本月/昨天/本周/近 7 天/近 30 天）在每个视图生效。
+  - **固定区间**：全量扫描在同一个 `--window` 进程里多报 29 个过去日（`d<YYYY-MM-DD>`，上游 `usage/scanWindows.js`），锚点保存 `nativePastRanges`，增量 tick 用“过去区间 + 新 Today”组合（`composeNativeRanges`，`tm_core::ranges`）；日历或周起始与锚点不符时触发一次全量重扫。周起始按系统区域的 CLDR 规则（`weekStartsOn`）。标题栏 MONTH 位显示当前区间（YDAY/WEEK/7D/30D），选中时再点打开 `#monthPeriodMenu`；所选区间写回 `periodMonthMode`，主画面 → 统计与货币里有“默认统计范围”。Tools/Models/Sessions/Projects/Devices/Home 都按所选区间渲染；Trends 与上游一样保留按月柱状图，活跃时长/峰值卡片描述所选区间。scanner 不支持 `--window`（或区间尚未组合）时退回由 History 推导（`fixedPeriodSnapshot`：总量、工具、模型；Sessions/Projects 显示“此范围不提供会话/项目明细”，加载中/历史关闭/不可用显示对应提示，总数显示 “—”）。
+  - **会话归档**：`SessionArchiveHook` 在每次扫描后 capture 到 `rs-session-usage-archive.sqlite`（首次只读地用上游 `session-usage-archive.sqlite` 播种），再把来源已删除的会话回放进 Today/Month/All Time 和各固定区间并标记 `archived`（Sessions 活动行以“已归档”开头）。设置 → 采集 → 数据保留：`sessionUsageArchiveEnabled` 开关、当前保留数量、“清除保留数据”（确认后在后台删除并全量重扫）。
+  - **项目根**：`ProjectRootHook` 在发布前把 linked worktree 的会话归到所属仓库（`rs-project-roots.json`）。
+  - **定价**：每个 tick 计算 pricing revision（目录 + `custom-pricing.json` + 二进制），变化即丢弃锚点并强制历史对账；`PricingCatalogRefresher` 在后台刷新过期目录，扫描始终 `--offline`。
+  - **自同步**：Cursor 在 tick 扫描前按共享节流同步（空闲 5 分钟、源事件 10 秒、Full scan 强制并回填）；Amp 导入在 loop 里独立运行，写入线程后触发全量 + 历史扫描，否则只对 Amp 做 Today tick。Cursor（`state.vscdb`）与 Antigravity 数据目录已加入监听根。
+  - **自定义扫描路径**：`customScanPaths` → 扫描器的 `TOKSCALE_EXTRA_DIRS`、锚点指纹和额外监听根；设置 → 采集里支持自定义路径的工具行可展开“来源”分组，添加（系统目录选择器，同时开启追踪）/删除路径，超限提示与上游一致。
+  - **WSL**：`WslHook`（仅 Windows 且 `wslScanEnabled` 开启时注册）在全量 tick 串行扫描运行中的发行版并冻结到下一次全量；WSL 有用量时不组合固定区间。设置卡片只在 Windows 上显示。
+  - **History**：历史对账移进采集器（Trends 不再自己拉取）：启动、每 6 小时、Full scan、定价变化、Amp 导入、跨日时跑完整 `tokscale graph`，其余按 History 间隔只刷新 Today 桶并合并到基线；结果经 `CollectorEvent::History` 推给 Trends 和区间回退。
+  - Full scan 按钮改为 `CollectorHandle::refresh(true)`（不再重启采集器）。
+  - 验证：`TM_VERIFY=1 cargo run -p tm-collector --example runtime` 中每个增量 tick 的 Today/Month/All Time 与 4 个固定区间都和随后的全量扫描一致；运行中 `lsof` 只看到 `rs-*` 文件，上游 `collector-anchor.json` / `session-usage-archive.sqlite` / `settings.json` / `project-roots.json` 从不被本应用写入。
+  - 顺延：自定义区间标签页布局（`periodTabOrder`）、Antigravity 自同步运行（selfsync 未移植）、Cursor 源事件的追补定时器（目前等下一个 tick 或 5 分钟节流）、健康面板其他分组（来源探测、同步状态、修复）、每日历史归档（`daily-history-calendars.json`）、Codex Dots 本地账本、旧版 `session-usage-archive.json` 迁移；WSL 只在 macOS 上编译过非 Windows 分支，未在 Windows 实测。
 - 工具链：GPUI 0.3 依赖 Rust 1.100 才稳定的标准库 API，项目通过 `rust-toolchain.toml` 固定在 1.100，并带上 rustfmt / clippy 组件（`rustfmt.toml` 设定行宽 120）；`cargo clippy --workspace --all-targets --features driver` 无警告。
 
 ## 5. 无法“像素级一致”的地方（提前说明）

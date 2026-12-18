@@ -3,9 +3,9 @@
 //! settings in `#mainViewInspector`) and the Stats & currency card.
 //!
 //! View ordering follows `viewDisplayPreferences.js` and
-//! `shownViewDisplayOrder` / `onViewDisplayReorder` in `app.js`. Period tab
-//! choices and the default usage range are not offered: the collector only
-//! produces the Day / Month / Total windows.
+//! `shownViewDisplayOrder` / `onViewDisplayReorder` in `app.js`. The default
+//! usage range (`periodMonthModeInput`) is offered; custom period tab
+//! layouts (`periodTabOrder`) are not ported yet.
 
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -594,6 +594,27 @@ impl TokenMonitor {
         );
 
         let rate_row = (code != "USD").then(|| self.render_currency_rate(&code, cx));
+
+        // `.period-default-setting`: `periodMonthModeInput`.
+        let mode = self.settings.month_mode();
+        let range_reset: Option<(&'static str, OnAct)> = (mode != tm_core::PeriodKind::Month).then_some((
+            "reset-period-month-mode",
+            (|this: &mut TokenMonitor, _: &mut Window, cx: &mut Context<TokenMonitor>| {
+                this.set_default_usage_range(tm_core::PeriodKind::Month, cx)
+            }) as OnAct,
+        ));
+        let range_title = item_title(t("periodRange.settingsTitle"), range_reset, cx);
+        let range_options = tm_core::PeriodKind::MONTH_MODES
+            .iter()
+            .map(|k| SelectOption::new(k.id(), t(&format!("periodRange.{}", k.id()))))
+            .collect();
+        let range_select = self.render_select(
+            "period-month-mode",
+            mode.id(),
+            range_options,
+            |this, value, _, cx| this.set_default_usage_range(tm_core::PeriodKind::month_mode(value), cx),
+            cx,
+        );
         div()
             .flex()
             .flex_col()
@@ -604,6 +625,11 @@ impl TokenMonitor {
             .border_color(theme::line())
             .rounded(px(12.))
             .child(div().text_size(theme::ts(10.)).text_color(theme::muted()).child(t("settings.main.statsCurrency")))
+            .child(
+                settings_item(range_title, range_select, false)
+                    .mt(px(8.))
+                    .child(item_desc(t("periodRange.settingsNote"))),
+            )
             .child(settings_item(title, select, false).mt(px(8.)))
             .children(rate_row)
     }

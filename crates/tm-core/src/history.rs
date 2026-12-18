@@ -551,7 +551,8 @@ impl TrendSeries {
         let (key, english) = match period {
             PeriodKind::Today => ("trends.range.week", "Last 7 days"),
             PeriodKind::Month => ("trends.range.month", "This month"),
-            PeriodKind::AllTime => ("trends.range.year", "By month"),
+            // A fixed range keeps the long-range monthly context (`renderTrends`).
+            _ => ("trends.range.year", "By month"),
         };
         crate::l10n::tr(key, english, &[])
     }
@@ -570,7 +571,8 @@ fn preview_daily(history: &History) -> &[Day] {
 pub fn trend_series(history: &History, period: PeriodKind, today_key: &str, today_total: u64) -> TrendSeries {
     let daily = preview_daily(history);
     match period {
-        PeriodKind::AllTime => {
+        // Fixed ranges keep the established monthly view (`renderTrends`).
+        PeriodKind::AllTime | PeriodKind::Yesterday | PeriodKind::Week | PeriodKind::Last7 | PeriodKind::Last30 => {
             let n = history.monthly.len();
             let points = history.monthly[n.saturating_sub(PREVIEW_MONTHLY_MONTHS)..]
                 .iter()

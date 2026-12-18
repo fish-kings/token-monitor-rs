@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use anyhow::{Result, bail};
 use chrono::Local;
 use tm_core::UsageSummary;
+use tm_core::ranges::native_range_past_days;
 use tm_core::usage::{
     Period, UNATTRIBUTED_USAGE_CLIENT, apply_period_delta, merge_periods, partitions_from_report, period_from_report,
     period_has_usage,
@@ -55,21 +56,38 @@ impl std::fmt::Display for CalendarChanged {
 
 impl std::error::Error for CalendarChanged {}
 
-/// A full tick's result: the summary and Today's client partitions.
+/// A full tick's result: the summary, Today's client partitions and, when
+/// native ranges are on and the scanner has day windows, the past days.
 pub struct FullScan {
     pub summary: UsageSummary,
     pub partitions: Partitions,
+    /// Past local day → that day's period (`nativeRangeDays`).
+    pub days: Option<BTreeMap<String, Period>>,
 }
 
 /// Today, Month and All Time from one `--window` scan (three serial scans on
-/// older binaries), in the captured calendar.
+/// older binaries), in the captured calendar. With `native_ranges` the same
+/// spawn also reports the 29 past days (`planScanWindows`); a binary without
+/// `--window` never pays for them.
 pub fn full_scan(tokscale: &Tokscale, options: &CollectOptions, cal: &TickCalendar) -> Result<FullScan> {
-    let windows = [
-        ("today", cal.day_key.as_str(), cal.day_key.as_str()),
-        ("month", cal.month_start.as_str(), cal.day_key.as_str()),
-        ("allTime", options.all_time_since.as_str(), ""),
+    let mut windows: Vec<(String, String, String)> = vec![
+        ("today".into(), cal.day_key.clone(), cal.day_key.clone()),
+        ("month".into(), cal.month_start.clone(), cal.day_key.clone()),
+        ("allTime".into(), options.all_time_since.clone(), String::new()),
     ];
-    let reports = tokscale.scan_windows(&windows, options)?;
+    let past_days = if options.native_ranges { native_range_past_days(&cal.day_key) } else { Vec::new() };
+    windows.extend(past_days.iter().map(|day| (format!("d{day}"), day.clone(), day.clone())));
+    let borrowed: Vec<(&str, &str, &str)> =
+        windows.iter().map(|(n, s, u)| (n.as_str(), s.as_str(), u.as_str())).collect();
+    let (reports, days) = match tokscale.try_scan_windows(&borrowed, options)? {
+        Some(reports) => {
+            let days = (!past_days.is_empty()).then(|| {
+                past_days.iter().zip(&reports[3..]).map(|(d, r)| (d.clone(), period_from_report(r))).collect()
+            });
+            (reports, days)
+        }
+        None => (tokscale.scan_windows(&borrowed[..3], options)?, None),
+    };
     cal.assert_unchanged(tokscale.bucket_time_zone())?;
     let partitions = partitions_from_report(&reports[0]);
     Ok(FullScan {
@@ -77,8 +95,10 @@ pub fn full_scan(tokscale: &Tokscale, options: &CollectOptions, cal: &TickCalend
             today: merge_periods(partitions.values()),
             month: period_from_report(&reports[1]),
             all_time: period_from_report(&reports[2]),
+            ..Default::default()
         },
         partitions,
+        days,
     })
 }
 
@@ -188,7 +208,7 @@ pub fn delta_scan(
     let today = merge_periods(partitions.values());
     let month = apply_period_delta(&anchor.month, &today, &anchor.today);
     let all_time = apply_period_delta(&anchor.all_time, &today, &anchor.today);
-    Ok(DeltaScan { summary: UsageSummary { today, month, all_time }, partitions, scanned })
+    Ok(DeltaScan { summary: UsageSummary { today, month, all_time, ..Default::default() }, partitions, scanned })
 }
 
 #[cfg(test)]

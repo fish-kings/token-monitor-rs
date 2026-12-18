@@ -413,8 +413,12 @@ pub fn collect_wsl_usage(
             }
         }
     }
-    usage.summary =
-        UsageSummary { today: merge_periods(&today), month: merge_periods(&month), all_time: merge_periods(&all_time) };
+    usage.summary = UsageSummary {
+        today: merge_periods(&today),
+        month: merge_periods(&month),
+        all_time: merge_periods(&all_time),
+        ..Default::default()
+    };
     Ok(usage)
 }
 

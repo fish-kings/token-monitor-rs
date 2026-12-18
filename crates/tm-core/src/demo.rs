@@ -360,7 +360,8 @@ fn add_sessions(summary: &mut UsageSummary, now_ms: i64) {
 
 /// [`summary`] with demo sessions timed relative to `now_ms`.
 pub fn summary_at(now_ms: i64) -> UsageSummary {
-    let mut summary = UsageSummary { today: period(0.0764), month: period(1.0), all_time: period(3.42) };
+    let mut summary =
+        UsageSummary { today: period(0.0764), month: period(1.0), all_time: period(3.42), ..Default::default() };
     add_sessions(&mut summary, now_ms);
     summary
 }

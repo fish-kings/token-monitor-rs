@@ -85,6 +85,15 @@ pub struct Settings {
     pub pinned_clients: String,
     pub client_display_order: String,
     pub appearance: appearance::AppearanceSettings,
+    /// `periodMonthMode`: the MONTH tab's range (`month`, `yesterday`,
+    /// `week`, `last7`, `last30`).
+    pub period_month_mode: String,
+    /// `sessionUsageArchiveEnabled`: keep deleted sessions' usage.
+    pub session_archive_enabled: bool,
+    /// `wslScanEnabled` (Windows only).
+    pub wsl_scan_enabled: bool,
+    /// `customScanPaths`: `{ clientId: [dir, …] }` extra scanner roots.
+    pub custom_scan_paths: Value,
     /// The upstream `settings.json`, when one was read.
     pub source: Option<PathBuf>,
     /// Where `save` writes (`<data dir>/rs-settings.json`).
@@ -136,6 +145,10 @@ impl Default for Settings {
             pinned_clients: String::new(),
             client_display_order: String::new(),
             appearance: appearance::AppearanceSettings::default(),
+            period_month_mode: "month".into(),
+            session_archive_enabled: true,
+            wsl_scan_enabled: false,
+            custom_scan_paths: Value::Object(Map::new()),
             source: None,
             rs_path: None,
         }
@@ -236,7 +249,18 @@ impl Settings {
         settings.pinned_clients = saved.get("pinnedClients").and_then(id_list).unwrap_or_default();
         settings.client_display_order = saved.get("clientDisplayOrder").and_then(id_list).unwrap_or_default();
         settings.appearance = appearance::AppearanceSettings::from_json(saved);
+        settings.period_month_mode =
+            tm_core::PeriodKind::month_mode(str_of("periodMonthMode").unwrap_or("month")).id().to_string();
+        settings.session_archive_enabled = bool_of("sessionUsageArchiveEnabled") != Some(false);
+        settings.wsl_scan_enabled = bool_of("wslScanEnabled") == Some(true);
+        settings.custom_scan_paths =
+            tm_collector::scan_paths::normalized_value(saved.get("customScanPaths").unwrap_or(&Value::Null));
         settings
+    }
+
+    /// The MONTH tab's selection (`normalizeMonthMode(periodMonthMode)`).
+    pub fn month_mode(&self) -> tm_core::PeriodKind {
+        tm_core::PeriodKind::month_mode(&self.period_month_mode)
     }
 
     /// Every managed key, in upstream names and formats.
@@ -269,6 +293,10 @@ impl Settings {
         out.insert("pinnedClients".into(), json!(self.pinned_clients));
         out.insert("clientDisplayOrder".into(), json!(self.client_display_order));
         self.appearance.write_json(out);
+        out.insert("periodMonthMode".into(), json!(self.period_month_mode));
+        out.insert("sessionUsageArchiveEnabled".into(), json!(self.session_archive_enabled));
+        out.insert("wslScanEnabled".into(), json!(self.wsl_scan_enabled));
+        out.insert("customScanPaths".into(), self.custom_scan_paths.clone());
     }
 
     /// Write `rs-settings.json` (never the upstream `settings.json`).

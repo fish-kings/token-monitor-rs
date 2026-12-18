@@ -155,6 +155,9 @@ pub struct Session {
     /// Matched timed output for generation speed (`performance`).
     pub timed_output_tokens: u64,
     pub timed_duration_ms: u64,
+    /// Replayed from the session archive: its source files are gone
+    /// (`archived: true` upstream; presentation only, never persisted).
+    pub archived: bool,
 }
 
 impl Session {
@@ -822,6 +825,7 @@ impl Session {
             last_active_ms: b.last_active_ms.max(f.last_active_ms),
             timed_output_tokens: n(b.timed_output_tokens, f.timed_output_tokens, a.timed_output_tokens),
             timed_duration_ms: n(b.timed_duration_ms, f.timed_duration_ms, a.timed_duration_ms),
+            archived: false,
         }
     }
 }

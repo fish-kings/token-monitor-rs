@@ -42,7 +42,12 @@ fn one(tokens: Option<u64>, client: &str) -> Period {
 }
 
 fn summary(tokens: Option<u64>, client: &str) -> UsageSummary {
-    UsageSummary { today: one(tokens, client), month: one(tokens, client), all_time: one(tokens, client) }
+    UsageSummary {
+        today: one(tokens, client),
+        month: one(tokens, client),
+        all_time: one(tokens, client),
+        ..Default::default()
+    }
 }
 
 fn capture_summary(archive: &mut SessionArchive, kind: ScanKind, s: &UsageSummary, now: &Stamp) -> Changes {
@@ -123,6 +128,7 @@ fn captures_and_reapplies_missing_sessions_without_double_counting_live_ones() {
         today: period(&[session("claude", "a", 10), session("codex", "b", 20)]),
         month: period(&[session("claude", "a", 10), session("codex", "b", 20)]),
         all_time: period(&[session("claude", "a", 10), session("codex", "b", 20)]),
+        ..Default::default()
     };
     capture_summary(&mut archive, ScanKind::Full, &s, &at());
     // Only `a` is still live (with more usage); `b`'s source is gone.
@@ -344,7 +350,12 @@ fn confirmed_zeros_reject_a_delayed_capture() {
     let mut archive = SessionArchive::default();
     let initial = summary(Some(500), "codex");
     capture_summary(&mut archive, ScanKind::Full, &initial, &minute(0));
-    let zero = UsageSummary { today: Period::default(), month: Period::default(), all_time: initial.all_time.clone() };
+    let zero = UsageSummary {
+        today: Period::default(),
+        month: Period::default(),
+        all_time: initial.all_time.clone(),
+        ..Default::default()
+    };
     capture_summary(&mut archive, ScanKind::Full, &zero, &minute(1));
     assert_eq!(tokens(&archive, "codex:one", PeriodKind::Today), Some(0));
     let confirmed = capture_summary(&mut archive, ScanKind::Full, &zero, &minute(3));
@@ -580,7 +591,7 @@ fn watch_ticks_without_past_days_leave_the_retained_days_alone() {
     let mut archive = SessionArchive::default();
     full_tick(&mut archive, period(&[row("s", 30)]), days(vec![(day(1), period(&[row("s", 30)]))]), &now());
     let other = period(&[row("other", 1)]);
-    let s = UsageSummary { today: other.clone(), month: other.clone(), all_time: other };
+    let s = UsageSummary { today: other.clone(), month: other.clone(), all_time: other, ..Default::default() };
     capture_summary(&mut archive, ScanKind::Watch, &s, &now().plus_ms(60_000));
     assert_eq!(archive.sessions["claude:s"].days[&day(1)].session.totals.tokens, 30);
 }
@@ -589,7 +600,7 @@ fn watch_ticks_without_past_days_leave_the_retained_days_alone() {
 fn a_today_that_ends_becomes_a_retained_day() {
     let mut archive = SessionArchive::default();
     let p = period(&[row("same-day", 10)]);
-    let s = UsageSummary { today: p.clone(), month: p.clone(), all_time: p };
+    let s = UsageSummary { today: p.clone(), month: p.clone(), all_time: p, ..Default::default() };
     capture_summary(&mut archive, ScanKind::Watch, &s, &now());
     let tomorrow = Stamp::new(now().ms + 86_400_000, "2026-11-25");
     archive.prune(&tomorrow, &mut Changes::default());
@@ -679,6 +690,7 @@ fn yesterday_restores_from_its_one_retained_day_never_from_today() {
         today: period(&[row("gone", 40)]),
         month: period(&[row("gone", 70)]),
         all_time: period(&[row("gone", 70)]),
+        ..Default::default()
     };
     capture_summary(&mut archive, ScanKind::Watch, &s, &now());
     let (mut yesterday, mut week) = (Period::default(), Period::default());

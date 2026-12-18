@@ -12,8 +12,9 @@ pub mod trends;
 
 use gpui_kit::*;
 
-use crate::app::TokenMonitor;
+use crate::app::{RangeSource, TokenMonitor};
 use crate::assets::ui_icon;
+use crate::i18n::t;
 
 /// The main views, in upstream default order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,6 +89,9 @@ impl View {
 impl TokenMonitor {
     /// The view body between the total panel and the footer.
     pub(crate) fn render_view_body(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        if let Some(key) = self.period_message_key() {
+            return render_period_message(t(key));
+        }
         match self.view {
             View::Home => self.render_home(cx),
             View::Tools => self.render_tools(cx),
@@ -100,9 +104,44 @@ impl TokenMonitor {
         }
     }
 
+    /// `fixedPeriodMessageKey`: why the selected range cannot be shown in
+    /// this view (Limits and Subscriptions read nothing from the range).
+    pub(crate) fn period_message_key(&self) -> Option<&'static str> {
+        if matches!(self.view, View::Limits | View::Subscriptions) {
+            return None;
+        }
+        match self.range_source() {
+            RangeSource::Native => None,
+            // History has totals, tools and models, but no sessions/projects.
+            RangeSource::History => match self.view {
+                View::Sessions => Some("periodRange.sessionUnavailable"),
+                View::Projects => Some("periodRange.projectUnavailable"),
+                _ => None,
+            },
+            RangeSource::Loading => Some(match self.view {
+                View::Sessions => "periodRange.sessionLoading",
+                View::Projects => "periodRange.projectLoading",
+                _ => "periodRange.loading",
+            }),
+            RangeSource::HistoryDisabled => Some(match self.view {
+                View::Sessions => "periodRange.sessionUnavailable",
+                View::Projects => "periodRange.projectUnavailable",
+                _ => "periodRange.historyDisabled",
+            }),
+            RangeSource::Unavailable => Some(match self.view {
+                View::Sessions => "periodRange.sessionUnavailable",
+                View::Projects => "periodRange.projectUnavailable",
+                _ => "periodRange.historyUnavailable",
+            }),
+        }
+    }
+
     /// Controls the view adds to the footer, between the view switcher and
     /// the settings button (e.g. Tools' Tokens/Models toggle).
     pub(crate) fn render_view_footer(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.period_message_key().is_some() {
+            return None;
+        }
         match self.view {
             View::Tools => self.tools_footer(cx),
             View::Sessions => self.sessions_footer(cx),
@@ -114,6 +153,9 @@ impl TokenMonitor {
     /// Controls on the right of the total cost line (Sessions' sort and
     /// search toggles).
     pub(crate) fn render_total_actions(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.period_message_key().is_some() {
+            return None;
+        }
         match self.view {
             View::Sessions => self.sessions_total_actions(cx),
             _ => None,
@@ -122,10 +164,32 @@ impl TokenMonitor {
 
     /// Whether the TOTAL TOKENS panel is shown above the view body.
     pub(crate) fn view_shows_total(&self) -> bool {
+        if self.period_message_key().is_some() {
+            return true;
+        }
         match self.view {
             View::Home => self.home_shows_total(),
             View::Sessions => self.sessions_shows_total(),
             _ => true,
         }
     }
+}
+
+/// `.fixed-period-message`: centred muted text in place of the view.
+fn render_period_message(message: SharedString) -> AnyElement {
+    div()
+        .id("fixed-period-message")
+        .flex_1()
+        .min_h_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .px(px(24.))
+        .pb(px(12.))
+        .text_size(crate::theme::ts(11.))
+        .line_height(relative(1.55))
+        .text_color(crate::theme::muted())
+        .text_center()
+        .child(message)
+        .into_any_element()
 }

@@ -5,8 +5,11 @@
 //! buttons and drags to reorder (`clientDisplayOrder`), which the Tools view
 //! applies (`tm_core::client_prefs`).
 //!
-//! Not ported here: the health drill-down, WSL, data retention, export and
-//! model pricing.
+//! The health drill-down shows the Source group's custom scan paths
+//! (`customScanPaths`: add with a folder picker, remove); the Data retention
+//! card toggles and clears the session archive; the WSL card exists on
+//! Windows only. Not ported here: the rest of the health drill-down (source
+//! probes, sync status, repair), export and model pricing (M8).
 
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -76,6 +79,154 @@ impl TokenMonitor {
             .pt(px(2.))
             .child(self.render_tool_preferences(cx))
             .child(self.render_usage_collection(cx).mt(px(10.)))
+            .children(cfg!(windows).then(|| self.render_wsl_card(cx).mt(px(10.))))
+            .child(self.render_data_retention(cx).mt(px(10.)))
+    }
+
+    /// `#wslScanRow` (Windows only): `wslScanEnabled`.
+    fn render_wsl_card(&mut self, cx: &mut Context<Self>) -> Div {
+        let on = self.settings.wsl_scan_enabled;
+        let toggle = switch("wsl-scan", on, false).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+            this.settings.wsl_scan_enabled = !this.settings.wsl_scan_enabled;
+            this.save_settings();
+            this.restart_collector(cx);
+            cx.notify();
+        }));
+        page_card().child(group_header("WSL")).child(
+            settings_item(t("settings.collection.wslScan"), toggle, false)
+                .mt(px(4.))
+                .min_h(px(34.))
+                .py(px(3.))
+                .child(item_desc(t("settings.collection.wslScanDesc"))),
+        )
+    }
+
+    /// `.session-archive-settings`: `sessionUsageArchiveEnabled`, the
+    /// retained count and Clear retained data.
+    fn render_data_retention(&mut self, cx: &mut Context<Self>) -> Div {
+        let on = self.settings.session_archive_enabled;
+        let toggle = switch("session-usage-archive", on, false).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+            this.settings.session_archive_enabled = !this.settings.session_archive_enabled;
+            this.save_settings();
+            this.restart_collector(cx);
+            cx.notify();
+        }));
+        // `archivedSessionCount`: distinct archived sessions across periods.
+        let mut archived = std::collections::BTreeSet::new();
+        for period in [&self.summary.today, &self.summary.month, &self.summary.all_time] {
+            for (key, session) in &period.sessions {
+                if session.archived {
+                    archived.insert(key.clone());
+                }
+            }
+        }
+        let count = archived.len().to_string();
+        let status = if self.settings_panel.archive_clear_failed {
+            t("settings.collection.sessionArchiveFailed")
+        } else if !on {
+            t("settings.collection.sessionArchivePaused")
+        } else if archived.is_empty() {
+            t("settings.collection.sessionArchiveEmpty")
+        } else {
+            t_with("settings.collection.sessionArchiveActiveCount", &[("count", &count)])
+        };
+        let clearing = self.settings_panel.archive_clearing;
+        // `.session-archive-clear`: muted until hovered, then red.
+        let red = rgba(0xf4778800);
+        let clear = div()
+            .id("clear-session-usage-archive")
+            .test_support()
+            .flex_none()
+            .min_h(px(26.))
+            .px(px(7.))
+            .flex()
+            .items_center()
+            .border_1()
+            .border_color(transparent_black())
+            .rounded(px(6.))
+            .text_size(theme::ts(10.))
+            .text_color(theme::muted())
+            .map(|el| {
+                if clearing {
+                    el.opacity(0.38)
+                } else {
+                    el.cursor_pointer()
+                        .hover(|s| {
+                            s.border_color(Rgba { a: 0.28, ..red }).bg(Rgba { a: 0.06, ..red }).text_color(theme::red())
+                        })
+                        .on_click(
+                            cx.listener(|this, _: &ClickEvent, window, cx| this.confirm_clear_archive(window, cx)),
+                        )
+                }
+            })
+            .child(t("settings.collection.sessionArchiveClear"));
+        page_card()
+            .child(group_header(t("settings.collection.dataRetention")))
+            .child(
+                settings_item(t("settings.collection.sessionArchiveToggle"), toggle, false)
+                    .mt(px(4.))
+                    .min_h(px(34.))
+                    .py(px(3.))
+                    .child(item_desc(t("settings.collection.sessionArchiveDesc"))),
+            )
+            .child(
+                // `.session-archive-footer`
+                div()
+                    .mt(px(6.))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(note(status).flex_1().min_w_0())
+                    .child(clear),
+            )
+    }
+
+    /// `clearSessionUsageArchiveButton`: confirm, delete the archive off the
+    /// UI thread, then rescan so the published periods drop retained rows.
+    fn confirm_clear_archive(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            &t("settings.collection.sessionArchiveConfirm"),
+            None,
+            &[
+                PromptButton::Other(t("settings.collection.sessionArchiveClear")),
+                PromptButton::Cancel(t("settings.common.cancel")),
+            ],
+            cx,
+        );
+        let hook = self.archive_hook.clone();
+        let path = crate::settings::shared_data_dir().map(|d| tm_collector::archive::archive_path(&d));
+        cx.spawn(async move |this, cx| {
+            if answer.await.ok() != Some(0) {
+                return;
+            }
+            let _ = this.update(cx, |this, cx| {
+                this.settings_panel.archive_clearing = true;
+                cx.notify();
+            });
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    match (hook, path) {
+                        (Some(hook), _) => hook.clear().map(|_| ()),
+                        (None, Some(path)) => tm_collector::archive::SessionUsageArchive::open(&path)
+                            .and_then(|store| store.clear())
+                            .map(|_| ()),
+                        (None, None) => Ok(()),
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.settings_panel.archive_clearing = false;
+                this.settings_panel.archive_clear_failed = result.is_err();
+                if let Some(collector) = &this.collector {
+                    collector.refresh(true);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// `.settings-tools-subgroup`
@@ -273,6 +424,8 @@ impl TokenMonitor {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let id = vendor.id;
+        let custom_source = tm_collector::scan_paths::CUSTOM_SCAN_CLIENT_IDS.contains(&id);
+        let health_open = custom_source && self.settings_panel.health_open == Some(id);
         let known = known_clients();
         let hidden = client_prefs::normalize_selected(&self.settings.hidden_clients, &known).iter().any(|h| h == id);
         let pinned = client_prefs::normalize_selected(&self.settings.pinned_clients, &known).iter().any(|p| p == id);
@@ -394,7 +547,27 @@ impl TokenMonitor {
                     .gap(px(7.))
                     .min_w_0()
                     .min_h(px(28.))
-                    .child(div().w(px(12.)).flex_none())
+                    .id(SharedString::from(format!("tool-health-{id}")))
+                    .test_support()
+                    .when(custom_source, |el| {
+                        el.cursor_pointer().on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            let open = this.settings_panel.health_open == Some(id);
+                            this.settings_panel.health_open = if open { None } else { Some(id) };
+                            cx.notify();
+                        }))
+                    })
+                    .child(div().w(px(12.)).flex_none().when(custom_source, |el| {
+                        // `.tool-health-disclosure`
+                        el.child(
+                            svg()
+                                .path(ui_icon("actions", "chevron-down"))
+                                .size(px(10.))
+                                .text_color(theme::muted())
+                                .when(!health_open, |s| {
+                                    s.with_transformation(Transformation::rotate(percentage(0.75)))
+                                }),
+                        )
+                    }))
                     .child(list_icon(vendor, 14., ink))
                     .child(
                         div()
@@ -414,7 +587,7 @@ impl TokenMonitor {
                     cx.listener(move |this, _: &ClickEvent, _, cx| this.set_client_tracked(id, !tracked, cx)),
                 ),
             ));
-        match index {
+        let row = match index {
             Some(index) => row
                 .cursor_grab()
                 .on_drag(DraggedClient { id, label: vendor.label }, |dragged, _, _, cx| cx.new(|_| dragged.clone()))
@@ -424,7 +597,220 @@ impl TokenMonitor {
                 }))
                 .into_any_element(),
             None => row.into_any_element(),
+        };
+        if !health_open {
+            return row;
         }
+        div().flex().flex_col().min_w_0().child(row).child(self.render_custom_sources(id, cx)).into_any_element()
+    }
+
+    /// The health drill-down's Source group, custom paths only
+    /// (`clientHealthGroup` for `source`): Add path, then each custom root
+    /// with its remove button.
+    fn render_custom_sources(&self, id: &'static str, cx: &mut Context<Self>) -> Div {
+        let paths: Vec<String> = self
+            .settings
+            .custom_scan_paths
+            .get(id)
+            .and_then(serde_json::Value::as_array)
+            .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+            .unwrap_or_default();
+        let home = std::env::var("HOME").unwrap_or_default();
+        let friendly = |dir: &str| match dir.strip_prefix(&home) {
+            Some(rest) if !home.is_empty() => format!("~{rest}"),
+            _ => dir.to_string(),
+        };
+        let add = div()
+            .id(SharedString::from(format!("tool-health-add-source-{id}")))
+            .test_support()
+            .h(px(18.))
+            .pl(px(4.))
+            .pr(px(5.))
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(2.))
+            .border_1()
+            .border_color(alpha(theme::line_rgb(), 0.18))
+            .rounded(px(5.))
+            .text_size(theme::ts(9.))
+            .text_color(theme::muted())
+            .cursor_pointer()
+            .hover(|s| s.text_color(theme::text()).border_color(theme::line_strong()))
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.add_custom_scan_path(id, cx)))
+            .child("+")
+            .child(t("settings.tools.health.addCustomSource"));
+        let error =
+            self.settings_panel.custom_path_errors.get(id).map(|key| div().text_color(theme::red()).child(t(key)));
+        let chips = paths.into_iter().map(|dir| {
+            let label = friendly(&dir);
+            let remove_dir = dir.clone();
+            // `.tool-health-check-row`: the path chip and its remove button.
+            div()
+                .flex()
+                .items_center()
+                .gap(px(2.))
+                .min_w_0()
+                .child(
+                    div()
+                        .min_w_0()
+                        .px(px(4.))
+                        .py(px(1.))
+                        .border_1()
+                        .border_color(Rgba { a: 0.28, ..theme::success() })
+                        .rounded(px(4.))
+                        .text_size(theme::ts(9.))
+                        .text_color(theme::success())
+                        .truncate()
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(format!("tool-health-remove-source-{id}-{dir}")))
+                        .size(px(16.))
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(4.))
+                        .text_size(theme::ts(10.))
+                        .text_color(theme::muted())
+                        .cursor_pointer()
+                        .hover(|s| s.text_color(theme::red()))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.remove_custom_scan_path(id, &remove_dir, cx)
+                        }))
+                        .child("×"),
+                )
+        });
+        // `.tool-health-inner` > `.tool-health-group`
+        div()
+            .mt(px(2.))
+            .mb(px(4.))
+            .ml(px(18.))
+            .px(px(8.))
+            .pt(px(7.))
+            .pb(px(6.))
+            .rounded(px(6.))
+            .bg(alpha(theme::line_rgb(), 0.05))
+            .child(
+                div()
+                    .flex()
+                    .gap(px(8.))
+                    .py(px(5.))
+                    .text_size(theme::ts(10.))
+                    .line_height(relative(1.35))
+                    .child(
+                        div()
+                            .w(px(58.))
+                            .flex_none()
+                            .text_color(theme::muted())
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(t("settings.tools.health.source")),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.))
+                            .min_w_0()
+                            .flex_1()
+                            .child(div().flex().child(add))
+                            .children(error)
+                            .children(chips),
+                    ),
+            )
+    }
+
+    /// `addCustomScanPath`: pick a folder, append it, track the tool.
+    fn add_custom_scan_path(&mut self, id: &'static str, cx: &mut Context<Self>) {
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(t("settings.tools.health.addCustomSource")),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = picked.await else { return };
+            let Some(dir) = paths.into_iter().next() else { return };
+            let dir = dir.to_string_lossy().into_owned();
+            let _ = this.update(cx, |this, cx| {
+                this.mutate_custom_scan_paths(
+                    id,
+                    |current| (!current.contains(&dir)).then(|| [current.to_vec(), vec![dir.clone()]].concat()),
+                    true,
+                    cx,
+                );
+            });
+        })
+        .detach();
+    }
+
+    fn remove_custom_scan_path(&mut self, id: &'static str, dir: &str, cx: &mut Context<Self>) {
+        self.mutate_custom_scan_paths(
+            id,
+            |current| {
+                let remaining: Vec<String> = current.iter().filter(|d| *d != dir).cloned().collect();
+                (remaining.len() != current.len()).then_some(remaining)
+            },
+            false,
+            cx,
+        );
+    }
+
+    /// `mutateCustomScanPaths`: validate against the limits, save, restart.
+    fn mutate_custom_scan_paths(
+        &mut self,
+        id: &'static str,
+        mutation: impl FnOnce(&[String]) -> Option<Vec<String>>,
+        enable_client: bool,
+        cx: &mut Context<Self>,
+    ) {
+        use serde_json::Value;
+        let current: Vec<String> = self
+            .settings
+            .custom_scan_paths
+            .get(id)
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+            .unwrap_or_default();
+        let Some(next) = mutation(&current) else { return };
+        let mut value = self.settings.custom_scan_paths.as_object().cloned().unwrap_or_default();
+        if next.is_empty() {
+            value.remove(id);
+        } else {
+            value.insert(id.to_string(), Value::Array(next.into_iter().map(Value::String).collect()));
+        }
+        let value = Value::Object(value);
+        match tm_collector::scan_paths::custom_scan_path_limit_error(&value) {
+            "" => {}
+            limit => {
+                let key = if limit == tm_collector::scan_paths::LIMIT_ERROR_PER_CLIENT {
+                    "settings.tools.health.customSourcePerClientLimit"
+                } else {
+                    "settings.tools.health.customSourceGlobalLimit"
+                };
+                self.settings_panel.custom_path_errors.insert(id.to_string(), key);
+                cx.notify();
+                return;
+            }
+        }
+        let normalized = tm_collector::scan_paths::normalized_value(&value);
+        if normalized.get(id) != value.get(id) && value.get(id).is_some() {
+            // A path the normaliser rejects (relative, contains a comma, …).
+            self.settings_panel.custom_path_errors.insert(id.to_string(), "settings.tools.health.customSourceError");
+            cx.notify();
+            return;
+        }
+        self.settings_panel.custom_path_errors.remove(id);
+        self.settings.custom_scan_paths = normalized;
+        if enable_client && !self.settings.collect.clients.iter().any(|c| c == id) {
+            self.set_client_tracked(id, true, cx);
+            return;
+        }
+        self.save_settings();
+        self.restart_collector(cx);
+        cx.notify();
     }
 
     /// A tracked row dropped onto the row at `target` (its place in the
@@ -468,7 +854,6 @@ impl TokenMonitor {
         self.settings.collect.clients = clients;
         self.save_settings();
         self.restart_collector(cx);
-        self.restart_trends_history();
         cx.notify();
     }
 
@@ -509,8 +894,11 @@ impl TokenMonitor {
             switch("trend-collection", history, false).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.settings.history_enabled = !this.settings.history_enabled;
                 this.ensure_view_visible();
+                if !this.settings.history_enabled {
+                    this.trends.history = None;
+                }
                 this.save_settings();
-                this.restart_trends_history();
+                this.restart_collector(cx);
                 cx.notify();
             }));
         let interval_row = history.then(|| {
@@ -607,18 +995,19 @@ impl TokenMonitor {
     fn set_history_interval(&mut self, ms: u64, cx: &mut Context<Self>) {
         self.settings.history_interval_ms = tm_collector::graph::normalize_history_interval_ms(Some(ms));
         self.save_settings();
-        self.restart_trends_history();
+        self.restart_collector(cx);
         cx.notify();
     }
 
-    /// `#fullUsageScanButton`: collect now and refetch history.
+    /// `#fullUsageScanButton`: a full scan of every window with forced
+    /// self-syncs and a History reconciliation, on the running collector.
     fn start_full_scan(&mut self, cx: &mut Context<Self>) {
-        if self.tokscale.is_none() {
-            self.settings_panel.full_scan = FullScan::Unavailable;
-        } else {
-            self.settings_panel.full_scan = FullScan::Running;
-            self.restart_collector(cx);
-            self.restart_trends_history();
+        match &self.collector {
+            None => self.settings_panel.full_scan = FullScan::Unavailable,
+            Some(collector) => {
+                self.settings_panel.full_scan = FullScan::Running;
+                collector.refresh(true);
+            }
         }
         cx.notify();
     }

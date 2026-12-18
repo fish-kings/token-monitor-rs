@@ -10,8 +10,9 @@
 //!
 //! Not ported because the collector does not record the inputs yet: reasoning
 //! effort, latest model, subagent / background-review / Grok Bot grouping,
-//! running state and the context / prompt-cache gauges, archived sessions and
-//! remote source devices.
+//! running state and the context / prompt-cache gauges, and remote source
+//! devices. Archived sessions (replayed from the session archive) lead their
+//! activity line with "Archived".
 
 use std::sync::OnceLock;
 
@@ -179,7 +180,10 @@ fn session_row(key: &str, session: &Session, clock: Clock) -> Option<SessionRow>
         .join(" · ");
     let session_title = title_for_display(&client, &session.title);
     let sort_time = session.last_active_ms.or(session.first_active_ms).unwrap_or(0);
+    let archived_label =
+        if session.archived { crate::l10n::tr("session.archived", "Archived", &[]).to_string() } else { String::new() };
     let activity_summary = [
+        archived_label,
         sort_time_label(session, clock),
         message_label(session.message_count),
         cache_hit_label(session),

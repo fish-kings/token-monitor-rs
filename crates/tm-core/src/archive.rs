@@ -204,11 +204,14 @@ pub fn oldest_retained_day(today: &str) -> String {
 // Model
 // ---------------------------------------------------------------------------
 
+/// Slot of an accounting period. Native ranges are never stored as
+/// periods (their sessions live in `days`); callers pass `PeriodKind::ALL`.
 fn period_index(kind: PeriodKind) -> usize {
     match kind {
         PeriodKind::Today => 0,
         PeriodKind::Month => 1,
         PeriodKind::AllTime => 2,
+        range => unreachable!("the archive keeps no {range:?} period"),
     }
 }
 
@@ -217,7 +220,7 @@ pub fn period_name(kind: PeriodKind) -> &'static str {
     match kind {
         PeriodKind::Today => "today",
         PeriodKind::Month => "month",
-        PeriodKind::AllTime => "allTime",
+        other => other.id(),
     }
 }
 
@@ -271,15 +274,24 @@ impl Entry {
     }
 
     pub fn period(&self, kind: PeriodKind) -> Option<&Session> {
+        if kind.is_range() {
+            return None;
+        }
         self.periods[period_index(kind)].as_ref()
     }
 
     pub fn window(&self, kind: PeriodKind) -> Option<&Window> {
+        if kind.is_range() {
+            return None;
+        }
         self.windows[period_index(kind)].as_ref()
     }
 
-    /// Record an observation directly (tests and imports).
+    /// Record an observation directly (tests and imports). Ranges are ignored.
     pub fn set_period(&mut self, kind: PeriodKind, session: Session, window: Window) {
+        if kind.is_range() {
+            return;
+        }
         self.periods[period_index(kind)] = Some(session);
         self.windows[period_index(kind)] = Some(window);
     }
@@ -296,6 +308,9 @@ impl Entry {
     /// Apply a later zero confirmation's clock to a Today/Month window
     /// (`zero_period_confirmations` on load).
     pub fn confirm_window(&mut self, kind: PeriodKind, captured_ms: i64) {
+        if kind.is_range() {
+            return;
+        }
         if let Some(window) = self.windows[period_index(kind)].as_mut()
             && captured_ms > window.captured_ms
         {
@@ -371,6 +386,7 @@ impl<'a> ScanRecord<'a> {
             PeriodKind::Today => self.today,
             PeriodKind::Month => self.month,
             PeriodKind::AllTime => self.all_time,
+            _ => None,
         }
     }
 
@@ -545,7 +561,7 @@ impl SessionArchive {
                 let same_window = match kind {
                     PeriodKind::Today => window.as_ref().and_then(|w| w.day.as_deref()) == Some(now.day.as_str()),
                     PeriodKind::Month => window.as_ref().and_then(|w| w.month.as_deref()) == Some(now.month.as_str()),
-                    PeriodKind::AllTime => true,
+                    _ => true,
                 };
                 let previous = self.sessions.get(&key).and_then(|e| e.periods[pi].as_ref());
                 if same_window && previous == Some(observation.as_ref()) {
@@ -677,18 +693,19 @@ pub struct Projection {
 }
 
 impl Projection {
+    /// Keys replayed into an accounting period (ranges: see [`RangeTarget`]).
     pub fn get(&self, kind: PeriodKind) -> &BTreeSet<String> {
         match kind {
             PeriodKind::Today => &self.today,
             PeriodKind::Month => &self.month,
-            PeriodKind::AllTime => &self.all_time,
+            _ => &self.all_time,
         }
     }
     fn get_mut(&mut self, kind: PeriodKind) -> &mut BTreeSet<String> {
         match kind {
             PeriodKind::Today => &mut self.today,
             PeriodKind::Month => &mut self.month,
-            PeriodKind::AllTime => &mut self.all_time,
+            _ => &mut self.all_time,
         }
     }
 }
@@ -715,6 +732,7 @@ fn should_apply(kind: PeriodKind, entry: &Entry, now: &Stamp) -> bool {
         PeriodKind::Today => entry.window(kind).and_then(|w| w.day.as_deref()).unwrap_or(&entry.day) == now.day,
         PeriodKind::Month => entry.window(kind).and_then(|w| w.month.as_deref()).unwrap_or(&entry.month) == now.month,
         PeriodKind::AllTime => true,
+        _ => false,
     }
 }
 
@@ -1130,6 +1148,7 @@ pub fn session_from_json(value: &Value, fallback_key: Option<&str>) -> Option<Se
         last_active_ms: when("lastUsedAt"),
         timed_output_tokens: uint(obj.get("timedOutputTokens")),
         timed_duration_ms: uint(obj.get("timedDurationMs")),
+        archived: false,
     })
 }
 

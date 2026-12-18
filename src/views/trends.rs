@@ -4,14 +4,15 @@
 //! `styles.css`). The full heatmap/candle charts live in the Dashboard window
 //! (later milestone); clicking the chart would open it, so it is inert here.
 //!
-//! History is fetched lazily from `tokscale graph` the first time the view is
-//! rendered and refreshed on the upstream History interval.
-
-use std::time::Duration;
+//! History comes from the resident collector (`tm_collector::runtime`):
+//! a full graph on startup and every six hours (or after a Full scan, a
+//! pricing change or an Amp import), Today's bucket on the History interval —
+//! the reconciliation upstream's collector does. Demo mode builds a demo
+//! history instead.
 
 use gpui_kit::prelude::*;
 use gpui_kit::*;
-use tm_collector::graph::{self, local_today_key, normalize_history_interval_ms};
+use tm_collector::graph::local_today_key;
 use tm_core::PeriodKind;
 use tm_core::history::{self, History, TrendSeries};
 
@@ -22,73 +23,31 @@ use crate::ui::tabular_nums;
 
 #[derive(Default)]
 pub struct TrendsState {
-    /// Normalized history, once the first graph run (or the demo) finished.
+    /// Normalized history: the collector's latest graph (or the demo).
     pub history: Option<History>,
-    /// The first graph run has not finished yet.
+    /// The collector has not delivered a graph yet.
     pub pending: bool,
     pub error: Option<SharedString>,
     /// Bar under the pointer (the tooltip's selection).
     pub hovered: Option<usize>,
-    fetcher: Option<Task<()>>,
 }
 
 impl TokenMonitor {
-    /// Drop the history loop so the next render starts it again with the
-    /// current settings (History interval, tracked tools, full scan).
-    pub(crate) fn restart_trends_history(&mut self) {
-        self.trends.fetcher = None;
-    }
-
-    /// Start the history fetch loop (or load the demo history) once.
-    fn ensure_trends_history(&mut self, cx: &mut Context<Self>) {
-        // `historyEnabled: false` stops trend collection.
-        if self.trends.fetcher.is_some() || !self.settings.history_enabled {
+    /// Demo mode: a history shaped like the demo totals.
+    pub(crate) fn ensure_demo_history(&mut self) {
+        if self.tokscale.is_some() || self.trends.history.is_some() || !self.settings.history_enabled {
             return;
         }
-        let Some(tokscale) = self.tokscale.clone() else {
-            let month = self.summary.month.totals.tokens;
-            let today = self.summary.today.totals.tokens;
-            let today_key = local_today_key();
-            let graph = history::demo_graph(&today_key, month, today);
-            self.trends.history = Some(history::normalize_history(&graph, &today_key, history::DEFAULT_CAP_DAYS));
-            self.trends.fetcher = Some(Task::ready(()));
-            return;
-        };
-        self.trends.pending = true;
-        let options = self.settings.collect.clone();
-        let interval = Duration::from_millis(history_interval_ms(self));
-        self.trends.fetcher = Some(cx.spawn(async move |this, cx| {
-            loop {
-                let tokscale = tokscale.clone();
-                let options = options.clone();
-                let result = cx
-                    .background_executor()
-                    .spawn(async move { graph::collect_history(&tokscale, &options, &local_today_key()) })
-                    .await;
-                let alive = this
-                    .update(cx, |this, cx| {
-                        this.trends.pending = false;
-                        match result {
-                            Ok(history) => {
-                                this.trends.history = Some(history);
-                                this.trends.error = None;
-                            }
-                            Err(error) => this.trends.error = Some(format!("{error:#}").into()),
-                        }
-                        cx.notify();
-                    })
-                    .is_ok();
-                if !alive {
-                    break;
-                }
-                cx.background_executor().timer(interval).await;
-            }
-        }));
+        let month = self.summary.month.totals.tokens;
+        let today = self.summary.today.totals.tokens;
+        let today_key = local_today_key();
+        let graph = history::demo_graph(&today_key, month, today);
+        self.trends.history = Some(history::normalize_history(&graph, &today_key, history::DEFAULT_CAP_DAYS));
     }
 
     /// `#trendsPanel`
     pub(crate) fn render_trends(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        self.ensure_trends_history(cx);
+        self.ensure_demo_history();
         let today_key = local_today_key();
         let today_total = self.summary.today.totals.tokens;
         let series = self
@@ -101,7 +60,8 @@ impl TokenMonitor {
         // `.trends-panel`
         let panel = div().flex_1().min_h_0().flex().flex_col().gap(px(10.)).pr(px(2.)).overflow_hidden();
         let (Some(series), Some(history)) = (series, self.trends.history.as_ref()) else {
-            let pending = self.trends.pending || matches!(self.data, DataState::Loading);
+            let pending =
+                self.settings.history_enabled && (self.trends.pending || matches!(self.data, DataState::Loading));
             let reason: SharedString = match (&self.trends.error, pending) {
                 (Some(error), false) => error.clone(),
                 (_, true) => t("home.historyLoading"),
@@ -109,7 +69,19 @@ impl TokenMonitor {
             };
             return panel.children(trends_ghost(reason)).into_any_element();
         };
-        let stats = history::activity_stats(history, self.period, &today_key);
+        let mut stats = history::activity_stats(history, self.period, &today_key);
+        // A fixed range keeps the lifetime days/streak; its active time and
+        // peak describe the selected range (`activityStatsForPeriod`).
+        if let Some(range) = tm_core::ranges::history_range(
+            history,
+            self.period,
+            &today_key,
+            self.week_starts_on,
+            Some(&self.summary.today),
+        ) {
+            stats.active_time_ms = range.summary.active_time_ms;
+            stats.peak_day_tokens = range.summary.peak_day_tokens;
+        }
         let first = history::trend_short_label(&series.points[0].key, series.monthly);
         let last = history::trend_short_label(&series.points[series.points.len() - 1].key, series.monthly);
         let cards = [
@@ -239,11 +211,6 @@ impl TokenMonitor {
             .when(hovered.is_some(), |el| el.bg(alpha(theme::overlay_rgb(), 0.05)))
             .child(div().size_full().flex().children(columns.collect::<Vec<_>>()))
     }
-}
-
-/// Upstream `historyIntervalMs` (5–60 minutes, default 15), from settings.
-fn history_interval_ms(app: &TokenMonitor) -> u64 {
-    normalize_history_interval_ms(Some(app.settings.history_interval_ms))
 }
 
 /// `.home-activity-tooltip`: compact count + "tokens", then the date.

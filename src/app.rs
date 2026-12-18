@@ -3,14 +3,16 @@
 //! Layout and measurements follow `renderer/styles.css`; the CSS selector a
 //! block reproduces is named beside it so the two can be diffed.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use tm_collector::Tokscale;
-use tm_collector::runtime::{CollectorEvent, CollectorHandle, RuntimeConfig, TickKind};
+use tm_collector::hooks::{ProjectRootHook, ScanPathsHook, SessionArchiveHook, WslHook};
+use tm_collector::runtime::{CollectorEvent, CollectorHandle, CollectorHook, RuntimeConfig, TickKind};
 use tm_core::usage::Period;
-use tm_core::{PeriodKind, UsageSummary, demo, format};
+use tm_core::{PeriodKind, UsageSummary, demo, format, ranges};
 
 use crate::assets::ui_icon;
 use crate::i18n::t;
@@ -60,9 +62,34 @@ pub struct TokenMonitor {
     pub(crate) devices: DevicesState,
     pub(crate) trends: TrendsState,
     pub(crate) settings_panel: SettingsPanelState,
+    /// `state.periodMenuOpen`: the MONTH tab's range menu.
+    pub(crate) period_menu_open: bool,
+    /// When a click outside closed the menu (so that click on the MONTH tab
+    /// does not reopen it).
+    period_menu_closed_at: Option<std::time::Instant>,
+    /// First day of the week for This week (`collectorWeekStartsOn`).
+    pub(crate) week_starts_on: u32,
+    /// History-derived ranges for a selection the collector did not compose
+    /// (`fixedPeriodSnapshot`), rebuilt when usage or History changes.
+    pub(crate) range_fallback: BTreeMap<PeriodKind, Period>,
     _collector: Task<()>,
-    /// The resident collector runtime (watching, delta ticks, anchor).
-    collector: Option<CollectorHandle>,
+    /// The resident collector runtime (watching, delta ticks, anchor,
+    /// History, self-sync).
+    pub(crate) collector: Option<CollectorHandle>,
+    /// The running collector's session archive (Settings → Clear retained data).
+    pub(crate) archive_hook: Option<Arc<SessionArchiveHook>>,
+}
+
+/// Where the selected range's numbers come from (`fixedPeriodSnapshot`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RangeSource {
+    /// An accounting period, or a range the collector scanned (with sessions).
+    Native,
+    /// Totals, tools and models derived from History (no sessions/projects).
+    History,
+    Loading,
+    HistoryDisabled,
+    Unavailable,
 }
 
 impl TokenMonitor {
@@ -72,12 +99,14 @@ impl TokenMonitor {
             Some(_) => (UsageSummary::default(), DataState::Loading),
             None => (demo::summary(), DataState::Demo),
         };
-        let (collector_task, collector) = match tokscale.clone() {
+        let week_starts_on = ranges::week_starts_on(&crate::i18n::calendar_locale());
+        let (collector_task, collector, archive_hook) = match tokscale.clone() {
             Some(tokscale) => {
-                let (task, handle) = Self::spawn_collector(tokscale, &settings, None, false, cx);
-                (task, Some(handle))
+                let (task, handle, archive) =
+                    Self::spawn_collector(tokscale, &settings, week_starts_on, None, false, cx);
+                (task, Some(handle), archive)
             }
-            None => (Task::ready(()), None),
+            None => (Task::ready(()), None, None),
         };
         crate::i18n::set_language(&settings.language);
         crate::i18n::install_core_translator();
@@ -97,6 +126,10 @@ impl TokenMonitor {
             collected_at: None,
             error: None,
             period: PeriodKind::Today,
+            period_menu_open: false,
+            period_menu_closed_at: None,
+            week_starts_on,
+            range_fallback: BTreeMap::new(),
             view: View::Tools,
             home_return_visible: false,
             view_menu_open: false,
@@ -114,7 +147,11 @@ impl TokenMonitor {
             },
             _collector: collector_task,
             collector,
+            archive_hook,
         };
+        this.trends.pending = this.tokscale.is_some() && this.settings.history_enabled;
+        this.ensure_demo_history();
+        this.refresh_range_fallback();
         this.apply_currency();
         this.apply_compact_units();
         this.ensure_view_visible();
@@ -150,9 +187,20 @@ impl TokenMonitor {
     pub(crate) fn restart_collector(&mut self, cx: &mut Context<Self>) {
         if let Some(tokscale) = self.tokscale.clone() {
             let force_full = self.settings_panel.full_scan == FullScan::Running;
-            let (task, handle) = Self::spawn_collector(tokscale, &self.settings, self.collector.take(), force_full, cx);
+            let (task, handle, archive) = Self::spawn_collector(
+                tokscale,
+                &self.settings,
+                self.week_starts_on,
+                self.collector.take(),
+                force_full,
+                cx,
+            );
             self._collector = task;
             self.collector = Some(handle);
+            self.archive_hook = archive;
+            if self.settings.history_enabled && self.trends.history.is_none() {
+                self.trends.pending = true;
+            }
         }
     }
 
@@ -162,15 +210,50 @@ impl TokenMonitor {
     fn spawn_collector(
         tokscale: Arc<Tokscale>,
         settings: &Settings,
+        week_starts_on: u32,
         predecessor: Option<CollectorHandle>,
         force_full_scan: bool,
         cx: &mut Context<Self>,
-    ) -> (Task<()>, CollectorHandle) {
+    ) -> (Task<()>, CollectorHandle, Option<Arc<SessionArchiveHook>>) {
+        let options = tm_collector::CollectOptions { native_ranges: true, week_starts_on, ..settings.collect.clone() };
+        let data_dir = crate::settings::shared_data_dir();
         let mut config =
-            RuntimeConfig::new(settings.collect.clone(), &settings.collection_mode, settings.collection_interval_ms)
-                .with_anchor_dir(crate::settings::shared_data_dir());
+            RuntimeConfig::new(options.clone(), &settings.collection_mode, settings.collection_interval_ms)
+                .with_anchor_dir(data_dir.clone());
         config.force_full_scan = force_full_scan;
-        let handle = CollectorHandle::start(tokscale, config, Vec::new(), predecessor);
+        config.history_enabled = settings.history_enabled;
+        config.history_interval = std::time::Duration::from_millis(tm_collector::graph::normalize_history_interval_ms(
+            Some(settings.history_interval_ms),
+        ));
+        config.self_sync = true;
+        config.pricing_refresh = true;
+        // Custom scan paths: the scanner's TOKSCALE_EXTRA_DIRS, the anchor
+        // fingerprint and extra watch roots (`customScanPaths`).
+        let scan_ctx = tm_collector::scan_paths::ScanPathContext::from_env();
+        tokscale.set_extra_env(
+            tm_collector::scan_paths::extra_dirs_env_for(&settings.custom_scan_paths, &scan_ctx)
+                .map(|(k, v)| vec![(k.to_string(), v)])
+                .unwrap_or_default(),
+        );
+        config.extra_fingerprint = tm_collector::scan_paths::custom_scan_paths_fingerprint(&settings.custom_scan_paths);
+        let mut hooks: Vec<Arc<dyn CollectorHook>> = Vec::new();
+        if cfg!(windows) && settings.wsl_scan_enabled {
+            hooks.push(Arc::new(WslHook::new(tokscale.clone(), options.clone())));
+        }
+        let mut archive = None;
+        if let Some(dir) = &data_dir {
+            hooks.push(Arc::new(ProjectRootHook::in_data_dir(dir)));
+            if settings.session_archive_enabled {
+                let hook = Arc::new(SessionArchiveHook::in_data_dir(dir, &options.clients));
+                archive = Some(hook.clone());
+                hooks.push(hook);
+            }
+        }
+        let scan_paths = ScanPathsHook::new(&settings.custom_scan_paths);
+        if !scan_paths.is_empty() {
+            hooks.push(Arc::new(scan_paths));
+        }
+        let handle = CollectorHandle::start(tokscale, config, hooks, predecessor);
         let events = handle.events();
         let task = cx.spawn(async move |this, cx| {
             while let Ok(event) = events.recv().await {
@@ -184,6 +267,7 @@ impl TokenMonitor {
                                 this.summary = summary;
                                 this.data = DataState::Live;
                                 this.collected_at = full_scan_at;
+                                this.refresh_range_fallback();
                             }
                             CollectorEvent::Tick(report) => {
                                 this.summary = report.summary;
@@ -193,9 +277,25 @@ impl TokenMonitor {
                                 if report.kind == TickKind::Full && this.settings_panel.full_scan == FullScan::Running {
                                     this.settings_panel.full_scan = FullScan::Idle;
                                 }
+                                this.refresh_range_fallback();
+                            }
+                            CollectorEvent::History { history, .. } => {
+                                if !this.settings.history_enabled {
+                                    return;
+                                }
+                                this.trends.history = Some(history);
+                                this.trends.pending = false;
+                                this.trends.error = None;
+                                this.refresh_range_fallback();
                             }
                             CollectorEvent::Error { reason, message } => {
                                 if reason == "watch" {
+                                    return;
+                                }
+                                if reason == "history" {
+                                    this.trends.pending = false;
+                                    this.trends.error = Some(message.into());
+                                    cx.notify();
                                     return;
                                 }
                                 this.error = Some(message.into());
@@ -213,11 +313,54 @@ impl TokenMonitor {
                 }
             }
         });
-        (task, handle)
+        (task, handle, archive)
     }
 
+    /// The selected period: an accounting period, a native range the
+    /// collector composed for today's calendar (`nativeRangeSnapshot`), or
+    /// the History-derived range.
     pub(crate) fn current_period(&self) -> &Period {
-        self.summary.period(self.period)
+        static EMPTY: std::sync::LazyLock<Period> = std::sync::LazyLock::new(Period::default);
+        if !self.period.is_range() {
+            return self.summary.period(self.period);
+        }
+        self.native_range(self.period).or_else(|| self.range_fallback.get(&self.period)).unwrap_or(&EMPTY)
+    }
+
+    /// A collector range is used only for the window this calendar would draw.
+    fn native_range(&self, kind: PeriodKind) -> Option<&Period> {
+        let today = tm_collector::graph::local_today_key();
+        let expected = ranges::range_for(kind, &today, self.week_starts_on)?;
+        (self.summary.range_windows.get(&kind) == Some(&expected)).then(|| self.summary.range(kind)).flatten()
+    }
+
+    pub(crate) fn range_source(&self) -> RangeSource {
+        if !self.period.is_range() || self.native_range(self.period).is_some() {
+            RangeSource::Native
+        } else if self.range_fallback.contains_key(&self.period) {
+            RangeSource::History
+        } else if !self.settings.history_enabled {
+            RangeSource::HistoryDisabled
+        } else if self.trends.pending || matches!(self.data, DataState::Loading) {
+            RangeSource::Loading
+        } else {
+            RangeSource::Unavailable
+        }
+    }
+
+    /// Rebuild the History-derived ranges (`fixedPeriodSnapshot`) from the
+    /// latest History with the live Today period.
+    pub(crate) fn refresh_range_fallback(&mut self) {
+        self.range_fallback.clear();
+        let Some(history) = self.trends.history.as_ref().filter(|_| self.settings.history_enabled) else { return };
+        let today = tm_collector::graph::local_today_key();
+        for kind in PeriodKind::RANGES {
+            if let Some(range) =
+                ranges::history_range(history, kind, &today, self.week_starts_on, Some(&self.summary.today))
+            {
+                self.range_fallback.insert(kind, range.period);
+            }
+        }
     }
 
     /// `setBreakdown`: the Back to Home row shows only when a Home module
@@ -266,6 +409,30 @@ impl TokenMonitor {
 
     fn set_period(&mut self, period: PeriodKind, cx: &mut Context<Self>) {
         self.period = period;
+        self.period_menu_open = false;
+        cx.notify();
+    }
+
+    /// `legacyMiddlePeriod`: what the MONTH slot shows and selects.
+    fn middle_period(&self) -> PeriodKind {
+        if self.period.slot() == PeriodKind::Month { self.period } else { self.settings.month_mode() }
+    }
+
+    /// A `#monthPeriodMenu` item: select it and remember it as the default.
+    fn choose_month_mode(&mut self, period: PeriodKind, cx: &mut Context<Self>) {
+        self.settings.period_month_mode = period.id().to_string();
+        self.save_settings();
+        self.set_period(period, cx);
+    }
+
+    /// `saveDefaultUsageRange`: Settings' Default usage range; applied at
+    /// once when the MONTH slot is showing.
+    pub(crate) fn set_default_usage_range(&mut self, period: PeriodKind, cx: &mut Context<Self>) {
+        self.settings.period_month_mode = period.id().to_string();
+        if self.period.slot() == PeriodKind::Month {
+            self.period = period;
+        }
+        self.save_settings();
         cx.notify();
     }
 
@@ -353,7 +520,8 @@ impl TokenMonitor {
     /// `.title-controls`: the period tabs, with the window buttons revealed
     /// over them from the corner hotspot.
     fn render_title_controls(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let index = PeriodKind::ALL.iter().position(|p| *p == self.period).unwrap_or(0);
+        let index = PeriodKind::ALL.iter().position(|p| *p == self.period.slot()).unwrap_or(0);
+        let middle = self.middle_period();
         let tabs = div()
             .id("period-tabs")
             .relative()
@@ -367,7 +535,8 @@ impl TokenMonitor {
             .bg(alpha(theme::overlay_rgb(), 0.026))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .children(PeriodKind::ALL.iter().enumerate().map(|(i, period)| {
-                let period = *period;
+                // The MONTH slot shows the selected (or default) range.
+                let period = if *period == PeriodKind::Month { middle } else { *period };
                 let active = i == index;
                 div()
                     .id(("period-tab", i))
@@ -386,7 +555,17 @@ impl TokenMonitor {
                     })
                     .when(!active, |el| el.border_1().border_color(transparent_black()))
                     .cursor_pointer()
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.set_period(period, cx)))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        if i == 1 && this.period.slot() == PeriodKind::Month {
+                            // The selected MONTH tab opens its range menu.
+                            let just_closed =
+                                this.period_menu_closed_at.is_some_and(|at| at.elapsed().as_millis() < 250);
+                            this.period_menu_open = !this.period_menu_open && !just_closed;
+                            cx.notify();
+                        } else {
+                            this.set_period(period, cx);
+                        }
+                    }))
                     .child(period.tab_label())
             }));
 
@@ -399,7 +578,62 @@ impl TokenMonitor {
             .flex()
             .items_center()
             .when(!self.settings_open, |el| el.child(tabs))
+            .when(self.period_menu_open && !self.settings_open, |el| el.child(self.render_period_menu(cx)))
             .when(self.window_actions_visible || self.settings_open, |el| el.child(self.render_window_actions(cx)))
+    }
+
+    /// `#monthPeriodMenu.period-menu`: 132px wide, 6px under the MONTH tab,
+    /// right-aligned with it.
+    fn render_period_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let current = self.middle_period();
+        // The MONTH tab's right edge: one tab (of three in the 148px row,
+        // 3px padding, 2px gaps) plus the gap and padding to its right.
+        let tab_width = (148. - 2. - 3. * 2. - 2. * 2.) / 3.;
+        deferred(
+            div().absolute().top(px(36.)).right(px(3. + tab_width + 2. + 1.)).child(
+                div()
+                    .id("period-menu")
+                    .occlude()
+                    .w(px(132.))
+                    .p(px(4.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .rounded(px(11.))
+                    .border_1()
+                    .border_color(alpha(theme::line_rgb(), 0.18))
+                    .bg(alpha(theme::glass_rgb(), 0.96))
+                    .shadow_lg()
+                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                        this.period_menu_open = false;
+                        this.period_menu_closed_at = Some(std::time::Instant::now());
+                        cx.notify();
+                    }))
+                    .children(PeriodKind::MONTH_MODES.iter().map(|kind| {
+                        let kind = *kind;
+                        let is_current = kind == current;
+                        // `.view-switcher-menu-item` / `.is-current`
+                        div()
+                            .id(SharedString::from(format!("period-menu-{}", kind.id())))
+                            .test_support()
+                            .h(px(28.))
+                            .px(px(7.))
+                            .flex()
+                            .items_center()
+                            .rounded(px(5.))
+                            .text_size(ts(11.))
+                            .line_height(px(14.))
+                            .text_color(if is_current { theme::accent() } else { theme::muted() })
+                            .when(is_current, |el| el.bg(alpha(theme::accent_rgb(), 0.12)))
+                            .when(!is_current, |el| {
+                                el.hover(|s| s.bg(alpha(theme::overlay_rgb(), 0.07)).text_color(theme::text()))
+                            })
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.choose_month_mode(kind, cx)))
+                            .child(div().min_w_0().truncate().child(t(&format!("periodRange.{}", kind.id()))))
+                    })),
+            ),
+        )
     }
 
     /// `.window-actions`: minimize and close. The pin button cycles window
@@ -468,14 +702,19 @@ impl TokenMonitor {
         let actions = self.render_total_actions(cx);
         let period = self.current_period();
         let loading = matches!(self.data, DataState::Loading);
-        let total = if loading { 0 } else { period.totals.tokens };
+        // A range with neither a scan nor History is not known to be zero.
+        let unknown = matches!(
+            self.range_source(),
+            RangeSource::Loading | RangeSource::HistoryDisabled | RangeSource::Unavailable
+        );
+        let total = if loading || unknown { 0 } else { period.totals.tokens };
         // `updateTotalCompact`: `≈ 1.2M` beside the total once it has a unit.
         let compact = {
             let (units, locale) = tm_core::compact::active();
             (self.settings.appearance.show_compact_total_tokens && total >= tm_core::compact::threshold(units, &locale))
                 .then(|| format!("≈ {}", tm_core::compact::format_tokens(total as f64, units, &locale)))
         };
-        let number = format::number(total);
+        let number = if unknown { "—".to_string() } else { format::number(total) };
         let size = Self::total_font_size(window, &number, compact.as_deref());
         div()
             .flex()

@@ -10,6 +10,7 @@
 pub mod anchor;
 pub mod delta;
 pub mod graph;
+pub mod hooks;
 pub mod runtime;
 pub mod sources;
 pub mod tokscale;
@@ -30,6 +31,12 @@ pub struct CollectOptions {
     pub clients: Vec<String>,
     pub all_time_since: String,
     pub projects: bool,
+    /// Report the 29 past days as `d<YYYY-MM-DD>` windows on full scans so
+    /// the native ranges (Yesterday, This week, Last 7/30 days) can be
+    /// composed (`nativeRangesEnabled`). Needs a `--window` scanner.
+    pub native_ranges: bool,
+    /// First day of the week for This week (0 = Sunday).
+    pub week_starts_on: u32,
 }
 
 impl Default for CollectOptions {
@@ -38,6 +45,8 @@ impl Default for CollectOptions {
             clients: tm_core::catalog::default_client_ids().into_iter().map(String::from).collect(),
             all_time_since: DEFAULT_ALL_TIME_SINCE.into(),
             projects: true,
+            native_ranges: false,
+            week_starts_on: 1,
         }
     }
 }
@@ -57,6 +66,7 @@ pub fn collect_once(tokscale: &Tokscale, options: &CollectOptions) -> Result<Usa
         today: period_from_report(&reports[0]),
         month: period_from_report(&reports[1]),
         all_time: period_from_report(&reports[2]),
+        ..Default::default()
     })
 }
 pub mod archive;
