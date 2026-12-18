@@ -1,0 +1,10 @@
+[package]
+name = "tm-core"
+description = "Token Monitor data model: client catalog, usage normalization, formatting"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+serde_json.workspace = true
+regex = "1"

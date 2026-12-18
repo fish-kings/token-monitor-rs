@@ -1,0 +1,366 @@
+//! Demo usage shown when no scanner is available. Client totals and costs
+//! match the upstream README's Tools view screenshot (MONTH) so the two can be
+//! compared side by side; Claude's cache/output split is the screenshot's too.
+//! The other splits, the model names and the Today/All Time scaling are
+//! illustrative.
+
+use crate::UsageSummary;
+use crate::usage::{Period, Session, Totals};
+
+/// `(client, tokens, cost, cache_read, output, top model)`
+const MONTH: &[(&str, u64, f64, u64, u64, &str)] = &[
+    ("claude", 5_899_810_962, 11596.65, 5_191_833_650, 294_990_550, "claude-fable-5-2"),
+    ("codex", 4_149_760_054, 3053.55, 3_734_784_048, 124_492_801, "gpt-6.2-astra"),
+    ("antigravity", 2_706_490_597, 2143.54, 2_327_581_913, 81_194_717, "gemini-4-neon"),
+    ("cursor", 1_383_268_511, 896.35, 1_175_778_234, 41_498_055, "cursor-auto"),
+    ("opencode", 591_415_924, 194.17, 508_617_694, 17_742_477, "deepseek-v4.1-flash"),
+    ("kimi", 467_067_040, 201.78, 401_677_654, 14_012_011, "kimi-k3"),
+    ("copilot", 451_069_011, 237.72, 387_919_349, 13_532_070, "claude-sonnet-5"),
+    ("amp", 99_366_459, 107.31, 85_455_154, 2_980_993, "claude-sonnet-5"),
+];
+
+fn period(scale: f64) -> Period {
+    let mut p = Period::default();
+    for &(client, tokens, cost, cache_read, output, model) in MONTH {
+        let s = |v: u64| (v as f64 * scale).round() as u64;
+        let totals = Totals {
+            tokens: s(tokens),
+            cost_usd: cost * scale,
+            cache_read: s(cache_read),
+            output: s(output),
+            ..Default::default()
+        };
+        p.totals.tokens += totals.tokens;
+        p.totals.cost_usd += totals.cost_usd;
+        p.totals.cache_read += totals.cache_read;
+        p.totals.output += totals.output;
+        p.client_models.entry(client.into()).or_default().insert(model.into(), totals.clone());
+        let m = p.models.entry(model.into()).or_default();
+        m.tokens += totals.tokens;
+        m.cost_usd += totals.cost_usd;
+        m.cache_read += totals.cache_read;
+        m.output += totals.output;
+        p.clients.insert(client.into(), totals);
+    }
+    p
+}
+
+pub fn summary() -> UsageSummary {
+    let now_ms =
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
+    summary_at(now_ms)
+}
+
+// ---------------------------------------------------------------- sessions
+
+/// `(client, session id, title, project, model, tokens, cost, calls,
+/// cache-hit %, tok/s, minutes ago)`. The first rows match the upstream
+/// Sessions screenshot (DAY); the rest fill Month and All Time.
+type DemoSession = (&'static str, &'static str, &'static str, &'static str, &'static str, u64, f64, u64, u64, u64, i64);
+
+const DAY_MINUTES: i64 = 24 * 60;
+
+const SESSIONS: &[DemoSession] = &[
+    (
+        "claude",
+        "migrate-checkout-server-actions",
+        "Migrate checkout to server actions",
+        "checkout-web",
+        "claude-fable-5-2",
+        237_936_685,
+        513.94,
+        85,
+        93,
+        141,
+        0,
+    ),
+    (
+        "codex",
+        "rollout-2026-12-18T19-12-04-0199b2c4-5e1f-7a20-9c3d-4b5a6f7e8d90",
+        "Fix checkout snapshot tests",
+        "checkout-web",
+        "gpt-6.2-astra",
+        208_314_469,
+        187.50,
+        84,
+        92,
+        105,
+        1,
+    ),
+    (
+        "antigravity",
+        "profile-android-cold-starts",
+        "Profile Android cold starts",
+        "android-app",
+        "gemini-4-neon",
+        106_817_254,
+        84.60,
+        40,
+        93,
+        77,
+        2,
+    ),
+    (
+        "cursor",
+        "audit-warehouse-schema",
+        "Audit warehouse schema",
+        "warehouse",
+        "grok-4.7",
+        54_222_300,
+        35.14,
+        19,
+        93,
+        44,
+        3,
+    ),
+    (
+        "opencode",
+        "verify-checkout-rollback",
+        "Verify checkout rollback",
+        "checkout-web",
+        "deepseek-v4.1-flash",
+        30_476_257,
+        10.97,
+        11,
+        93,
+        25,
+        14,
+    ),
+    (
+        "claude",
+        "refactor-billing-calendar",
+        "Refactor billing calendar state",
+        "billing",
+        "claude-sonnet-5",
+        84_200_000,
+        92.40,
+        38,
+        92,
+        73,
+        18,
+    ),
+    (
+        "codex",
+        "optimize-sqlite-archive-replay",
+        "Optimize SQLite archive replay",
+        "token-monitor",
+        "gpt-6.2-astra",
+        97_872_000,
+        88.10,
+        52,
+        91,
+        96,
+        26,
+    ),
+    ("kimi", "kimi-0f3a9c", "", "token-monitor-rs", "kimi-k3", 12_400_000, 5.10, 60, 86, 38, 41),
+    ("copilot", "copilot-7d21", "", "", "claude-sonnet-5", 8_013_500, 4.22, 23, 88, 0, 95),
+    (
+        "amp",
+        "draft-release-notes",
+        "Draft release notes",
+        "token-monitor",
+        "claude-sonnet-5",
+        2_104_000,
+        2.31,
+        9,
+        84,
+        52,
+        180,
+    ),
+    // Earlier this month.
+    (
+        "claude",
+        "port-sessions-view",
+        "Port the sessions view to GPUI",
+        "token-monitor-rs",
+        "claude-fable-5-2",
+        412_880_310,
+        802.17,
+        164,
+        94,
+        132,
+        DAY_MINUTES + 75,
+    ),
+    (
+        "codex",
+        "rollout-2026-12-16T09-41-55-0199a8e1-2b3c-7d4e-8f50-61728394a5b6",
+        "Harden collector retries",
+        "token-monitor",
+        "gpt-6.2-astra",
+        296_402_118,
+        241.35,
+        120,
+        92,
+        110,
+        2 * DAY_MINUTES + 310,
+    ),
+    (
+        "antigravity",
+        "trace-gesture-jank",
+        "Trace gesture jank on Pixel",
+        "android-app",
+        "gemini-4-neon",
+        188_220_904,
+        151.02,
+        71,
+        91,
+        69,
+        3 * DAY_MINUTES + 40,
+    ),
+    ("cursor", "cursor-8812", "", "warehouse", "cursor-auto", 96_115_300, 61.80, 44, 89, 0, 4 * DAY_MINUTES + 500),
+    (
+        "opencode",
+        "batch-export-csv",
+        "Batch CSV export",
+        "billing",
+        "deepseek-v4.1-flash",
+        61_930_441,
+        21.40,
+        27,
+        92,
+        31,
+        5 * DAY_MINUTES + 120,
+    ),
+    (
+        "kimi",
+        "kimi-1b7e02",
+        "Summarize incident timeline",
+        "",
+        "kimi-k3",
+        33_870_002,
+        14.61,
+        18,
+        87,
+        41,
+        6 * DAY_MINUTES + 15,
+    ),
+    (
+        "copilot",
+        "copilot-41aa",
+        "",
+        "android-app",
+        "claude-sonnet-5",
+        21_660_880,
+        11.42,
+        35,
+        90,
+        0,
+        8 * DAY_MINUTES + 60,
+    ),
+    (
+        "claude",
+        "billing-webhooks",
+        "Retry billing webhooks",
+        "billing",
+        "claude-sonnet-5",
+        140_552_000,
+        151.60,
+        66,
+        93,
+        70,
+        9 * DAY_MINUTES + 200,
+    ),
+    // Older (All Time only).
+    (
+        "claude",
+        "initial-widget-shell",
+        "Initial widget shell",
+        "token-monitor",
+        "claude-fable-5-2",
+        690_402_377,
+        1311.20,
+        240,
+        94,
+        120,
+        45 * DAY_MINUTES,
+    ),
+    (
+        "codex",
+        "rollout-2026-09-02T14-03-11-01989f00-aaaa-7bbb-8ccc-0d1e2f3a4b5c",
+        "Tokscale report parser",
+        "token-monitor",
+        "gpt-6.2-astra",
+        355_000_210,
+        280.44,
+        131,
+        91,
+        99,
+        107 * DAY_MINUTES,
+    ),
+    (
+        "antigravity",
+        "android-onboarding",
+        "Android onboarding flow",
+        "android-app",
+        "gemini-4-neon",
+        244_810_905,
+        190.70,
+        90,
+        90,
+        72,
+        140 * DAY_MINUTES,
+    ),
+    (
+        "opencode",
+        "sqlite-wal-tuning",
+        "SQLite WAL tuning",
+        "warehouse",
+        "deepseek-v4.1-flash",
+        80_310_007,
+        26.11,
+        30,
+        92,
+        28,
+        201 * DAY_MINUTES,
+    ),
+];
+
+fn demo_session(row: &DemoSession, now_ms: i64) -> Session {
+    let &(client, id, title, project, model, tokens, cost, calls, cache, rate, ago) = row;
+    let output = tokens / 80;
+    let totals =
+        Totals { tokens, cost_usd: cost, cache_read: (tokens - output) * cache / 100, output, ..Default::default() };
+    let last = now_ms - ago * 60_000;
+    let mut session = Session {
+        client: client.into(),
+        session_id: id.into(),
+        title: title.into(),
+        project_key: project.into(),
+        project_label: project.into(),
+        totals: totals.clone(),
+        message_count: calls,
+        first_active_ms: Some(last - (calls as i64) * 45_000),
+        last_active_ms: Some(last),
+        timed_output_tokens: if rate > 0 { output } else { 0 },
+        timed_duration_ms: (output * 1000).checked_div(rate).unwrap_or(0),
+        ..Default::default()
+    };
+    session.models.insert(model.into(), totals);
+    session
+}
+
+/// Adds the demo sessions active in each period: Today, this calendar month
+/// (local time is approximated by UTC here) and everything for All Time.
+fn add_sessions(summary: &mut UsageSummary, now_ms: i64) {
+    let day_of_month = crate::sessions::civil_from_days(now_ms.div_euclid(86_400_000)).2 as i64;
+    let minutes_today = now_ms.div_euclid(60_000).rem_euclid(DAY_MINUTES);
+    for row in SESSIONS {
+        let session = demo_session(row, now_ms);
+        let key = format!("{}:{}", session.client, session.session_id);
+        let ago = row.10;
+        if ago <= minutes_today {
+            summary.today.sessions.insert(key.clone(), session.clone());
+        }
+        if ago <= minutes_today + (day_of_month - 1) * DAY_MINUTES {
+            summary.month.sessions.insert(key.clone(), session.clone());
+        }
+        summary.all_time.sessions.insert(key, session);
+    }
+}
+
+/// [`summary`] with demo sessions timed relative to `now_ms`.
+pub fn summary_at(now_ms: i64) -> UsageSummary {
+    let mut summary = UsageSummary { today: period(0.0764), month: period(1.0), all_time: period(3.42) };
+    add_sessions(&mut summary, now_ms);
+    summary
+}

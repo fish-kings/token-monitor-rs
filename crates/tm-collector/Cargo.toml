@@ -1,0 +1,13 @@
+[package]
+name = "tm-collector"
+description = "Token Monitor collector: drives the tokscale scanner and produces usage summaries"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+iana-time-zone = "0.1"
+serde_json.workspace = true
+tm-core.workspace = true

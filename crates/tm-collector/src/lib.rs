@@ -1,0 +1,54 @@
+//! Token Monitor collector.
+//!
+//! Drives the vendored `tokscale` scanner the same way upstream
+//! `src/shared/collector.js` does for a full tick: one `--window` scan that
+//! reports Today, Month and All Time, falling back to three serial scans for a
+//! binary without windowed mode. Watching, anchors and archives arrive in M4.
+
+pub mod graph;
+pub mod tokscale;
+
+use anyhow::Result;
+use chrono::{Datelike, Local};
+use tm_core::UsageSummary;
+use tm_core::usage::period_from_report;
+
+pub use tokscale::Tokscale;
+
+/// Upstream `DEFAULT_ALL_TIME_SINCE`.
+pub const DEFAULT_ALL_TIME_SINCE: &str = "2024-01-01";
+
+#[derive(Debug, Clone)]
+pub struct CollectOptions {
+    pub clients: Vec<String>,
+    pub all_time_since: String,
+    pub projects: bool,
+}
+
+impl Default for CollectOptions {
+    fn default() -> Self {
+        Self {
+            clients: tm_core::catalog::default_client_ids().into_iter().map(String::from).collect(),
+            all_time_since: DEFAULT_ALL_TIME_SINCE.into(),
+            projects: true,
+        }
+    }
+}
+
+/// One full collection in the system calendar captured at its start.
+pub fn collect_once(tokscale: &Tokscale, options: &CollectOptions) -> Result<UsageSummary> {
+    let today = Local::now().date_naive();
+    let today_key = today.format("%Y-%m-%d").to_string();
+    let month_start = format!("{:04}-{:02}-01", today.year(), today.month());
+    let windows = [
+        ("today", today_key.as_str(), today_key.as_str()),
+        ("month", month_start.as_str(), today_key.as_str()),
+        ("allTime", options.all_time_since.as_str(), ""),
+    ];
+    let reports = tokscale.scan_windows(&windows, options)?;
+    Ok(UsageSummary {
+        today: period_from_report(&reports[0]),
+        month: period_from_report(&reports[1]),
+        all_time: period_from_report(&reports[2]),
+    })
+}
