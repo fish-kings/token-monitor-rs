@@ -4,6 +4,7 @@
 
 pub mod devices;
 pub mod home;
+pub mod limits;
 pub mod models;
 pub mod projects;
 pub mod sessions;
@@ -79,8 +80,8 @@ impl View {
             | View::Sessions
             | View::Projects
             | View::Devices
+            | View::Limits
             | View::Trends => None,
-            View::Limits => Some("M5"),
             View::Subscriptions => Some("M8"),
         }
     }
@@ -100,7 +101,8 @@ impl TokenMonitor {
             View::Projects => self.render_projects(cx),
             View::Devices => self.render_devices(cx),
             View::Trends => self.render_trends(cx),
-            View::Limits | View::Subscriptions => self.render_placeholder(self.view).into_any_element(),
+            View::Limits => self.render_limits(cx),
+            View::Subscriptions => self.render_placeholder(self.view).into_any_element(),
         }
     }
 
@@ -146,6 +148,7 @@ impl TokenMonitor {
             View::Tools => self.tools_footer(cx),
             View::Sessions => self.sessions_footer(cx),
             View::Projects => self.projects_footer(cx),
+            View::Limits => self.limits_footer(cx),
             _ => None,
         }
     }

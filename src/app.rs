@@ -22,6 +22,7 @@ use crate::theme::{self, alpha, ts};
 use crate::ui::tabular_nums;
 use crate::views::View;
 use crate::views::devices::DevicesState;
+use crate::views::limits::LimitsState;
 use crate::views::models::ModelsState;
 use crate::views::projects::ProjectsState;
 use crate::views::sessions::SessionsState;
@@ -61,6 +62,8 @@ pub struct TokenMonitor {
     pub(crate) projects: ProjectsState,
     pub(crate) devices: DevicesState,
     pub(crate) trends: TrendsState,
+    /// The limits runtime and its latest snapshot (`views/limits.rs`).
+    pub(crate) limits: LimitsState,
     pub(crate) settings_panel: SettingsPanelState,
     /// `state.periodMenuOpen`: the MONTH tab's range menu.
     pub(crate) period_menu_open: bool,
@@ -141,6 +144,7 @@ impl TokenMonitor {
             projects,
             devices: DevicesState::default(),
             trends: TrendsState::default(),
+            limits: LimitsState::default(),
             settings_panel: SettingsPanelState {
                 exchange_rates: crate::settings::cached_exchange_rates(),
                 ..SettingsPanelState::default()
@@ -155,6 +159,7 @@ impl TokenMonitor {
         this.apply_currency();
         this.apply_compact_units();
         this.ensure_view_visible();
+        this.start_limits(cx);
         this
     }
 
@@ -1009,6 +1014,7 @@ fn text_width(window: &Window, text: &str, font: Font, size: Pixels) -> Pixels {
 
 impl Render for TokenMonitor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_limits_demand();
         let body: AnyElement =
             if self.settings_open { self.render_settings_panel(cx) } else { self.render_view_body(cx) };
         let total =

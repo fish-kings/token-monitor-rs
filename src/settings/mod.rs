@@ -94,6 +94,18 @@ pub struct Settings {
     pub wsl_scan_enabled: bool,
     /// `customScanPaths`: `{ clientId: [dir, …] }` extra scanner roots.
     pub custom_scan_paths: Value,
+    /// `limitsEnabled` (default on).
+    pub limits_enabled: bool,
+    /// `limitProviders`: enabled limits providers in order; `None` (never
+    /// saved) means every provider.
+    pub limit_providers: Option<Vec<String>>,
+    /// `limitsRefreshMs`: one of `tm_core::limits::schedule::LIMIT_REFRESH_VALUES`.
+    pub limits_refresh_ms: u64,
+    /// `limitsRefreshMode`: `fixed` | `adaptive`.
+    pub limits_refresh_mode: String,
+    /// Provider-owned limits settings (non-secret keys the registered
+    /// providers declare, by upstream name). Credentials never live here.
+    pub limits_provider_settings: Map<String, Value>,
     /// The upstream `settings.json`, when one was read.
     pub source: Option<PathBuf>,
     /// Where `save` writes (`<data dir>/rs-settings.json`).
@@ -149,6 +161,11 @@ impl Default for Settings {
             session_archive_enabled: true,
             wsl_scan_enabled: false,
             custom_scan_paths: Value::Object(Map::new()),
+            limits_enabled: true,
+            limit_providers: None,
+            limits_refresh_ms: tm_core::limits::model::DEFAULT_LIMITS_REFRESH_MS,
+            limits_refresh_mode: "fixed".into(),
+            limits_provider_settings: Map::new(),
             source: None,
             rs_path: None,
         }
@@ -255,7 +272,64 @@ impl Settings {
         settings.wsl_scan_enabled = bool_of("wslScanEnabled") == Some(true);
         settings.custom_scan_paths =
             tm_collector::scan_paths::normalized_value(saved.get("customScanPaths").unwrap_or(&Value::Null));
+        // `parseBoolean(limitsEnabled, true)`
+        settings.limits_enabled = match saved.get("limitsEnabled") {
+            Some(Value::Bool(b)) => *b,
+            Some(Value::String(s)) => !["0", "false", "no", "off"].contains(&s.trim().to_lowercase().as_str()),
+            _ => true,
+        };
+        settings.limit_providers = match saved.get("limitProviders") {
+            Some(Value::String(s)) => {
+                Some(s.split(',').map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect())
+            }
+            Some(Value::Array(list)) => Some(list.iter().filter_map(Value::as_str).map(str::to_string).collect()),
+            _ => None,
+        };
+        settings.limits_refresh_ms = tm_core::limits::schedule::normalize_limits_refresh_ms(
+            saved.get("limitsRefreshMs").and_then(Value::as_u64),
+        );
+        settings.limits_refresh_mode =
+            if str_of("limitsRefreshMode").is_some_and(|m| m.trim().eq_ignore_ascii_case("adaptive")) {
+                "adaptive"
+            } else {
+                "fixed"
+            }
+            .into();
+        let registry = tm_limits::Registry::builtin();
+        for provider in registry.iter() {
+            let decl = provider.declaration();
+            let secret: Vec<&str> = decl
+                .fields
+                .iter()
+                .filter(|f| f.kind == tm_limits::accounts::FieldKind::Credential)
+                .map(|f| f.key)
+                .collect();
+            let mut keys = decl.watched_setting_keys();
+            keys.push(decl.ambient_accounts_key());
+            keys.push(decl.default_identity_key());
+            for key in keys {
+                if secret.contains(&key.as_str()) {
+                    continue;
+                }
+                if let Some(value) = saved.get(&key) {
+                    settings.limits_provider_settings.insert(key, value.clone());
+                }
+            }
+        }
         settings
+    }
+
+    /// The limits runtime configuration these settings describe.
+    pub fn limits_config(&self) -> tm_limits::LimitsConfig {
+        tm_limits::LimitsConfig {
+            enabled: self.limits_enabled,
+            refresh_ms: Some(self.limits_refresh_ms),
+            refresh_mode: tm_core::limits::schedule::RefreshMode::normalize(&self.limits_refresh_mode),
+            providers: self.limit_providers.clone(),
+            settings: self.limits_provider_settings.clone(),
+            device_id: self.device_id.clone(),
+            previous_limits: None,
+        }
     }
 
     /// The MONTH tab's selection (`normalizeMonthMode(periodMonthMode)`).
@@ -297,6 +371,12 @@ impl Settings {
         out.insert("sessionUsageArchiveEnabled".into(), json!(self.session_archive_enabled));
         out.insert("wslScanEnabled".into(), json!(self.wsl_scan_enabled));
         out.insert("customScanPaths".into(), self.custom_scan_paths.clone());
+        out.insert("limitsEnabled".into(), json!(self.limits_enabled));
+        if let Some(providers) = &self.limit_providers {
+            out.insert("limitProviders".into(), json!(providers.join(",")));
+        }
+        out.insert("limitsRefreshMs".into(), json!(self.limits_refresh_ms));
+        out.insert("limitsRefreshMode".into(), json!(self.limits_refresh_mode));
     }
 
     /// Write `rs-settings.json` (never the upstream `settings.json`).

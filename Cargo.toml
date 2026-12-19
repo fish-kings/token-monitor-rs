@@ -35,6 +35,7 @@ sys-locale = "0.3"
 serde_json.workspace = true
 tm-collector.workspace = true
 tm-core.workspace = true
+tm-limits.workspace = true
 
 [features]
 # GPUI Kit's in-process driver (debug builds only): screenshots and simulated

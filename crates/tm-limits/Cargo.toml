@@ -11,3 +11,10 @@ chrono.workspace = true
 serde = { version = "1", features = ["derive"] }
 serde_json.workspace = true
 tm-core.workspace = true
+keyring = { version = "3", features = ["apple-native", "windows-native"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
+zeroize = "1"
+libc = "0.2"
+# limits runtime + HTTP transport (runtime agent)
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls-native-roots", "http2", "charset", "system-proxy"] }
+async-channel = "2"
