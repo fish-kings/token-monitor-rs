@@ -18,6 +18,7 @@
 //! - [`util`]: JS-compatible coercions, ISO timestamps, `hash_key`.
 
 pub mod catalog;
+pub mod demo;
 pub mod display;
 pub mod failure;
 pub mod model;

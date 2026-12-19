@@ -23,6 +23,9 @@ use crate::ui::{tabular_nums, vendor_fill};
 use crate::views::View;
 use crate::views::devices::{local_device, now_ms, you_badge};
 
+#[path = "home_limits.rs"]
+mod home_limits;
+
 const KNOWN_MODULES: [&str; 7] = ["limits", "tool", "model", "session", "device", "trends", "subscriptions"];
 /// `RUNNING_WINDOW_MS` (`sessionLive.js`).
 const RUNNING_WINDOW_MS: i64 = 10 * 60 * 1000;
@@ -229,6 +232,7 @@ impl TokenMonitor {
                 "model" => Some(self.home_split_module("model", "home.models", View::Models, loading, cx)),
                 "session" => Some(self.home_session_module(loading, cx)),
                 "device" => Some(self.home_device_module(loading, cx)),
+                "limits" => Some(self.home_limits_module(loading, cx)),
                 // Limits (M5), Trends' heatmap and Subscriptions (M8) are not
                 // ported yet.
                 _ => None,

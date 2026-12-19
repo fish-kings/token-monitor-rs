@@ -15,7 +15,7 @@ use tm_limits::{LimitsService, Registry, ServiceOptions};
 
 use crate::app::TokenMonitor;
 use crate::assets::{brand_icon, ui_icon};
-use crate::i18n::t;
+use crate::i18n::{t, t_with};
 use crate::theme::{self, alpha};
 use crate::ui::{empty_message, tabular_nums, vendor_fill};
 use crate::views::View;
@@ -38,7 +38,7 @@ pub struct LimitsState {
 }
 
 /// Brand marks that exist under `assets/icons/brands`, by provider id.
-fn provider_icon(id: &str) -> &'static str {
+pub(crate) fn provider_icon(id: &str) -> &'static str {
     match id {
         "hermes" => "hermes-agent",
         "factory" => "droid",
@@ -64,7 +64,7 @@ fn provider_fill_id(id: &str) -> &str {
 }
 
 /// `limitDurationText`: "4h 26m", coarse on purpose.
-fn duration_text(ms: i64) -> String {
+pub(crate) fn duration_text(ms: i64) -> String {
     let total = ((ms.max(0) as f64) / 60_000.0).round() as i64;
     let (days, hours, minutes) = (total / 1440, (total % 1440) / 60, total % 60);
     if days > 0 {
@@ -78,18 +78,25 @@ fn duration_text(ms: i64) -> String {
     }
 }
 
-/// `limitBoundaryText`: when the window turns over (or expires).
-fn boundary_text(window: &LimitWindow, now: i64) -> String {
-    let Some(at) = window.resets_at.as_deref().and_then(parse_iso_ms) else {
-        return window.reset_description.clone();
-    };
+/// `limitResetRemainingMs`: a minute of grace reads as "now" (`Some(0)`).
+pub(crate) fn reset_remaining_ms(window: &LimitWindow, now: i64) -> Option<i64> {
+    let at = window.resets_at.as_deref().and_then(parse_iso_ms)?;
     let remaining = at - now;
-    // `limitResetRemainingMs`: a minute of grace reads as "now".
-    let diff = if remaining > 0 {
-        remaining
+    if remaining > 0 {
+        Some(remaining)
     } else if remaining >= -60_000 {
-        0
+        Some(0)
     } else {
+        None
+    }
+}
+
+/// `limitBoundaryText`: when the window turns over (or expires).
+pub(crate) fn boundary_text(window: &LimitWindow, now: i64) -> String {
+    if window.resets_at.is_none() {
+        return window.reset_description.clone();
+    }
+    let Some(diff) = reset_remaining_ms(window, now) else {
         return window.reset_description.clone();
     };
     let mixed = window.boundary_kind.as_deref() == Some("mixed");
@@ -104,20 +111,48 @@ fn boundary_text(window: &LimitWindow, now: i64) -> String {
     format!("{prefix} {}", duration_text(diff))
 }
 
-/// The used share a meter shows, 0–100.
-fn used_percent(window: &LimitWindow) -> Option<f64> {
-    window
-        .used_percent
-        .or_else(|| window.remaining_percent.map(|r| 100.0 - r))
-        .or_else(|| match (window.used, window.limit) {
-            (Some(u), Some(l)) if l > 0.0 => Some(u / l * 100.0),
-            _ => None,
-        })
-        .map(|p| p.clamp(0.0, 100.0))
+/// Home's `remainingPercent`: the share left, 0–100, for a metered window.
+pub(crate) fn remaining_percent(window: &LimitWindow) -> Option<f64> {
+    if !window.show_meter {
+        return None;
+    }
+    window.remaining_percent.or_else(|| window.used_percent.map(|u| 100.0 - u)).map(|p| p.clamp(0.0, 100.0))
 }
 
-/// `limitProviderStatusLabel` (generic part).
-fn status_label(status: LimitStatus) -> &'static str {
+/// `limitFillPercent` with `showLimitUsed` off: the remaining share.
+fn fill_percent(window: &LimitWindow) -> f64 {
+    window.remaining_percent.or_else(|| window.used_percent.map(|u| 100.0 - u)).unwrap_or(0.0)
+}
+
+/// `formatPercent`.
+pub(crate) fn format_percent(value: f64) -> String {
+    format!("{}%", value.round() as i64)
+}
+
+/// `formatLimitAmount`.
+fn format_amount(value: f64) -> String {
+    if value.fract() == 0.0 { format!("{}", value as i64) } else { format!("{value:.1}") }
+}
+
+/// `formatLimitWindowValue` (remaining mode).
+fn window_value(window: &LimitWindow, has_percent: bool) -> String {
+    if has_percent {
+        return format!("{} left", format_percent(fill_percent(window)));
+    }
+    if window.detail.eq_ignore_ascii_case("unlimited") {
+        return t("settings.thirdparty.unlimited").to_string();
+    }
+    if let Some(remaining) = window.remaining {
+        return if window.show_meter { format!("{} left", format_amount(remaining)) } else { format_amount(remaining) };
+    }
+    if let Some(limit) = window.limit {
+        return format!("{} cap", format_amount(limit));
+    }
+    window.detail.clone()
+}
+
+/// `limitStatusLabel`.
+pub(crate) fn status_label(status: LimitStatus) -> &'static str {
     match status {
         LimitStatus::Ok => "Live",
         LimitStatus::Disabled => "Disabled",
@@ -125,17 +160,93 @@ fn status_label(status: LimitStatus) -> &'static str {
         LimitStatus::RateLimited => "Limited",
         LimitStatus::SourceRateLimited => "Usage API limited",
         LimitStatus::Unavailable => "Unavailable",
-        LimitStatus::NotConfigured => "Not set up",
+        LimitStatus::NotConfigured => "Not signed in",
         LimitStatus::Error => "Error",
     }
 }
 
+/// `limitProviderFreshness(…).text`.
+fn freshness_text(provider: &LimitProvider, now: i64) -> String {
+    let Some(at) = provider.updated_at_ms() else {
+        return if provider.stale { "Stale".into() } else { "Update unknown".into() };
+    };
+    let diff = (now - at).max(0);
+    let age = if diff < 45_000 {
+        "just now".to_string()
+    } else {
+        let minutes = (diff as f64 / 60_000.0).round() as i64;
+        if minutes < 60 {
+            format!("{minutes}m ago")
+        } else {
+            let hours = (minutes as f64 / 60.0).round() as i64;
+            if hours < 24 { format!("{hours}h ago") } else { format!("{}d ago", (hours as f64 / 24.0).round() as i64) }
+        }
+    };
+    if provider.stale { format!("Stale · {age}") } else { format!("Updated {age}") }
+}
+
+/// `limitProviderMeta`: the line under the name (only for live/stale rows).
+fn provider_meta(provider: &LimitProvider, now: i64) -> Option<String> {
+    (provider.status == LimitStatus::Ok || provider.stale).then(|| freshness_text(provider, now))
+}
+
+/// `limitProviderPlan`: the plan, or the failure in its place.
+pub(crate) fn provider_plan(provider: &LimitProvider) -> String {
+    if provider.status != LimitStatus::Ok && !provider.stale {
+        return status_label(provider.status).into();
+    }
+    let plan = provider.plan_label.trim();
+    if !plan.is_empty() {
+        return plan.to_string();
+    }
+    if provider.status != LimitStatus::Ok { status_label(provider.status).into() } else { String::new() }
+}
+
+/// `accountTitleLabel` (unmasked): email, then name, then label.
+pub(crate) fn account_title(provider: &LimitProvider, index: usize) -> String {
+    [&provider.account_email, &provider.account_name, &provider.account_label]
+        .into_iter()
+        .find(|s| !s.trim().is_empty())
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|| {
+            t_with("settings.limits.accountFallback", &[("number", &(index + 1).to_string())]).to_string()
+        })
+}
+
+/// The providers the views list, in order (`orderedLimitProviders` over
+/// the enabled set), each with its accounts. An explicitly enabled provider
+/// with no reading yet gets a status row; the implicit "every provider"
+/// default only lists providers that reported something.
+pub(crate) fn ordered_limit_providers<'a>(
+    summary: &'a LimitsSummary,
+    selection: Option<&[String]>,
+) -> Vec<(&'static str, Vec<std::borrow::Cow<'a, LimitProvider>>)> {
+    use std::borrow::Cow;
+    tm_core::limits::catalog::parse_limit_providers(selection)
+        .into_iter()
+        .filter_map(|id| {
+            let entries: Vec<Cow<LimitProvider>> =
+                summary.providers.iter().filter(|p| p.provider == id).map(Cow::Borrowed).collect();
+            if !entries.is_empty() {
+                Some((id, entries))
+            } else if selection.is_some() {
+                Some((id, vec![Cow::Owned(LimitProvider::status_row(id, LimitStatus::NotConfigured, None))]))
+            } else {
+                None
+            }
+        })
+        .collect()
+}
 impl TokenMonitor {
     /// Start the limits runtime on its background thread (not in demo
     /// mode). Snapshots arrive on `self.limits.summary`; probing only runs
     /// while a limits surface is visible (see [`Self::sync_limits_demand`]).
     pub(crate) fn start_limits(&mut self, cx: &mut Context<Self>) {
-        if crate::app::demo_mode_requested() {
+        // Demo data (no usage source, or `TOKEN_MONITOR_DEMO=1`) gets demo
+        // limits too, and never probes real accounts.
+        if crate::app::demo_mode_requested() || matches!(self.data, crate::app::DataState::Demo) {
+            self.limits.summary = tm_core::limits::demo::demo_limits_summary(now_ms());
+            self.limits.received = true;
             return;
         }
         let registry = std::sync::Arc::new(Registry::builtin());
@@ -203,20 +314,30 @@ impl TokenMonitor {
         }
     }
 
-    /// `#limitsPanel`.
+    /// `#limitsPanel` (`renderLimits`): one row per provider in order; a
+    /// provider with several accounts is a group of account rows.
     pub(crate) fn render_limits(&mut self, _cx: &mut Context<Self>) -> AnyElement {
-        let summary = &self.limits.summary;
         if !self.settings.limits_enabled || self.settings.limit_providers.as_ref().is_some_and(|list| list.is_empty()) {
             return empty_message(t("settings.views.limitsUnavailable"));
         }
         let now = now_ms();
-        let rows: Vec<AnyElement> =
-            summary.providers.iter().enumerate().flat_map(|(i, p)| self.render_limit_provider(i, p, now)).collect();
-        if rows.is_empty() {
-            return empty_message(t("home.noLimits"));
+        let icons = self.settings.show_tool_icons;
+        let ordered = ordered_limit_providers(&self.limits.summary, self.settings.limit_providers.as_deref());
+        if ordered.is_empty() {
+            return empty_message(t(if self.limits.received { "home.noLimits" } else { "home.limitsInitializing" }));
         }
+        let rows = ordered.iter().map(|(id, entries)| {
+            if entries.len() > 1 {
+                limit_group(id, entries, icons, now)
+            } else {
+                let head =
+                    RowHead { title: provider_label(id).to_string(), plan: provider_plan(&entries[0]), meta: true };
+                limit_row(SharedString::from(format!("limit-row-{id}")), id, &entries[0], head, false, icons, now)
+            }
+        });
         div()
             .id("limits-panel")
+            .test_support()
             .flex_1()
             .min_h_0()
             .flex()
@@ -226,62 +347,6 @@ impl TokenMonitor {
             .pr(px(2.))
             .children(rows)
             .into_any_element()
-    }
-
-    /// One provider account: a row per window, or a status row.
-    fn render_limit_provider(&self, index: usize, provider: &LimitProvider, now: i64) -> Vec<AnyElement> {
-        let id = provider.provider.as_str();
-        let mut name = provider_label(id).to_string();
-        let account = [&provider.account_name, &provider.account_email, &provider.account_label]
-            .into_iter()
-            .find(|s| !s.is_empty());
-        if let Some(account) = account {
-            name = format!("{name} · {account}");
-        }
-        let fill = vendor_fill(provider_fill_id(id));
-        let icon = brand_icon(provider_icon(id));
-        let options = WindowTextOptions::default();
-        if provider.windows.is_empty() {
-            return vec![limit_row(
-                SharedString::from(format!("limit-row-{index}")),
-                icon,
-                self.settings.show_tool_icons,
-                fill,
-                name,
-                status_label(provider.status).to_string(),
-                None,
-                String::new(),
-                String::new(),
-            )];
-        }
-        provider
-            .windows
-            .iter()
-            .enumerate()
-            .map(|(w, window)| {
-                let label = format!("{name} · {}", window_label(id, window, ""));
-                let text = window_text(provider, window, &options);
-                let percent = used_percent(window);
-                let value = text
-                    .value
-                    .clone()
-                    .unwrap_or_else(|| percent.map(|p| format!("{}%", p.round() as i64)).unwrap_or_else(|| "—".into()));
-                let stale = (provider.status != LimitStatus::Ok).then(|| status_label(provider.status).to_string());
-                limit_row(
-                    SharedString::from(format!("limit-row-{index}-{w}")),
-                    icon.clone(),
-                    self.settings.show_tool_icons,
-                    fill,
-                    label,
-                    value,
-                    window.show_meter.then_some(percent.unwrap_or(0.0)),
-                    boundary_text(window, now),
-                    stale
-                        .map(|s| if text.detail.is_empty() { s.clone() } else { format!("{} · {s}", text.detail) })
-                        .unwrap_or(text.detail),
-                )
-            })
-            .collect()
     }
 
     /// Footer control on the Limits view: refresh every provider now.
@@ -319,53 +384,243 @@ impl TokenMonitor {
     }
 }
 
-/// `.limit-row` with one `.limit-window`: name and value, meter, reset line.
-#[allow(clippy::too_many_arguments)]
-fn limit_row(
-    id: SharedString,
-    icon: SharedString,
-    show_icon: bool,
-    fill: Rgba,
-    label: String,
-    value: String,
-    meter: Option<f64>,
-    reset: String,
-    detail: String,
-) -> AnyElement {
+/// What a row's head shows.
+struct RowHead {
+    title: String,
+    plan: String,
+    /// Whether the "Updated …" line shows (a group header omits it).
+    meta: bool,
+}
+
+/// `.limit-row` frame: the provider divider under every top-level row.
+fn row_frame(id: SharedString, stale: bool) -> Stateful<Div> {
     div()
         .id(id)
         .flex()
         .flex_col()
-        .gap(px(5.))
+        .gap(px(10.))
         .pb(px(13.))
         .border_b_1()
         .border_color(theme::row_divider())
+        .when(stale, |el| el.opacity(0.85))
+}
+
+/// `renderLimitProviderMark`: the brand mark in text colour, else a dot.
+fn provider_mark(id: &str, icons: bool, size: f32) -> AnyElement {
+    let icon = provider_icon(id);
+    if icons && icon != "token-monitor" {
+        svg().path(brand_icon(icon)).size(px(size)).flex_none().text_color(theme::text()).into_any_element()
+    } else {
+        div().size(px(8.)).flex_none().rounded_full().bg(vendor_fill(provider_fill_id(id))).into_any_element()
+    }
+}
+
+/// `renderLimitProviderHead`: mark + title over the meta line, plan right.
+fn limit_head(id: &str, provider: &LimitProvider, head: &RowHead, account_row: bool, icons: bool, now: i64) -> Div {
+    let stale = provider.stale;
+    let meta = if head.meta { provider_meta(provider, now) } else { None };
+    div()
+        .flex()
+        .items_start()
+        .justify_between()
+        .gap(px(if account_row { 10. } else { 8. }))
         .child(
-            // `.limit-head` / `.limit-name`
+            // `.limit-title`
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .gap(px(2.))
+                .child(
+                    // `.limit-name`
+                    div()
+                        .flex()
+                        .min_w_0()
+                        .items_center()
+                        .gap(px(8.))
+                        .text_size(theme::ts(if account_row { 11. } else { 12. }))
+                        .line_height(theme::ts(if account_row { 13.2 } else { 14.4 }))
+                        .text_color(if stale { theme::muted() } else { theme::text() })
+                        .when(!account_row, |el| el.child(provider_mark(id, icons, 12.)))
+                        .child(div().min_w_0().truncate().child(head.title.clone())),
+                )
+                .when_some(meta, |el, meta| {
+                    // `.limit-meta`
+                    el.child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(theme::ts(10.))
+                            .line_height(theme::ts(12.))
+                            .text_color(theme::muted())
+                            .child(meta),
+                    )
+                }),
+        )
+        .when(!head.plan.is_empty(), |el| {
+            // `.limit-plan`
+            el.child(
+                div()
+                    .flex_none()
+                    .max_w(relative(0.42))
+                    .truncate()
+                    .text_size(theme::ts(10.))
+                    .line_height(theme::ts(12.))
+                    .text_color(theme::muted())
+                    .child(head.plan.clone()),
+            )
+        })
+}
+
+/// `renderLimitProviderRow`: head plus the provider's windows.
+fn limit_row(
+    id: SharedString,
+    provider_id: &str,
+    provider: &LimitProvider,
+    head: RowHead,
+    account_row: bool,
+    icons: bool,
+    now: i64,
+) -> AnyElement {
+    let head = limit_head(provider_id, provider, &head, account_row, icons, now);
+    let windows = limit_windows(provider_id, provider, account_row, now);
+    if account_row {
+        return div().id(id).flex().flex_col().gap(px(10.)).child(head).children(windows).into_any_element();
+    }
+    row_frame(id, provider.stale).child(head).children(windows).into_any_element()
+}
+
+/// `renderLimitProviderGroup`: a header ("2 accounts") over account rows
+/// separated by hairlines.
+fn limit_group(id: &str, entries: &[std::borrow::Cow<LimitProvider>], icons: bool, now: i64) -> AnyElement {
+    let count = entries.len().to_string();
+    let key = format!("settings.{id}.nAccounts");
+    let text = t_with(&key, &[("count", &count)]);
+    let plan =
+        if text.as_ref() == key { t_with("settings.limits.nAccounts", &[("count", &count)]) } else { text }.to_string();
+    let header = LimitProvider::status_row(id, LimitStatus::Ok, None);
+    let head = RowHead { title: provider_label(id).to_string(), plan, meta: false };
+    let stale = entries.iter().any(|p| p.stale);
+    let accounts = entries.iter().enumerate().map(|(i, provider)| {
+        let head = RowHead { title: account_title(provider, i), plan: provider_plan(provider), meta: true };
+        let row =
+            limit_row(SharedString::from(format!("limit-account-{id}-{i}")), id, provider, head, true, icons, now);
+        // `.limit-account-row + .limit-account-row`: a feathered rule above.
+        div()
+            .flex()
+            .flex_col()
+            .relative()
+            .when(i > 0, |el| el.mt(px(10.)).pt(px(10.)).child(feathered_rule()))
+            .child(row)
+    });
+    row_frame(SharedString::from(format!("limit-row-{id}")), stale)
+        .child(limit_head(id, &header, &head, false, icons, now))
+        .child(div().flex().flex_col().children(accounts))
+        .into_any_element()
+}
+
+/// The feathered account divider (fades out at both ends).
+fn feathered_rule() -> AnyElement {
+    let line = theme::row_divider();
+    let clear = Rgba { a: 0., ..line };
+    div()
+        .absolute()
+        .top_0()
+        .left_0()
+        .right_0()
+        .h(px(1.))
+        .flex()
+        .child(div().h_full().w(relative(0.22)).flex_none().bg(linear_gradient(
+            90.,
+            linear_color_stop(clear, 0.),
+            linear_color_stop(line, 1.),
+        )))
+        .child(div().h_full().flex_1().bg(line))
+        .child(div().h_full().w(relative(0.22)).flex_none().bg(linear_gradient(
+            90.,
+            linear_color_stop(line, 0.),
+            linear_color_stop(clear, 1.),
+        )))
+        .into_any_element()
+}
+
+/// `.limit-windows`: a two-column grid; a lone last window spans the row.
+fn limit_windows(provider_id: &str, provider: &LimitProvider, account_row: bool, now: i64) -> Vec<AnyElement> {
+    let fill = vendor_fill(provider_fill_id(provider_id));
+    let options = WindowTextOptions::default();
+    let mut windows: Vec<&LimitWindow> = provider.windows.iter().collect();
+    // Shortest cycle first, extras after (`renderGenericWindows`).
+    windows.sort_by_key(|w| (w.additional, w.kind.order()));
+    let nodes: Vec<AnyElement> = windows
+        .iter()
+        .map(|window| {
+            let tone = match window.kind {
+                tm_core::limits::WindowKind::Session => 0.95,
+                tm_core::limits::WindowKind::Weekly => 0.68,
+                _ => 1.0,
+            };
+            limit_window(provider, window, fill, tone, &options, now)
+        })
+        .collect();
+    let gap = if account_row { 8. } else { 10. };
+    let mut rows = Vec::new();
+    let mut iter = nodes.into_iter().peekable();
+    while let Some(first) = iter.next() {
+        let second = iter.next();
+        rows.push(
+            div()
+                .flex()
+                .gap(px(gap))
+                .child(div().flex_1().min_w_0().child(first))
+                .when_some(second, |el, second| el.child(div().flex_1().min_w_0().child(second)))
+                .into_any_element(),
+        );
+    }
+    rows
+}
+
+/// `limitWindowNode`: name and value, the meter, then the reset line.
+fn limit_window(
+    provider: &LimitProvider,
+    window: &LimitWindow,
+    fill: Rgba,
+    tone: f32,
+    options: &WindowTextOptions,
+    now: i64,
+) -> AnyElement {
+    let text = window_text(provider, window, options);
+    let has_percent = window.show_meter && (window.remaining_percent.is_some() || window.used_percent.is_some());
+    let value = text.value.clone().unwrap_or_else(|| window_value(window, has_percent));
+    let percent = fill_percent(window).clamp(0.0, 100.0);
+    let label = window_label(&provider.provider, window, "");
+    let reset = boundary_text(window, now);
+    let stale = provider.stale;
+    div()
+        .flex()
+        .flex_col()
+        .min_w_0()
+        .gap(px(if window.show_meter { 5. } else { 3. }))
+        .child(
+            // `.limit-window-text`
             div()
                 .flex()
                 .items_center()
                 .justify_between()
                 .gap(px(8.))
-                .text_size(theme::ts(12.))
+                .text_size(theme::ts(10.))
+                .line_height(theme::ts(12.))
+                .text_color(theme::readable_muted())
+                .child(div().min_w_0().truncate().child(label))
                 .child(
                     div()
-                        .flex()
-                        .flex_1()
-                        .min_w_0()
-                        .items_center()
-                        .gap(px(8.))
-                        .text_color(theme::text())
-                        .child(if show_icon {
-                            svg().path(icon).size(px(12.)).flex_none().text_color(theme::text()).into_any_element()
-                        } else {
-                            div().size(px(8.)).flex_none().rounded_full().bg(fill).into_any_element()
-                        })
-                        .child(div().min_w_0().truncate().child(label)),
-                )
-                .child(div().flex_none().text_color(theme::text()).font_features(tabular_nums()).child(value)),
+                        .flex_none()
+                        .text_color(if stale { theme::muted() } else { theme::text() })
+                        .font_features(tabular_nums())
+                        .child(value),
+                ),
         )
-        .when_some(meter, |el, percent| {
+        .when(window.show_meter, |el| {
             // `.limit-meter` / `.limit-meter-fill`
             el.child(
                 div()
@@ -373,31 +628,35 @@ fn limit_row(
                     .h(px(6.))
                     .rounded(px(3.))
                     .overflow_hidden()
-                    .bg(alpha(theme::sunken_rgb(), 0.44))
-                    .child(div().h_full().w(relative((percent / 100.0) as f32)).rounded(px(3.)).bg(fill)),
+                    .bg(Rgba { a: 0.16, ..fill })
+                    .child(div().h_full().w(relative((percent / 100.0) as f32)).rounded(px(3.)).bg(fill).opacity(tone)),
             )
         })
-        .when(!reset.is_empty() || !detail.is_empty(), |el| {
+        .child(
             // `.limit-reset` (`.limit-reset-split` with a detail)
-            el.child(
-                div()
-                    .flex()
-                    .justify_between()
-                    .gap(px(8.))
-                    .min_h(px(11.))
-                    .text_size(theme::ts(9.))
-                    .text_color(theme::readable_muted())
-                    .child(div().min_w_0().truncate().child(reset))
-                    .child(div().flex_none().child(detail)),
-            )
-        })
+            div()
+                .flex()
+                .justify_between()
+                .gap(px(8.))
+                .min_h(px(11.))
+                .text_size(theme::ts(if window.show_meter { 9. } else { 10. }))
+                .line_height(theme::ts(11.))
+                .text_color(theme::readable_muted())
+                .child(div().min_w_0().truncate().child(reset))
+                .when(!text.detail.is_empty(), |el| {
+                    el.child(div().flex_none().text_color(theme::text()).opacity(0.7).child(text.detail.clone()))
+                }),
+        )
         .into_any_element()
 }
 
 #[cfg(test)]
 mod tests {
     // Not `super::*`: GPUI's glob exports its own `test` attribute.
-    use super::{LimitWindow, boundary_text, duration_text, parse_iso_ms, used_percent};
+    use super::{
+        LimitStatus, LimitWindow, boundary_text, duration_text, ordered_limit_providers, parse_iso_ms,
+        remaining_percent, window_value,
+    };
 
     #[test]
     fn durations_and_boundaries_follow_upstream() {
@@ -413,7 +672,21 @@ mod tests {
         let late = parse_iso_ms("2026-01-01T05:00:30.000Z").unwrap();
         w.boundary_kind = Some("mixed".into());
         assert_eq!(boundary_text(&w, late), "Changes now");
-        w.remaining_percent = Some(25.0);
-        assert_eq!(used_percent(&w), Some(75.0));
+        w.used_percent = Some(75.0);
+        assert_eq!(remaining_percent(&w), Some(25.0));
+        assert_eq!(window_value(&w, true), "25% left");
+    }
+
+    #[test]
+    fn providers_follow_catalog_order_and_selection() {
+        let summary = tm_core::limits::demo::demo_limits_summary(1_765_000_000_000);
+        let ordered = ordered_limit_providers(&summary, None);
+        let ids: Vec<&str> = ordered.iter().map(|(id, _)| *id).collect();
+        assert_eq!(ids, ["claude", "codex", "opencode", "cursor", "antigravity", "copilot", "gemini"]);
+        assert_eq!(ordered[1].1.len(), 2);
+        let selection = vec!["kimi".to_string(), "claude".into()];
+        let picked = ordered_limit_providers(&summary, Some(&selection));
+        assert_eq!(picked[0].0, "kimi");
+        assert_eq!(picked[0].1[0].status, LimitStatus::NotConfigured);
     }
 }
