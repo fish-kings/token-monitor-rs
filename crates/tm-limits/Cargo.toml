@@ -18,3 +18,5 @@ libc = "0.2"
 # limits runtime + HTTP transport (runtime agent)
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls-native-roots", "http2", "charset", "system-proxy"] }
 async-channel = "2"
+# provider response/CLI text parsing (already in the tree via tm-core)
+regex = "1"

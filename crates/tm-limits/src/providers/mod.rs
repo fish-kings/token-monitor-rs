@@ -14,6 +14,20 @@ pub mod helpers;
 // Provider modules (one line each, catalog order):
 pub mod claude;
 pub mod codex;
+mod group_b_util;
+pub mod typesafe;
+pub mod factory;
+pub mod qoder;
+pub mod hermes;
+mod group_a_util;
+pub mod opendesign;
+pub mod zaiteam;
+pub mod mistral;
+pub mod deepseek;
+pub mod stepfun;
+mod group_c_util;
+pub mod kimi;
+pub mod ollama;
 
 /// Every built-in provider.
 pub fn builtin() -> Vec<Arc<dyn LimitsProvider>> {
@@ -21,5 +35,16 @@ pub fn builtin() -> Vec<Arc<dyn LimitsProvider>> {
         // Registrations (one line each, catalog order):
         Arc::new(claude::ClaudeLimits::new()),
         Arc::new(codex::CodexLimits::new()),
+        Arc::new(typesafe::TypesafeLimits::new()),
+        Arc::new(factory::FactoryLimits::new()),
+        Arc::new(qoder::QoderLimits::new()),
+        Arc::new(hermes::HermesLimits::new()),
+        Arc::new(opendesign::OpendesignLimits::new()),
+        Arc::new(zaiteam::ZaiTeamLimits::new()),
+        Arc::new(mistral::MistralLimits::new()),
+        Arc::new(deepseek::DeepSeekLimits::new()),
+        Arc::new(stepfun::StepfunLimits::new()),
+        Arc::new(kimi::KimiLimits::new()),
+        Arc::new(ollama::OllamaLimits::new()),
     ]
 }
