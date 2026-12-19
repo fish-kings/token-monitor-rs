@@ -8,16 +8,18 @@ use crate::provider::LimitsProvider;
 
 /// A scriptable provider for runtime tests (never registered).
 pub mod fake;
+/// Shared provider helpers (`limits/providerHelpers.js`).
+pub mod helpers;
 
 // Provider modules (one line each, catalog order):
-// pub mod claude;
-// pub mod codex;
+pub mod claude;
+pub mod codex;
 
 /// Every built-in provider.
 pub fn builtin() -> Vec<Arc<dyn LimitsProvider>> {
     vec![
         // Registrations (one line each, catalog order):
-        // Arc::new(claude::ClaudeLimits::new()),
-        // Arc::new(codex::CodexLimits::new()),
+        Arc::new(claude::ClaudeLimits::new()),
+        Arc::new(codex::CodexLimits::new()),
     ]
 }
