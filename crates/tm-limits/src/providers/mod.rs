@@ -25,9 +25,16 @@ pub mod zaiteam;
 pub mod mistral;
 pub mod deepseek;
 pub mod stepfun;
+pub mod muse;
+pub mod hark;
+pub mod manus;
+pub mod gemini;
 mod group_c_util;
 pub mod kimi;
 pub mod ollama;
+pub mod volcengine;
+pub mod workbuddy;
+pub mod mimo;
 
 /// Every built-in provider.
 pub fn builtin() -> Vec<Arc<dyn LimitsProvider>> {
@@ -44,7 +51,14 @@ pub fn builtin() -> Vec<Arc<dyn LimitsProvider>> {
         Arc::new(mistral::MistralLimits::new()),
         Arc::new(deepseek::DeepSeekLimits::new()),
         Arc::new(stepfun::StepfunLimits::new()),
+        Arc::new(muse::MuseLimits::new()),
+        Arc::new(hark::HarkLimits::new()),
+        Arc::new(manus::ManusLimits::new()),
+        Arc::new(gemini::GeminiLimits::new()),
         Arc::new(kimi::KimiLimits::new()),
         Arc::new(ollama::OllamaLimits::new()),
+        Arc::new(volcengine::VolcengineLimits::new()),
+        Arc::new(workbuddy::WorkbuddyLimits::new()),
+        Arc::new(mimo::MimoLimits::new()),
     ]
 }

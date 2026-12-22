@@ -15,7 +15,7 @@ use chrono::{TimeZone, Utc};
 use serde_json::{Map, Value, json};
 use tm_core::limits::util::{hash_key, hex, iso_from_ms, now_ms, parse_iso_ms, text};
 
-use super::group_c_util::{clamp_percent, clean_secret, clean_secret_value, hmac_sha256, num, sha256, Url};
+use super::group_c_util::{Url, clamp_percent, clean_secret, clean_secret_value, hmac_sha256, num, sha256};
 use super::helpers::{ProcessSpec, env_value, run_process, unique_strings};
 use crate::Env;
 use crate::account_slots::Values;
@@ -24,9 +24,11 @@ use crate::error::ProbeError;
 use crate::http::{Request, Response};
 use crate::provider::{LimitsProvider, ProbeContext, ProbeOptions};
 
-pub const VOLCENGINE_CODING_PLAN_URL: &str = "https://open.volcengineapi.com/?Action=GetCodingPlanUsage&Version=2024-01-01";
+pub const VOLCENGINE_CODING_PLAN_URL: &str =
+    "https://open.volcengineapi.com/?Action=GetCodingPlanUsage&Version=2024-01-01";
 pub const VOLCENGINE_AGENT_PLAN_URL: &str = "https://open.volcengineapi.com/?Action=GetAFPUsage&Version=2024-01-01";
-pub const VOLCENGINE_ARK_CHAT_COMPLETIONS_URL: &str = "https://ark.cn-beijing.volces.com/api/coding/v3/chat/completions";
+pub const VOLCENGINE_ARK_CHAT_COMPLETIONS_URL: &str =
+    "https://ark.cn-beijing.volces.com/api/coding/v3/chat/completions";
 const VOLCENGINE_DEFAULT_REGION: &str = "cn-beijing";
 const SESSION_MINUTES: f64 = 5.0 * 60.0;
 const DAILY_MINUTES: f64 = 24.0 * 60.0;
@@ -46,8 +48,13 @@ const SECRET_ENV: &[&str] = &[
     "DOUBAO_SECRET_ACCESS_KEY",
 ];
 const REGION_ENV: &[&str] = &["VOLCENGINE_REGION", "VOLCENGINE_REGION_ID", "VOLC_REGION", "DOUBAO_REGION"];
-const ACCESS_KEY_ENV: &[&str] =
-    &["VOLCENGINE_ACCESS_KEY_ID", "VOLCENGINE_ACCESS_KEY", "VOLC_ACCESSKEY", "VOLC_ACCESS_KEY_ID", "DOUBAO_ACCESS_KEY_ID"];
+const ACCESS_KEY_ENV: &[&str] = &[
+    "VOLCENGINE_ACCESS_KEY_ID",
+    "VOLCENGINE_ACCESS_KEY",
+    "VOLC_ACCESSKEY",
+    "VOLC_ACCESS_KEY_ID",
+    "DOUBAO_ACCESS_KEY_ID",
+];
 const ARK_KEY_ENV: &[&str] = &["ARK_API_KEY", "VOLCENGINE_API_KEY", "DOUBAO_API_KEY"];
 const AGENT_KEY_ENV: &[&str] = &["VOLCENGINE_AGENT_ACCESS_KEY_ID", "VOLC_AGENT_ACCESS_KEY_ID"];
 const AGENT_SECRET_ENV: &[&str] = &["VOLCENGINE_AGENT_SECRET_ACCESS_KEY", "VOLC_AGENT_SECRET_ACCESS_KEY"];
@@ -99,14 +106,18 @@ fn declaration() -> &'static AccountDeclaration {
         );
         decl.fields = vec![
             AccountField::credential("volcengineApiKey").resolve(|env| pick_first(env, ARK_KEY_ENV)),
-            AccountField::credential("volcengineAccessKeyId").resolve(|env| match volcengine_credentials(env, &CredInput::default()) {
-                Some(Creds::Signed { access_key_id, .. }) => access_key_id,
-                Some(Creds::Ark { api_key, .. }) => api_key,
-                None => String::new(),
+            AccountField::credential("volcengineAccessKeyId").resolve(|env| {
+                match volcengine_credentials(env, &CredInput::default()) {
+                    Some(Creds::Signed { access_key_id, .. }) => access_key_id,
+                    Some(Creds::Ark { api_key, .. }) => api_key,
+                    None => String::new(),
+                }
             }),
-            AccountField::credential("volcengineSecretAccessKey").resolve(|env| match volcengine_credentials(env, &CredInput::default()) {
-                Some(Creds::Signed { secret_access_key, .. }) => secret_access_key,
-                _ => String::new(),
+            AccountField::credential("volcengineSecretAccessKey").resolve(|env| {
+                match volcengine_credentials(env, &CredInput::default()) {
+                    Some(Creds::Signed { secret_access_key, .. }) => secret_access_key,
+                    _ => String::new(),
+                }
             }),
             AccountField::setting("volcengineRegion").env_fallback(REGION_ENV),
             AccountField::credential("volcengineAgentAccessKeyId").env_fallback(AGENT_KEY_ENV),
@@ -224,13 +235,16 @@ impl Creds {
 
 pub fn volcengine_credentials(env: &Env, input: &CredInput) -> Option<Creds> {
     let input_key = clean_secret(&input.access_key_id);
-    let secret = Some(clean_secret(&input.secret_access_key)).filter(|s| !s.is_empty()).unwrap_or_else(|| pick_first(env, SECRET_ENV));
+    let secret = Some(clean_secret(&input.secret_access_key))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| pick_first(env, SECRET_ENV));
     let region = [clean_secret(&input.region), pick_first(env, REGION_ENV)]
         .into_iter()
         .find(|r| !r.is_empty())
         .unwrap_or_else(|| VOLCENGINE_DEFAULT_REGION.into());
     let env_access_key = pick_first(env, ACCESS_KEY_ENV);
-    let api_key = Some(clean_secret(&input.api_key)).filter(|s| !s.is_empty()).unwrap_or_else(|| pick_first(env, ARK_KEY_ENV));
+    let api_key =
+        Some(clean_secret(&input.api_key)).filter(|s| !s.is_empty()).unwrap_or_else(|| pick_first(env, ARK_KEY_ENV));
     let combined = if input_key.is_empty() { env_access_key } else { input_key };
     if !combined.is_empty() && !is_access_key_id(&combined) {
         return Some(Creds::Ark { api_key: combined, region });
@@ -303,7 +317,10 @@ fn volcengine_agent_credentials(env: &Env, input: &CredInput) -> Option<AgentCre
             .unwrap_or_else(|| VOLCENGINE_DEFAULT_REGION.into());
         return Some(AgentCreds::Unusable { region });
     }
-    volcengine_credentials(env, input).as_ref().and_then(signed).map(|creds| AgentCreds::Usable { creds, explicit: false })
+    volcengine_credentials(env, input)
+        .as_ref()
+        .and_then(signed)
+        .map(|creds| AgentCreds::Usable { creds, explicit: false })
 }
 
 fn agent_account_key(creds: &SignedCreds) -> String {
@@ -314,7 +331,11 @@ fn agent_account_key(creds: &SignedCreds) -> String {
 pub fn account_slot_keys(values: &Values, env: &Env) -> Vec<String> {
     let input = CredInput::from_values(values);
     let Some(creds) = volcengine_credentials(env, &input) else { return Vec::new() };
-    let ark_key = if creds.api_key().is_empty() { String::new() } else { hash_key(&["volcengine", creds.api_key(), creds.region()]) };
+    let ark_key = if creds.api_key().is_empty() {
+        String::new()
+    } else {
+        hash_key(&["volcengine", creds.api_key(), creds.region()])
+    };
     match &creds {
         Creds::Ark { .. } => vec![ark_key],
         Creds::Signed { access_key_id, region, .. } => {
@@ -419,7 +440,11 @@ fn display_plan_text(value: Option<&Value>) -> String {
     let spaced: String = raw.chars().map(|c| if c == '_' || c == '-' { ' ' } else { c }).collect();
     let collapsed = spaced.split_whitespace().collect::<Vec<_>>().join(" ");
     let collapsed = if spaced.starts_with(char::is_whitespace) { format!(" {collapsed}") } else { collapsed };
-    let collapsed = if spaced.ends_with(char::is_whitespace) && !collapsed.trim().is_empty() { format!("{collapsed} ") } else { collapsed };
+    let collapsed = if spaced.ends_with(char::is_whitespace) && !collapsed.trim().is_empty() {
+        format!("{collapsed} ")
+    } else {
+        collapsed
+    };
     let is_word = |c: char| c.is_ascii_alphanumeric() || c == '_';
     let mut out = String::new();
     let mut prev_word = false;
@@ -488,7 +513,19 @@ pub fn parse_coding_plan_usage(body: &Value) -> CodingUsage {
         .unwrap_or_default();
     CodingUsage {
         status,
-        plan: plan_label(&result, &["PlanName", "planName", "PlanTier", "planTier", "ProductName", "productName", "PackageName", "packageName"]),
+        plan: plan_label(
+            &result,
+            &[
+                "PlanName",
+                "planName",
+                "PlanTier",
+                "planTier",
+                "ProductName",
+                "productName",
+                "PackageName",
+                "packageName",
+            ],
+        ),
         updated_at: epoch_to_iso(either(&result, &["UpdateTimestamp", "updateTimestamp"])),
         windows: quotas.iter().filter_map(quota_window).collect(),
     }
@@ -553,7 +590,9 @@ fn is_ambiguous_exhausted(status: u16, windows: &[Value]) -> bool {
         return false;
     }
     let Some(w) = windows.first() else { return false };
-    w["showMeter"] != json!(false) && w["limit"].as_f64().is_some_and(|l| l > 0.0) && w["remaining"].as_f64() == Some(0.0)
+    w["showMeter"] != json!(false)
+        && w["limit"].as_f64().is_some_and(|l| l > 0.0)
+        && w["remaining"].as_f64() == Some(0.0)
 }
 
 // ---------------------------------------------------------------------------
@@ -579,15 +618,13 @@ fn form_decode(value: &str) -> String {
     while i < bytes.len() {
         match bytes[i] {
             b'+' => out.push(b' '),
-            b'%' if i + 2 < bytes.len() + 0 && i + 2 <= bytes.len() - 1 => {
-                match u8::from_str_radix(&value[i + 1..i + 3], 16) {
-                    Ok(v) => {
-                        out.push(v);
-                        i += 2;
-                    }
-                    Err(_) => out.push(b'%'),
+            b'%' if i + 2 < bytes.len() => match u8::from_str_radix(&value[i + 1..i + 3], 16) {
+                Ok(v) => {
+                    out.push(v);
+                    i += 2;
                 }
-            }
+                Err(_) => out.push(b'%'),
+            },
             c => out.push(c),
         }
         i += 1;
@@ -647,7 +684,8 @@ pub fn sign_volcengine_request(
     ]
     .join("\n");
     let scope = format!("{date_stamp}/{region}/{VOLCENGINE_SERVICE}/request");
-    let string_to_sign = ["HMAC-SHA256".to_string(), timestamp.clone(), scope.clone(), hex(&sha256(canonical.as_bytes()))].join("\n");
+    let string_to_sign =
+        ["HMAC-SHA256".to_string(), timestamp.clone(), scope.clone(), hex(&sha256(canonical.as_bytes()))].join("\n");
     let date_key = hmac_sha256(secret_access_key.as_bytes(), date_stamp.as_bytes());
     let region_key = hmac_sha256(&date_key, region.as_bytes());
     let service_key = hmac_sha256(&region_key, VOLCENGINE_SERVICE.as_bytes());
@@ -680,11 +718,13 @@ fn send_json(ctx: &ProbeContext, request: Request) -> Result<(Response, Value), 
 }
 
 fn http_failure(label: &str, status: u16) -> ProbeError {
-    ProbeError::new(crate::error::status_for_http(status), format!("{label} returned {status}")).with_http_status(status)
+    ProbeError::new(crate::error::status_for_http(status), format!("{label} returned {status}"))
+        .with_http_status(status)
 }
 
 fn signed_request(url: &str, creds: &SignedCreds, now: i64) -> Request {
-    let headers = sign_volcengine_request(url, "POST", "", &creds.access_key_id, &creds.secret_access_key, &creds.region, now);
+    let headers =
+        sign_volcengine_request(url, "POST", "", &creds.access_key_id, &creds.secret_access_key, &creds.region, now);
     let mut request = Request::post(url).body(Vec::new());
     for (k, v) in headers {
         request = request.header(k, v);
@@ -718,7 +758,12 @@ fn with_product(mut window: Value, product: &str) -> Value {
     window
 }
 
-fn fetch_agent_plan(creds: &SignedCreds, ctx: &ProbeContext, now: i64, updated_at: &str) -> Result<Option<Value>, ProbeError> {
+fn fetch_agent_plan(
+    creds: &SignedCreds,
+    ctx: &ProbeContext,
+    now: i64,
+    updated_at: &str,
+) -> Result<Option<Value>, ProbeError> {
     let (response, body) = send_json(ctx, signed_request(VOLCENGINE_AGENT_PLAN_URL, creds, now))?;
     if !response.ok() {
         return Err(http_failure("Volcengine Agent Plan", response.status));
@@ -758,7 +803,13 @@ fn probe_ark_model(api_key: &str, ctx: &ProbeContext, model: &str, now: i64) -> 
     Ok((response.status, parse_ark_usage(&response, &body, now)))
 }
 
-fn confirm_exhausted(api_key: &str, ctx: &ProbeContext, model: &str, now: i64, initial: Vec<Value>) -> Result<Vec<Value>, ProbeError> {
+fn confirm_exhausted(
+    api_key: &str,
+    ctx: &ProbeContext,
+    model: &str,
+    now: i64,
+    initial: Vec<Value>,
+) -> Result<Vec<Value>, ProbeError> {
     match probe_ark_model(api_key, ctx, model, now) {
         Err(e) if e.is_abort() => Err(e),
         Err(_) => Ok(initial),
@@ -768,7 +819,13 @@ fn confirm_exhausted(api_key: &str, ctx: &ProbeContext, model: &str, now: i64, i
     }
 }
 
-fn fetch_ark_limits(api_key: &str, region: &str, ctx: &ProbeContext, now: i64, updated_at: &str) -> Result<Value, ProbeError> {
+fn fetch_ark_limits(
+    api_key: &str,
+    region: &str,
+    ctx: &ProbeContext,
+    now: i64,
+    updated_at: &str,
+) -> Result<Value, ProbeError> {
     if api_key.is_empty() {
         return Err(ProbeError::unavailable("Volcengine Ark API key is not configured"));
     }
@@ -781,9 +838,17 @@ fn fetch_ark_limits(api_key: &str, region: &str, ctx: &ProbeContext, now: i64, u
         }
         if status != 200 && status != 429 {
             let s = if status == 401 { "unauthorized" } else { "unavailable" };
-            return Err(ProbeError { status: s.into(), message: format!("Volcengine Ark returned {status}"), ..Default::default() });
+            return Err(ProbeError {
+                status: s.into(),
+                message: format!("Volcengine Ark returned {status}"),
+                ..Default::default()
+            });
         }
-        let windows = if is_ambiguous_exhausted(status, &windows) { confirm_exhausted(api_key, ctx, model, now, windows)? } else { windows };
+        let windows = if is_ambiguous_exhausted(status, &windows) {
+            confirm_exhausted(api_key, ctx, model, now, windows)?
+        } else {
+            windows
+        };
         let windows: Vec<Value> = windows.into_iter().map(|w| with_product(w, "ark")).collect();
         return Ok(json!({
             "provider": "volcengine",
@@ -814,7 +879,13 @@ pub fn fetch_volcengine_limits(
     let updated_at = iso_from_ms(now);
     let saved = ctx.slot.as_ref().is_some_and(|s| s.values.is_some());
     let lane = options.text("volcengineLane");
-    let source = if saved { "api".to_string() } else if lane.is_empty() { "auto".into() } else { lane };
+    let source = if saved {
+        "api".to_string()
+    } else if lane.is_empty() {
+        "auto".into()
+    } else {
+        lane
+    };
     let input = CredInput::from_settings(&options.settings);
     let credentials = if source == "cli" { None } else { volcengine_credentials(&ctx.env, &input) };
     let status_row = |status: &str, region: Option<&str>| {
@@ -827,13 +898,20 @@ pub fn fetch_volcengine_limits(
     let Some(credentials) = credentials else {
         let explicit = options.settings.iter().any(|(k, v)| {
             let k = k.to_lowercase();
-            k.find("volcengine").is_some_and(|i| k[i..].contains("key") || k[i..].contains("secret")) && !clean_secret_value(Some(v)).is_empty()
+            k.find("volcengine").is_some_and(|i| k[i..].contains("key") || k[i..].contains("secret"))
+                && !clean_secret_value(Some(v)).is_empty()
         }) || ctx.env.iter().any(|(k, v)| {
-            ["VOLCENGINE_", "VOLC_", "DOUBAO_", "ARK_"].iter().any(|p| k.starts_with(p) && (k[p.len()..].contains("KEY") || k[p.len()..].contains("SECRET")))
+            ["VOLCENGINE_", "VOLC_", "DOUBAO_", "ARK_"]
+                .iter()
+                .any(|p| k.starts_with(p) && (k[p.len()..].contains("KEY") || k[p.len()..].contains("SECRET")))
                 && !clean_secret(v).is_empty()
         });
         let probe = ctx.reason == "probe";
-        if source == "api" || probe || (source != "cli" && explicit) || ctx.env.get("TOKEN_MONITOR_VOLCENGINE_ARKCLI").map(String::as_str) == Some("0") {
+        if source == "api"
+            || probe
+            || (source != "cli" && explicit)
+            || ctx.env.get("TOKEN_MONITOR_VOLCENGINE_ARKCLI").map(String::as_str) == Some("0")
+        {
             return Ok(vec![status_row("notConfigured", None)]);
         }
         let rows = fetch_arkcli_limits(ctx, &updated_at, options, arkcli)?;
@@ -851,10 +929,11 @@ pub fn fetch_volcengine_limits(
             .map(|(f, v)| (f, v.trim().to_lowercase()))
         });
         let Some((field, value)) = identity else { return Ok(rows) };
-        let selected: Vec<Value> =
-            rows.into_iter().filter(|r| text(r.get(field)).to_lowercase() == value).collect();
+        let selected: Vec<Value> = rows.into_iter().filter(|r| text(r.get(field)).to_lowercase() == value).collect();
         if selected.is_empty() {
-            return Ok(vec![json!({ "provider": "volcengine", "source": "cli", "status": "unavailable", "updatedAt": updated_at, "windows": [] })]);
+            return Ok(vec![
+                json!({ "provider": "volcengine", "source": "cli", "status": "unavailable", "updatedAt": updated_at, "windows": [] }),
+            ]);
         }
         return Ok(selected);
     };
@@ -882,7 +961,8 @@ pub fn fetch_volcengine_limits(
             _ => None,
         };
         let coding = fetch_coding_plan(&coding_creds, ctx, now, &updated_at);
-        let agent_result = agent_job.map(|j| j.join().unwrap_or_else(|_| Err(ProbeError::unavailable("agent worker panicked"))));
+        let agent_result =
+            agent_job.map(|j| j.join().unwrap_or_else(|_| Err(ProbeError::unavailable("agent worker panicked"))));
         (coding, agent_result)
     });
     if let Err(e) = &coding
@@ -896,13 +976,17 @@ pub fn fetch_volcengine_limits(
         return Err(e.clone());
     }
     let agent_row: Option<Value> = match (&agent, agent_result) {
-        (Some(AgentCreds::Unusable { region }), _) => {
-            Some(agent_failure_row(&hash_key(&["volcengine", "", region, "agent-plan"]), region, "unauthorized", &updated_at))
-        }
+        (Some(AgentCreds::Unusable { region }), _) => Some(agent_failure_row(
+            &hash_key(&["volcengine", "", region, "agent-plan"]),
+            region,
+            "unauthorized",
+            &updated_at,
+        )),
         (Some(AgentCreds::Usable { .. }), Some(Ok(row))) => row,
         (Some(AgentCreds::Usable { creds, explicit }), Some(Err(e))) => {
             let unseen = matches!(e.http_status, Some(401) | Some(403) | Some(404));
-            (*explicit || !unseen).then(|| agent_failure_row(&agent_account_key(creds), &creds.region, &e.attempt_status(), &updated_at))
+            (*explicit || !unseen)
+                .then(|| agent_failure_row(&agent_account_key(creds), &creds.region, &e.attempt_status(), &updated_at))
         }
         _ => None,
     };
@@ -921,7 +1005,8 @@ pub fn fetch_volcengine_limits(
             }
         }
         let coding_key = hash_key(&["volcengine", &coding_creds.access_key_id, &coding_creds.region]);
-        let previous = options.previous_limits.iter().any(|r| r.provider == "volcengine" && r.account_key == coding_key);
+        let previous =
+            options.previous_limits.iter().any(|r| r.provider == "volcengine" && r.account_key == coding_key);
         if previous {
             let status = match &coding {
                 Err(e) => {
@@ -993,17 +1078,24 @@ fn arkcli_exit_error(stderr: &str) -> ProbeError {
 
 /// `resolveArkcliCommand`: prefer the npm package's native binary.
 pub fn resolve_arkcli_command(env: &Env) -> String {
-    let command = env.get("TOKEN_MONITOR_ARKCLI_COMMAND").filter(|c| !c.is_empty()).cloned().unwrap_or_else(|| "arkcli".into());
+    let command =
+        env.get("TOKEN_MONITOR_ARKCLI_COMMAND").filter(|c| !c.is_empty()).cloned().unwrap_or_else(|| "arkcli".into());
     let windows = cfg!(windows);
     let suffixes: &[&str] = if windows { &["", ".exe", ".cmd"] } else { &[""] };
     let paths: Vec<PathBuf> = if command.contains('/') || command.contains('\\') {
         vec![PathBuf::from(&command)]
     } else {
         let delimiter = if windows { ';' } else { ':' };
-        let mut dirs: Vec<String> =
-            env_value(env, "PATH").unwrap_or("").split(delimiter).filter(|d| !d.is_empty()).map(str::to_string).collect();
+        let mut dirs: Vec<String> = env_value(env, "PATH")
+            .unwrap_or("")
+            .split(delimiter)
+            .filter(|d| !d.is_empty())
+            .map(str::to_string)
+            .collect();
         if windows {
-            for (var, rel) in [("APPDATA", "npm"), ("LOCALAPPDATA", "npm"), ("LOCALAPPDATA", "pnpm"), ("USERPROFILE", ".npm-global")] {
+            for (var, rel) in
+                [("APPDATA", "npm"), ("LOCALAPPDATA", "npm"), ("LOCALAPPDATA", "pnpm"), ("USERPROFILE", ".npm-global")]
+            {
                 if let Some(base) = env_value(env, var).filter(|v| !v.is_empty()) {
                     dirs.push(Path::new(base).join(rel).display().to_string());
                 }
@@ -1018,11 +1110,23 @@ pub fn resolve_arkcli_command(env: &Env) -> String {
         }
         unique_strings(dirs)
             .into_iter()
-            .flat_map(|dir| suffixes.iter().map(move |s| Path::new(&dir).join(format!("{command}{s}"))).collect::<Vec<_>>())
+            .flat_map(|dir| suffixes.iter().map(|s| Path::new(&dir).join(format!("{command}{s}"))).collect::<Vec<_>>())
             .collect()
     };
-    let target_platform = if cfg!(target_os = "macos") { "darwin" } else if windows { "windows" } else { "linux" };
-    let target_arch = if cfg!(target_arch = "x86_64") { "amd64" } else if cfg!(target_arch = "aarch64") { "arm64" } else { "undefined" };
+    let target_platform = if cfg!(target_os = "macos") {
+        "darwin"
+    } else if windows {
+        "windows"
+    } else {
+        "linux"
+    };
+    let target_arch = if cfg!(target_arch = "x86_64") {
+        "amd64"
+    } else if cfg!(target_arch = "aarch64") {
+        "arm64"
+    } else {
+        "undefined"
+    };
     for candidate in paths {
         let Ok(real) = std::fs::canonicalize(&candidate) else { continue };
         let mut roots: Vec<PathBuf> = Vec::new();
@@ -1037,10 +1141,9 @@ pub fn resolve_arkcli_command(env: &Env) -> String {
             if root.file_name().and_then(|n| n.to_str()) != Some("ark-cli") {
                 continue;
             }
-            let binary = root.join("bin").join(format!(
-                "arkcli-{target_platform}-{target_arch}{}",
-                if windows { ".exe" } else { "" }
-            ));
+            let binary = root
+                .join("bin")
+                .join(format!("arkcli-{target_platform}-{target_arch}{}", if windows { ".exe" } else { "" }));
             if binary.exists() {
                 return binary.display().to_string();
             }
@@ -1109,9 +1212,12 @@ pub fn parse_arkcli_plan(viewer: &Value, item: &Value, updated_at: &str) -> Resu
     }
     let Some(periods) = item.get("periods").and_then(Value::as_array) else { return Err(probe_error("unavailable")) };
     let mut windows = Vec::new();
-    for (label, kind, title, minutes) in
-        [("5h", "session", "5-hour", 300.0), ("daily", "daily", "Daily", 1440.0), ("weekly", "weekly", "Weekly", 10080.0), ("monthly", "billing", "Monthly", 43200.0)]
-    {
+    for (label, kind, title, minutes) in [
+        ("5h", "session", "5-hour", 300.0),
+        ("daily", "daily", "Daily", 1440.0),
+        ("weekly", "weekly", "Weekly", 10080.0),
+        ("monthly", "billing", "Monthly", 43200.0),
+    ] {
         let Some(period) = periods.iter().find(|p| {
             let l = p.get("label").and_then(Value::as_str);
             l == Some(label) || (label == "5h" && l == Some("session"))
@@ -1119,7 +1225,8 @@ pub fn parse_arkcli_plan(viewer: &Value, item: &Value, updated_at: &str) -> Resu
             continue;
         };
         let reset = period.get("reset_at").and_then(Value::as_str).and_then(parse_iso_ms).map(iso_from_ms);
-        let mut window = json!({ "kind": kind, "label": title, "windowMinutes": minutes, "resetsAt": reset, "showMeter": true });
+        let mut window =
+            json!({ "kind": kind, "label": title, "windowMinutes": minutes, "resetsAt": reset, "showMeter": true });
         let total = period.get("total");
         let used_raw = period.get("used");
         let percent = period.get("percent");
@@ -1131,7 +1238,10 @@ pub fn parse_arkcli_plan(viewer: &Value, item: &Value, updated_at: &str) -> Resu
             windows.push(window);
             continue;
         }
-        let used = if used_raw.is_none() && percent.and_then(Value::as_f64) == Some(0.0) && percent.is_some_and(Value::is_number) {
+        let used = if used_raw.is_none()
+            && percent.and_then(Value::as_f64) == Some(0.0)
+            && percent.is_some_and(Value::is_number)
+        {
             Some(0.0)
         } else {
             finite_number(used_raw)
@@ -1183,7 +1293,9 @@ fn fetch_arkcli_limits(
     let body = match run(&["usage", "plan", "--format", "json"], ctx) {
         Ok(b) => b,
         Err(e) if e.is_abort() || ctx.cancel.is_cancelled() => return Err(ProbeError::aborted("cancelled")),
-        Err(e) => return Ok(vec![status(if e.status == "notConfigured" { "notConfigured" } else { "unavailable" }, None)]),
+        Err(e) => {
+            return Ok(vec![status(if e.status == "notConfigured" { "notConfigured" } else { "unavailable" }, None)]);
+        }
     };
     ctx.cancel.check()?;
     let viewer = body.get("viewer").cloned().unwrap_or(Value::Null);
@@ -1198,8 +1310,11 @@ fn fetch_arkcli_limits(
         return Ok(vec![status("unavailable", None)]);
     };
     let previous: Vec<_> = options.previous_limits.iter().filter(|r| r.provider == "volcengine").collect();
-    let previous_cli: Vec<&str> =
-        previous.iter().filter(|r| r.source == "cli" && !r.account_key.is_empty()).map(|r| r.account_key.as_str()).collect();
+    let previous_cli: Vec<&str> = previous
+        .iter()
+        .filter(|r| r.source == "cli" && !r.account_key.is_empty())
+        .map(|r| r.account_key.as_str())
+        .collect();
     let region = viewer.get("region").cloned().unwrap_or(Value::Null);
     let (mut rows, mut failures, mut removals) = (Vec::new(), Vec::new(), Vec::new());
     for (product, label) in PERSONAL_PLANS {
@@ -1255,7 +1370,11 @@ mod tests {
 
     fn run(o: &ProbeOptions, e: Env, fixtures: &Arc<FixtureTransport>) -> Vec<LimitProvider> {
         let ctx = ProbeContext::for_test(e, fixtures.clone());
-        fetch_volcengine_limits(o, &ctx, NOW, &no_cli).unwrap().iter().map(|r| normalize_limit_provider(r).unwrap()).collect()
+        fetch_volcengine_limits(o, &ctx, NOW, &no_cli)
+            .unwrap()
+            .iter()
+            .map(|r| normalize_limit_provider(r).unwrap())
+            .collect()
     }
 
     fn run_cli(o: &ProbeOptions, body: Result<Value, ProbeError>) -> Vec<Value> {
@@ -1280,7 +1399,13 @@ mod tests {
         Ok(Response::new(code, vec![], b"{}".to_vec()))
     }
 
-    fn ark_resp(code: u16, remaining: &str, limit: &str, reset: Option<&str>, body: &str) -> Result<Response, ProbeError> {
+    fn ark_resp(
+        code: u16,
+        remaining: &str,
+        limit: &str,
+        reset: Option<&str>,
+        body: &str,
+    ) -> Result<Response, ProbeError> {
         let mut headers = vec![
             ("x-ratelimit-remaining-requests".to_string(), remaining.to_string()),
             ("x-ratelimit-limit-requests".to_string(), limit.to_string()),
@@ -1294,31 +1419,63 @@ mod tests {
     #[test]
     fn credentials_resolution() {
         let signed = |a: &str, s: &str, r: &str| Creds::Signed {
-            access_key_id: a.into(), secret_access_key: s.into(), api_key: String::new(), region: r.into(),
+            access_key_id: a.into(),
+            secret_access_key: s.into(),
+            api_key: String::new(),
+            region: r.into(),
         };
         assert_eq!(
-            volcengine_credentials(&env(&[("VOLCENGINE_ACCESS_KEY_ID", "  \"AKLT-env\"  "), ("VOLCENGINE_SECRET_ACCESS_KEY", "sk"), ("VOLCENGINE_REGION", "cn-shanghai")]), &CredInput::default()),
+            volcengine_credentials(
+                &env(&[
+                    ("VOLCENGINE_ACCESS_KEY_ID", "  \"AKLT-env\"  "),
+                    ("VOLCENGINE_SECRET_ACCESS_KEY", "sk"),
+                    ("VOLCENGINE_REGION", "cn-shanghai")
+                ]),
+                &CredInput::default()
+            ),
             Some(signed("AKLT-env", "sk", "cn-shanghai"))
         );
-        let input = CredInput { access_key_id: "AKLT-settings".into(), secret_access_key: "settings-sk".into(), ..Default::default() };
-        assert_eq!(volcengine_credentials(&Env::new(), &input), Some(signed("AKLT-settings", "settings-sk", "cn-beijing")));
+        let input = CredInput {
+            access_key_id: "AKLT-settings".into(),
+            secret_access_key: "settings-sk".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            volcengine_credentials(&Env::new(), &input),
+            Some(signed("AKLT-settings", "settings-sk", "cn-beijing"))
+        );
         let ark = |k: &str| Some(Creds::Ark { api_key: k.into(), region: "cn-beijing".into() });
         assert_eq!(volcengine_credentials(&env(&[("ARK_API_KEY", "ark-env")]), &CredInput::default()), ark("ark-env"));
-        assert_eq!(volcengine_credentials(&env(&[("VOLCENGINE_ACCESS_KEY_ID", "ark-env")]), &CredInput::default()), ark("ark-env"));
+        assert_eq!(
+            volcengine_credentials(&env(&[("VOLCENGINE_ACCESS_KEY_ID", "ark-env")]), &CredInput::default()),
+            ark("ark-env")
+        );
         let input = CredInput { access_key_id: "ark-settings".into(), ..Default::default() };
-        assert_eq!(volcengine_credentials(&env(&[("VOLCENGINE_SECRET_ACCESS_KEY", "env-sk")]), &input), ark("ark-settings"));
-        assert_eq!(volcengine_credentials(&env(&[("VOLCENGINE_ACCESS_KEY_ID", "AKLT-env")]), &CredInput::default()), None);
+        assert_eq!(
+            volcengine_credentials(&env(&[("VOLCENGINE_SECRET_ACCESS_KEY", "env-sk")]), &input),
+            ark("ark-settings")
+        );
+        assert_eq!(
+            volcengine_credentials(&env(&[("VOLCENGINE_ACCESS_KEY_ID", "AKLT-env")]), &CredInput::default()),
+            None
+        );
     }
 
     #[test]
     fn parses_coding_and_agent_plans() {
-        let usage = parse_coding_plan_usage(&json!({ "Result": { "Status": "Active", "UpdateTimestamp": 1_783_296_000, "QuotaUsage": [
+        let usage = parse_coding_plan_usage(
+            &json!({ "Result": { "Status": "Active", "UpdateTimestamp": 1_783_296_000, "QuotaUsage": [
             { "Level": "session", "Percent": 17, "ResetTimestamp": 1_783_314_000 },
             { "Level": "weekly", "Percent": 22, "ResetTimestamp": 1_783_900_800 },
-            { "Level": "monthly", "Percent": 31, "ResetTimestamp": 1_785_542_400 } ] } }));
+            { "Level": "monthly", "Percent": 31, "ResetTimestamp": 1_785_542_400 } ] } }),
+        );
         assert_eq!((usage.status.as_str(), usage.plan.as_str()), ("Active", ""));
         assert_eq!(usage.updated_at.as_deref(), Some("2026-07-06T00:00:00.000Z"));
-        let k: Vec<(&str, &str, f64)> = usage.windows.iter().map(|w| (w["kind"].as_str().unwrap(), w["label"].as_str().unwrap(), w["usedPercent"].as_f64().unwrap())).collect();
+        let k: Vec<(&str, &str, f64)> = usage
+            .windows
+            .iter()
+            .map(|w| (w["kind"].as_str().unwrap(), w["label"].as_str().unwrap(), w["usedPercent"].as_f64().unwrap()))
+            .collect();
         assert_eq!(k, [("session", "5-hour", 17.0), ("weekly", "Weekly", 22.0), ("billing", "Monthly", 31.0)]);
 
         let (plan, w) = parse_agent_plan_usage(&json!({ "Result": { "PlanType": "medium",
@@ -1327,7 +1484,10 @@ mod tests {
             "AFPMonthly": { "Quota": 100000, "Used": 11239.7161, "ResetTime": 1790438399000_i64 },
             "AFPDaily": { "Quota": 50000, "Used": 0, "ResetTime": 1787932800000_i64 } } }));
         assert_eq!(plan, "Medium");
-        assert_eq!(w.iter().map(|w| w["kind"].as_str().unwrap()).collect::<Vec<_>>(), ["session", "daily", "weekly", "billing"]);
+        assert_eq!(
+            w.iter().map(|w| w["kind"].as_str().unwrap()).collect::<Vec<_>>(),
+            ["session", "daily", "weekly", "billing"]
+        );
         assert_eq!(w[0]["resetsAt"], Value::Null);
         assert_eq!(w[1]["resetsAt"], "2026-08-28T16:00:00.000Z");
         assert!((w[2]["usedPercent"].as_f64().unwrap() - 32.11347457142857).abs() < 1e-12);
@@ -1356,27 +1516,56 @@ mod tests {
         let fixtures = FixtureTransport::new();
         fixtures.respond_json(VOLCENGINE_CODING_PLAN_URL, 200, &coding_body(json!({ "PlanName": "ark pro" })));
         fixtures.respond(VOLCENGINE_AGENT_PLAN_URL, status_resp(404));
-        let rows = run(&opts(&[("volcengineAccessKeyId", "AKLT-test"), ("volcengineSecretAccessKey", "sk")]), Env::new(), &fixtures);
+        let rows = run(
+            &opts(&[("volcengineAccessKeyId", "AKLT-test"), ("volcengineSecretAccessKey", "sk")]),
+            Env::new(),
+            &fixtures,
+        );
         assert_eq!(rows.len(), 1);
         assert_eq!((rows[0].status.as_str(), rows[0].account_label.as_str()), ("ok", "Ark Pro"));
         let reqs = fixtures.requests.lock().unwrap();
         let coding = reqs.iter().find(|r| r.url == VOLCENGINE_CODING_PLAN_URL).unwrap();
         assert_eq!(coding.method, reqwest::Method::POST);
-        assert!(coding.headers.iter().any(|(k, v)| k == "Authorization" && v.starts_with("HMAC-SHA256 Credential=AKLT-test/")));
+        assert!(
+            coding
+                .headers
+                .iter()
+                .any(|(k, v)| k == "Authorization" && v.starts_with("HMAC-SHA256 Credential=AKLT-test/"))
+        );
         drop(reqs);
 
         let fixtures = FixtureTransport::new();
         fixtures.respond_json(VOLCENGINE_CODING_PLAN_URL, 200, &coding_body(json!({})));
-        fixtures.respond_json(VOLCENGINE_AGENT_PLAN_URL, 200, &json!({ "Result": { "PlanType": "Medium", "AFPFiveHour": { "Quota": 200, "Used": 50 } } }));
-        let rows = run(&opts(&[("volcengineAccessKeyId", "AKLT-test"), ("volcengineSecretAccessKey", "sk")]), Env::new(), &fixtures);
-        assert_eq!(rows.iter().map(|r| r.account_label.as_str()).collect::<Vec<_>>(), ["Coding Plan", "Agent Plan Medium"]);
+        fixtures.respond_json(
+            VOLCENGINE_AGENT_PLAN_URL,
+            200,
+            &json!({ "Result": { "PlanType": "Medium", "AFPFiveHour": { "Quota": 200, "Used": 50 } } }),
+        );
+        let rows = run(
+            &opts(&[("volcengineAccessKeyId", "AKLT-test"), ("volcengineSecretAccessKey", "sk")]),
+            Env::new(),
+            &fixtures,
+        );
+        assert_eq!(
+            rows.iter().map(|r| r.account_label.as_str()).collect::<Vec<_>>(),
+            ["Coding Plan", "Agent Plan Medium"]
+        );
         assert_ne!(rows[0].account_key, rows[1].account_key);
 
         // Explicit agent credentials surface their failure; inherited 401 stays silent; 429 keeps a row.
-        let both = opts(&[("volcengineAccessKeyId", "AKLT-coding"), ("volcengineSecretAccessKey", "sk"),
-            ("volcengineAgentAccessKeyId", "AKLT-agent"), ("volcengineAgentSecretAccessKey", "agent-sk")]);
+        let both = opts(&[
+            ("volcengineAccessKeyId", "AKLT-coding"),
+            ("volcengineSecretAccessKey", "sk"),
+            ("volcengineAgentAccessKeyId", "AKLT-agent"),
+            ("volcengineAgentSecretAccessKey", "agent-sk"),
+        ]);
         let inherited = opts(&[("volcengineAccessKeyId", "AKLT-test"), ("volcengineSecretAccessKey", "sk")]);
-        for (o, code, expect) in [(&both, 401, Some("unauthorized")), (&inherited, 401, None), (&inherited, 429, Some("sourceRateLimited")), (&inherited, 404, None)] {
+        for (o, code, expect) in [
+            (&both, 401, Some("unauthorized")),
+            (&inherited, 401, None),
+            (&inherited, 429, Some("sourceRateLimited")),
+            (&inherited, 404, None),
+        ] {
             let fixtures = FixtureTransport::new();
             fixtures.respond_json(VOLCENGINE_CODING_PLAN_URL, 200, &coding_body(json!({})));
             fixtures.respond(VOLCENGINE_AGENT_PLAN_URL, status_resp(code));
@@ -1387,8 +1576,16 @@ mod tests {
         // An override that cannot sign is refused without a request.
         let fixtures = FixtureTransport::new();
         fixtures.respond_json(VOLCENGINE_CODING_PLAN_URL, 200, &coding_body(json!({})));
-        let rows = run(&opts(&[("volcengineAccessKeyId", "AKLT-coding"), ("volcengineSecretAccessKey", "sk"),
-            ("volcengineAgentAccessKeyId", "ark-not-an-access-key"), ("volcengineAgentSecretAccessKey", "agent-sk")]), Env::new(), &fixtures);
+        let rows = run(
+            &opts(&[
+                ("volcengineAccessKeyId", "AKLT-coding"),
+                ("volcengineSecretAccessKey", "sk"),
+                ("volcengineAgentAccessKeyId", "ark-not-an-access-key"),
+                ("volcengineAgentSecretAccessKey", "agent-sk"),
+            ]),
+            Env::new(),
+            &fixtures,
+        );
         assert_eq!((rows[1].account_label.as_str(), rows[1].status.as_str()), ("Agent Plan", "unauthorized"));
         assert!(!fixtures.requests.lock().unwrap().iter().any(|r| r.url == VOLCENGINE_AGENT_PLAN_URL));
     }
@@ -1397,14 +1594,30 @@ mod tests {
     fn ark_probe_lane() {
         let fixtures = FixtureTransport::new();
         fixtures.respond(VOLCENGINE_ARK_CHAT_COMPLETIONS_URL, status_resp(404));
-        fixtures.respond(VOLCENGINE_ARK_CHAT_COMPLETIONS_URL, ark_resp(200, "7", "10", Some("2h"), "{\"usage\":{\"total_tokens\":1}}"));
+        fixtures.respond(
+            VOLCENGINE_ARK_CHAT_COMPLETIONS_URL,
+            ark_resp(200, "7", "10", Some("2h"), "{\"usage\":{\"total_tokens\":1}}"),
+        );
         let rows = run(&opts(&[("volcengineApiKey", "ark-test")]), Env::new(), &fixtures);
         let w = &rows[0].windows[0];
-        assert_eq!((rows[0].status.as_str(), rows[0].account_label.as_str(), w.label.as_str()), ("ok", "Ark API", "Requests"));
+        assert_eq!(
+            (rows[0].status.as_str(), rows[0].account_label.as_str(), w.label.as_str()),
+            ("ok", "Ark API", "Requests")
+        );
         assert_eq!((w.used, w.limit, w.remaining, w.used_percent), (Some(3.0), Some(10.0), Some(7.0), Some(30.0)));
         assert_eq!(w.resets_at.as_deref(), Some("2026-07-06T02:00:00.000Z"));
-        let models: Vec<String> = fixtures.requests.lock().unwrap().iter()
-            .map(|r| serde_json::from_slice::<Value>(r.body.as_ref().unwrap()).unwrap()["model"].as_str().unwrap().to_string()).collect();
+        let models: Vec<String> = fixtures
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                serde_json::from_slice::<Value>(r.body.as_ref().unwrap()).unwrap()["model"]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect();
         assert_eq!(models, ["ark-code-latest", "doubao-seed-2.1-lite"]);
 
         let fixtures = FixtureTransport::new();
@@ -1424,7 +1637,11 @@ mod tests {
         fixtures.respond(VOLCENGINE_CODING_PLAN_URL, status_resp(500));
         fixtures.respond(VOLCENGINE_AGENT_PLAN_URL, status_resp(500));
         fixtures.respond(VOLCENGINE_ARK_CHAT_COMPLETIONS_URL, ark_resp(200, "8", "10", None, "{}"));
-        let rows = run(&opts(&[("volcengineAccessKeyId", "AKLT-test"), ("volcengineSecretAccessKey", "sk")]), env(&[("ARK_API_KEY", "ark-env")]), &fixtures);
+        let rows = run(
+            &opts(&[("volcengineAccessKeyId", "AKLT-test"), ("volcengineSecretAccessKey", "sk")]),
+            env(&[("ARK_API_KEY", "ark-env")]),
+            &fixtures,
+        );
         assert_eq!((rows[0].status.as_str(), rows[0].account_label.as_str()), ("ok", "Ark API"));
         let reqs = fixtures.requests.lock().unwrap();
         assert_eq!(reqs.len(), 3);
@@ -1466,7 +1683,8 @@ mod tests {
 
         // Incomplete explicit account and opt-out never run the CLI.
         let ctx = ProbeContext::for_test(Env::new(), FixtureTransport::new());
-        let rows = fetch_volcengine_limits(&opts(&[("volcengineAccessKeyId", "AKLT-test")]), &ctx, NOW, &no_cli).unwrap();
+        let rows =
+            fetch_volcengine_limits(&opts(&[("volcengineAccessKeyId", "AKLT-test")]), &ctx, NOW, &no_cli).unwrap();
         assert_eq!(rows[0]["status"], "notConfigured");
         let ctx = ProbeContext::for_test(env(&[("TOKEN_MONITOR_VOLCENGINE_ARKCLI", "0")]), FixtureTransport::new());
         let rows = fetch_volcengine_limits(&ProbeOptions::default(), &ctx, NOW, &no_cli).unwrap();
@@ -1490,15 +1708,29 @@ mod tests {
         }
 
         let rows = run_cli(&ProbeOptions::default(), Ok(usage_response(vec![agent_plan(), coding_plan()])));
-        assert_eq!(rows.iter().map(|r| r["accountLabel"].as_str().unwrap()).collect::<Vec<_>>(), ["Agent Plan", "Coding Plan"]);
+        assert_eq!(
+            rows.iter().map(|r| r["accountLabel"].as_str().unwrap()).collect::<Vec<_>>(),
+            ["Agent Plan", "Coding Plan"]
+        );
         let coding = normalize_limit_provider(&rows[1]).unwrap();
         assert_eq!(coding.windows.iter().map(|w| w.used_percent.unwrap()).collect::<Vec<_>>(), [0.0, 12.5, 24.6787843]);
         assert!(coding.windows.iter().all(|w| w.used.is_none() && w.limit.is_none()));
 
-        for failure in [json!(null), json!({}), json!({ "items": null }), json!({ "items": [] }), usage_response(vec![json!(null)]), usage_response(vec![json!({})])] {
+        for failure in [
+            json!(null),
+            json!({}),
+            json!({ "items": null }),
+            json!({ "items": [] }),
+            usage_response(vec![json!(null)]),
+            usage_response(vec![json!({})]),
+        ] {
             assert_eq!(run_cli(&ProbeOptions::default(), Ok(failure))[0]["status"], "unavailable");
         }
-        let team = { let mut p = agent_plan(); p["product"] = json!("agent-plan-team"); p };
+        let team = {
+            let mut p = agent_plan();
+            p["product"] = json!("agent-plan-team");
+            p
+        };
         assert_eq!(run_cli(&ProbeOptions::default(), Ok(usage_response(vec![team])))[0]["status"], "notConfigured");
     }
 
@@ -1508,12 +1740,23 @@ mod tests {
         for label in ["5h", "daily", "weekly", "monthly"] {
             let item = json!({ "product": "agent-plan", "subscribed": true, "periods": [{ "label": label, "total": 100, "percent": 0 }] });
             let row = parse_arkcli_plan(&viewer, &item, "x").unwrap().unwrap();
-            assert_eq!((row["windows"][0]["used"].as_f64(), row["windows"][0]["remaining"].as_f64()), (Some(0.0), Some(100.0)));
+            assert_eq!(
+                (row["windows"][0]["used"].as_f64(), row["windows"][0]["remaining"].as_f64()),
+                (Some(0.0), Some(100.0))
+            );
         }
-        let invalid = [json!({ "total": 100 }), json!({ "total": 100, "percent": null }), json!({ "total": 100, "percent": "0" }),
-            json!({ "total": 100, "percent": 1 }), json!({ "total": 100, "percent": 0, "used": null }), json!({ "total": 100, "percent": 0, "used": "0" }),
-            json!({ "total": 100, "percent": 0, "used": -1 }), json!({ "total": null, "percent": 0 }), json!({ "total": "100", "percent": 0 }),
-            json!({ "total": -1, "percent": 0 })];
+        let invalid = [
+            json!({ "total": 100 }),
+            json!({ "total": 100, "percent": null }),
+            json!({ "total": 100, "percent": "0" }),
+            json!({ "total": 100, "percent": 1 }),
+            json!({ "total": 100, "percent": 0, "used": null }),
+            json!({ "total": 100, "percent": 0, "used": "0" }),
+            json!({ "total": 100, "percent": 0, "used": -1 }),
+            json!({ "total": null, "percent": 0 }),
+            json!({ "total": "100", "percent": 0 }),
+            json!({ "total": -1, "percent": 0 }),
+        ];
         for mut period in invalid {
             period["label"] = json!("5h");
             let item = json!({ "product": "agent-plan", "subscribed": true, "periods": [period] });
@@ -1527,13 +1770,20 @@ mod tests {
         other["user_id"] = json!("different");
         assert_ne!(parse_arkcli_plan(&other, &agent_plan(), "x").unwrap().unwrap()["accountKey"], a["accountKey"]);
         assert_eq!(arkcli_exit_error("Error: not logged in").status, "notConfigured");
-        assert_eq!(arkcli_exit_error("{\"error\":{\"message\":\"usage plan: ark: API error: AuthFailure\"}}").status, "notConfigured");
+        assert_eq!(
+            arkcli_exit_error("{\"error\":{\"message\":\"usage plan: ark: API error: AuthFailure\"}}").status,
+            "notConfigured"
+        );
         assert_eq!(arkcli_exit_error("boom").status, "unavailable");
     }
 
     #[test]
     fn slot_keys_and_declaration() {
-        let values: Values = [("volcengineAccessKeyId".to_string(), "AKLT-a".to_string()), ("volcengineSecretAccessKey".to_string(), "sk".to_string())].into();
+        let values: Values = [
+            ("volcengineAccessKeyId".to_string(), "AKLT-a".to_string()),
+            ("volcengineSecretAccessKey".to_string(), "sk".to_string()),
+        ]
+        .into();
         let keys = account_slot_keys(&values, &Env::new());
         assert_eq!(keys.len(), 2);
         assert_eq!(keys[0], hash_key(&["volcengine", "AKLT-a", "cn-beijing"]));

@@ -64,30 +64,9 @@ pub fn clamp_percent(v: f64) -> f64 {
     v.clamp(0.0, 100.0)
 }
 
-/// A string field (non-strings read as empty), untrimmed.
-pub fn str_of<'a>(value: &'a Value, key: &str) -> &'a str {
-    value.get(key).and_then(Value::as_str).unwrap_or("")
-}
-
 /// `typeof value === 'string' ? value.trim() : ''`.
 pub fn clean_text(value: Option<&Value>) -> String {
     value.and_then(Value::as_str).map(str::trim).unwrap_or("").to_string()
-}
-
-/// `value && typeof value === 'object' && !Array.isArray(value)`.
-pub fn is_object(value: Option<&Value>) -> bool {
-    value.is_some_and(Value::is_object)
-}
-
-/// `JSON.parse` of a response body, `None` when malformed.
-pub fn parse_json(text: &str) -> Option<Value> {
-    serde_json::from_str(text).ok()
-}
-
-/// The previous rows' account keys for `provider` with `source` (any when
-/// empty).
-pub fn row_removed(provider: &str, account_key: &str) -> Value {
-    serde_json::json!({ "provider": provider, "accountKey": account_key, "removed": true })
 }
 
 /// `os.homedir()` for the probe's environment.
@@ -226,9 +205,7 @@ pub fn skip_ws(text: &str, mut i: usize) -> usize {
 
 /// Whether `text[i..]` starts with `prefix` (ASCII case-insensitive).
 pub fn starts_ci(text: &str, i: usize, prefix: &str) -> bool {
-    text.as_bytes()
-        .get(i..i + prefix.len())
-        .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+    text.as_bytes().get(i..i + prefix.len()).is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
 }
 
 /// Parse a decimal number (`[0-9]+(\.[0-9]+)?`) at `i`; returns the text
@@ -249,21 +226,6 @@ pub fn decimal_at(text: &str, i: usize) -> Option<(&str, usize)> {
         }
     }
     Some((&text[i..j], j))
-}
-
-/// Skip one HTML tag `<name …>` at `i` (after optional whitespace) whose
-/// name is `name`; returns the index after `>`.
-pub fn skip_tag(text: &str, i: usize, name: &str) -> Option<usize> {
-    let i = skip_ws(text, i);
-    if !starts_ci(text, i, &format!("<{name}")) {
-        return None;
-    }
-    let after = i + 1 + name.len();
-    let next = text.as_bytes().get(after).copied();
-    if !matches!(next, Some(b'>') | Some(b' ') | Some(b'\t') | Some(b'\n') | Some(b'\r') | Some(b'/')) {
-        return None;
-    }
-    text[after..].find('>').map(|j| after + j + 1)
 }
 
 /// Skip a closing tag `</name\s*>` at `i` (after optional whitespace).
@@ -409,7 +371,7 @@ mod tests {
         assert_eq!(clean_secret("  \"abc\" "), "abc");
         assert_eq!(clean_secret("'x'"), "x");
         let html = "<SPAN class=a> 12.5 </span >";
-        let after = skip_tag(html, 0, "span").unwrap();
+        let after = skip_tag_loose(html, 0, "span").unwrap();
         let start = skip_ws(html, after);
         let (n, end) = decimal_at(html, start).unwrap();
         assert_eq!(n, "12.5");

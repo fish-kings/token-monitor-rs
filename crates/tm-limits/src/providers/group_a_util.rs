@@ -123,10 +123,6 @@ pub fn shared_data_dir(env: &Env) -> Option<PathBuf> {
     })
 }
 
-/// A finite JSON number (`typeof v === 'number' && Number.isFinite(v)`).
-pub fn finite(value: Option<&Value>) -> Option<f64> {
-    value.and_then(Value::as_f64).filter(|v| v.is_finite())
-}
 
 /// `Number(value)` for JSON (strings parsed, null → 0, bool → 0/1).
 pub fn js_number(value: Option<&Value>) -> f64 {
@@ -146,10 +142,6 @@ pub fn js_number(value: Option<&Value>) -> f64 {
     }
 }
 
-/// Clamp to `0..=100`.
-pub fn clamp_percent(value: f64) -> f64 {
-    value.clamp(0.0, 100.0)
-}
 
 /// JS truthiness of a JSON value.
 pub fn truthy(value: &Value) -> bool {
@@ -162,10 +154,6 @@ pub fn truthy(value: &Value) -> bool {
     }
 }
 
-/// A JSON string field, or `""`.
-pub fn str_field<'a>(value: &'a Value, key: &str) -> &'a str {
-    value.get(key).and_then(Value::as_str).unwrap_or("")
-}
 
 /// `Buffer.from(text, 'base64url')` (also accepts standard base64 and
 /// padding); invalid characters end the decode like Node does.
@@ -192,6 +180,37 @@ pub fn base64url_decode(text: &str) -> Vec<u8> {
     out
 }
 
+/// `decodeURIComponent`; `None` where JS throws (malformed escapes or UTF-8).
+pub fn decode_uri_component(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = text.get(i + 1..i + 3)?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// `encodeURIComponent`.
+pub fn encode_uri_component(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for b in text.bytes() {
+        if b.is_ascii_alphanumeric() || b"-_.!~*'()".contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -207,6 +226,9 @@ mod tests {
         assert!(!is_cookie_pair("a=x y"));
         assert_eq!(strip_cookie_prefix("Cookie: a=1"), "a=1");
         assert_eq!(strip_cookie_prefix("cookies=1"), "cookies=1");
+        assert_eq!(decode_uri_component("a%2B%2F%3D").as_deref(), Some("a+/="));
+        assert_eq!(decode_uri_component("a%zz"), None);
+        assert_eq!(encode_uri_component("a/b= {\"x\"}"), "a%2Fb%3D%20%7B%22x%22%7D");
         assert_eq!(base64url_decode("eyJhIjoxfQ"), b"{\"a\":1}");
     }
 }

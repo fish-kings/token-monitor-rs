@@ -25,7 +25,7 @@ use tm_core::limits::LimitStatus;
 use tm_core::limits::util::{iso_from_ms, now_ms};
 
 use super::group_a_util::{first_raw, has_control, is_cookie_pair, merge, raw_setting, status_row, strip_cookie_prefix};
-use super::helpers::{self, ProcessSpec, run_process};
+use super::helpers::{ProcessSpec, run_process};
 use crate::Env;
 use crate::accounts::{AccountDeclaration, AccountField, AccountSource, FormField, SourceKind, SourceRelation};
 use crate::error::{ProbeError, status_for_http};
@@ -573,11 +573,6 @@ pub fn fetch_muse_web_limits(options: &ProbeOptions, ctx: &ProbeContext) -> Resu
     }
 }
 
-#[allow(dead_code)]
-fn _uses(env: &Env) -> Option<PathBuf> {
-    helpers::home_dir(env)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -608,13 +603,10 @@ mod tests {
         format!("0:{{}}\n1:{row}\n")
     }
     fn layout(f: &FixtureTransport, dir: &str) {
-        let page = format!("<script src=\"/_next/static/{dir}/app.js\" async=\"\"></script><script src=\"/_next/static/{dir}/loader.js\" async=\"\"></script>");
         let ok = |body: String| Ok(Response::new(200, Vec::new(), body.into_bytes()));
         f.respond(&format!("{ORIGIN}/_next/static/{dir}/app.js"), ok("e.A(434304).then(({preloadHatchSettingsData:e})=>e({queryClient:eh,viewerId:ev,gateway:ey,billingEligible:n,confidentialVm:r})).catch(()=>{})".into()));
         f.respond(&format!("{ORIGIN}/_next/static/{dir}/loader.js"), ok(format!("}},434304,s=>{{s.v(t=>Promise.all([\"static/{dir}/settings.js\"].map(t=>s.l(t))).then(()=>t(333613)))}}")));
         f.respond(&format!("{ORIGIN}/_next/static/{dir}/settings.js"), ok(format!("\"use strict\";var t=e.i(395551);let n=(0,t.createServerReference)(\"{ACTION_ID}\",t.callServer,void 0,t.findSourceMapURL,\"fetchSubscriptionAction\");")));
-        // `/` answers the page to GET and the action to POST, in queue order.
-        let _ = page;
     }
     fn web_ctx(f: &Arc<FixtureTransport>) -> ProbeContext {
         ProbeContext::for_test(Env::new(), f.clone())

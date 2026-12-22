@@ -19,8 +19,7 @@ use crate::http::{BROWSER_USER_AGENT, JsonOptions, Request};
 use crate::provider::{LimitsProvider, ProbeContext, ProbeOptions};
 
 pub const KIMI_CODE_USAGES_URL: &str = "https://api.kimi.com/coding/v1/usages";
-pub const KIMI_WEB_USAGES_URL: &str =
-    "https://www.kimi.com/apiv2/kimi.gateway.billing.v1.BillingService/GetUsages";
+pub const KIMI_WEB_USAGES_URL: &str = "https://www.kimi.com/apiv2/kimi.gateway.billing.v1.BillingService/GetUsages";
 pub const KIMI_MEMBERSHIP_STATS_URL: &str =
     "https://www.kimi.com/apiv2/kimi.gateway.membership.v2.MembershipService/GetSubscriptionStats";
 const KIMI_KEY_NAMES: &[&str] = &["KIMI_CODE_API_KEY"];
@@ -52,7 +51,12 @@ fn declaration() -> &'static AccountDeclaration {
                     relation: SourceRelation::Alternative,
                     products: &["kimi"],
                 },
-                AccountSource { id: "web", kind: SourceKind::Web, relation: SourceRelation::Complement, products: &["kimi"] },
+                AccountSource {
+                    id: "web",
+                    kind: SourceKind::Web,
+                    relation: SourceRelation::Complement,
+                    products: &["kimi"],
+                },
             ],
         );
         decl.fields = vec![
@@ -89,7 +93,12 @@ pub fn kimi_token(env: &Env, explicit: &str) -> String {
     if !explicit.is_empty() {
         return explicit;
     }
-    KIMI_KEY_NAMES.iter().filter_map(|n| env.get(*n)).map(|v| clean_secret(v)).find(|v| !v.is_empty()).unwrap_or_default()
+    KIMI_KEY_NAMES
+        .iter()
+        .filter_map(|n| env.get(*n))
+        .map(|v| clean_secret(v))
+        .find(|v| !v.is_empty())
+        .unwrap_or_default()
 }
 
 fn strip_prefix_ci<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
@@ -261,9 +270,7 @@ fn first_array<'a>(body: &'a Value, keys: &[&str]) -> &'a [Value] {
 
 /// `firstObject`: a truthy object/array field, else the entry itself.
 fn first_object<'a>(entry: &'a Value, keys: &[&str]) -> &'a Value {
-    keys.iter()
-        .find_map(|k| entry.get(*k).filter(|v| v.is_object() || v.is_array()))
-        .unwrap_or(entry)
+    keys.iter().find_map(|k| entry.get(*k).filter(|v| v.is_object() || v.is_array())).unwrap_or(entry)
 }
 
 fn object_at<'a>(body: Option<&'a Value>, keys: &[&str]) -> Option<&'a Value> {
@@ -516,7 +523,9 @@ pub fn parse_kimi_membership_stats(raw: &Value) -> Vec<Value> {
         let kind = super::group_c_util::clean_text(balance.get("type"));
         let compatible =
             (feature.is_empty() || feature == "FEATURE_OMNI") && (kind.is_empty() || kind == "SUBSCRIPTION");
-        if compatible && let Some(raw_used) = raw_ratio_percent(either(balance, &["amountUsedRatio", "amount_used_ratio"])) {
+        if compatible
+            && let Some(raw_used) = raw_ratio_percent(either(balance, &["amountUsedRatio", "amount_used_ratio"]))
+        {
             let used_percent = clamp_percent(raw_used);
             let raw_code = raw_ratio_percent(either(balance, &["kimiCodeUsedRatio", "kimi_code_used_ratio"]));
             let mut window = json!({
@@ -660,10 +669,8 @@ fn failure_status(errors: &[ProbeError]) -> &'static str {
 pub fn fetch_kimi_limits(options: &ProbeOptions, ctx: &ProbeContext, grace_ms: u64) -> Result<Value, ProbeError> {
     let updated_at = iso_from_ms(now_ms());
     let key = kimi_token(&ctx.env, &setting_secret(&options.settings, "kimiApiKey"));
-    let web_token = kimi_web_token(
-        &ctx.env,
-        options.settings.get("kimiWebAccessToken").and_then(Value::as_str).unwrap_or(""),
-    );
+    let web_token =
+        kimi_web_token(&ctx.env, options.settings.get("kimiWebAccessToken").and_then(Value::as_str).unwrap_or(""));
     if web_token.is_empty() && key.is_empty() {
         return Ok(json!({
             "provider": "kimi", "source": "api", "status": "notConfigured", "updatedAt": updated_at, "windows": []
@@ -828,7 +835,9 @@ mod tests {
         assert_eq!(weekly["resetsAt"], "2026-07-14T00:00:00.000Z");
         assert_eq!(weekly["windowMinutes"], KIMI_WEEKLY_WINDOW_MINUTES);
 
-        let w = parse_kimi_usage(&json!({ "usage": { "used": 50, "limit": 100, "name": "Weekly quota", "reset_at": "2026-08-01T00:00:00Z" } }));
+        let w = parse_kimi_usage(
+            &json!({ "usage": { "used": 50, "limit": 100, "name": "Weekly quota", "reset_at": "2026-08-01T00:00:00Z" } }),
+        );
         assert_eq!((w.len(), w[0]["label"].as_str()), (1, Some("Weekly quota")));
 
         let w = parse_kimi_usage(&json!({ "usages": {
@@ -841,10 +850,14 @@ mod tests {
             "limit_5h": { "used_ratio": 0.25, "reset_time": "2026-09-15T12:49:10Z" },
             "limit_month_total": { "used_ratio": 1.2 }
         } }));
-        assert_eq!(w.iter().map(|w| (w["kind"].as_str().unwrap(), w["usedPercent"].as_f64().unwrap())).collect::<Vec<_>>(),
-            [("session", 25.0), ("billing", 100.0)]);
+        assert_eq!(
+            w.iter().map(|w| (w["kind"].as_str().unwrap(), w["usedPercent"].as_f64().unwrap())).collect::<Vec<_>>(),
+            [("session", 25.0), ("billing", 100.0)]
+        );
         for ratio in [json!(null), json!(""), json!("invalid"), json!(-0.1)] {
-            assert!(parse_kimi_usage(&json!({ "usages": { "limit_month_total": { "used_ratio": ratio } } })).is_empty());
+            assert!(
+                parse_kimi_usage(&json!({ "usages": { "limit_month_total": { "used_ratio": ratio } } })).is_empty()
+            );
         }
         assert!(parse_kimi_usage(&json!({ "usages": [{ "used_ratio": 0.5 }] })).is_empty());
         assert!(parse_kimi_usage(&json!({ "usages": { "limit_month_code": { "used_ratio": 0.5 } } })).is_empty());
@@ -856,9 +869,13 @@ mod tests {
         let p = fetch(&ProbeOptions::default(), &fixtures);
         assert_eq!((p.source.as_str(), p.status.as_str()), ("api", "notConfigured"));
 
-        fixtures.respond_json(KIMI_CODE_USAGES_URL, 200, &json!({ "limits": [
+        fixtures.respond_json(
+            KIMI_CODE_USAGES_URL,
+            200,
+            &json!({ "limits": [
             { "detail": { "used": 10, "limit": 100, "remaining": 90 }, "window": { "duration": 5, "timeUnit": "HOUR" } }
-        ] }));
+        ] }),
+        );
         let p = fetch(&opts(&[("kimiApiKey", "kimi-key")]), &fixtures);
         let requests = fixtures.requests.lock().unwrap();
         assert_eq!(requests.len(), 1);
@@ -872,11 +889,15 @@ mod tests {
     #[test]
     fn web_skipped_when_code_complete_and_fills_missing_windows() {
         let fixtures = FixtureTransport::new();
-        fixtures.respond_json(KIMI_CODE_USAGES_URL, 200, &json!({
-            "usage": { "used": 90, "limit": 100 },
-            "usages": { "limit_5h": { "used_ratio": 0.1 }, "limit_month_total": { "used_ratio": 0.3 },
-                "limit_month_code": { "used_ratio": 0.12 } }
-        }));
+        fixtures.respond_json(
+            KIMI_CODE_USAGES_URL,
+            200,
+            &json!({
+                "usage": { "used": 90, "limit": 100 },
+                "usages": { "limit_5h": { "used_ratio": 0.1 }, "limit_month_total": { "used_ratio": 0.3 },
+                    "limit_month_code": { "used_ratio": 0.12 } }
+            }),
+        );
         let p = fetch(&opts(&[("kimiWebAccessToken", "web-token"), ("kimiApiKey", "code-key")]), &fixtures);
         assert_eq!(fixtures.requests.lock().unwrap().len(), 1);
         assert_eq!(kinds(&p), ["session", "weekly", "billing"]);
@@ -884,8 +905,12 @@ mod tests {
         assert_eq!(p.account_key, hash_key(&["kimi", "code-key"]));
 
         let fixtures = FixtureTransport::new();
-        fixtures.respond_json(KIMI_CODE_USAGES_URL, 200, &json!({ "usages": {
-            "limit_5h": { "used_ratio": 0.1 }, "limit_month_total": { "used_ratio": 0.4 } } }));
+        fixtures.respond_json(
+            KIMI_CODE_USAGES_URL,
+            200,
+            &json!({ "usages": {
+            "limit_5h": { "used_ratio": 0.1 }, "limit_month_total": { "used_ratio": 0.4 } } }),
+        );
         fixtures.respond(KIMI_MEMBERSHIP_STATS_URL, Ok(Response::new(503, vec![], Vec::new())));
         fixtures.respond_json(KIMI_WEB_USAGES_URL, 200, &json!({ "usages": [{
             "scope": "FEATURE_CODING", "detail": { "used": 20, "limit": 100 },
@@ -898,16 +923,15 @@ mod tests {
         }
         assert_eq!(p.source, "api");
         assert_eq!(kinds(&p), ["session", "weekly", "billing"]);
-        assert_eq!(
-            p.windows.iter().map(|w| w.used_percent.unwrap()).collect::<Vec<_>>(),
-            [10.0, 20.0, 40.0]
-        );
+        assert_eq!(p.windows.iter().map(|w| w.used_percent.unwrap()).collect::<Vec<_>>(), [10.0, 20.0, 40.0]);
     }
 
     #[test]
     fn web_usage_beats_membership_weekly_and_falls_back() {
-        let usage = |detail: Value| json!({ "usages": [{ "scope": "FEATURE_CODING", "detail": detail,
-            "limits": [{ "detail": { "used": 20, "limit": 60 }, "window": { "duration": 300, "timeUnit": "TIME_UNIT_MINUTE" } }] }] });
+        let usage = |detail: Value| {
+            json!({ "usages": [{ "scope": "FEATURE_CODING", "detail": detail,
+            "limits": [{ "detail": { "used": 20, "limit": 60 }, "window": { "duration": 300, "timeUnit": "TIME_UNIT_MINUTE" } }] }] })
+        };
         let membership = json!({
             "subscriptionBalance": { "feature": "FEATURE_OMNI", "type": "SUBSCRIPTION", "amountUsedRatio": 0.25 },
             "ratelimitCode7d": { "ratio": 0.48, "enabled": true }
@@ -933,13 +957,19 @@ mod tests {
         let fixtures = FixtureTransport::new();
         fixtures.respond(KIMI_CODE_USAGES_URL, Ok(Response::new(503, vec![], Vec::new())));
         fixtures.respond(KIMI_MEMBERSHIP_STATS_URL, Ok(Response::new(503, vec![], Vec::new())));
-        fixtures.respond_json(KIMI_WEB_USAGES_URL, 200, &json!({ "usages": [{ "scope": "FEATURE_CODING",
-            "detail": { "used": 20, "limit": 100 } }] }));
+        fixtures.respond_json(
+            KIMI_WEB_USAGES_URL,
+            200,
+            &json!({ "usages": [{ "scope": "FEATURE_CODING",
+            "detail": { "used": 20, "limit": 100 } }] }),
+        );
         let p = fetch(&opts(&[("kimiWebAccessToken", "web-token"), ("kimiApiKey", "bad-code-key")]), &fixtures);
         assert_eq!((p.status.as_str(), p.source.as_str()), ("ok", "web"));
         assert_eq!(p.account_key, hash_key(&["kimi", "bad-code-key"]));
 
-        for (code, status) in [(401, "unauthorized"), (403, "unauthorized"), (429, "sourceRateLimited"), (500, "unavailable")] {
+        for (code, status) in
+            [(401, "unauthorized"), (403, "unauthorized"), (429, "sourceRateLimited"), (500, "unavailable")]
+        {
             let fixtures = FixtureTransport::new();
             fixtures.respond(KIMI_CODE_USAGES_URL, Ok(Response::new(code, vec![], Vec::new())));
             assert_eq!(fetch(&opts(&[("kimiApiKey", "k")]), &fixtures).status.as_str(), status);

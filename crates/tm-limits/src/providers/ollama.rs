@@ -388,10 +388,7 @@ fn strip_non_content(html: &str) -> String {
     let lo = lower(&out);
     let mut i = 0;
     while i < out.len() {
-        if lo[i..].starts_with("&nbsp;") {
-            result.push(' ');
-            i += 6;
-        } else if lo[i..].starts_with("&#160;") {
+        if lo[i..].starts_with("&nbsp;") || lo[i..].starts_with("&#160;") {
             result.push(' ');
             i += 6;
         } else {
@@ -629,7 +626,9 @@ fn credit_wallet_windows(text: &str) -> Vec<Value> {
     let mut i = 0;
     while let Some(lt) = tail[i..].find('<').map(|j| j + i) {
         i = lt + 1;
-        if heading_open(tail, lt).is_some() || (tail_lc[lt..].starts_with("</section") && skip_close_tag(tail, lt, "section").is_some()) {
+        if heading_open(tail, lt).is_some()
+            || (tail_lc[lt..].starts_with("</section") && skip_close_tag(tail, lt, "section").is_some())
+        {
             cut = lt;
             break;
         }
@@ -714,7 +713,8 @@ fn credit_wallet_windows(text: &str) -> Vec<Value> {
     }
     let mut windows = Vec::new();
     if let Some(remaining) = balance {
-        windows.push(json!({ "kind": "billing", "metric": "credits", "label": "Credit balance", "remaining": remaining,
+        windows
+            .push(json!({ "kind": "billing", "metric": "credits", "label": "Credit balance", "remaining": remaining,
             "currency": "USD", "showMeter": false, "resetDescription": refill }));
     }
     if let Some(used) = spent {
@@ -886,7 +886,9 @@ pub fn parse_ollama_usage_html(html: &str) -> OllamaUsage {
         }
         let dollars = if kind == "billing" { monthly_dollars(block) } else { None };
         let used_percent = match &dollars {
-            Some(d) => Some(clamp_percent(d["used"].as_f64().unwrap_or(0.0) / d["limit"].as_f64().unwrap_or(1.0) * 100.0)),
+            Some(d) => {
+                Some(clamp_percent(d["used"].as_f64().unwrap_or(0.0) / d["limit"].as_f64().unwrap_or(1.0) * 100.0))
+            }
             None => percent_used(block)
                 .or_else(|| width_percent(block))
                 .and_then(|t| t.parse::<f64>().ok())
@@ -943,7 +945,8 @@ pub fn looks_signed_out(html: &str) -> bool {
         || ["href=\"/signin\"", "href='/signin'", "action=\"/signin\"", "action='/signin'"].iter().any(|s| has(s))
         || ["href=\"/login\"", "href='/login'", "action=\"/login\"", "action='/login'"].iter().any(|s| has(s));
     let email = ["type=\"email\"", "type='email'", "name=\"email\"", "name='email'"].iter().any(|s| has(s));
-    let password = ["type=\"password\"", "type='password'", "name=\"password\"", "name='password'"].iter().any(|s| has(s));
+    let password =
+        ["type=\"password\"", "type='password'", "name=\"password\"", "name='password'"].iter().any(|s| has(s));
     has("<form") && (auth_route || has("sign in to ollama") || (email && password))
 }
 
@@ -959,7 +962,12 @@ fn finite_number(value: Option<&Value>) -> Option<f64> {
             let t = s.trim();
             let body = t.strip_prefix('-').unwrap_or(t);
             let valid = match body.split_once('.') {
-                Some((a, b)) => !a.is_empty() && !b.is_empty() && a.bytes().all(|c| c.is_ascii_digit()) && b.bytes().all(|c| c.is_ascii_digit()),
+                Some((a, b)) => {
+                    !a.is_empty()
+                        && !b.is_empty()
+                        && a.bytes().all(|c| c.is_ascii_digit())
+                        && b.bytes().all(|c| c.is_ascii_digit())
+                }
                 None => !body.is_empty() && body.bytes().all(|c| c.is_ascii_digit()),
             };
             if valid { t.parse::<f64>().ok().filter(|v| v.is_finite()) } else { None }
@@ -1065,7 +1073,12 @@ fn first_text(data: &Value, keys: &[&str]) -> String {
 
 /// `resolveApiIdentity`: cached six hours; a failure is not retried for
 /// five minutes.
-fn resolve_api_identity(api_key: &str, ctx: &ProbeContext, now: i64, allow_cache: bool) -> Result<Option<ApiIdentity>, ProbeError> {
+fn resolve_api_identity(
+    api_key: &str,
+    ctx: &ProbeContext,
+    now: i64,
+    allow_cache: bool,
+) -> Result<Option<ApiIdentity>, ProbeError> {
     let key_hash = hash_key(&["ollama-api-key", api_key]);
     if allow_cache {
         if let Some(cached) = cached_account(&key_hash, now) {
@@ -1107,7 +1120,10 @@ fn resolve_api_identity(api_key: &str, ctx: &ProbeContext, now: i64, allow_cache
     };
     if allow_cache {
         account_failures().lock().unwrap_or_else(|p| p.into_inner()).delete(&key_hash);
-        account_cache().lock().unwrap_or_else(|p| p.into_inner()).set(key_hash, (identity.clone(), now + ACCOUNT_CACHE_MS));
+        account_cache()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .set(key_hash, (identity.clone(), now + ACCOUNT_CACHE_MS));
     }
     Ok(Some(identity))
 }
@@ -1153,7 +1169,8 @@ fn fetch_api_limits(
     let mut rows = vec![row];
     if allow_cache {
         for previous in &options.previous_limits {
-            if previous.provider == "ollama" && !previous.account_key.is_empty() && previous.account_key != account_key {
+            if previous.provider == "ollama" && !previous.account_key.is_empty() && previous.account_key != account_key
+            {
                 rows.push(json!({ "provider": "ollama", "accountKey": previous.account_key, "removed": true }));
             }
         }
@@ -1205,8 +1222,15 @@ fn fetch_cookie_limits(cookie_header: &str, ctx: &ProbeContext, updated_at: &str
     let response = request_settings(ctx, cookie_header)?;
     match response.status {
         401 | 403 => return Err(ProbeError::unauthorized(format!("Ollama settings returned {}", response.status))),
-        429 => return Err(ProbeError::new(tm_core::limits::LimitStatus::SourceRateLimited, "Ollama settings returned 429")),
-        _ if !response.ok() => return Err(ProbeError::unavailable(format!("Ollama settings returned {}", response.status))),
+        429 => {
+            return Err(ProbeError::new(
+                tm_core::limits::LimitStatus::SourceRateLimited,
+                "Ollama settings returned 429",
+            ));
+        }
+        _ if !response.ok() => {
+            return Err(ProbeError::unavailable(format!("Ollama settings returned {}", response.status)));
+        }
         _ => {}
     }
     let html = response.text();
@@ -1245,7 +1269,8 @@ pub fn fetch_ollama_limits(
     if !api_key.is_empty() {
         return fetch_api_limits(&api_key, options, ctx, now, &updated_at, allow_cache);
     }
-    let cookie = ollama_session_cookie(&ctx.env, options.settings.get("ollamaCookie").and_then(Value::as_str).unwrap_or(""));
+    let cookie =
+        ollama_session_cookie(&ctx.env, options.settings.get("ollamaCookie").and_then(Value::as_str).unwrap_or(""));
     if cookie.is_empty() {
         return Ok(vec![status_row("web", "notConfigured", &updated_at)]);
     }
@@ -1357,7 +1382,8 @@ mod tests {
             r#"<section>Weekly usage<div style="width: 80%"></div></section>
                <section>Hourly usage<span>25% used</span></section>"#,
         );
-        let k: Vec<(&str, f64)> = p.windows.iter().map(|w| (w["kind"].as_str().unwrap(), w["usedPercent"].as_f64().unwrap())).collect();
+        let k: Vec<(&str, f64)> =
+            p.windows.iter().map(|w| (w["kind"].as_str().unwrap(), w["usedPercent"].as_f64().unwrap())).collect();
         assert_eq!(k, [("session", 25.0), ("weekly", 80.0)]);
         assert_eq!(p.window("session").unwrap()["windowMinutes"], 60.0);
 
@@ -1380,44 +1406,83 @@ mod tests {
     fn monthly_free_and_wallet_blocks() {
         let p = parse_ollama_usage_html(MONTHLY);
         assert_eq!((p.plan_name.as_str(), p.account_email.as_str()), ("pro", "fixture@example.com"));
-        assert_eq!(p.windows, vec![json!({
-            "kind": "billing", "metric": "credits", "label": "Included credits", "used": 7.5, "limit": 60.0,
-            "remaining": 52.5, "currency": "USD", "usedPercent": 12.5,
-            "resetsAt": "2026-11-25T12:00:00.000Z", "showMeter": true
-        })]);
+        assert_eq!(
+            p.windows,
+            vec![json!({
+                "kind": "billing", "metric": "credits", "label": "Included credits", "used": 7.5, "limit": 60.0,
+                "remaining": 52.5, "currency": "USD", "usedPercent": 12.5,
+                "resetsAt": "2026-11-25T12:00:00.000Z", "showMeter": true
+            })]
+        );
 
-        let free = MONTHLY.replace(">pro</span", ">free</span").replace("Monthly usage", "Free usage")
-            .replace("$7.50 of $60 used", "69.5% used").replacen("12.5%", "69.5%", 1);
+        let free = MONTHLY
+            .replace(">pro</span", ">free</span")
+            .replace("Monthly usage", "Free usage")
+            .replace("$7.50 of $60 used", "69.5% used")
+            .replacen("12.5%", "69.5%", 1);
         let p = parse_ollama_usage_html(&free);
-        assert_eq!(p.windows, vec![json!({ "kind": "billing", "label": "Monthly", "usedPercent": 69.5,
-            "resetsAt": "2026-11-25T12:00:00.000Z", "showMeter": true })]);
+        assert_eq!(
+            p.windows,
+            vec![json!({ "kind": "billing", "label": "Monthly", "usedPercent": 69.5,
+            "resetsAt": "2026-11-25T12:00:00.000Z", "showMeter": true })]
+        );
 
         let p = parse_ollama_usage_html(WALLET);
         assert_eq!(p.plan_name, "pro");
-        assert_eq!(p.windows, vec![
-            json!({ "kind": "billing", "metric": "credits", "label": "Credit balance", "remaining": 18.25, "currency": "USD",
+        assert_eq!(
+            p.windows,
+            vec![
+                json!({ "kind": "billing", "metric": "credits", "label": "Credit balance", "remaining": 18.25, "currency": "USD",
                 "showMeter": false, "resetDescription": "Refills to $30 in 3 weeks." }),
-            json!({ "kind": "billing", "metric": "spend", "label": "Monthly credits used", "used": 4.5, "currency": "USD", "showMeter": false }),
-        ]);
-        assert_eq!(labels(&parse_ollama_usage_html(&WALLET.replace("<span>$18.25</span>", "")).windows), ["Monthly credits used"]);
-        assert_eq!(labels(&parse_ollama_usage_html(&WALLET.replace("<span>$4.50</span>", "")).windows), ["Credit balance"]);
+                json!({ "kind": "billing", "metric": "spend", "label": "Monthly credits used", "used": 4.5, "currency": "USD", "showMeter": false }),
+            ]
+        );
+        assert_eq!(
+            labels(&parse_ollama_usage_html(&WALLET.replace("<span>$18.25</span>", "")).windows),
+            ["Monthly credits used"]
+        );
+        assert_eq!(
+            labels(&parse_ollama_usage_html(&WALLET.replace("<span>$4.50</span>", "")).windows),
+            ["Credit balance"]
+        );
         for label in ["Previous Monthly credits used", "Monthly credits used estimate"] {
-            assert_eq!(labels(&parse_ollama_usage_html(&WALLET.replace("Monthly credits used", label)).windows), ["Credit balance"]);
+            assert_eq!(
+                labels(&parse_ollama_usage_html(&WALLET.replace("Monthly credits used", label)).windows),
+                ["Credit balance"]
+            );
         }
         let outside = "<section><h2>Usage credits<span>pro</span></h2><span>$0.00</span></section>\
             <section><span>Monthly credits used</span><span>$99</span><p>Refills to $100 in 2 weeks.</p></section>";
-        assert_eq!(parse_ollama_usage_html(outside).windows, vec![json!({ "kind": "billing", "metric": "credits",
-            "label": "Credit balance", "remaining": 0.0, "currency": "USD", "showMeter": false, "resetDescription": "" })]);
-        assert_eq!(parse_ollama_usage_html(&WALLET.replace("3 weeks.", "3 weeks")).windows[0]["resetDescription"], "Refills to $30 in 3 weeks");
+        assert_eq!(
+            parse_ollama_usage_html(outside).windows,
+            vec![json!({ "kind": "billing", "metric": "credits",
+            "label": "Credit balance", "remaining": 0.0, "currency": "USD", "showMeter": false, "resetDescription": "" })]
+        );
+        assert_eq!(
+            parse_ollama_usage_html(&WALLET.replace("3 weeks.", "3 weeks")).windows[0]["resetDescription"],
+            "Refills to $30 in 3 weeks"
+        );
 
         let legacy = r#"<section><span>Weekly usage</span><span>42% used</span><div data-time="2026-11-02T00:00:00Z"></div></section>"#;
         let p = parse_ollama_usage_html(&format!("{MONTHLY}{legacy}{WALLET}"));
-        let got: Vec<(String, Option<f64>)> = p.windows.iter().map(|w| {
-            let label = w["label"].as_str().map(str::to_string).unwrap_or_else(|| w["kind"].as_str().unwrap().to_string());
-            (label, w["usedPercent"].as_f64())
-        }).collect();
-        assert_eq!(got, vec![("weekly".into(), Some(42.0)), ("Included credits".into(), Some(12.5)),
-            ("Credit balance".into(), None), ("Monthly credits used".into(), None)]);
+        let got: Vec<(String, Option<f64>)> = p
+            .windows
+            .iter()
+            .map(|w| {
+                let label =
+                    w["label"].as_str().map(str::to_string).unwrap_or_else(|| w["kind"].as_str().unwrap().to_string());
+                (label, w["usedPercent"].as_f64())
+            })
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("weekly".into(), Some(42.0)),
+                ("Included credits".into(), Some(12.5)),
+                ("Credit balance".into(), None),
+                ("Monthly credits used".into(), None)
+            ]
+        );
     }
 
     #[test]
@@ -1431,11 +1496,21 @@ mod tests {
             assert!(fallback.windows[0].get("metric").is_none());
         }
         assert!(parse_ollama_usage_html("<p>Free usage credits apply.</p><span>83% used</span>").windows.is_empty());
-        assert!(parse_ollama_usage_html("<script><span>Monthly usage</span><span>83% used</span></script>").windows.is_empty());
-        let alt = parse_ollama_usage_html("<span>Monthly usage</span><span>unavailable</span><span>Free usage</span><span>17% used</span>");
+        assert!(
+            parse_ollama_usage_html("<script><span>Monthly usage</span><span>83% used</span></script>")
+                .windows
+                .is_empty()
+        );
+        let alt = parse_ollama_usage_html(
+            "<span>Monthly usage</span><span>unavailable</span><span>Free usage</span><span>17% used</span>",
+        );
         assert_eq!((alt.windows.len(), alt.windows[0]["usedPercent"].as_f64()), (1, Some(17.0)));
         for ignored in ["<!-- ignored -->", "<script>ignored</script>", "<style>ignored</style>"] {
-            assert!(parse_ollama_usage_html(&format!("<span>Mont{ignored}hly usage</span><span>17% used</span>")).windows.is_empty());
+            assert!(
+                parse_ollama_usage_html(&format!("<span>Mont{ignored}hly usage</span><span>17% used</span>"))
+                    .windows
+                    .is_empty()
+            );
         }
     }
 
@@ -1448,7 +1523,8 @@ mod tests {
         assert_eq!((w[0]["usedPercent"].as_f64(), w[1]["usedPercent"].as_f64()), (Some(14.39), Some(66.63)));
         assert_eq!(w[0]["resetsAt"], "2026-10-23T14:00:00.000Z");
         let w = parse_ollama_balance(&json!({ "included": { "balance_usd": 45, "allowance_usd": 60,
-            "period": { "until": "2026-11-08T08:00:00Z" } }, "purchased": { "balance_usd": 12.5 } })).unwrap();
+            "period": { "until": "2026-11-08T08:00:00Z" } }, "purchased": { "balance_usd": 12.5 } }))
+        .unwrap();
         assert_eq!(w.len(), 3);
         assert_eq!((w[0]["used"].as_f64(), w[0]["remaining"].as_f64()), (Some(15.0), Some(45.0)));
         assert_eq!(w[0]["resetsAt"], "2026-11-08T08:00:00.000Z");
@@ -1468,7 +1544,11 @@ mod tests {
         let rows = run(&opts(&[("ollamaCookie", "wos-session=current; aid=1")]), &fixtures, true);
         assert_eq!(rows[0]["accountKey"], json!(hash_key(&["ollama", "user@example.com"])));
         assert_eq!((rows[0]["accountLabel"].as_str(), rows[0]["status"].as_str()), (Some("Pro"), Some("ok")));
-        assert!(fixtures.requests.lock().unwrap()[0].headers.contains(&("Cookie".into(), "wos-session=current; aid=1".into())));
+        assert!(
+            fixtures.requests.lock().unwrap()[0]
+                .headers
+                .contains(&("Cookie".into(), "wos-session=current; aid=1".into()))
+        );
 
         let fixtures = FixtureTransport::new();
         fixtures.respond(OLLAMA_SETTINGS_URL, html(307, "", Some("/settings/")));
@@ -1516,10 +1596,16 @@ mod tests {
         let rows = run(&opts(&[("ollamaApiKey", key), ("ollamaCookie", "wos-session=x")]), &fixtures, false);
         assert_eq!(rows[0]["accountKey"], json!(hash_key(&["ollama", "user@example.com"])));
         assert_eq!(rows[0]["accountKeyAliases"], json!([fallback_account_key(key)]));
-        assert_eq!((rows[0]["accountEmail"].as_str(), rows[0]["accountLabel"].as_str()), (Some("user@example.com"), Some("pro")));
+        assert_eq!(
+            (rows[0]["accountEmail"].as_str(), rows[0]["accountLabel"].as_str()),
+            (Some("user@example.com"), Some("pro"))
+        );
         {
             let requests = fixtures.requests.lock().unwrap();
-            assert_eq!(requests.iter().map(|r| r.url.as_str()).collect::<Vec<_>>(), [OLLAMA_BALANCE_URL, OLLAMA_ME_URL]);
+            assert_eq!(
+                requests.iter().map(|r| r.url.as_str()).collect::<Vec<_>>(),
+                [OLLAMA_BALANCE_URL, OLLAMA_ME_URL]
+            );
             assert_eq!(requests[1].method, reqwest::Method::POST);
         }
         // Cached: no second /api/me.
@@ -1531,18 +1617,26 @@ mod tests {
         fixtures.respond_json(OLLAMA_BALANCE_URL, 200, &balance);
         fixtures.respond(OLLAMA_ME_URL, Ok(Response::new(500, vec![], Vec::new())));
         let mut o = opts(&[("ollamaApiKey", "ollama-key-failing-rs")]);
-        o.previous_limits = vec![tm_core::limits::normalize_limit_provider(&json!({
-            "provider": "ollama", "accountKey": "sha256:old", "status": "ok" })).unwrap()];
+        o.previous_limits = vec![
+            tm_core::limits::normalize_limit_provider(&json!({
+            "provider": "ollama", "accountKey": "sha256:old", "status": "ok" }))
+            .unwrap(),
+        ];
         let rows = run(&o, &fixtures, false);
         assert_eq!(rows[0]["accountKey"], json!(fallback_account_key("ollama-key-failing-rs")));
         assert_eq!(rows[1], json!({ "provider": "ollama", "accountKey": "sha256:old", "removed": true }));
         run(&o, &fixtures, false);
         assert_eq!(fixtures.requests.lock().unwrap().iter().filter(|r| r.url == OLLAMA_ME_URL).count(), 1);
 
-        for (code, status) in [(401, "unauthorized"), (403, "unauthorized"), (429, "sourceRateLimited"), (500, "unavailable")] {
+        for (code, status) in
+            [(401, "unauthorized"), (403, "unauthorized"), (429, "sourceRateLimited"), (500, "unavailable")]
+        {
             let fixtures = FixtureTransport::new();
             fixtures.respond(OLLAMA_BALANCE_URL, Ok(Response::new(code, vec![], Vec::new())));
-            assert_eq!(run(&opts(&[("ollamaApiKey", "k"), ("ollamaCookie", "wos-session=x")]), &fixtures, false)[0]["status"], status);
+            assert_eq!(
+                run(&opts(&[("ollamaApiKey", "k"), ("ollamaCookie", "wos-session=x")]), &fixtures, false)[0]["status"],
+                status
+            );
             assert_eq!(fixtures.requests.lock().unwrap().len(), 1);
         }
     }
@@ -1551,8 +1645,8 @@ mod tests {
     fn server_account_proof() {
         let values: Values = [("ollamaApiKey".to_string(), "k1".to_string())].into();
         let fallback = fallback_account_key("k1");
-        assert!(!is_ollama_server_account_key(&fallback, &values, &[fallback.clone()]));
-        assert!(is_ollama_server_account_key("sha256:email", &values, &[fallback.clone()]));
+        assert!(!is_ollama_server_account_key(&fallback, &values, std::slice::from_ref(&fallback)));
+        assert!(is_ollama_server_account_key("sha256:email", &values, std::slice::from_ref(&fallback)));
         assert!(!is_ollama_server_account_key("sha256:email", &values, &[]));
         assert!(declaration().validate().is_ok());
     }

@@ -20,7 +20,6 @@ use std::sync::{Arc, OnceLock};
 
 use chrono::{Datelike, Local, NaiveDate, TimeZone};
 use serde_json::{Map, Value, json};
-use tm_core::limits::LimitStatus;
 use tm_core::limits::util::{hash_key, iso_from_ms, now_ms, number_or_null};
 
 use super::group_a_util::{clean_secret, env_get, js_number, merge, raw_setting, shared_data_dir};
@@ -623,7 +622,7 @@ impl JsonIo for MemIo {
 mod tests {
     use super::*;
     use crate::http::{FixtureTransport, Response};
-    use tm_core::limits::normalize_limit_provider;
+    use tm_core::limits::{LimitStatus, normalize_limit_provider};
 
     fn local(y: i32, m: u32, d: u32, h: u32) -> i64 {
         Local.with_ymd_and_hms(y, m, d, h, 0, 0).earliest().unwrap().timestamp_millis()
