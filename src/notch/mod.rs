@@ -13,7 +13,8 @@ pub mod view;
 pub mod window;
 
 pub use window::install;
-pub mod settings_panel;
+pub mod blur;
+pub mod composer;
 pub mod native;
 pub mod number_roll;
-pub mod blur;
+pub mod settings_panel;

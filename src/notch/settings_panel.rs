@@ -286,7 +286,11 @@ impl TokenMonitor {
                 cx,
             ));
         }
-        body = body.child(self.notch_pages(&n, cx)).child(self.notch_more_options(&n, cx));
+        body = body
+            .child(self.notch_pages(&n, cx))
+            .child(self.notch_more_options(&n, cx))
+            // `#notchItemsComposer`
+            .child(self.render_notch_items_composer(cx));
         Some(feature.child(body))
     }
 

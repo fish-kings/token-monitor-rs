@@ -15,11 +15,11 @@ use super::geometry::Slots;
 use super::screen::read_screens;
 use super::settings::{NotchSettings, notch_supported};
 use crate::app::TokenMonitor;
-use tm_collector::session_activity::SessionQuery;
-use tm_core::session_live::LiveFactsMap;
 use crate::edge_dock::cells::LiveRate;
 use crate::edge_dock::geometry::{Point, Rect};
 use crate::edge_dock::native::{self as dock_native, NativeWindow};
+use tm_collector::session_activity::SessionQuery;
+use tm_core::session_live::LiveFactsMap;
 
 /// `readGeometry` cadence (`now - geometryReadAt >= 2000`).
 const GEOMETRY_POLL_MS: f64 = 2000.0;
@@ -173,9 +173,9 @@ impl Notch {
             .collect();
         self.live_reading = true;
         self.live_read_at = Some(Instant::now());
-        let task = cx.background_executor().spawn(async move {
-            tm_collector::session_activity::read_live_facts(&roots, &queries, now)
-        });
+        let task = cx
+            .background_executor()
+            .spawn(async move { tm_collector::session_activity::read_live_facts(&roots, &queries, now) });
         cx.spawn(async move |this, cx| {
             let facts = task.await;
             this.update(cx, |this, cx| {
@@ -243,7 +243,12 @@ pub struct Swipe {
 
 /// `swipeDestination(page, count, strip, direction)`: account pages first
 /// while that direction has another; an edge passes on to the main pages.
-pub fn swipe_destination(page: usize, count: usize, strip: Option<(usize, usize)>, direction: f64) -> (Lane, usize, usize) {
+pub fn swipe_destination(
+    page: usize,
+    count: usize,
+    strip: Option<(usize, usize)>,
+    direction: f64,
+) -> (Lane, usize, usize) {
     let step: i64 = if direction > 0.0 {
         1
     } else if direction < 0.0 {
@@ -426,19 +431,17 @@ impl NotchState {
             self.view.scrub = None;
             self.view.highlight = None;
             self.view.opened_at = None;
-            if self.view.swipe.take().is_some() {
-                if let Some(m) = &self.swipe_monitor {
-                    m.cancel();
-                }
+            if self.view.swipe.take().is_some()
+                && let Some(m) = &self.swipe_monitor
+            {
+                m.cancel();
             }
         } else if !was_open {
             // Entrance motion plays once per reveal, never on a data push.
             self.view.opened_at = Some(Instant::now());
         }
-        self.swipe_allowed.store(
-            self.ctrl.settings.swipe_gestures && self.ctrl.expanded(),
-            std::sync::atomic::Ordering::Relaxed,
-        );
+        self.swipe_allowed
+            .store(self.ctrl.settings.swipe_gestures && self.ctrl.expanded(), std::sync::atomic::Ordering::Relaxed);
         self.apply();
         self.paint_blur();
         self.sync_native_wave();
@@ -530,13 +533,19 @@ impl NotchState {
                 let relative = Rect::new(panel.x - bounds.x, panel.y - bounds.y, panel.width, panel.height);
                 let radius = metrics::OPEN_RADIUS * zoom;
                 let png = |scale: f64, curve: fn(f64) -> f64| {
-                    let (buf, w, h) =
-                        blur::blur_mask(bounds.width, bounds.height, relative, radius, NOTCH_BLUR_FEATHER, scale, curve);
+                    let (buf, w, h) = blur::blur_mask(
+                        bounds.width,
+                        bounds.height,
+                        relative,
+                        radius,
+                        NOTCH_BLUR_FEATHER,
+                        scale,
+                        curve,
+                    );
                     blur::mask_png(buf, w, h).unwrap_or_default()
                 };
                 // The blur mask is sampled per point; the visible fade at device scale.
-                self.blur_masks =
-                    Some((key.clone(), png(scale, blur::alpha_curve), png(1.0, blur::strength_curve)));
+                self.blur_masks = Some((key.clone(), png(scale, blur::alpha_curve), png(1.0, blur::strength_curve)));
             }
             let masked = self.blur_masks.as_ref().is_some_and(|(_, alpha, strength)| {
                 win.apply_mask(alpha, strength, bounds.width, bounds.height, blur::NOTCH_BLUR_RADIUS)

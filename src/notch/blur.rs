@@ -47,11 +47,8 @@ pub fn blur_mask(
             let x = (f64::from(px) + 0.5) / scale;
             let dx = (left + r - x).max(0.0).max(x - (right - r));
             let dy = (y - (bottom - r)).max(0.0);
-            let distance = if dy > 0.0 && dx > 0.0 {
-                dx.hypot(dy) - r
-            } else {
-                (left - x).max(x - right).max(y - bottom)
-            };
+            let distance =
+                if dy > 0.0 && dx > 0.0 { dx.hypot(dy) - r } else { (left - x).max(x - right).max(y - bottom) };
             let t = (distance / feather).clamp(0.0, 1.0);
             let alpha = if distance <= 0.0 { 1.0 } else { 1.0 - t * t * (3.0 - 2.0 * t) };
             let value = (curve(alpha).clamp(0.0, 1.0) * 255.0).round() as u8;
@@ -76,6 +73,18 @@ mod imp {
     use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 
     use crate::edge_dock::geometry::Rect;
+
+    /// `CGImageRef` (opaque).
+    #[repr(C)]
+    struct CGImage {
+        _private: [u8; 0],
+    }
+
+    // SAFETY: an opaque Core Graphics struct, referenced by pointer only.
+    unsafe impl objc2::encode::RefEncode for CGImage {
+        const ENCODING_REF: objc2::encode::Encoding =
+            objc2::encode::Encoding::Pointer(&objc2::encode::Encoding::Struct("CGImage", &[]));
+    }
 
     fn primary_height() -> f64 {
         unsafe {
@@ -155,8 +164,7 @@ mod imp {
 
     fn image(png: &[u8], width: f64, height: f64) -> Option<Retained<AnyObject>> {
         unsafe {
-            let data: *mut AnyObject =
-                msg_send![objc2::class!(NSData), dataWithBytes: png.as_ptr() as *const std::ffi::c_void, length: png.len()];
+            let data: *mut AnyObject = msg_send![objc2::class!(NSData), dataWithBytes: png.as_ptr() as *const std::ffi::c_void, length: png.len()];
             if data.is_null() {
                 return None;
             }
@@ -266,13 +274,17 @@ mod imp {
                     name.to_bytes() == b"CABackdropLayer"
                 });
                 let Some(backdrop) = backdrop else { return false };
-                if !responds(backdrop, "setScale:") || !responds(backdrop, "setFilters:") || !responds(effect, "setMaskImage:") {
+                if !responds(backdrop, "setScale:")
+                    || !responds(backdrop, "setFilters:")
+                    || !responds(effect, "setMaskImage:")
+                {
                     return false;
                 }
-                let (Some(mask), Some(alpha)) = (image(blur_png, width, height), image(alpha_png, width, height)) else {
+                let (Some(mask), Some(alpha)) = (image(blur_png, width, height), image(alpha_png, width, height))
+                else {
                     return false;
                 };
-                let cg_mask: *mut AnyObject = msg_send![&*mask, CGImageForProposedRect: std::ptr::null_mut::<NSRect>(), context: std::ptr::null::<AnyObject>(), hints: std::ptr::null::<AnyObject>()];
+                let cg_mask: *mut CGImage = msg_send![&*mask, CGImageForProposedRect: std::ptr::null_mut::<NSRect>(), context: std::ptr::null::<AnyObject>(), hints: std::ptr::null::<AnyObject>()];
                 let kind = NSString::from_str("variableBlur");
                 let filter: *mut AnyObject = msg_send![filter_class, filterWithType: &*kind];
                 if cg_mask.is_null() || !responds(filter, "setValue:forKey:") {
@@ -280,7 +292,7 @@ mod imp {
                 }
                 let number: *mut AnyObject = msg_send![objc2::class!(NSNumber), numberWithDouble: radius];
                 let _: () = msg_send![filter, setValue: number, forKey: &*NSString::from_str("inputRadius")];
-                let _: () = msg_send![filter, setValue: cg_mask, forKey: &*NSString::from_str("inputMaskImage")];
+                let _: () = msg_send![filter, setValue: cg_mask as *mut AnyObject, forKey: &*NSString::from_str("inputMaskImage")];
                 let yes: *mut AnyObject = msg_send![objc2::class!(NSNumber), numberWithBool: true];
                 let _: () = msg_send![filter, setValue: yes, forKey: &*NSString::from_str("inputNormalizeEdges")];
                 // Full-resolution sampling keeps the edge of the fade crisp.

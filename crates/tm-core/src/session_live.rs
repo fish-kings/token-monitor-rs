@@ -360,7 +360,8 @@ mod tests {
         assert_eq!(activity_state(&bot, &LiveFacts::default(), NOW), ActivityState::Idle);
         let open = LiveFacts { turn_ended: Some(false), ..Default::default() };
         assert_eq!(activity_state(&bot, &open, NOW), ActivityState::Running);
-        let sand = SessionRef { client: "cursor", session_id: "sand-subagent-x", last_used_ms: NOW, ..Default::default() };
+        let sand =
+            SessionRef { client: "cursor", session_id: "sand-subagent-x", last_used_ms: NOW, ..Default::default() };
         assert!(is_grok_bot_session(&sand));
     }
 

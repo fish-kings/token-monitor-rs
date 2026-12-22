@@ -335,11 +335,13 @@ impl Render for NotchView {
         let mode = settings.number_animation;
         self.rolls.borrow_mut().begin_frame();
         let rolls = &self.rolls;
-        let roller = |key: &str, text: &str, value: Option<f64>, format: &dyn Fn(f64) -> String, size: f32, animate: bool| {
-            let count_ms = if key.starts_with("summary:") { number_roll::SUMMARY_COUNT_MS } else { number_roll::DURATION_MS };
-            let reading = rolls.borrow_mut().reading(key, text, value, mode, count_ms, animate && !reduced, format);
-            number_roll::render(reading, size)
-        };
+        let roller =
+            |key: &str, text: &str, value: Option<f64>, format: &dyn Fn(f64) -> String, size: f32, animate: bool| {
+                let count_ms =
+                    if key.starts_with("summary:") { number_roll::SUMMARY_COUNT_MS } else { number_roll::DURATION_MS };
+                let reading = rolls.borrow_mut().reading(key, text, value, mode, count_ms, animate && !reduced, format);
+                number_roll::render(reading, size)
+            };
         let native_wave = self.state.read(cx).native_wave_active();
         NATIVE_WAVE.with(|n| n.set(native_wave));
         // Bars are collected during prepaint and reported next frame.
@@ -351,7 +353,9 @@ impl Render for NotchView {
         }
         if let (Some(summary), Some((left, right))) = (data.summary.as_ref().filter(|_| summary_visible), measured) {
             let animate = !expanded && self.reported.is_some();
-            root = root.child(render_summary(summary, &left, &right, &layout, &frame, ink, notched, &roller, animate, reduced));
+            root = root.child(render_summary(
+                summary, &left, &right, &layout, &frame, ink, notched, &roller, animate, reduced,
+            ));
         }
         let mut moving = false;
         if frame.progress > 0.0 || expanded {
@@ -380,7 +384,11 @@ impl Render for NotchView {
             && data.summary.as_ref().is_some_and(|s| {
                 s.items.iter().any(|i| matches!(i, SummaryItem::Activity { running: 1, waiting: 0, .. }))
             });
-        if self.rolls.borrow().animating() || moving || (wave_running && !expanded && !native_wave) || (expanded && data.panel.sessions.iter().any(|s| s.running())) {
+        if self.rolls.borrow().animating()
+            || moving
+            || (wave_running && !expanded && !native_wave)
+            || (expanded && data.panel.sessions.iter().any(|s| s.running()))
+        {
             window.request_animation_frame();
         }
         let state = self.state.clone();
@@ -557,28 +565,31 @@ fn waiting_badge(count: usize, scale: f32) -> Div {
         .text_size(px(12. * scale))
         .line_height(px(12. * scale))
         .child(
-            canvas(|_, _, _| {}, move |b, _, window, _| {
-                // `M4 2.5h8a1.5 1.5 0 0 1 1.5 1.5v5a1.5 1.5 0 0 1-1.5 1.5H7l-3.5 3v-3A1.5 1.5 0 0 1 2 9V4A1.5 1.5 0 0 1 4 2.5Z`
-                let k = f32::from(b.size.width) / 16.;
-                let at = |x: f32, y: f32| point(b.origin.x + px(x * k), b.origin.y + px(y * k));
-                let mut p = PathBuilder::stroke(px(1.4 * k));
-                p.move_to(at(4., 2.5));
-                p.line_to(at(12., 2.5));
-                p.line_to(at(13.5, 4.));
-                p.line_to(at(13.5, 9.));
-                p.line_to(at(12., 10.5));
-                p.line_to(at(7., 10.5));
-                p.line_to(at(3.5, 13.5));
-                p.line_to(at(3.5, 10.5));
-                p.line_to(at(2., 9.));
-                p.line_to(at(2., 4.));
-                p.line_to(at(4., 2.5));
-                p.move_to(at(5.5, 6.5));
-                p.line_to(at(10.5, 6.5));
-                if let Ok(path) = p.build() {
-                    window.paint_path(path, color);
-                }
-            })
+            canvas(
+                |_, _, _| {},
+                move |b, _, window, _| {
+                    // `M4 2.5h8a1.5 1.5 0 0 1 1.5 1.5v5a1.5 1.5 0 0 1-1.5 1.5H7l-3.5 3v-3A1.5 1.5 0 0 1 2 9V4A1.5 1.5 0 0 1 4 2.5Z`
+                    let k = f32::from(b.size.width) / 16.;
+                    let at = |x: f32, y: f32| point(b.origin.x + px(x * k), b.origin.y + px(y * k));
+                    let mut p = PathBuilder::stroke(px(1.4 * k));
+                    p.move_to(at(4., 2.5));
+                    p.line_to(at(12., 2.5));
+                    p.line_to(at(13.5, 4.));
+                    p.line_to(at(13.5, 9.));
+                    p.line_to(at(12., 10.5));
+                    p.line_to(at(7., 10.5));
+                    p.line_to(at(3.5, 13.5));
+                    p.line_to(at(3.5, 10.5));
+                    p.line_to(at(2., 9.));
+                    p.line_to(at(2., 4.));
+                    p.line_to(at(4., 2.5));
+                    p.move_to(at(5.5, 6.5));
+                    p.line_to(at(10.5, 6.5));
+                    if let Ok(path) = p.build() {
+                        window.paint_path(path, color);
+                    }
+                },
+            )
             .size(px(11. * scale))
             .flex_none(),
         )
@@ -604,11 +615,26 @@ fn render_summary(
     let multi = summary.items.iter().filter(|i| matches!(i, SummaryItem::Icon { .. })).count() > 1;
     let alert = summary.automatic == Some("alert");
     let part = |i: &usize| {
-        let key = format!("summary:{i}:{}", match &summary.items[*i] {
-            SummaryItem::Text { measure: Some(m), unit, .. } => format!("{}:{unit:?}", m.kind),
-            _ => String::new(),
-        });
-        summary_part(&summary.items[*i], scale, ink, notched, summary.session_only, multi, alert, roll, key, animate, reduced)
+        let key = format!(
+            "summary:{i}:{}",
+            match &summary.items[*i] {
+                SummaryItem::Text { measure: Some(m), unit, .. } => format!("{}:{unit:?}", m.kind),
+                _ => String::new(),
+            }
+        );
+        summary_part(
+            &summary.items[*i],
+            scale,
+            ink,
+            notched,
+            summary.session_only,
+            multi,
+            alert,
+            roll,
+            key,
+            animate,
+            reduced,
+        )
     };
     let left_content: AnyElement = if summary.session_only && left.len() > 1 {
         // `.notch-session-icons`: overlapping 21px discs.
@@ -768,27 +794,24 @@ thread_local! {
 fn summary_wave(scale: f32, accent: Rgba, animate: bool) -> Div {
     let native = NATIVE_WAVE.with(|n| n.get());
     let color = [f64::from(accent.r), f64::from(accent.g), f64::from(accent.b), f64::from(accent.a)];
-    animated_wave(scale, accent, animate && !native)
-        .relative()
-        .when(native, |el| el.opacity(0.))
-        .child(
-            canvas(
-                move |b, _, _| {
-                    // `.notch-summary .notch-wave { scale: 1 1.15 }`
-                    let (x0, y0) = (f64::from(f32::from(b.origin.x)), f64::from(f32::from(b.origin.y)));
-                    let mid = y0 + f64::from(f32::from(b.size.height)) / 2.0;
-                    let s = f64::from(scale);
-                    let bars = WAVE.iter().enumerate().map(|(i, h)| {
-                        let height = f64::from(*h) * s * 1.15;
-                        (x0 + i as f64 * 5.5 * s, mid - height / 2.0, 3.0 * s, height, color)
-                    });
-                    WAVE_BARS.with(|w| w.borrow_mut().extend(bars));
-                },
-                |_, _, _, _| {},
-            )
-            .absolute()
-            .size_full(),
+    animated_wave(scale, accent, animate && !native).relative().when(native, |el| el.opacity(0.)).child(
+        canvas(
+            move |b, _, _| {
+                // `.notch-summary .notch-wave { scale: 1 1.15 }`
+                let (x0, y0) = (f64::from(f32::from(b.origin.x)), f64::from(f32::from(b.origin.y)));
+                let mid = y0 + f64::from(f32::from(b.size.height)) / 2.0;
+                let s = f64::from(scale);
+                let bars = WAVE.iter().enumerate().map(|(i, h)| {
+                    let height = f64::from(*h) * s * 1.15;
+                    (x0 + i as f64 * 5.5 * s, mid - height / 2.0, 3.0 * s, height, color)
+                });
+                WAVE_BARS.with(|w| w.borrow_mut().extend(bars));
+            },
+            |_, _, _, _| {},
         )
+        .absolute()
+        .size_full(),
+    )
 }
 
 /// `.notch-wave` with its `notch-wave` keyframes: each bar shrinks to 40%
@@ -797,12 +820,8 @@ fn animated_wave(scale: f32, accent: Rgba, animate: bool) -> Div {
     static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     let now = EPOCH.get_or_init(std::time::Instant::now).elapsed().as_secs_f32();
     const DELAYS: [f32; 5] = [-0.2, -0.55, -0.85, -0.35, -0.7];
-    div()
-        .flex()
-        .items_center()
-        .gap(px(2.5 * scale))
-        .h(px(16. * scale))
-        .children(WAVE.iter().zip(DELAYS).map(move |(h, delay)| {
+    div().flex().items_center().gap(px(2.5 * scale)).h(px(16. * scale)).children(WAVE.iter().zip(DELAYS).map(
+        move |(h, delay)| {
             let factor = if animate {
                 let phase = ((now - delay) / 1.05).rem_euclid(1.0);
                 // ease-in-out between 1 → .4 → 1
@@ -813,7 +832,8 @@ fn animated_wave(scale: f32, accent: Rgba, animate: bool) -> Div {
                 1.
             };
             div().w(px(3. * scale)).h(px(h * scale * factor)).rounded(px(2.)).bg(accent)
-        }))
+        },
+    ))
 }
 
 struct Panel<'a> {
@@ -1048,7 +1068,9 @@ impl Panel<'_> {
             .whitespace_nowrap()
             .overflow_hidden()
             .when(running, |el| el.child(animated_wave(self.z * 0.66, accent, !self.reduced)))
-            .when(live && !running, |el| el.child(div().flex_none().text_color(theme::yellow()).child(t("notch.waiting"))))
+            .when(live && !running, |el| {
+                el.child(div().flex_none().text_color(theme::yellow()).child(t("notch.waiting")))
+            })
             .child(self.session_meta(row, live, true))
             .when(extra > 0, |el| {
                 el.child(
@@ -1210,7 +1232,11 @@ impl Panel<'_> {
                     // `notch-bar-rise`: .7s from scaleY(.02), .12s + 40ms per bar.
                     let rise = self.entering.map_or(1., |t| {
                         let local = (t - 0.12 - index as f32 * 0.04).max(0.);
-                        if local >= 0.7 { 1. } else { 0.02 + 0.98 * number_roll::response(f64::from(local), 0.7, 0.42) as f32 }
+                        if local >= 0.7 {
+                            1.
+                        } else {
+                            0.02 + 0.98 * number_roll::response(f64::from(local), 0.7, 0.42) as f32
+                        }
                     });
                     let mut bar = div()
                         .w_full()
@@ -1399,27 +1425,21 @@ impl Panel<'_> {
             row = row.child(div().w(px(column_w)).flex_none().h_full().child(cell));
         }
         let state = self.state.clone();
-        let mut strip = div()
-            .id("notch-limits")
-            .relative()
-            .h(self.px(160.))
-            .w_full()
-            .overflow_hidden()
-            .child(row)
-            .on_scroll(move |e: &ScrollEvent, window, cx| {
-                let d = e.delta.pixel_delta(window.line_height());
-                let (dx, dy) = (-f64::from(f32::from(d.x)), -f64::from(f32::from(d.y)));
-                state.update(cx, |s, cx| s.limits_wheel(dx, dy, pages, cx));
-            });
+        let mut strip =
+            div().id("notch-limits").relative().h(self.px(160.)).w_full().overflow_hidden().child(row).on_scroll(
+                move |e: &ScrollEvent, window, cx| {
+                    let d = e.delta.pixel_delta(window.line_height());
+                    let (dx, dy) = (-f64::from(f32::from(d.x)), -f64::from(f32::from(d.y)));
+                    state.update(cx, |s, cx| s.limits_wheel(dx, dy, pages, cx));
+                },
+            );
         // `.has-after`: the peeking column fades out.
         if pages > 1 && position < (pages - 1) as f32 {
-            strip = strip.child(
-                div().absolute().top_0().right_0().h_full().w(px(peek)).bg(linear_gradient(
-                    90.,
-                    linear_color_stop(Rgba { a: 0., ..self.bg }, 0.),
-                    linear_color_stop(self.bg, 1.),
-                )),
-            );
+            strip = strip.child(div().absolute().top_0().right_0().h_full().w(px(peek)).bg(linear_gradient(
+                90.,
+                linear_color_stop(Rgba { a: 0., ..self.bg }, 0.),
+                linear_color_stop(self.bg, 1.),
+            )));
         }
         let mut root = div().relative().size_full().child(strip);
         if pages > 1 {
@@ -1480,9 +1500,11 @@ impl Panel<'_> {
             let travel = amount.abs().min(1.);
             let sign = if target > origin { 1. } else { -1. };
             return (
-                container
-                    .child(layer(page(from), -amount * step, 1.))
-                    .child(layer(page(to), sign * (1. - travel) * step, 1.)),
+                container.child(layer(page(from), -amount * step, 1.)).child(layer(
+                    page(to),
+                    sign * (1. - travel) * step,
+                    1.,
+                )),
                 true,
             );
         }
@@ -1801,7 +1823,9 @@ impl Panel<'_> {
                                             .text_color(ink.muted)
                                             .whitespace_nowrap()
                                             .overflow_hidden()
-                                            .when(running, |el| el.child(animated_wave(self.z * 0.66, accent, !self.reduced)))
+                                            .when(running, |el| {
+                                                el.child(animated_wave(self.z * 0.66, accent, !self.reduced))
+                                            })
                                             .when(!running, |el| {
                                                 // `.notch-pill`
                                                 el.child(

@@ -87,7 +87,6 @@ mod imp {
         }
     }
 
-
     /// One wave bar in the window's content coordinates (top-left origin)
     /// and its sRGB colour.
     pub type WaveBar = (f64, f64, f64, f64, [f64; 4]);
@@ -100,6 +99,18 @@ mod imp {
         bars: Vec<Retained<AnyObject>>,
         visible: bool,
         key: String,
+    }
+
+    /// `CGColorRef` (opaque).
+    #[repr(C)]
+    struct CGColor {
+        _private: [u8; 0],
+    }
+
+    // SAFETY: an opaque Core Graphics struct, referenced by pointer only.
+    unsafe impl objc2::encode::RefEncode for CGColor {
+        const ENCODING_REF: objc2::encode::Encoding =
+            objc2::encode::Encoding::Pointer(&objc2::encode::Encoding::Struct("CGColor", &[]));
     }
 
     const WAVE_DURATION: f64 = 0.525;
@@ -132,8 +143,7 @@ mod imp {
         fn attach_animation(layer: &AnyObject, index: usize) {
             unsafe {
                 let key_path = NSString::from_str("transform.scale.y");
-                let anim: *mut AnyObject =
-                    msg_send![objc2::class!(CABasicAnimation), animationWithKeyPath: &*key_path];
+                let anim: *mut AnyObject = msg_send![objc2::class!(CABasicAnimation), animationWithKeyPath: &*key_path];
                 if anim.is_null() {
                     return;
                 }
@@ -230,12 +240,13 @@ mod imp {
                     for (i, (x, y, w, h, color)) in bars.iter().enumerate() {
                         let layer = &self.bars[i];
                         let y = if flipped.as_bool() { *y } else { bounds.size.height - (y + h) };
-                        let frame = objc2_foundation::NSRect::new(NSPoint::new(*x, y), objc2_foundation::NSSize::new(*w, *h));
+                        let frame =
+                            objc2_foundation::NSRect::new(NSPoint::new(*x, y), objc2_foundation::NSSize::new(*w, *h));
                         let _: () = msg_send![&**layer, setFrame: frame];
                         let _: () = msg_send![&**layer, setCornerRadius: w.min(*h) / 2.0];
                         let _: () = msg_send![&**layer, setContentsScale: scale];
                         let ns_color: *mut AnyObject = msg_send![objc2::class!(NSColor), colorWithSRGBRed: color[0], green: color[1], blue: color[2], alpha: color[3]];
-                        let cg: *mut std::ffi::c_void = msg_send![ns_color, CGColor];
+                        let cg: *mut CGColor = msg_send![ns_color, CGColor];
                         let _: () = msg_send![&**layer, setBackgroundColor: cg];
                         if !was_visible || i >= previous {
                             Self::attach_animation(layer, i);

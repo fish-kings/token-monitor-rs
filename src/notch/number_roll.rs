@@ -112,7 +112,10 @@ pub enum Reading {
     /// Count: the interpolated value, formatted.
     Count(String),
     /// Roll: the glyphs and per-glyph frames.
-    Roll { prefix: String, glyphs: Vec<RollGlyph> },
+    Roll {
+        prefix: String,
+        glyphs: Vec<RollGlyph>,
+    },
 }
 
 pub struct RollGlyph {
@@ -139,6 +142,7 @@ impl Rolls {
 
     /// The reading for `key`, which now shows `text` (numeric `value`).
     /// `animate` is false while hidden or with Reduce Motion.
+    #[allow(clippy::too_many_arguments)]
     pub fn reading(
         &mut self,
         key: &str,
@@ -172,13 +176,12 @@ impl Rolls {
             let shown_value = current_value(entry);
             entry.from_text = entry.to_text.clone();
             entry.from_value = shown_value;
-            entry.increasing = !(value < shown_value);
+            entry.increasing = value >= shown_value || value.is_nan();
             entry.to_text = text.to_string();
             entry.to_value = value;
             entry.mode = mode;
             entry.milliseconds = if mode == "count" { count_ms } else { DURATION_MS };
-            entry.started =
-                (animate && changed && digits(&entry.from_text) && digits(text)).then(Instant::now);
+            entry.started = (animate && changed && digits(&entry.from_text) && digits(text)).then(Instant::now);
         }
         if !animate {
             entry.started = None;
@@ -194,7 +197,10 @@ impl Rolls {
             let v = entry.from_value + (entry.to_value - entry.from_value) * (1.0 - (1.0 - p).powi(4));
             return Reading::Count(format(v));
         }
-        Reading::Roll { prefix: String::new(), glyphs: roll_glyphs(&entry.from_text, &entry.to_text, entry.increasing, elapsed) }
+        Reading::Roll {
+            prefix: String::new(),
+            glyphs: roll_glyphs(&entry.from_text, &entry.to_text, entry.increasing, elapsed),
+        }
     }
 }
 
@@ -316,7 +322,10 @@ mod tests {
         assert!(matches!(r.reading("a", "10", Some(10.0), "roll", 1000.0, true, &fmt), Reading::Plain(_)));
         assert!(matches!(r.reading("a", "12", Some(12.0), "roll", 1000.0, true, &fmt), Reading::Roll { .. }));
         assert!(r.animating());
-        assert!(matches!(r.reading("a", "13", Some(13.0), "count", 1000.0, true, &fmt), Reading::Plain(_)), "a mode change re-baselines");
+        assert!(
+            matches!(r.reading("a", "13", Some(13.0), "count", 1000.0, true, &fmt), Reading::Plain(_)),
+            "a mode change re-baselines"
+        );
         assert!(matches!(r.reading("a", "15", Some(15.0), "count", 1000.0, true, &fmt), Reading::Count(_)));
         assert!(matches!(r.reading("a", "16", Some(16.0), "count", 1000.0, false, &fmt), Reading::Plain(_)));
         r.begin_frame();

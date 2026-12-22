@@ -11,8 +11,8 @@ use tm_core::{PeriodKind, UsageSummary};
 
 use super::settings::NotchSettings;
 use crate::edge_dock::cells::remaining_severity;
-use tm_core::session_live::{self, ActivityState, ContextReading, LiveFactsMap, SessionRef, activity_state};
 use crate::native::tray_text;
+use tm_core::session_live::{self, ActivityState, ContextReading, LiveFactsMap, SessionRef, activity_state};
 
 /// `NOTCH_WEEK_DAYS`
 pub const NOTCH_WEEK_DAYS: i64 = 7;
@@ -640,11 +640,7 @@ fn activity_summary(sessions: &[SessionModel], session_only: bool) -> Option<Sum
     }
     let mut items: Vec<SummaryItem> =
         clients.iter().take(3).map(|c| SummaryItem::Icon { provider: c.clone(), limit: false }).collect();
-    items.push(SummaryItem::Activity {
-        running,
-        waiting,
-        provider: clients.first().cloned().unwrap_or_default(),
-    });
+    items.push(SummaryItem::Activity { running, waiting, provider: clients.first().cloned().unwrap_or_default() });
     Some(Summary { items, session_only, automatic: Some("activity") })
 }
 
@@ -940,5 +936,16 @@ mod tests {
         assert!(s.session_only);
         assert_eq!(s.items.len(), 3);
         assert_eq!(s.items[2], SummaryItem::Activity { running: 3, waiting: 0, provider: "codex".into() });
+        // notchSessionSummary.test.js: a waiting tool leads and is counted.
+        let mut waiting = row("claude", false);
+        waiting.state = ActivityState::Waiting;
+        let s = activity_summary(&[row("codex", true), waiting.clone()], true).unwrap();
+        assert_eq!(s.items[0], icon("claude"));
+        assert_eq!(s.items[2], SummaryItem::Activity { running: 1, waiting: 1, provider: "claude".into() });
+        let only = activity_summary(&[waiting], false).unwrap();
+        assert_eq!(
+            only.items.last(),
+            Some(&SummaryItem::Activity { running: 0, waiting: 1, provider: "claude".into() })
+        );
     }
 }

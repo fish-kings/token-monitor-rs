@@ -26,8 +26,8 @@ use std::sync::Mutex;
 
 use serde_json::Value;
 use tm_core::session_live::{
-    ActivityState, LiveActivity, LiveFacts, LiveFactsMap, ObservedState, RUNNING_WINDOW_MS, SessionRef,
-    activity_state, normalize_reasoning_effort,
+    ActivityState, LiveActivity, LiveFacts, LiveFactsMap, ObservedState, RUNNING_WINDOW_MS, SessionRef, activity_state,
+    normalize_reasoning_effort,
 };
 
 const TAIL_READ_BUDGETS: [u64; 2] = [256 * 1024, 1024 * 1024];
@@ -181,7 +181,8 @@ fn codex_apply_line(index: &mut CodexIndex, line: &[u8], position: u64, context_
     let kind = |v: &Value| v.get("type").and_then(Value::as_str).map(str::to_string);
     if kind(&entry).as_deref() == Some("turn_context") && position >= context_start {
         index.state.latest_model = Some(payload.get("model").and_then(Value::as_str).map(str::to_string));
-        let effort = if payload.get("effort").is_some() { payload.get("effort") } else { payload.get("reasoning_effort") };
+        let effort =
+            if payload.get("effort").is_some() { payload.get("effort") } else { payload.get("reasoning_effort") };
         index.state.reasoning_effort = Some(normalize_reasoning_effort(effort.and_then(Value::as_str)));
     }
     let payload_type = kind(payload);
@@ -314,7 +315,8 @@ fn read_codex_inner(path: &Path) -> Option<CodexState> {
             (index.size, 0)
         } else {
             // Widen only for an absent turn boundary; context uses the newest 1 MiB.
-            let boundary = regex::bytes::Regex::new(r#""type"\s*:\s*"(?:task_complete|task_started|turn_aborted)""#).ok()?;
+            let boundary =
+                regex::bytes::Regex::new(r#""type"\s*:\s*"(?:task_complete|task_started|turn_aborted)""#).ok()?;
             let mut start = size;
             let mut first = true;
             let mut found = false;
@@ -350,10 +352,11 @@ fn read_codex_inner(path: &Path) -> Option<CodexState> {
     index.mtime = mtime;
     let state = index.state.clone();
     if let Ok(mut cache) = codex_cache().lock() {
-        if cache.len() >= CACHE_LIMIT && !cache.contains_key(path) {
-            if let Some(k) = cache.keys().next().cloned() {
-                cache.remove(&k);
-            }
+        if cache.len() >= CACHE_LIMIT
+            && !cache.contains_key(path)
+            && let Some(k) = cache.keys().next().cloned()
+        {
+            cache.remove(&k);
         }
         cache.insert(path.to_path_buf(), index);
     }
@@ -490,7 +493,8 @@ fn claude_apply_context(index: &mut ClaudeIndex, model: &str, usage: &Value) {
     let m = current_usage(usage);
     let Some(input) = token_count(m.get("input_tokens")) else { return };
     let optional = |k: &str| if m.get(k).is_none() { Some(0) } else { token_count(m.get(k)) };
-    let (Some(creation), Some(read)) = (optional("cache_creation_input_tokens"), optional("cache_read_input_tokens")) else {
+    let (Some(creation), Some(read)) = (optional("cache_creation_input_tokens"), optional("cache_read_input_tokens"))
+    else {
         return;
     };
     let total = input + creation + read;
@@ -617,7 +621,8 @@ fn claude_apply_line(index: &mut ClaudeIndex, line: &[u8]) {
     }
     if kind == "assistant" {
         let message = entry.get("message");
-        if let Some(reason) = message.and_then(|m| m.get("stop_reason")).and_then(Value::as_str).filter(|r| !r.is_empty())
+        if let Some(reason) =
+            message.and_then(|m| m.get("stop_reason")).and_then(Value::as_str).filter(|r| !r.is_empty())
         {
             index.stop_reason = reason.to_string();
             index.user_since_stop = false;
@@ -677,7 +682,10 @@ fn closed_usage_object(text: &str) -> Option<&str> {
 fn claude_apply_fragments(index: &mut ClaudeIndex) {
     let head = String::from_utf8_lossy(&std::mem::take(&mut index.head)).into_owned();
     let tail = String::from_utf8_lossy(&std::mem::take(&mut index.tail)).into_owned();
-    let role = regex::Regex::new(r#""role"\s*:\s*"(user|assistant)""#).ok().and_then(|r| r.captures(&head)).map(|c| c[1].to_string());
+    let role = regex::Regex::new(r#""role"\s*:\s*"(user|assistant)""#)
+        .ok()
+        .and_then(|r| r.captures(&head))
+        .map(|c| c[1].to_string());
     let typed = |k: &str| {
         let re = regex::Regex::new(&format!(r#""type"\s*:\s*"{k}""#)).ok();
         re.is_some_and(|r| r.is_match(&head) || r.is_match(&tail))
@@ -846,10 +854,11 @@ pub fn read_claude_session_state(path: &Path) -> Option<ClaudeState> {
             index.size = size;
             index.mtime = mtime;
             if let Ok(mut cache) = claude_cache().lock() {
-                if cache.len() >= CACHE_LIMIT && !cache.contains_key(path) {
-                    if let Some(k) = cache.keys().next().cloned() {
-                        cache.remove(&k);
-                    }
+                if cache.len() >= CACHE_LIMIT
+                    && !cache.contains_key(path)
+                    && let Some(k) = cache.keys().next().cloned()
+                {
+                    cache.remove(&k);
                 }
                 cache.insert(path.to_path_buf(), index.clone());
             }
@@ -857,8 +866,7 @@ pub fn read_claude_session_state(path: &Path) -> Option<ClaudeState> {
         }
     };
     Some(ClaudeState {
-        turn_ended: (!index.stop_reason.is_empty())
-            .then(|| index.stop_reason != "tool_use" && !index.user_since_stop),
+        turn_ended: (!index.stop_reason.is_empty()).then(|| index.stop_reason != "tool_use" && !index.user_since_stop),
         context: index.context_observed.then_some((index.context_tokens, index.context_window)),
         prompt_cache: index.prompt_cache.flatten(),
         mtime_ms: mtime,
@@ -952,7 +960,8 @@ pub fn process_starts(pids: &[i64]) -> HashMap<i64, i64> {
             continue;
         }
         let rest = parts.collect::<Vec<_>>().join(" ");
-        let (Ok(pid), Ok(time)) = (pid.parse::<i64>(), chrono::NaiveDateTime::parse_from_str(&rest, "%a %b %e %H:%M:%S %Y"))
+        let (Ok(pid), Ok(time)) =
+            (pid.parse::<i64>(), chrono::NaiveDateTime::parse_from_str(&rest, "%a %b %e %H:%M:%S %Y"))
         else {
             continue;
         };
@@ -991,7 +1000,9 @@ pub fn read_claude_registry(roots: &Roots, ids: &HashSet<String>, now_ms: i64) -
     let mut names: Vec<String> = entries
         .flatten()
         .map(|e| e.file_name().to_string_lossy().into_owned())
-        .filter(|n| n.strip_suffix(".json").is_some_and(|p| !p.starts_with('0') && p.chars().all(|c| c.is_ascii_digit())))
+        .filter(|n| {
+            n.strip_suffix(".json").is_some_and(|p| !p.starts_with('0') && p.chars().all(|c| c.is_ascii_digit()))
+        })
         .collect();
     names.sort();
     names.truncate(MAX_SESSIONS);
@@ -1044,12 +1055,17 @@ pub fn read_claude_registry(roots: &Roots, ids: &HashSet<String>, now_ms: i64) -
 }
 
 /// `REQUEST_KINDS`
-const T3_REQUEST_KINDS: [&str; 6] = ["command", "file-read", "file-change", "permission", "mcp-elicitation", "user_input"];
+const T3_REQUEST_KINDS: [&str; 6] =
+    ["command", "file-read", "file-change", "permission", "mcp-elicitation", "user_input"];
 
 /// `readT3Activities`: `driver → nativeId → observation` from T3 Code's
 /// `statev2.sqlite`, only while its server process is the one that wrote
 /// `server-runtime.json`.
-pub fn read_t3_activity(roots: &Roots, drivers: &[&str], now_ms: i64) -> HashMap<String, HashMap<String, LiveActivity>> {
+pub fn read_t3_activity(
+    roots: &Roots,
+    drivers: &[&str],
+    now_ms: i64,
+) -> HashMap<String, HashMap<String, LiveActivity>> {
     let mut results: HashMap<String, HashMap<String, LiveActivity>> =
         drivers.iter().map(|d| (d.to_string(), HashMap::new())).collect();
     for dir in [roots.t3_home.join("userdata"), roots.t3_home.join("dev").join("userdata"), roots.t3_home.join("dev")] {
@@ -1069,7 +1085,10 @@ pub fn read_t3_activity(roots: &Roots, drivers: &[&str], now_ms: i64) -> HashMap
         let started_at_text = runtime.get("startedAt").and_then(Value::as_str).unwrap_or("").to_string();
         let Some(started_at) = iso_ms(&started_at_text) else { continue };
         let pid = runtime.get("pid").and_then(Value::as_i64).unwrap_or(0);
-        if runtime.get("version").and_then(Value::as_i64) != Some(1) || pid <= 0 || pid > 2_147_483_647 || started_at > now_ms
+        if runtime.get("version").and_then(Value::as_i64) != Some(1)
+            || pid <= 0
+            || pid > 2_147_483_647
+            || started_at > now_ms
         {
             continue;
         }
@@ -1238,7 +1257,8 @@ fn may_be_open(last_used_ms: i64, now_ms: i64) -> bool {
 /// `sessionMetadata` turn fields + `refreshSessionActivity` projection).
 pub fn read_live_facts(roots: &Roots, sessions: &[SessionQuery], now_ms: i64) -> LiveFactsMap {
     let mut out: LiveFactsMap = BTreeMap::new();
-    let recent: Vec<&SessionQuery> = sessions.iter().filter(|s| may_be_open(s.last_used_ms, now_ms)).take(MAX_SESSIONS).collect();
+    let recent: Vec<&SessionQuery> =
+        sessions.iter().filter(|s| may_be_open(s.last_used_ms, now_ms)).take(MAX_SESSIONS).collect();
     // Claude: transcript index + registry.
     let claude_ids: HashSet<String> =
         recent.iter().filter(|s| s.client == "claude").map(|s| s.session_id.clone()).collect();
@@ -1316,8 +1336,12 @@ mod tests {
         let path = dir.join("rollout-2026-12-22T10-00-00-abc.jsonl");
         let mut text = line(serde_json::json!({"type":"session_meta","payload":{"id":"abc"}}));
         text += &line(serde_json::json!({"type":"event_msg","payload":{"type":"task_started"}}));
-        text += &line(serde_json::json!({"type":"response_item","payload":{"type":"function_call","name":"request_user_input","call_id":"c1"}}));
-        text += &line(serde_json::json!({"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"total_tokens":5000},"model_context_window":200000}}}));
+        text += &line(
+            serde_json::json!({"type":"response_item","payload":{"type":"function_call","name":"request_user_input","call_id":"c1"}}),
+        );
+        text += &line(
+            serde_json::json!({"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"total_tokens":5000},"model_context_window":200000}}}),
+        );
         std::fs::write(&path, &text).unwrap();
         let s = read_codex_session_state(&path);
         assert_eq!(s.turn_ended, Some(false));
@@ -1325,7 +1349,8 @@ mod tests {
         assert_eq!((s.context_tokens, s.context_window), (5000, 200000));
         assert_eq!(codex_native_id(&path).as_deref(), Some("abc"));
         // An append answering the call and finishing the turn.
-        text += &line(serde_json::json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"c1"}}));
+        text +=
+            &line(serde_json::json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"c1"}}));
         text += &line(serde_json::json!({"type":"event_msg","payload":{"type":"task_complete"}}));
         std::thread::sleep(std::time::Duration::from_millis(5));
         std::fs::write(&path, &text).unwrap();
@@ -1347,8 +1372,10 @@ mod tests {
         let dir = temp_dir("claude");
         let path = dir.join("s1.jsonl");
         let assistant = |reason: &str| {
-            line(serde_json::json!({"type":"assistant","timestamp":"2026-12-22T10:00:00Z","message":{"id":reason,"model":"claude-opus-4-1","stop_reason":reason,
-                "usage":{"input_tokens":10,"cache_read_input_tokens":90,"cache_creation_input_tokens":0}}}))
+            line(
+                serde_json::json!({"type":"assistant","timestamp":"2026-12-22T10:00:00Z","message":{"id":reason,"model":"claude-opus-4-1","stop_reason":reason,
+                "usage":{"input_tokens":10,"cache_read_input_tokens":90,"cache_creation_input_tokens":0}}}),
+            )
         };
         let mut text = line(serde_json::json!({"type":"user","message":{"content":"hello"}}));
         text += &assistant("tool_use");
