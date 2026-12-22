@@ -23,13 +23,12 @@ use crate::hub::{Hub, HubConfig, HubError, current_hub_build, normalize_hub_host
 use crate::sync_content::parse_title_policy_request;
 use crate::wire::json::{js_normalize, now_iso};
 use crate::wire::protocol::{
-    HUB_RESPONSE_HEADER, HUB_STREAM_HEADER, JSON_COMPRESSION_MIN_BYTES, MAX_JSON_BODY_BYTES, UPLOAD_HEADER, UPLOAD_VERSION,
-    accepts_encoding, wants_delta_events, wants_freshness_events, wants_minimal_response,
+    HUB_RESPONSE_HEADER, HUB_STREAM_HEADER, JSON_COMPRESSION_MIN_BYTES, MAX_JSON_BODY_BYTES, UPLOAD_HEADER,
+    UPLOAD_VERSION, accepts_encoding, wants_delta_events, wants_freshness_events, wants_minimal_response,
 };
 
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
-const ALLOW_HEADERS: &str =
-    "authorization,content-type,x-token-monitor-secret,x-token-monitor-response,x-token-monitor-stream,x-token-monitor-upload,x-token-monitor-fixed-ranges";
+const ALLOW_HEADERS: &str = "authorization,content-type,x-token-monitor-secret,x-token-monitor-response,x-token-monitor-stream,x-token-monitor-upload,x-token-monitor-fixed-ranges";
 
 fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> &'a str {
     headers.get(name).and_then(|v| v.to_str().ok()).unwrap_or("").trim()
@@ -45,7 +44,8 @@ fn cors(builder: axum::http::response::Builder) -> axum::http::response::Builder
 /// `sendJson`: gzip at ≥ 1 KiB when the client accepts it.
 fn send_json(request_headers: &HeaderMap, status: u16, payload: &Value, close: bool) -> Response {
     let body = payload.to_string().into_bytes();
-    let gzip = accepts_encoding(header_str(request_headers, "accept-encoding"), "gzip") && body.len() >= JSON_COMPRESSION_MIN_BYTES;
+    let gzip = accepts_encoding(header_str(request_headers, "accept-encoding"), "gzip")
+        && body.len() >= JSON_COMPRESSION_MIN_BYTES;
     let bytes = if gzip {
         let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
         let _ = encoder.write_all(&body);
@@ -109,7 +109,8 @@ async fn read_json_body(body: Body) -> Result<Value, BodyError> {
     if text.trim().is_empty() {
         return Ok(json!({}));
     }
-    let mut value: Value = serde_json::from_str(&text).map_err(|e| BodyError::Invalid(format!("Invalid JSON body: {e}")))?;
+    let mut value: Value =
+        serde_json::from_str(&text).map_err(|e| BodyError::Invalid(format!("Invalid JSON body: {e}")))?;
     js_normalize(&mut value);
     Ok(value)
 }
@@ -144,7 +145,9 @@ fn error_response(headers: &HeaderMap, error: HubError) -> Response {
     match error {
         HubError::Stopping => send_json(headers, 503, &json!({"error": "hub_stopping"}), true),
         HubError::DeviceIdRequired => send_json(headers, 400, &json!({"error": "deviceId_required"}), false),
-        HubError::BadRequest(message) => send_json(headers, 400, &json!({"error": "bad_request", "message": message}), false),
+        HubError::BadRequest(message) => {
+            send_json(headers, 400, &json!({"error": "bad_request", "message": message}), false)
+        }
         HubError::Stale(current) => {
             let mut body = json!({"error": "stale_write"});
             for (k, v) in current.as_object().into_iter().flatten() {
@@ -152,14 +155,22 @@ fn error_response(headers: &HeaderMap, error: HubError) -> Response {
             }
             send_json(headers, 409, &body, false)
         }
-        HubError::Forbidden(code, message) => send_json(headers, 403, &json!({"error": code, "message": message}), false),
+        HubError::Forbidden(code, message) => {
+            send_json(headers, 403, &json!({"error": code, "message": message}), false)
+        }
         HubError::Upload(e) => send_json(headers, e.status, &json!({"error": e.code}), e.status == 413),
-        HubError::Storage(e) => send_json(headers, 500, &json!({"error": "internal_error", "message": format!("{e:#}")}), false),
+        HubError::Storage(e) => {
+            send_json(headers, 500, &json!({"error": "internal_error", "message": format!("{e:#}")}), false)
+        }
     }
 }
 
 fn too_large(headers: &HeaderMap, with_message: bool) -> Response {
-    let body = if with_message { json!({"error": "payload_too_large", "message": "Request body too large"}) } else { json!({"error": "payload_too_large"}) };
+    let body = if with_message {
+        json!({"error": "payload_too_large", "message": "Request body too large"})
+    } else {
+        json!({"error": "payload_too_large"})
+    };
     send_json(headers, 413, &body, true)
 }
 
@@ -212,8 +223,12 @@ async fn handle(State(hub): State<Hub>, request: Request) -> Response {
         if method == Method::PUT {
             let payload = match read_json_body(body).await {
                 Ok(p) => p,
-                Err(BodyError::TooLarge) => return send_json(&headers, 413, &json!({"error": "payload_too_large"}), false),
-                Err(BodyError::Invalid(_)) => return send_json(&headers, 400, &json!({"error": "invalid_json"}), false),
+                Err(BodyError::TooLarge) => {
+                    return send_json(&headers, 413, &json!({"error": "payload_too_large"}), false);
+                }
+                Err(BodyError::Invalid(_)) => {
+                    return send_json(&headers, 400, &json!({"error": "invalid_json"}), false);
+                }
             };
             return match hub.accept_project_page(&id, &payload) {
                 Ok((200, complete)) => send_json(&headers, 200, &json!({"complete": complete}), false),
@@ -223,17 +238,25 @@ async fn handle(State(hub): State<Hub>, request: Request) -> Response {
         }
         if method == Method::GET {
             let snapshot = hub.get_project_pages(&id);
-            let Some(snapshot) = snapshot else { return send_json(&headers, 404, &json!({"error": "project_page_unavailable"}), false) };
+            let Some(snapshot) = snapshot else {
+                return send_json(&headers, 404, &json!({"error": "project_page_unavailable"}), false);
+            };
             let Some(page) = query_param(&query, "page") else {
-                return send_json(&headers, 200, &json!({"revision": snapshot.revision, "pageCount": snapshot.pages.len()}), false);
+                return send_json(
+                    &headers,
+                    200,
+                    &json!({"revision": snapshot.revision, "pageCount": snapshot.pages.len()}),
+                    false,
+                );
             };
             if query_param(&query, "revision").as_deref() != Some(snapshot.revision.as_str()) {
                 return send_json(&headers, 409, &json!({"error": "project_page_unavailable"}), false);
             }
-            let index = (page == "0" || (!page.starts_with('0') && !page.is_empty() && page.bytes().all(|b| b.is_ascii_digit())))
-                .then(|| page.parse::<usize>().ok())
-                .flatten()
-                .filter(|i| *i < snapshot.pages.len());
+            let index = (page == "0"
+                || (!page.starts_with('0') && !page.is_empty() && page.bytes().all(|b| b.is_ascii_digit())))
+            .then(|| page.parse::<usize>().ok())
+            .flatten()
+            .filter(|i| *i < snapshot.pages.len());
             return match index {
                 Some(i) => send_json(&headers, 200, &json!({"rows": snapshot.pages[i]}), false),
                 None => send_json(&headers, 404, &json!({"error": "project_page_unavailable"}), false),
@@ -256,12 +279,15 @@ async fn handle(State(hub): State<Hub>, request: Request) -> Response {
             Err(error) => error_response(&headers, error),
         };
     }
-    let title_device = path.strip_prefix("/api/sync/titles/").filter(|id| !id.is_empty() && !id.contains('/')).map(percent_decode);
+    let title_device =
+        path.strip_prefix("/api/sync/titles/").filter(|id| !id.is_empty() && !id.contains('/')).map(percent_decode);
     if method == Method::PUT && (settings_kind.is_some() || title_device.is_some()) {
         let payload = match read_json_body(body).await {
             Ok(p) => p,
             Err(BodyError::TooLarge) => return too_large(&headers, false),
-            Err(BodyError::Invalid(message)) => return send_json(&headers, 400, &json!({"error": "bad_request", "message": message}), false),
+            Err(BodyError::Invalid(message)) => {
+                return send_json(&headers, 400, &json!({"error": "bad_request", "message": message}), false);
+            }
         };
         let result = if let Some(kind) = &settings_kind {
             hub.set_sync_settings(kind, &payload)
@@ -308,7 +334,9 @@ async fn handle(State(hub): State<Hub>, request: Request) -> Response {
         let payload = match read_json_body(body).await {
             Ok(p) => p,
             Err(BodyError::TooLarge) => return too_large(&headers, true),
-            Err(BodyError::Invalid(message)) => return send_json(&headers, 400, &json!({"error": "bad_request", "message": message}), false),
+            Err(BodyError::Invalid(message)) => {
+                return send_json(&headers, 400, &json!({"error": "bad_request", "message": message}), false);
+            }
         };
         return match hub.set_subscriptions(payload.get("subscriptions"), payload.get("baseUpdatedAt")) {
             Ok(doc) => send_json(&headers, 200, &with_ok(doc), false),
@@ -333,7 +361,9 @@ async fn ingest_response(hub: &Hub, headers: &HeaderMap, path: &str, body: Body)
     let incoming = match read_json_body(body).await {
         Ok(p) => p,
         Err(BodyError::TooLarge) => return too_large(headers, true),
-        Err(BodyError::Invalid(message)) => return send_json(headers, 400, &json!({"error": "bad_request", "message": message}), false),
+        Err(BodyError::Invalid(message)) => {
+            return send_json(headers, 400, &json!({"error": "bad_request", "message": message}), false);
+        }
     };
     let compact = path == "/api/ingest/compact";
     let delta = compact || path == "/api/ingest/delta";
@@ -359,7 +389,9 @@ async fn ingest_response(hub: &Hub, headers: &HeaderMap, path: &str, body: Body)
         Err(error) => return error_response(headers, error),
     };
     let device_id = record.device_id().to_string();
-    let upload = (delta || header_str(headers, UPLOAD_HEADER) == UPLOAD_VERSION).then(|| hub.commit_upload(&mut state, &device_id, &payload)).flatten();
+    let upload = (delta || header_str(headers, UPLOAD_HEADER) == UPLOAD_VERSION)
+        .then(|| hub.commit_upload(&mut state, &device_id, &payload))
+        .flatten();
     let mut response = json!({"ok": true, "deviceId": device_id});
     if record.get("allTimeProjectsRevision").is_some_and(|v| crate::wire::json::truthy(Some(v))) {
         response["allTimeProjectPages"] = json!(1);
@@ -371,7 +403,8 @@ async fn ingest_response(hub: &Hub, headers: &HeaderMap, path: &str, body: Body)
     let history = payload.get("history");
     if history.and_then(|h| h.get("dailyTotalsOmitted")).and_then(Value::as_f64).is_some_and(|n| n > 0.0)
         && history.and_then(|h| h.get("dailyTotalsRevision")).is_some_and(|v| crate::wire::json::truthy(Some(v)))
-        && history.and_then(|h| h.get("dailyTotalsRevision")) == record.get("history").and_then(|h| h.get("dailyTotalsRevision"))
+        && history.and_then(|h| h.get("dailyTotalsRevision"))
+            == record.get("history").and_then(|h| h.get("dailyTotalsRevision"))
         && record.get("history").and_then(|h| h.pointer("/summary/activeDaysComplete")) == Some(&Value::Bool(true))
     {
         response["historyCalendarRetained"] = json!(true);
@@ -407,7 +440,9 @@ struct StreamState {
 
 fn stream_response(hub: &Hub, headers: &HeaderMap) -> Response {
     let stream_header = header_str(headers, HUB_STREAM_HEADER);
-    let Some((id, rx, queued, blocked)) = hub.add_sse_client(wants_freshness_events(stream_header), wants_delta_events(stream_header)) else {
+    let Some((id, rx, queued, blocked)) =
+        hub.add_sse_client(wants_freshness_events(stream_header), wants_delta_events(stream_header))
+    else {
         return send_json(headers, 503, &json!({"error": "hub_stopping"}), true);
     };
     let state = StreamState { rx, queued, blocked, guard: StreamGuard { hub: Arc::downgrade(&hub.inner), id } };
@@ -468,7 +503,9 @@ impl Hub {
         let host = if bind_host == "localhost" { "127.0.0.1".to_string() } else { bind_host };
         let port = config.port;
         let handle = self.inner.handle.clone();
-        let listener = handle.block_on(async move { tokio::net::TcpListener::bind((host.as_str(), port)).await }).context("bind Hub listener")?;
+        let listener = handle
+            .block_on(async move { tokio::net::TcpListener::bind((host.as_str(), port)).await })
+            .context("bind Hub listener")?;
         let addr = listener.local_addr()?;
         let app = axum::Router::new().fallback(handle_any).with_state(self.clone());
         let (stop_tx, stop_rx) = oneshot::channel::<()>();
@@ -480,7 +517,8 @@ impl Hub {
                 eprintln!("Hub server error: {error}");
             }
         });
-        let advertised_url = if config.https_url.is_empty() { format!("http://{addr}") } else { config.https_url.clone() };
+        let advertised_url =
+            if config.https_url.is_empty() { format!("http://{addr}") } else { config.https_url.clone() };
         Ok(HubHandle { hub: self, addr, advertised_url, server: Mutex::new(Some((stop_tx, task))) })
     }
 }

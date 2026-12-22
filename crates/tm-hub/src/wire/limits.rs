@@ -11,11 +11,12 @@
 use indexmap::IndexMap;
 use serde_json::{Map, Value, json};
 
-use super::json::{Obj, iso_from_ms, js_string, normalize_iso, num, truthy};
+use super::json::{Obj, iso_from_ms, js_string, num, truthy};
 use super::usage::stale_after_for_sync_upload;
 
 const DEFAULT_LIMITS_REFRESH_MS: f64 = 300_000.0;
-const VALID_STATUSES: [&str; 8] = ["ok", "disabled", "notConfigured", "unauthorized", "rateLimited", "sourceRateLimited", "unavailable", "error"];
+const VALID_STATUSES: [&str; 8] =
+    ["ok", "disabled", "notConfigured", "unauthorized", "rateLimited", "sourceRateLimited", "unavailable", "error"];
 const VALID_SOURCES: [&str; 6] = ["oauth", "cli", "web", "rpc", "local", "api"];
 const VALID_SOURCE_DETAILS: [&str; 5] = ["app", "cli", "ide", "managed", "unknown"];
 const WINDOW_ORDER: [&str; 4] = ["session", "daily", "weekly", "billing"];
@@ -31,9 +32,25 @@ fn number_or_null(value: Option<&Value>) -> Value {
     }
 }
 
+/// limits/core.js `normalizeIsoTimestamp`: `null` when missing/invalid;
+/// numbers below 2e10 are seconds.
+fn limits_iso(value: Option<&Value>) -> Value {
+    let ms = match value {
+        None | Some(Value::Null) => return Value::Null,
+        Some(Value::String(s)) if s.is_empty() => return Value::Null,
+        Some(Value::Number(n)) => match n.as_f64().filter(|f| f.is_finite()) {
+            Some(f) if f < 20_000_000_000.0 => Some((f * 1000.0) as i64),
+            Some(f) => Some(f as i64),
+            None => None,
+        },
+        Some(other) => super::json::parse_ms(other),
+    };
+    ms.map_or(Value::Null, |ms| json!(iso_from_ms(ms)))
+}
+
 fn window_rank(provider: &str, window: &Value) -> usize {
     let kind = window.get("kind").and_then(Value::as_str).unwrap_or("");
-    let order = WINDOW_ORDER.iter().position(|k| *k == kind).map_or(usize::MAX / 2, |i| i);
+    let order = WINDOW_ORDER.iter().position(|k| *k == kind).unwrap_or(usize::MAX / 2);
     if provider == "codex" && window.get("additional") == Some(&Value::Bool(true)) { order + 4 } else { order }
 }
 
@@ -46,7 +63,18 @@ fn normalize_limit_provider(input: &Value) -> Option<Value> {
     let provider = tm_core::limits::model::normalize_provider_id(&js_string(o.get("provider")))?;
     let mut out = Map::new();
     out.insert("provider".into(), json!(provider));
-    let skip = ["provider", "accountKey", "status", "source", "sourceDetail", "updatedAt", "checkedAt", "windows", "balanceUsd", "removed"];
+    let skip = [
+        "provider",
+        "accountKey",
+        "status",
+        "source",
+        "sourceDetail",
+        "updatedAt",
+        "checkedAt",
+        "windows",
+        "balanceUsd",
+        "removed",
+    ];
     out.insert("accountKey".into(), json!(js_string(o.get("accountKey"))));
     for (key, value) in o {
         if !skip.contains(&key.as_str()) {
@@ -63,10 +91,14 @@ fn normalize_limit_provider(input: &Value) -> Option<Value> {
     let source = js_string(o.get("source")).trim().to_lowercase();
     out.insert("source".into(), json!(if VALID_SOURCES.contains(&source.as_str()) { source } else { String::new() }));
     let detail = js_string(o.get("sourceDetail").or(o.get("source_detail"))).trim().to_lowercase();
-    out.insert("sourceDetail".into(), json!(if VALID_SOURCE_DETAILS.contains(&detail.as_str()) { detail } else { String::new() }));
-    let updated = normalize_iso(o.get("updatedAt"));
-    out.insert("updatedAt".into(), json!(if updated.is_empty() { normalize_iso(o.get("checkedAt")) } else { updated }));
-    let mut windows: Vec<Value> = o.get("windows").and_then(Value::as_array).into_iter().flatten().filter(|w| w.is_object()).cloned().collect();
+    out.insert(
+        "sourceDetail".into(),
+        json!(if VALID_SOURCE_DETAILS.contains(&detail.as_str()) { detail } else { String::new() }),
+    );
+    let updated = limits_iso(o.get("updatedAt"));
+    out.insert("updatedAt".into(), if updated.is_null() { limits_iso(o.get("checkedAt")) } else { updated });
+    let mut windows: Vec<Value> =
+        o.get("windows").and_then(Value::as_array).into_iter().flatten().filter(|w| w.is_object()).cloned().collect();
     windows.sort_by_key(|w| window_rank(&provider, w));
     let balance = o.get("balance").filter(|b| b.is_object()).cloned().unwrap_or(Value::Null);
     if let Some(amount) = balance.get("amount").filter(|a| a.as_f64().is_some())
@@ -88,15 +120,27 @@ fn normalize_limit_provider(input: &Value) -> Option<Value> {
 pub fn normalize_limits_summary(input: Option<&Value>) -> Value {
     let empty = Map::new();
     let source = input.and_then(Value::as_object).unwrap_or(&empty);
-    let providers: Vec<Value> = source.get("providers").and_then(Value::as_array).into_iter().flatten().filter_map(normalize_limit_provider).collect();
-    let listed: Vec<String> =
-        source.get("multiAccountProviders").and_then(Value::as_array).into_iter().flatten().filter_map(|v| v.as_str().map(str::to_string)).collect();
-    let multi: Vec<&str> = tm_core::limits::catalog::provider_ids().filter(|id| listed.iter().any(|l| l == id)).collect();
+    let providers: Vec<Value> = source
+        .get("providers")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(normalize_limit_provider)
+        .collect();
+    let listed: Vec<String> = source
+        .get("multiAccountProviders")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str().map(str::to_string))
+        .collect();
+    let multi: Vec<&str> =
+        tm_core::limits::catalog::provider_ids().filter(|id| listed.iter().any(|l| l == id)).collect();
     let mut out = Map::new();
     if !multi.is_empty() {
         out.insert("multiAccountProviders".into(), json!(multi));
     }
-    out.insert("updatedAt".into(), json!(normalize_iso(source.get("updatedAt"))));
+    out.insert("updatedAt".into(), limits_iso(source.get("updatedAt")));
     let refresh = super::json::as_number_or(source.get("refreshMs"), 0.0);
     out.insert("refreshMs".into(), num(if refresh > 0.0 { refresh.round() } else { DEFAULT_LIMITS_REFRESH_MS }));
     out.insert("providers".into(), Value::Array(providers));
@@ -112,7 +156,10 @@ fn is_configured(row: &Value) -> bool {
 }
 
 fn keep_existing_gui_secret(existing: &Value, incoming: &Value, existing_meta: &Obj, incoming_meta: &Obj) -> bool {
-    if !GUI_SECRET_PROVIDERS.contains(&s(incoming, "provider")) || s(incoming, "status") != "notConfigured" || !is_configured(existing) {
+    if !GUI_SECRET_PROVIDERS.contains(&s(incoming, "provider"))
+        || s(incoming, "status") != "notConfigured"
+        || !is_configured(existing)
+    {
         return false;
     }
     let existing_runtime = js_string(existing_meta.get("agentRuntime")).trim().to_string();
@@ -132,8 +179,11 @@ pub fn merge_device_limits(existing_meta: &Obj, incoming_meta: &Obj) -> Value {
         return incoming;
     }
     let existing_rows = existing["providers"].as_array().cloned().unwrap_or_default();
-    let accounts: Vec<String> =
-        incoming_rows.iter().filter(|p| !s(p, "accountKey").is_empty()).map(|p| format!("{}:{}", s(p, "provider"), s(p, "accountKey"))).collect();
+    let accounts: Vec<String> = incoming_rows
+        .iter()
+        .filter(|p| !s(p, "accountKey").is_empty())
+        .map(|p| format!("{}:{}", s(p, "provider"), s(p, "accountKey")))
+        .collect();
     let mut retained_providers: Vec<String> = Vec::new();
     let mut providers = Vec::new();
     for provider in &incoming_rows {
@@ -161,7 +211,8 @@ pub fn merge_device_limits(existing_meta: &Obj, incoming_meta: &Obj) -> Value {
         }
         providers.push(provider.clone());
     }
-    let mut multi: Vec<Value> = incoming.get("multiAccountProviders").and_then(Value::as_array).cloned().unwrap_or_default();
+    let mut multi: Vec<Value> =
+        incoming.get("multiAccountProviders").and_then(Value::as_array).cloned().unwrap_or_default();
     for id in existing.get("multiAccountProviders").and_then(Value::as_array).into_iter().flatten() {
         if retained_providers.iter().any(|p| Some(p.as_str()) == id.as_str()) {
             multi.push(id.clone());
@@ -249,8 +300,13 @@ fn carry_balance(winner: Value, loser: &Value) -> Value {
         return winner;
     }
     let mut out = winner;
-    let credits = loser.get("windows").and_then(Value::as_array).and_then(|w| w.iter().find(|w| s(w, "metric") == "credits")).cloned();
-    let winner_has_credits = out.get("windows").and_then(Value::as_array).is_some_and(|w| w.iter().any(|w| s(w, "metric") == "credits"));
+    let credits = loser
+        .get("windows")
+        .and_then(Value::as_array)
+        .and_then(|w| w.iter().find(|w| s(w, "metric") == "credits"))
+        .cloned();
+    let winner_has_credits =
+        out.get("windows").and_then(Value::as_array).is_some_and(|w| w.iter().any(|w| s(w, "metric") == "credits"));
     if let Some(credits) = credits
         && !winner_has_credits
         && let Some(windows) = out.get_mut("windows").and_then(Value::as_array_mut)
@@ -271,7 +327,8 @@ fn pick_better(current: Option<Value>, candidate: Value, multi_account: bool) ->
 }
 
 fn has_quota_reading(row: &Value) -> bool {
-    row.get("windows").and_then(Value::as_array).is_some_and(|w| !w.is_empty()) || !row.get("balanceUsd").is_none_or(Value::is_null)
+    row.get("windows").and_then(Value::as_array).is_some_and(|w| !w.is_empty())
+        || !row.get("balanceUsd").is_none_or(Value::is_null)
 }
 
 /// `aggregateLimits` over the aggregate's device rows.
@@ -306,7 +363,8 @@ pub fn aggregate_limits(devices: &[Value], stale_after_ms: i64, now: i64) -> Val
     let mut candidates_by_key: IndexMap<String, Vec<Value>> = IndexMap::new();
     for candidate in observations {
         let lane = s(&candidate, "provider").to_string();
-        let setup_only = matches!(s(&candidate, "status"), "notConfigured" | "disabled") && !has_quota_reading(&candidate);
+        let setup_only =
+            matches!(s(&candidate, "status"), "notConfigured" | "disabled") && !has_quota_reading(&candidate);
         let other_quota: Vec<&Value> = if setup_only && !s(&candidate, "sourceDeviceId").is_empty() {
             stale_quota_by_lane
                 .get(&lane)
@@ -379,14 +437,18 @@ pub fn aggregate_limits(devices: &[Value], stale_after_ms: i64, now: i64) -> Val
     };
     let mut providers: Vec<Value> = by_provider.into_values().collect();
     providers.sort_by(|a, b| {
-        tm_core::projects::locale_cmp(s(a, "provider"), s(b, "provider")).then_with(|| tm_core::projects::locale_cmp(&label(a), &label(b)))
+        tm_core::projects::locale_cmp(s(a, "provider"), s(b, "provider"))
+            .then_with(|| tm_core::projects::locale_cmp(&label(a), &label(b)))
     });
     json!({"updatedAt": iso_from_ms(now), "providers": providers})
 }
 
 /// `projectLimitPlanLabels`: the shared Antigravity plan labels on read.
 pub fn project_limit_plan_labels(snapshot: &mut Value, presentation: Option<&Value>) {
-    let Some(labels) = presentation.and_then(|p| p.pointer("/antigravity/planLabels")).and_then(Value::as_object) else { return };
+    let Some(labels) = presentation.and_then(|p| p.pointer("/antigravity/planLabels")).and_then(Value::as_object)
+    else {
+        return;
+    };
     let apply = |record: &mut Value| {
         for row in record.pointer_mut("/limits/providers").and_then(Value::as_array_mut).into_iter().flatten() {
             if s(row, "provider") != "antigravity" || s(row, "source") != "cli" {
@@ -414,8 +476,10 @@ mod tests {
     #[test]
     fn freshest_reading_per_account_wins_and_keys_stay_apart() {
         let row = |key: &str, pct: i64, at: &str| json!({"provider": "codex", "accountKey": key, "status": "ok", "updatedAt": at, "windows": [{"kind": "weekly", "remainingPercent": pct}]});
-        let a = device("mac", json!([row("p", 18, "2026-07-24T10:00:00.000Z"), row("t", 72, "2026-07-24T10:01:00.000Z")]));
-        let b = device("desk", json!([row("p", 48, "2026-07-24T10:04:00.000Z"), row("t", 82, "2026-07-24T10:05:00.000Z")]));
+        let a =
+            device("mac", json!([row("p", 18, "2026-07-24T10:00:00.000Z"), row("t", 72, "2026-07-24T10:01:00.000Z")]));
+        let b =
+            device("desk", json!([row("p", 48, "2026-07-24T10:04:00.000Z"), row("t", 82, "2026-07-24T10:05:00.000Z")]));
         let agg = aggregate_limits(&[a, b], 0, super::super::json::parse_ms_text("2026-07-24T10:06:00Z").unwrap());
         let rows = agg["providers"].as_array().unwrap();
         assert_eq!(rows.len(), 2);
@@ -424,7 +488,9 @@ mod tests {
 
     #[test]
     fn removed_control_rows_and_unknown_providers_are_dropped() {
-        let summary = normalize_limits_summary(Some(&json!({"providers": [{"provider": "nope"}, {"provider": "claude", "accountKey": "k", "removed": true}, {"provider": "Claude", "status": "weird"}]})));
+        let summary = normalize_limits_summary(Some(
+            &json!({"providers": [{"provider": "nope"}, {"provider": "claude", "accountKey": "k", "removed": true}, {"provider": "Claude", "status": "weird"}]}),
+        ));
         let rows = summary["providers"].as_array().unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["status"], "error");

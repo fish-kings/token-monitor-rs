@@ -18,19 +18,26 @@ use tokio::sync::mpsc;
 
 use crate::project_pages::{ProjectSnapshot, ProjectUploads, expand_project_page, project_snapshot_matches};
 use crate::store::{DocName, Loaded, Store};
-use crate::subscriptions::{empty_subscription_document, find_unsupported_currency, is_stale_subscription_write, subscription_document};
+use crate::subscriptions::{
+    empty_subscription_document, find_unsupported_currency, is_stale_subscription_write, subscription_document,
+};
 use crate::sync_content::{
-    ContentError, SHARED_SYNC_KINDS, TitlePolicyRequest, accepts_session_titles, empty_shared_sync_document, next_shared_sync_document,
-    next_title_policy, normalize_title_policy, suspend_title_policy, sync_content_capability, update_title_policy,
+    ContentError, SHARED_SYNC_KINDS, TitlePolicyRequest, accepts_session_titles, empty_shared_sync_document,
+    next_shared_sync_document, next_title_policy, normalize_title_policy, suspend_title_policy,
+    sync_content_capability, update_title_policy,
 };
 use crate::wire::history::{aggregate_history, device_history_revision, history_preview, history_revision};
 use crate::wire::json::{now_iso, now_ms, truthy};
 use crate::wire::limits::project_limit_plan_labels;
 use crate::wire::protocol::{
-    ClientKinds, FanoutInput, SSE_BACKLOG_LIMIT_BYTES, encode_sse_event, hub_stats_content_key, prepare_sse_fanout, sse_frame_for_client,
+    ClientKinds, FanoutInput, SSE_BACKLOG_LIMIT_BYTES, encode_sse_event, hub_stats_content_key, prepare_sse_fanout,
+    sse_frame_for_client,
 };
 use crate::wire::upload::{UploadBaselines, UploadError};
-use crate::wire::usage::{DEFAULT_STALE_AFTER_MS, DeviceRecord, aggregate_devices, merge_sync_device_record, normalize_device_record, restore_device_history};
+use crate::wire::usage::{
+    DEFAULT_STALE_AFTER_MS, DeviceRecord, aggregate_devices, merge_sync_device_record, normalize_device_record,
+    restore_device_history,
+};
 
 /// Default file name inside the app's data directory.
 pub const DEFAULT_DATA_FILE: &str = "rs-hub.sqlite";
@@ -129,6 +136,9 @@ impl From<ContentError> for HubError {
     }
 }
 
+/// `(client id, frame receiver, queued bytes, blocked flag)`
+pub(crate) type SseSubscription = (u64, mpsc::UnboundedReceiver<Bytes>, Arc<AtomicUsize>, Arc<AtomicBool>);
+
 pub type StatsListener = Arc<dyn Fn(&Value, &str, &str) + Send + Sync>;
 
 pub(crate) struct SseClient {
@@ -205,7 +215,8 @@ fn device_docs(id: &str) -> DocName {
 impl Hub {
     /// Opens the store and prepares the in-process Hub without a listener.
     pub fn open(config: HubConfig) -> Result<Hub> {
-        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).thread_name("tm-hub").enable_all().build()?;
+        let runtime =
+            tokio::runtime::Builder::new_multi_thread().worker_threads(2).thread_name("tm-hub").enable_all().build()?;
         let handle = runtime.handle().clone();
         let server_titles = config.sync_session_titles;
         let (store, loaded) = Store::open(&config.data_path)?;
@@ -229,12 +240,19 @@ impl Hub {
         };
         let changed = prepare_store(&mut state, loaded, server_titles);
         if !changed.is_empty() {
-            let mut docs: Vec<(DocName, Option<Value>)> = changed.into_iter().map(|name| (name.clone(), doc_value(&state, &name))).collect();
+            let mut docs: Vec<(DocName, Option<Value>)> =
+                changed.into_iter().map(|name| (name.clone(), doc_value(&state, &name))).collect();
             docs.push((DocName::Root, Some(root_doc())));
             state.store.as_mut().expect("store").write(&docs)?;
         }
         Ok(Hub {
-            inner: Arc::new(Inner { config, server_titles, state: Mutex::new(state), runtime: Mutex::new(Some(runtime)), handle }),
+            inner: Arc::new(Inner {
+                config,
+                server_titles,
+                state: Mutex::new(state),
+                runtime: Mutex::new(Some(runtime)),
+                handle,
+            }),
         })
     }
 
@@ -274,12 +292,15 @@ impl Hub {
         let revisions: Map<String, Value> = state
             .project_pages
             .iter()
-            .filter(|(id, snapshot)| project_snapshot_matches(state.devices.get(*id).map(|d| &d.meta), Some(&snapshot.revision)))
+            .filter(|(id, snapshot)| {
+                project_snapshot_matches(state.devices.get(*id).map(|d| &d.meta), Some(&snapshot.revision))
+            })
             .map(|(id, snapshot)| (id.clone(), json!(snapshot.revision)))
             .collect();
         stats["allTimeProjectRevisions"] = Value::Object(revisions);
         stats["fixedRangeRevisions"] = json!({});
-        stats["subscriptionsUpdatedAt"] = state.subscriptions.get("updatedAt").filter(|v| truthy(Some(v))).cloned().unwrap_or_else(|| json!(""));
+        stats["subscriptionsUpdatedAt"] =
+            state.subscriptions.get("updatedAt").filter(|v| truthy(Some(v))).cloned().unwrap_or_else(|| json!(""));
         let mut markers = Map::new();
         for kind in SHARED_SYNC_KINDS {
             markers.insert(kind.into(), settings_doc(state, kind)["revision"].clone());
@@ -386,8 +407,16 @@ impl Hub {
         self.notify(state, "ingest", None);
     }
 
-    pub(crate) fn ingest_record(&self, state: &mut State, payload: &Value, history_only: bool) -> Result<DeviceRecord, HubError> {
-        let id = payload.get("deviceId").filter(|v| truthy(Some(v))).or_else(|| payload.get("id").filter(|v| truthy(Some(v))));
+    pub(crate) fn ingest_record(
+        &self,
+        state: &mut State,
+        payload: &Value,
+        history_only: bool,
+    ) -> Result<DeviceRecord, HubError> {
+        let id = payload
+            .get("deviceId")
+            .filter(|v| truthy(Some(v)))
+            .or_else(|| payload.get("id").filter(|v| truthy(Some(v))));
         let Some(id) = id else { return Err(HubError::DeviceIdRequired) };
         let device_id = crate::wire::json::js_string(Some(id));
         if !history_only {
@@ -395,7 +424,8 @@ impl Hub {
         }
         let previous = state.devices.get(&device_id).cloned();
         let record = if history_only {
-            restore_device_history(previous.as_ref(), payload).ok_or_else(|| HubError::BadRequest("device not found".into()))?
+            restore_device_history(previous.as_ref(), payload)
+                .ok_or_else(|| HubError::BadRequest("device not found".into()))?
         } else {
             let mut incoming = payload.as_object().cloned().unwrap_or_default();
             incoming.insert("receivedAt".into(), json!(now_iso()));
@@ -409,7 +439,9 @@ impl Hub {
         let previous_pages = state.project_pages.get(&device_id).cloned();
         let key = record.device_id().to_string();
         let mut docs = vec![(device_docs(&key), Some(record.to_value()))];
-        if record.get("projectsEnabled") == Some(&Value::Bool(false)) && state.project_pages.shift_remove(&device_id).is_some() {
+        if record.get("projectsEnabled") == Some(&Value::Bool(false))
+            && state.project_pages.shift_remove(&device_id).is_some()
+        {
             docs.push((DocName::Section("projectPages", device_id.clone()), None));
         }
         state.devices.insert(key.clone(), record.clone());
@@ -479,7 +511,9 @@ impl Hub {
         let mut state = self.lock();
         let next = next_shared_sync_document(kind, &settings_doc(&state, kind), payload)?;
         let previous = state.sync_settings.insert(kind.into(), next.clone());
-        if let Err(error) = self.persist_now(&mut state, vec![(DocName::Section("syncSettings", kind.into()), Some(next.clone()))]) {
+        if let Err(error) =
+            self.persist_now(&mut state, vec![(DocName::Section("syncSettings", kind.into()), Some(next.clone()))])
+        {
             match previous {
                 Some(p) => state.sync_settings.insert(kind.into(), p),
                 None => state.sync_settings.shift_remove(kind),
@@ -526,7 +560,11 @@ impl Hub {
     }
 
     /// `setSubscriptions(list, baseUpdatedAt)`
-    pub fn set_subscriptions(&self, subscriptions: Option<&Value>, base_updated_at: Option<&Value>) -> Result<Value, HubError> {
+    pub fn set_subscriptions(
+        &self,
+        subscriptions: Option<&Value>,
+        base_updated_at: Option<&Value>,
+    ) -> Result<Value, HubError> {
         let Some(list) = subscriptions.and_then(Value::as_array) else {
             return Err(HubError::BadRequest("subscriptions must be an array".into()));
         };
@@ -554,7 +592,8 @@ impl Hub {
         let published = state.project_pages.get(device_id).cloned();
         let page = payload.get("page").and_then(Value::as_u64).map(|p| p as usize);
         let base_rows = published.as_ref().zip(page).and_then(|(p, i)| p.pages.get(i));
-        let Some(expanded) = expand_project_page(payload, published.as_ref().map(|p| p.revision.as_str()), base_rows) else {
+        let Some(expanded) = expand_project_page(payload, published.as_ref().map(|p| p.revision.as_str()), base_rows)
+        else {
             return Ok((409, false));
         };
         let device = state.devices.get(device_id).map(|d| d.meta.clone());
@@ -585,7 +624,11 @@ impl Hub {
     }
 
     pub(crate) fn commit_upload(&self, state: &mut State, device_id: &str, payload: &Value) -> Option<Value> {
-        let preserve = accepts_session_titles(self.inner.server_titles, state.title_policies.get(device_id), payload.get("sessionTitleSyncGeneration"));
+        let preserve = accepts_session_titles(
+            self.inner.server_titles,
+            state.title_policies.get(device_id),
+            payload.get("sessionTitleSyncGeneration"),
+        );
         let stripped = crate::wire::usage::strip_session_text(payload, preserve);
         state.uploads.commit(device_id, &stripped)
     }
@@ -653,6 +696,13 @@ impl Hub {
         });
     }
 
+    /// Saves batched uploads now (an in-process Hub without a listener has
+    /// no `stop()`; call this before dropping it).
+    pub fn flush(&self) -> Result<()> {
+        let mut state = self.lock();
+        self.flush_pending(&mut state)
+    }
+
     /// Saves any batched writes (used by shutdown).
     pub(crate) fn flush_pending(&self, state: &mut State) -> Result<()> {
         if state.pending.is_empty() {
@@ -706,7 +756,8 @@ impl Hub {
 
     fn fanout(state: &mut State, frames: &crate::wire::protocol::Frames) {
         for client in &mut state.sse.clients {
-            let frame = sse_frame_for_client(frames, client.delta, client.freshness, client.stream_revision).to_string();
+            let frame =
+                sse_frame_for_client(frames, client.delta, client.freshness, client.stream_revision).to_string();
             if Self::write_frame(client, &frame) && client.delta {
                 client.stream_revision = Some(frames.revision);
             }
@@ -772,11 +823,7 @@ impl Hub {
     }
 
     /// Registers an SSE subscriber and writes its initial snapshot.
-    pub(crate) fn add_sse_client(
-        &self,
-        freshness: bool,
-        delta: bool,
-    ) -> Option<(u64, mpsc::UnboundedReceiver<Bytes>, Arc<AtomicUsize>, Arc<AtomicBool>)> {
+    pub(crate) fn add_sse_client(&self, freshness: bool, delta: bool) -> Option<SseSubscription> {
         let mut state = self.lock();
         if state.stopping {
             return None;
@@ -896,7 +943,8 @@ fn settings_doc(state: &State, kind: &str) -> Value {
 
 fn project_pages_for<'a>(state: &'a State, device_id: &str) -> Option<&'a ProjectSnapshot> {
     let snapshot = state.project_pages.get(device_id)?;
-    project_snapshot_matches(state.devices.get(device_id).map(|d| &d.meta), Some(&snapshot.revision)).then_some(snapshot)
+    project_snapshot_matches(state.devices.get(device_id).map(|d| &d.meta), Some(&snapshot.revision))
+        .then_some(snapshot)
 }
 
 fn doc_value(state: &State, name: &DocName) -> Option<Value> {
@@ -959,7 +1007,11 @@ pub fn resolve_bind_host(host: &str, secret: &str) -> String {
     if !secret.is_empty() {
         return requested;
     }
-    if ["127.0.0.1", "localhost", "::1"].contains(&requested.to_lowercase().as_str()) { requested } else { "127.0.0.1".into() }
+    if ["127.0.0.1", "localhost", "::1"].contains(&requested.to_lowercase().as_str()) {
+        requested
+    } else {
+        "127.0.0.1".into()
+    }
 }
 
 /// `normalizeHubHostHttpsUrl`: blank selects direct LAN hosting; anything
@@ -1014,7 +1066,10 @@ mod tests {
     fn https_address_rules() {
         assert_eq!(normalize_hub_host_https_url(" ").unwrap(), "");
         assert_eq!(normalize_hub_host_https_url("https://hub.example.com/").unwrap(), "https://hub.example.com:443");
-        assert_eq!(normalize_hub_host_https_url("HTTPS://Hub.Example.com:8443").unwrap(), "https://hub.example.com:8443");
+        assert_eq!(
+            normalize_hub_host_https_url("HTTPS://Hub.Example.com:8443").unwrap(),
+            "https://hub.example.com:8443"
+        );
         for bad in ["http://hub", "https://hub/path", "https://user@hub", "https://hub:0", "https://hub:99999", "hub"] {
             assert!(normalize_hub_host_https_url(bad).is_err(), "{bad}");
         }

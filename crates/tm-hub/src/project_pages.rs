@@ -12,7 +12,9 @@ pub const PAGE_BYTES: usize = 512 * 1024;
 const STAGE_TTL_MS: i64 = 300_000;
 
 pub fn valid_project_revision(revision: Option<&Value>) -> bool {
-    revision.and_then(Value::as_str).is_some_and(|r| r.len() == 64 && r.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+    revision
+        .and_then(Value::as_str)
+        .is_some_and(|r| r.len() == 64 && r.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
 }
 
 /// `projectSnapshotMatches` against a device's stored meta.
@@ -43,7 +45,11 @@ impl ProjectSnapshot {
 }
 
 /// `expandProjectPage`: a page sent as changes against the published page.
-pub fn expand_project_page(payload: &Value, base_revision: Option<&str>, base_rows: Option<&Vec<Value>>) -> Option<Value> {
+pub fn expand_project_page(
+    payload: &Value,
+    base_revision: Option<&str>,
+    base_rows: Option<&Vec<Value>>,
+) -> Option<Value> {
     if !crate::wire::json::truthy(payload.get("baseRevision")) {
         return Some(payload.clone());
     }
@@ -110,19 +116,33 @@ impl ProjectUploads {
         self.pending.remove(device_id);
     }
 
-    pub fn accept(&mut self, device_id: &str, payload: &Value, device: Option<&serde_json::Map<String, Value>>, published: Option<&ProjectSnapshot>) -> PageResult {
+    pub fn accept(
+        &mut self,
+        device_id: &str,
+        payload: &Value,
+        device: Option<&serde_json::Map<String, Value>>,
+        published: Option<&ProjectSnapshot>,
+    ) -> PageResult {
         let revision = payload.get("revision");
         let page = payload.get("page").and_then(Value::as_u64).map(|p| p as usize);
         let page_count = payload.get("pageCount").and_then(Value::as_u64).map(|p| p as usize);
         let rows = payload.get("rows").and_then(Value::as_array);
-        let (true, Some(page), Some(page_count), Some(rows)) = (valid_project_revision(revision), page, page_count, rows) else {
+        let (true, Some(page), Some(page_count), Some(rows)) =
+            (valid_project_revision(revision), page, page_count, rows)
+        else {
             return status(400);
         };
         let revision = revision.and_then(Value::as_str).unwrap_or("").to_string();
         let rows_valid = rows.iter().all(|row| {
-            row.as_array().is_some_and(|r| r.len() == 2 && r[0].as_str().is_some_and(|k| !k.is_empty()) && r[1].is_object())
+            row.as_array()
+                .is_some_and(|r| r.len() == 2 && r[0].as_str().is_some_and(|k| !k.is_empty()) && r[1].is_object())
         });
-        if page_count < 1 || page_count > MAX_PROJECT_PAGES || page >= page_count || rows.is_empty() || json_len(&Value::Array(rows.clone())) > PAGE_BYTES || !rows_valid {
+        if !(1..=MAX_PROJECT_PAGES).contains(&page_count)
+            || page >= page_count
+            || rows.is_empty()
+            || json_len(&Value::Array(rows.clone())) > PAGE_BYTES
+            || !rows_valid
+        {
             return status(400);
         }
         if !project_snapshot_matches(device, Some(&revision)) {
@@ -139,11 +159,21 @@ impl ProjectUploads {
             }
             self.pending.insert(
                 device_id.to_string(),
-                Staged { revision: revision.clone(), page_count, updated_at: now, pages: Vec::new(), last_key: String::new() },
+                Staged {
+                    revision: revision.clone(),
+                    page_count,
+                    updated_at: now,
+                    pages: Vec::new(),
+                    last_key: String::new(),
+                },
             );
         }
         let Some(staged) = self.pending.get_mut(device_id) else { return status(409) };
-        if staged.revision != revision || staged.page_count != page_count || staged.pages.len() != page || now - staged.updated_at >= STAGE_TTL_MS {
+        if staged.revision != revision
+            || staged.page_count != page_count
+            || staged.pages.len() != page
+            || now - staged.updated_at >= STAGE_TTL_MS
+        {
             return status(409);
         }
         let mut last_key = staged.last_key.clone();

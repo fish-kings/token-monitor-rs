@@ -169,10 +169,7 @@ pub fn now_ms() -> i64 {
 }
 
 pub fn iso_from_ms(ms: i64) -> String {
-    Utc.timestamp_millis_opt(ms)
-        .single()
-        .map(|d| d.to_rfc3339_opts(SecondsFormat::Millis, true))
-        .unwrap_or_default()
+    Utc.timestamp_millis_opt(ms).single().map(|d| d.to_rfc3339_opts(SecondsFormat::Millis, true)).unwrap_or_default()
 }
 
 /// `Date.parse` for ISO-8601 timestamps, date-only keys (UTC) and epoch

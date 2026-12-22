@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Map, Value, json};
 
-use super::json::{as_number, js_cmp, local_day_key, num, now_ms, truthy, utc_day_key};
+use super::json::{as_number, js_cmp, local_day_key, now_ms, num, truthy, utc_day_key};
 use super::usage::{DeviceRecord, is_period_expired};
 
 const DEFAULT_CAP_DAYS: i64 = 370;
@@ -52,7 +52,10 @@ pub fn coerce_history(raw: &Value) -> Value {
     if let Some(omitted) = pick("dailyTotalsOmitted").filter(|v| v.as_f64().is_some_and(f64::is_finite)) {
         h.insert("dailyTotalsOmitted".into(), omitted.clone());
     }
-    if let Some(rev) = pick("dailyTotalsRevision").and_then(Value::as_str).filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())) {
+    if let Some(rev) = pick("dailyTotalsRevision")
+        .and_then(Value::as_str)
+        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()))
+    {
         h.insert("dailyTotalsRevision".into(), json!(rev));
     }
     Value::Object(h)
@@ -78,13 +81,23 @@ fn unclassified_for(value: &Value) -> f64 {
     if value.get("unclassifiedTokens").is_some() {
         return n(value.get("tokens")).max(0.0).min(n(value.get("unclassifiedTokens")).max(0.0));
     }
-    if value.get("tokenComponentsAvailable") == Some(&Value::Bool(true)) { 0.0 } else { n(value.get("tokens")).max(0.0) }
+    if value.get("tokenComponentsAvailable") == Some(&Value::Bool(true)) {
+        0.0
+    } else {
+        n(value.get("tokens")).max(0.0)
+    }
 }
 
 fn add_breakdown(target: &mut Map<String, Value>, source: Option<&Value>, client: bool, components: bool) {
     for (raw, v) in source.and_then(Value::as_object).into_iter().flatten() {
-        let key = if client { tm_core::history::normalize_tokscale_client_name(raw).unwrap_or_else(|| raw.clone()) } else { raw.clone() };
-        let entry = target.entry(key).or_insert_with(|| if client { json!({"tokens": 0, "cost": 0, "messages": 0}) } else { json!({"tokens": 0, "cost": 0}) });
+        let key = if client {
+            tm_core::history::normalize_tokscale_client_name(raw).unwrap_or_else(|| raw.clone())
+        } else {
+            raw.clone()
+        };
+        let entry = target.entry(key).or_insert_with(|| {
+            if client { json!({"tokens": 0, "cost": 0, "messages": 0}) } else { json!({"tokens": 0, "cost": 0}) }
+        });
         let t = entry.as_object_mut().expect("breakdown entry");
         add_field(t, "tokens", n(v.get("tokens")));
         add_field(t, "cost", n(v.get("cost")));
@@ -115,7 +128,10 @@ fn compact_daily_totals(days: impl IntoIterator<Item = Value>) -> Vec<Value> {
         e.1 += n(day.get("cost"));
         e.2 += n(day.get("activeTimeMs"));
     }
-    by_date.into_iter().map(|(date, (t, c, a))| json!({"date": date, "tokens": num(t), "cost": num(c), "activeTimeMs": num(a)})).collect()
+    by_date
+        .into_iter()
+        .map(|(date, (t, c, a))| json!({"date": date, "tokens": num(t), "cost": num(c), "activeTimeMs": num(a)}))
+        .collect()
 }
 
 fn intensity(value: f64, max: f64) -> i64 {
@@ -137,8 +153,11 @@ fn intensity(value: f64, max: f64) -> i64 {
 }
 
 fn streaks(days: &[Value], today: &str) -> (i64, i64) {
-    let active: BTreeSet<String> =
-        days.iter().filter(|d| n(d.get("tokens")) > 0.0).map(|d| super::json::js_string(d.get("date")).chars().take(10).collect()).collect();
+    let active: BTreeSet<String> = days
+        .iter()
+        .filter(|d| n(d.get("tokens")) > 0.0)
+        .map(|d| super::json::js_string(d.get("date")).chars().take(10).collect())
+        .collect();
     let mut current = 0;
     let mut cursor: String = today.chars().take(10).collect();
     while active.contains(&cursor) {
@@ -170,12 +189,15 @@ pub fn merge_histories(list: &[Value], today: &str) -> Value {
                 .cloned()
                 .unwrap_or_default()
             });
-            for key in ["tokens", "cost", "messages", "activeTimeMs", "cacheReadTokens", "cacheWriteTokens", "outputTokens"] {
+            for key in
+                ["tokens", "cost", "messages", "activeTimeMs", "cacheReadTokens", "cacheWriteTokens", "outputTokens"]
+            {
                 add_field(cur, key, n(d.get(key)));
             }
             add_unpriced(cur, d);
             add_field(cur, "unclassifiedTokens", unclassified_for(d));
-            let available = cur.get("tokenComponentsAvailable") == Some(&Value::Bool(true)) && d.get("tokenComponentsAvailable") == Some(&Value::Bool(true));
+            let available = cur.get("tokenComponentsAvailable") == Some(&Value::Bool(true))
+                && d.get("tokenComponentsAvailable") == Some(&Value::Bool(true));
             cur.insert("tokenComponentsAvailable".into(), json!(available));
             let mut per_client = cur.get("perClient").and_then(Value::as_object).cloned().unwrap_or_default();
             add_breakdown(&mut per_client, d.get("perClient"), true, true);
@@ -229,15 +251,22 @@ pub fn merge_histories(list: &[Value], today: &str) -> Value {
     }
     let monthly: Vec<Value> = by_month.into_values().map(Value::Object).collect();
     let complete = !list.is_empty()
-        && list.iter().all(|h| h.get("dailyTotals").is_some_and(Value::is_array) && h.pointer("/summary/activeDaysComplete") == Some(&Value::Bool(true)));
-    let daily_totals = complete.then(|| compact_daily_totals(list.iter().flat_map(|h| h["dailyTotals"].as_array().cloned().unwrap_or_default())));
+        && list.iter().all(|h| {
+            h.get("dailyTotals").is_some_and(Value::is_array)
+                && h.pointer("/summary/activeDaysComplete") == Some(&Value::Bool(true))
+        });
+    let daily_totals = complete.then(|| {
+        compact_daily_totals(list.iter().flat_map(|h| h["dailyTotals"].as_array().cloned().unwrap_or_default()))
+    });
     let derived: &[Value] = daily_totals.as_deref().unwrap_or(&daily);
     let total_tokens: f64 = monthly.iter().map(|m| n(m.get("tokens"))).sum();
     let total_cost: f64 = monthly.iter().map(|m| n(m.get("cost"))).sum();
     let unpriced_total: f64 = monthly.iter().map(unpriced).sum();
     let messages: f64 = monthly
         .iter()
-        .flat_map(|m| m.get("perClient").and_then(Value::as_object).into_iter().flatten().map(|(_, v)| n(v.get("messages"))))
+        .flat_map(|m| {
+            m.get("perClient").and_then(Value::as_object).into_iter().flatten().map(|(_, v)| n(v.get("messages")))
+        })
         .sum();
     let active_days = derived.iter().filter(|d| n(d.get("tokens")) > 0.0).count();
     let peak = derived.iter().map(|d| n(d.get("tokens"))).fold(0.0, f64::max);
@@ -332,7 +361,8 @@ pub fn aggregate_history(devices: &[&DeviceRecord]) -> Value {
         if reported.len() != 10 || chrono::NaiveDate::parse_from_str(&reported, "%Y-%m-%d").is_err() {
             continue;
         }
-        let floor = if is_period_expired(&record.meta, "today", now) { day_key_add_days(&reported, 1) } else { reported };
+        let floor =
+            if is_period_expired(&record.meta, "today", now) { day_key_add_days(&reported, 1) } else { reported };
         if floor > reported_today && plausible_producer_day(&floor, now) {
             reported_today = floor;
         }
@@ -457,7 +487,10 @@ mod tests {
     #[test]
     fn stable_revision_matches_upstream_shape() {
         // stableJson sorts keys, so insertion order never changes the token.
-        assert_eq!(stable_revision(&json!({"b": 1, "a": [true, null]})), stable_revision(&json!({"a": [true, null], "b": 1})));
+        assert_eq!(
+            stable_revision(&json!({"b": 1, "a": [true, null]})),
+            stable_revision(&json!({"a": [true, null], "b": 1}))
+        );
         assert_eq!(stable_revision(&json!({})).len(), 16);
     }
 

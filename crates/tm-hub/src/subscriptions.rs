@@ -23,7 +23,11 @@ fn finite(value: Option<&Value>) -> Option<f64> {
         Value::Null => None,
         Value::String(s) if s.is_empty() => None,
         Value::Number(n) => n.as_f64().filter(|f| f.is_finite()),
-        Value::String(s) => s.trim().parse::<f64>().ok().filter(|f| f.is_finite()).or(if s.trim().is_empty() { Some(0.0) } else { None }),
+        Value::String(s) => s.trim().parse::<f64>().ok().filter(|f| f.is_finite()).or(if s.trim().is_empty() {
+            Some(0.0)
+        } else {
+            None
+        }),
         Value::Bool(b) => Some(f64::from(u8::from(*b))),
         _ => None,
     }
@@ -44,7 +48,9 @@ fn days_in_month(year: i32, month: u32) -> u32 {
 
 fn parse_date(value: &str) -> Option<(i32, u32, u32)> {
     let t = value.trim();
-    if t.len() != 10 || !t.bytes().enumerate().all(|(i, b)| if i == 4 || i == 7 { b == b'-' } else { b.is_ascii_digit() }) {
+    if t.len() != 10
+        || !t.bytes().enumerate().all(|(i, b)| if i == 4 || i == 7 { b == b'-' } else { b.is_ascii_digit() })
+    {
         return None;
     }
     let (y, m, d) = (t[0..4].parse().ok()?, t[5..7].parse().ok()?, t[8..10].parse().ok()?);
@@ -117,12 +123,17 @@ fn decode_base64(text: &str) -> Option<Vec<u8>> {
 /// `normalizeCustomIcon`: a 64 × 64 PNG data URL with image data.
 fn normalize_custom_icon(value: Option<&Value>) -> String {
     let Some(text) = value.and_then(Value::as_str) else { return String::new() };
-    if text.encode_utf16().count() > MAX_CUSTOM_ICON_LENGTH || !text.starts_with(&format!("{PNG_DATA_PREFIX}{CUSTOM_ICON_PNG_HEADER}")) {
+    if text.encode_utf16().count() > MAX_CUSTOM_ICON_LENGTH
+        || !text.starts_with(&format!("{PNG_DATA_PREFIX}{CUSTOM_ICON_PNG_HEADER}"))
+    {
         return String::new();
     }
     let encoded = &text[PNG_DATA_PREFIX.len()..];
     let body = encoded.trim_end_matches('=');
-    if encoded.len() % 4 != 0 || encoded.len() - body.len() > 2 || !body.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/') {
+    if encoded.len() % 4 != 0
+        || encoded.len() - body.len() > 2
+        || !body.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/')
+    {
         return String::new();
     }
     let Some(bytes) = decode_base64(encoded) else { return String::new() };
@@ -179,7 +190,8 @@ impl PeriodRow {
         if self.auto_renew {
             return String::new();
         }
-        parse_date(&self.start_date).map_or(String::new(), |a| add_months(a, interval_months(self.interval, self.interval_count)))
+        parse_date(&self.start_date)
+            .map_or(String::new(), |a| add_months(a, interval_months(self.interval, self.interval_count)))
     }
 
     fn to_value(&self) -> Value {
@@ -243,7 +255,8 @@ fn normalize_top_ups(input: Option<&Value>) -> Vec<Value> {
     for entry in input.and_then(Value::as_array).into_iter().flatten() {
         let Some(date) = normalize_date(entry.get("date")) else { continue };
         let credit = finite(entry.get("creditAmountMinor")).filter(|c| *c > 0.0).map(|c| round(c) as i64);
-        let credit_currency = if credit.is_some() { normalize_optional_currency(entry.get("creditCurrency")) } else { String::new() };
+        let credit_currency =
+            if credit.is_some() { normalize_optional_currency(entry.get("creditCurrency")) } else { String::new() };
         let id = clean(entry.get("id"));
         let row = json!({
             "id": if id.is_empty() { generated_id("top") } else { id }, "date": date,
@@ -271,7 +284,17 @@ pub fn normalize_subscription(input: &Value) -> Option<Value> {
         if periods.is_empty() {
             let mut legacy = Map::new();
             legacy.insert("id".into(), json!("per_1"));
-            for key in ["planName", "amountMinor", "currency", "interval", "intervalCount", "startDate", "endDate", "autoRenew", "nextRenewalOverride"] {
+            for key in [
+                "planName",
+                "amountMinor",
+                "currency",
+                "interval",
+                "intervalCount",
+                "startDate",
+                "endDate",
+                "autoRenew",
+                "nextRenewalOverride",
+            ] {
                 if let Some(v) = o.get(key) {
                     legacy.insert(key.into(), v.clone());
                 }
@@ -296,13 +319,20 @@ pub fn normalize_subscription(input: &Value) -> Option<Value> {
     };
     let custom = is_custom(&provider);
     let icon = if custom { normalize_custom_icon(o.get("customIcon")) } else { String::new() };
-    let account_name = if binding_mode == "none" { o.get("customAccountName").and_then(Value::as_str).map_or(String::new(), |s| s.trim().to_string()) } else { String::new() };
+    let account_name = if binding_mode == "none" {
+        o.get("customAccountName").and_then(Value::as_str).map_or(String::new(), |s| s.trim().to_string())
+    } else {
+        String::new()
+    };
     let id = clean(o.get("id"));
     let mut out = Map::new();
     out.insert("id".into(), json!(if id.is_empty() { generated_id("sub") } else { id }));
     out.insert("provider".into(), json!(provider));
     out.insert("customName".into(), json!(if custom { clean(o.get("customName")) } else { String::new() }));
-    out.insert("customColor".into(), json!(if custom { normalize_custom_color(o.get("customColor")) } else { String::new() }));
+    out.insert(
+        "customColor".into(),
+        json!(if custom { normalize_custom_color(o.get("customColor")) } else { String::new() }),
+    );
     if !account_name.is_empty() {
         out.insert("customAccountName".into(), json!(account_name));
     }
@@ -335,7 +365,10 @@ pub fn normalize_subscription(input: &Value) -> Option<Value> {
         }
     }
     out.insert("topUps".into(), Value::Array(if kind == "topup" { top_ups } else { Vec::new() }));
-    out.insert("autoRenew".into(), json!(latest.map_or(o.get("autoRenew") != Some(&Value::Bool(false)), |p| p.auto_renew)));
+    out.insert(
+        "autoRenew".into(),
+        json!(latest.map_or(o.get("autoRenew") != Some(&Value::Bool(false)), |p| p.auto_renew)),
+    );
     out.insert("nextRenewalOverride".into(), json!(latest.and_then(|p| p.next_renewal_override.clone())));
     out.insert("endDate".into(), json!(latest.and_then(|p| p.end_date.clone())));
     out.insert("note".into(), json!(clean(o.get("note"))));

@@ -1,8 +1,8 @@
 //! Hub wire logic shared with the client side.
 //!
-//! These modules duplicate pieces `tm-sync` is porting at the same time
-//! (`tm_sync::protocol`, `tm_sync::delta`, `tm_sync::aggregate`); they are
-//! kept behind this one module so the server can switch to tm-sync's
+//! `patch`, `upload` and the protocol helpers come from `tm_sync`; the
+//! rest (record normalization/merge, Hub-side aggregation, History,
+//! limits) is Hub-only and stays here; the server can switch to tm-sync's
 //! versions without touching the HTTP layer.
 
 pub mod history;

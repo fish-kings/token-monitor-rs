@@ -96,7 +96,8 @@ fn has_scheme_link(text: &str) -> bool {
     let lower = text.to_lowercase();
     lower.match_indices("://").any(|(i, _)| {
         let head = &lower[..i];
-        let scheme: String = head.chars().rev().take_while(|c| c.is_ascii_alphanumeric() || "+.-".contains(*c)).collect();
+        let scheme: String =
+            head.chars().rev().take_while(|c| c.is_ascii_alphanumeric() || "+.-".contains(*c)).collect();
         scheme.chars().last().is_some_and(|c| c.is_ascii_lowercase())
     })
 }
@@ -105,7 +106,8 @@ fn has_scheme_link(text: &str) -> bool {
 pub fn normalize_shared_sync_value(kind: &str, value: &Value) -> Result<Value, ContentError> {
     match kind {
         "limitAccountPresentation" => {
-            let groups = value.as_object().filter(|o| o.len() <= tm_core::limits::catalog::LIMIT_PROVIDER_CATALOG.len());
+            let groups =
+                value.as_object().filter(|o| o.len() <= tm_core::limits::catalog::LIMIT_PROVIDER_CATALOG.len());
             let groups = groups.ok_or_else(|| bad("invalid account presentation"))?;
             let valid_key = |k: &Value| k.as_str().is_some_and(|k| !k.is_empty() && js_len(k) <= 256 && k.trim() == k);
             let mut entries: Vec<(&String, &Value)> = groups.iter().collect();
@@ -115,35 +117,47 @@ pub fn normalize_shared_sync_value(kind: &str, value: &Value) -> Result<Value, C
                 if !tm_core::limits::catalog::is_provider_id(id) {
                     return Err(bad("unknown provider"));
                 }
-                let allowed: &[&str] = if id == "antigravity" { &["labels", "order", "planLabels"] } else { &["labels", "order"] };
+                let allowed: &[&str] =
+                    if id == "antigravity" { &["labels", "order", "planLabels"] } else { &["labels", "order"] };
                 let g = only_keys(group, allowed)?;
-                let order = g.get("order").and_then(Value::as_array).ok_or_else(|| bad("invalid account presentation order"))?;
+                let order = g
+                    .get("order")
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| bad("invalid account presentation order"))?;
                 let mut seen = std::collections::HashSet::new();
                 if order.len() > 200 || !order.iter().all(valid_key) || !order.iter().all(|k| seen.insert(k.as_str())) {
                     return Err(bad("invalid account presentation order"));
                 }
-                let normalize_labels = |labels: Option<&Value>, plan: bool| -> Result<Map<String, Value>, ContentError> {
-                    let labels = labels.and_then(Value::as_object).filter(|l| l.len() <= 200).ok_or_else(|| bad("invalid account presentation labels"))?;
-                    let mut out = Map::new();
-                    for (key, label) in labels {
-                        let label_text = label.as_str().filter(|l| js_len(l) <= 256);
-                        let (true, Some(label_text)) = (valid_key(&json!(key)), label_text) else {
-                            return Err(bad("invalid account label"));
-                        };
-                        let clean = if plan {
-                            tm_core::limits::model::normalize_account_label(label_text)
-                        } else {
-                            normalize_account_display_name(label_text)
-                        };
-                        if !label_text.trim().is_empty() && clean.is_empty() {
-                            return Err(bad("invalid account label"));
+                let normalize_labels =
+                    |labels: Option<&Value>, plan: bool| -> Result<Map<String, Value>, ContentError> {
+                        let labels = labels
+                            .and_then(Value::as_object)
+                            .filter(|l| l.len() <= 200)
+                            .ok_or_else(|| bad("invalid account presentation labels"))?;
+                        let mut out = Map::new();
+                        for (key, label) in labels {
+                            let label_text = label.as_str().filter(|l| js_len(l) <= 256);
+                            let (true, Some(label_text)) = (valid_key(&json!(key)), label_text) else {
+                                return Err(bad("invalid account label"));
+                            };
+                            let clean = if plan {
+                                tm_core::limits::model::normalize_account_label(label_text)
+                            } else {
+                                normalize_account_display_name(label_text)
+                            };
+                            if !label_text.trim().is_empty() && clean.is_empty() {
+                                return Err(bad("invalid account label"));
+                            }
+                            out.insert(key.clone(), json!(clean));
                         }
-                        out.insert(key.clone(), json!(clean));
-                    }
-                    Ok(out)
-                };
+                        Ok(out)
+                    };
                 let labels = normalize_labels(g.get("labels"), false)?;
-                let plan_labels = if g.contains_key("planLabels") { normalize_labels(g.get("planLabels"), true)? } else { Map::new() };
+                let plan_labels = if g.contains_key("planLabels") {
+                    normalize_labels(g.get("planLabels"), true)?
+                } else {
+                    Map::new()
+                };
                 let mut entry = Map::new();
                 entry.insert("labels".into(), Value::Object(labels));
                 entry.insert("order".into(), Value::Array(order.clone()));
@@ -157,7 +171,10 @@ pub fn normalize_shared_sync_value(kind: &str, value: &Value) -> Result<Value, C
         "modelAliases" => {
             let o = only_keys(value, &["modelAliases", "modelAliasGrouping"])?;
             let aliases = o.get("modelAliases").and_then(Value::as_object);
-            let grouping = o.get("modelAliasGrouping").and_then(Value::as_str).filter(|g| ["off", "duplicates", "prefix"].contains(g));
+            let grouping = o
+                .get("modelAliasGrouping")
+                .and_then(Value::as_str)
+                .filter(|g| ["off", "duplicates", "prefix"].contains(g));
             let (Some(aliases), Some(grouping)) = (aliases, grouping) else {
                 return Err(bad("modelAliases must be a map and modelAliasGrouping must be off, duplicates or prefix"));
             };
@@ -180,7 +197,10 @@ pub fn normalize_shared_sync_value(kind: &str, value: &Value) -> Result<Value, C
             Ok(json!({"modelAliases": map, "modelAliasGrouping": grouping}))
         }
         "customPricing" => {
-            let rows = value.as_array().filter(|a| a.len() <= MAX_ENTRIES).ok_or_else(|| bad("customPricing must be a bounded array"))?;
+            let rows = value
+                .as_array()
+                .filter(|a| a.len() <= MAX_ENTRIES)
+                .ok_or_else(|| bad("customPricing must be a bounded array"))?;
             let mut seen = std::collections::HashSet::new();
             let mut out = Vec::new();
             for raw in rows {
@@ -223,7 +243,9 @@ pub fn empty_shared_sync_document() -> Value {
 /// `nextSharedSyncDocument`: CAS on the integer revision.
 pub fn next_shared_sync_document(kind: &str, stored: &Value, payload: &Value) -> Result<Value, ContentError> {
     let p = only_keys(payload, &["baseRevision", "value"])?;
-    let base = safe_integer(p.get("baseRevision")).filter(|b| *b >= 0).ok_or_else(|| bad("baseRevision must be a non-negative integer"))?;
+    let base = safe_integer(p.get("baseRevision"))
+        .filter(|b| *b >= 0)
+        .ok_or_else(|| bad("baseRevision must be a non-negative integer"))?;
     let value = normalize_shared_sync_value(kind, p.get("value").unwrap_or(&Value::Null))?;
     let revision = stored.get("revision").and_then(Value::as_i64).unwrap_or(0);
     if base != revision {
@@ -312,7 +334,10 @@ pub fn parse_title_policy_request(payload: &Value) -> Result<TitlePolicyRequest,
 }
 
 /// `updateTitlePolicy` → `(current, changed)`
-pub fn update_title_policy(previous: Option<&Value>, request: &TitlePolicyRequest) -> Result<(Value, bool), ContentError> {
+pub fn update_title_policy(
+    previous: Option<&Value>,
+    request: &TitlePolicyRequest,
+) -> Result<(Value, bool), ContentError> {
     let (was_enabled, generation) = normalize_title_policy(previous);
     let previous_owner = previous.and_then(|p| p.get("owner")).and_then(Value::as_str);
     let owner = request.owner.as_deref();
@@ -346,18 +371,27 @@ mod tests {
     fn shared_documents_are_compare_and_swap() {
         let empty = empty_shared_sync_document();
         let value = json!({"modelAliases": {"b": "x", "a": "y"}, "modelAliasGrouping": "off"});
-        let first = next_shared_sync_document("modelAliases", &empty, &json!({"baseRevision": 0, "value": value})).unwrap();
+        let first =
+            next_shared_sync_document("modelAliases", &empty, &json!({"baseRevision": 0, "value": value})).unwrap();
         assert_eq!(first["revision"], 1);
         assert_eq!(first["value"]["modelAliases"].as_object().unwrap().keys().next().unwrap(), "a");
         let stale = next_shared_sync_document("modelAliases", &first, &json!({"baseRevision": 0, "value": value}));
         assert!(matches!(stale, Err(ContentError::Stale(_))));
-        let bad = next_shared_sync_document("modelAliases", &first, &json!({"baseRevision": 1, "value": {"modelAliases": {"a": "a"}, "modelAliasGrouping": "off"}}));
+        let bad = next_shared_sync_document(
+            "modelAliases",
+            &first,
+            &json!({"baseRevision": 1, "value": {"modelAliases": {"a": "a"}, "modelAliasGrouping": "off"}}),
+        );
         assert!(matches!(bad, Err(ContentError::BadRequest(_))));
     }
 
     #[test]
     fn custom_pricing_keeps_zero_and_drops_unknown() {
-        let value = normalize_shared_sync_value("customPricing", &json!([{"modelId": " m ", "inputPerM": 0, "outputPerM": null, "cacheReadPerM": ""}])).unwrap();
+        let value = normalize_shared_sync_value(
+            "customPricing",
+            &json!([{"modelId": " m ", "inputPerM": 0, "outputPerM": null, "cacheReadPerM": ""}]),
+        )
+        .unwrap();
         assert_eq!(value, json!([{"modelId": "m", "inputPerM": 0}]));
         assert!(normalize_shared_sync_value("customPricing", &json!([{"modelId": "m"}])).is_err());
         assert!(normalize_shared_sync_value("customPricing", &json!([{"modelId": "m", "inputPerM": -1}])).is_err());
@@ -376,7 +410,11 @@ mod tests {
         let claim = TitlePolicyRequest { enabled: true, owner: Some(owner.into()), claim: true };
         let (claimed, _) = update_title_policy(Some(&first), &claim).unwrap();
         assert_eq!(claimed["generation"], 2);
-        let other = TitlePolicyRequest { enabled: true, owner: Some("123e4567-e89b-42d3-a456-426614174001".into()), claim: false };
+        let other = TitlePolicyRequest {
+            enabled: true,
+            owner: Some("123e4567-e89b-42d3-a456-426614174001".into()),
+            claim: false,
+        };
         assert!(matches!(update_title_policy(Some(&claimed), &other), Err(ContentError::Forbidden(..))));
         assert!(accepts_session_titles(true, Some(&claimed), Some(&json!(2))));
         assert!(!accepts_session_titles(false, Some(&claimed), Some(&json!(2))));

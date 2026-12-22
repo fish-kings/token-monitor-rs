@@ -8,8 +8,9 @@ version.workspace = true
 [dependencies]
 anyhow.workspace = true
 chrono.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["float_roundtrip"] }
 tm-core.workspace = true
+tm-sync = { path = "../tm-sync", default-features = false }
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "macros"] }
 rusqlite = { version = "0.37", features = ["bundled"] }
@@ -23,5 +24,4 @@ indexmap = "2"
 unicode-normalization = "0.1"
 
 [dev-dependencies]
-reqwest = { version = "0.12", default-features = false, features = ["json", "gzip", "stream"] }
-tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "macros"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "gzip"] }

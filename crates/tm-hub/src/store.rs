@@ -125,7 +125,8 @@ fn decode(parts: &Parts) -> Result<Value> {
         match first {
             "periods" if fields.len() == 4 => details.push((field(1), field(2), field(3), parsed)),
             "pages" => {
-                let index = fields.get(1).and_then(Value::as_u64).ok_or_else(|| anyhow!("Invalid Hub record"))? as usize;
+                let index =
+                    fields.get(1).and_then(Value::as_u64).ok_or_else(|| anyhow!("Invalid Hub record"))? as usize;
                 let rows: Vec<Value> = parsed
                     .as_array()
                     .into_iter()
@@ -133,27 +134,39 @@ fn decode(parts: &Parts) -> Result<Value> {
                     .map(|identity| {
                         let mut key = vec![json!("detail")];
                         key.extend(identity.as_array().cloned().unwrap_or_default());
-                        let detail = parts.get(&Value::Array(key).to_string()).and_then(|v| serde_json::from_str::<Value>(v).ok()).unwrap_or(Value::Null);
+                        let detail = parts
+                            .get(&Value::Array(key).to_string())
+                            .and_then(|v| serde_json::from_str::<Value>(v).ok())
+                            .unwrap_or(Value::Null);
                         let mut row = identity.as_array().cloned().unwrap_or_default();
                         row.push(detail);
                         Value::Array(row)
                     })
                     .collect();
-                let pages = record.get_mut("pages").and_then(Value::as_array_mut).ok_or_else(|| anyhow!("Invalid Hub record"))?;
+                let pages = record
+                    .get_mut("pages")
+                    .and_then(Value::as_array_mut)
+                    .ok_or_else(|| anyhow!("Invalid Hub record"))?;
                 if index < pages.len() {
                     pages[index] = Value::Array(rows);
                 }
             }
             "history" if ["daily", "monthly", "dailyTotals"].contains(&field(1).as_str()) => {
                 let index = fields.get(2).and_then(Value::as_u64).unwrap_or(0) as usize;
-                let rows = record.pointer_mut(&format!("/history/{}", field(1))).and_then(Value::as_array_mut).ok_or_else(|| anyhow!("Invalid Hub record"))?;
+                let rows = record
+                    .pointer_mut(&format!("/history/{}", field(1)))
+                    .and_then(Value::as_array_mut)
+                    .ok_or_else(|| anyhow!("Invalid Hub record"))?;
                 if rows.len() <= index {
                     rows.resize(index + 1, Value::Null);
                 }
                 rows[index] = parsed;
             }
             "ranges" | "periods" => {
-                let target = record.get_mut(first).and_then(Value::as_object_mut).ok_or_else(|| anyhow!("Invalid Hub record"))?;
+                let target = record
+                    .get_mut(first)
+                    .and_then(Value::as_object_mut)
+                    .ok_or_else(|| anyhow!("Invalid Hub record"))?;
                 target.insert(field(1), parsed);
             }
             _ => bail!("Invalid Hub record"),
@@ -232,11 +245,17 @@ impl Store {
         for (name, parts) in &grouped {
             let record = decode(parts)?;
             match name.as_str() {
-                "[]" => loaded.root = record.as_object().cloned().ok_or_else(|| anyhow!("Invalid or unsupported Hub snapshot"))?,
+                "[]" => {
+                    loaded.root =
+                        record.as_object().cloned().ok_or_else(|| anyhow!("Invalid or unsupported Hub snapshot"))?
+                }
                 r#"["subscriptions"]"# => loaded.subscriptions = Some(record),
                 _ => {
                     let key: Vec<String> = serde_json::from_str(name)?;
-                    let section = SECTIONS.iter().find(|s| key.first().map(String::as_str) == Some(**s)).ok_or_else(|| anyhow!("Unknown Hub record type"))?;
+                    let section = SECTIONS
+                        .iter()
+                        .find(|s| key.first().map(String::as_str) == Some(**s))
+                        .ok_or_else(|| anyhow!("Unknown Hub record type"))?;
                     if !record.is_object() {
                         bail!("Invalid Hub snapshot section: {section}");
                     }
@@ -254,9 +273,11 @@ impl Store {
     /// Commits the changed documents (`None` deletes one) in one
     /// transaction. On failure nothing is written and the cache is kept.
     pub fn write(&mut self, docs: &[(DocName, Option<Value>)]) -> Result<()> {
-        let encoded: Vec<(String, Option<Parts>)> = docs.iter().map(|(name, value)| (name.key(), value.as_ref().map(|v| encode(name, v)))).collect();
+        let encoded: Vec<(String, Option<Parts>)> =
+            docs.iter().map(|(name, value)| (name.key(), value.as_ref().map(|v| encode(name, v)))).collect();
         let tx = rusqlite::Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Immediate)?;
-        let changed = tx.execute("UPDATE hub_metadata SET revision=revision+1 WHERE revision=?", params![self.revision])?;
+        let changed =
+            tx.execute("UPDATE hub_metadata SET revision=revision+1 WHERE revision=?", params![self.revision])?;
         if changed == 0 {
             bail!("Hub database modified by another connection");
         }

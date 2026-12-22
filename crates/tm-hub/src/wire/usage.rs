@@ -13,8 +13,8 @@ use serde_json::{Map, Value, json};
 
 use super::history::{coerce_history, history_with_availability};
 use super::json::{
-    Obj, as_number, count, has_own, is_js_object, iso_from_ms, js_string, normalize_iso, now_iso, num, obj, parse_ms_text,
-    round, timestamp_ms, truthy, utc_day_key, utc_month_key,
+    Obj, as_number, count, has_own, is_js_object, iso_from_ms, js_string, normalize_iso, now_iso, num, obj,
+    parse_ms_text, round, timestamp_ms, truthy, utc_day_key, utc_month_key,
 };
 use super::limits::{aggregate_limits, merge_device_limits, normalize_limits_summary};
 
@@ -23,15 +23,32 @@ pub const DEFAULT_STALE_AFTER_MS: i64 = 10 * 60 * 1000;
 const SYNC_UPLOAD_INTERVAL_OPTIONS: [f64; 4] = [0.0, 600_000.0, 1_200_000.0, 1_800_000.0];
 const SESSION_TITLE_MAX_LENGTH: usize = 160;
 const SESSION_TEXT_KEYS: [&str; 11] = [
-    "title", "sessionTitle", "session_title", "name", "preview", "firstUserMessage", "first_user_message", "customTitle",
-    "custom_title", "aiTitle", "ai_title",
+    "title",
+    "sessionTitle",
+    "session_title",
+    "name",
+    "preview",
+    "firstUserMessage",
+    "first_user_message",
+    "customTitle",
+    "custom_title",
+    "aiTitle",
+    "ai_title",
 ];
 const MESSAGE_COUNT_KEYS: [&str; 5] = ["messageCount", "message_count", "messages", "totalMessages", "total_messages"];
-const INPUT_TOKEN_KEYS: [&str; 6] = ["input", "inputTokens", "input_tokens", "promptTokens", "prompt_tokens", "totalInput"];
+const INPUT_TOKEN_KEYS: [&str; 6] =
+    ["input", "inputTokens", "input_tokens", "promptTokens", "prompt_tokens", "totalInput"];
 const OUTPUT_TOKEN_KEYS: [&str; 6] =
     ["output", "outputTokens", "output_tokens", "completionTokens", "completion_tokens", "totalOutput"];
-const CACHE_READ_TOKEN_KEYS: [&str; 7] =
-    ["cacheRead", "cacheReadTokens", "cache_read_tokens", "cachedTokens", "cached_tokens", "cacheReadInputTokens", "totalCacheRead"];
+const CACHE_READ_TOKEN_KEYS: [&str; 7] = [
+    "cacheRead",
+    "cacheReadTokens",
+    "cache_read_tokens",
+    "cachedTokens",
+    "cached_tokens",
+    "cacheReadInputTokens",
+    "totalCacheRead",
+];
 const CACHE_WRITE_TOKEN_KEYS: [&str; 5] =
     ["cacheWrite", "cacheWriteTokens", "cache_write_tokens", "cacheCreationInputTokens", "totalCacheWrite"];
 const REASONING_TOKEN_KEYS: [&str; 3] = ["reasoning", "reasoningTokens", "reasoning_tokens"];
@@ -285,7 +302,8 @@ fn valid_native_id(source: &Obj, client: &str) -> Option<String> {
     let id = source.get("nativeSessionId")?.as_str()?;
     let parts: Vec<&str> = id.split('-').collect();
     let lens = [8, 4, 4, 4, 12];
-    let ok = parts.len() == 5 && parts.iter().zip(lens).all(|(p, l)| p.len() == l && p.chars().all(|c| c.is_ascii_hexdigit()));
+    let ok = parts.len() == 5
+        && parts.iter().zip(lens).all(|(p, l)| p.len() == l && p.chars().all(|c| c.is_ascii_hexdigit()));
     ok.then(|| id.to_lowercase())
 }
 
@@ -328,7 +346,8 @@ impl Session {
     }
 
     fn apply_parent_link(&mut self, source: &Obj) {
-        let parent_client = client_of(coalesce(source, &["parentClient", "parent_client"])).unwrap_or_else(|| self.client.clone());
+        let parent_client =
+            client_of(coalesce(source, &["parentClient", "parent_client"])).unwrap_or_else(|| self.client.clone());
         let raw = js_string(coalesce(source, &["parentSessionId", "parent_session_id"]));
         let Some(parent) = normalize_session_id(&raw) else { return };
         if parent == self.session_id && parent_client == self.client {
@@ -405,7 +424,10 @@ impl Session {
         if self.project_id.is_empty() && !source.project_id.is_empty() {
             self.project_id = source.project_id.clone();
             self.project_label = source.project_label.clone();
-        } else if self.project_id == source.project_id && self.project_label.is_empty() && !source.project_label.is_empty() {
+        } else if self.project_id == source.project_id
+            && self.project_label.is_empty()
+            && !source.project_label.is_empty()
+        {
             self.project_label = source.project_label.clone();
         }
         let source_window = round(source.context_window).max(0.0);
@@ -422,7 +444,8 @@ impl Session {
         }
         if source.client == "codex"
             && let Some(waiting) = source.waiting_for_input
-            && (source_last > target_last || (source_last == target_last && (self.waiting_for_input != Some(false) || !waiting)))
+            && (source_last > target_last
+                || (source_last == target_last && (self.waiting_for_input != Some(false) || !waiting)))
         {
             self.waiting_for_input = Some(waiting);
         }
@@ -512,7 +535,10 @@ impl Session {
             o.insert("latestModel".into(), json!(model));
         }
         if let Some(cache) = &self.prompt_cache {
-            o.insert("promptCache".into(), cache.as_ref().map_or(Value::Null, |(at, ttl)| json!({"observedAt": at, "ttlSeconds": ttl})));
+            o.insert(
+                "promptCache".into(),
+                cache.as_ref().map_or(Value::Null, |(at, ttl)| json!({"observedAt": at, "ttlSeconds": ttl})),
+            );
         }
         if let Some(effort) = &self.reasoning_effort {
             o.insert("reasoningEffort".into(), json!(effort));
@@ -577,14 +603,20 @@ impl Session {
     }
 }
 
-fn normalize_model_components(input: Option<&Value>, session: &Session, client: &str) -> Option<IndexMap<String, ModelComponents>> {
+fn normalize_model_components(
+    input: Option<&Value>,
+    session: &Session,
+    client: &str,
+) -> Option<IndexMap<String, ModelComponents>> {
     let input = obj(input)?;
     let mut result: IndexMap<String, ModelComponents> = IndexMap::new();
     for (raw_model, row) in input {
         let model = normalize_model_for_client(raw_model, client)?;
         let row = row.as_object()?;
         let mut values = [0i64; 5];
-        for (i, key) in ["totalTokens", "inputTokens", "cacheReadTokens", "cacheWriteTokens", "outputTokens"].iter().enumerate() {
+        for (i, key) in
+            ["totalTokens", "inputTokens", "cacheReadTokens", "cacheWriteTokens", "outputTokens"].iter().enumerate()
+        {
             let v = super::json::safe_integer(row.get(*key)).filter(|v| *v >= 0)?;
             values[i] = v;
         }
@@ -619,7 +651,10 @@ fn normalize_model_components(input: Option<&Value>, session: &Session, client: 
 pub fn normalize_session(input: &Value, fallback_key: &str) -> Option<Session> {
     let input = input.as_object()?;
     let client = client_of(first_truthy(input, &["client", "source", "platform", "agent", "tool"]))?;
-    let id_value = first_truthy(input, &["sessionId", "session_id", "session", "conversationId", "conversation_id", "threadId", "thread_id"]);
+    let id_value = first_truthy(
+        input,
+        &["sessionId", "session_id", "session", "conversationId", "conversation_id", "threadId", "thread_id"],
+    );
     let id = normalize_session_id(&id_value.map(|v| js_string(Some(v))).unwrap_or_else(|| fallback_key.to_string()))?;
     if client == REASONIX_CLIENT {
         return None;
@@ -642,12 +677,16 @@ pub fn normalize_session(input: &Value, fallback_key: &str) -> Option<Session> {
     }
     s.message_count = round(first_number(input, &MESSAGE_COUNT_KEYS)).max(0.0);
     s.timed_duration_ms = count(coalesce(input, &["timedDurationMs", "timed_duration_ms"]));
-    s.timed_output_tokens =
-        normalize_timed_output(coalesce(input, &["timedOutputTokens", "timed_output_tokens"]), s.output_tokens, s.timed_duration_ms);
+    s.timed_output_tokens = normalize_timed_output(
+        coalesce(input, &["timedOutputTokens", "timed_output_tokens"]),
+        s.output_tokens,
+        s.timed_duration_ms,
+    );
     s.started_at = normalize_iso(Some(&json!(first_string(input, &STARTED_AT_KEYS))));
     s.last_used_at = normalize_iso(Some(&json!(first_string(input, &LAST_USED_AT_KEYS))));
     if let Some(model) = input.get("latestModel") {
-        s.latest_model = Some(model.as_str().filter(|m| m.len() <= 256).and_then(|m| normalize_model_for_client(m, &client)));
+        s.latest_model =
+            Some(model.as_str().filter(|m| m.len() <= 256).and_then(|m| normalize_model_for_client(m, &client)));
     }
     if input.contains_key("promptCache") {
         s.prompt_cache = Some(normalize_prompt_cache(input.get("promptCache")));
@@ -966,7 +1005,8 @@ impl Period {
                 remaining -= c;
             }
         }
-        let existing_total: f64 = self.client_model_unpriced.as_ref().map(|m| m.values().map(|v| map_total(Some(v))).sum()).unwrap_or(0.0);
+        let existing_total: f64 =
+            self.client_model_unpriced.as_ref().map(|m| m.values().map(|v| map_total(Some(v))).sum()).unwrap_or(0.0);
         let mut remaining = (self.unpriced_tokens.unwrap_or(0.0) - existing_total).max(0.0);
         for (raw_client, models) in client_model_src {
             let Some(client) = normalize_client_name(raw_client) else { continue };
@@ -981,7 +1021,8 @@ impl Period {
                 if c == 0.0 {
                     continue;
                 }
-                let map = self.client_model_unpriced.get_or_insert_with(IndexMap::new).entry(client.clone()).or_default();
+                let map =
+                    self.client_model_unpriced.get_or_insert_with(IndexMap::new).entry(client.clone()).or_default();
                 add_to(map, &model, c);
                 remaining -= c;
                 client_remaining -= c;
@@ -1054,7 +1095,10 @@ impl Period {
         for (model, cost) in &source.model_costs {
             add_to(&mut self.model_costs, model, *cost);
         }
-        for (src, dst) in [(&source.client_models, &mut self.client_models), (&source.client_model_costs, &mut self.client_model_costs)] {
+        for (src, dst) in [
+            (&source.client_models, &mut self.client_models),
+            (&source.client_model_costs, &mut self.client_model_costs),
+        ] {
             for (client, models) in src {
                 let target = dst.entry(client.clone()).or_default();
                 for (model, v) in models {
@@ -1078,7 +1122,10 @@ impl Period {
 
     pub fn to_value(&self) -> Value {
         let mut o = Map::new();
-        o.insert("capabilities".into(), json!({"tokenComponents": self.token_components, "throughput": self.throughput}));
+        o.insert(
+            "capabilities".into(),
+            json!({"tokenComponents": self.token_components, "throughput": self.throughput}),
+        );
         o.insert("totalTokens".into(), num(self.total_tokens));
         o.insert("costUsd".into(), num(self.cost_usd));
         if let Some(u) = self.unpriced_tokens {
@@ -1131,8 +1178,14 @@ impl Period {
         if let Some(m) = &self.client_model_unpriced {
             o.insert("clientModelUnpricedTokens".into(), nested_value(m));
         }
-        o.insert("projects".into(), Value::Object(self.projects.iter().map(|(k, p)| (k.clone(), p.to_value())).collect()));
-        o.insert("sessions".into(), Value::Object(self.sessions.iter().map(|(k, s)| (k.clone(), s.to_value())).collect()));
+        o.insert(
+            "projects".into(),
+            Value::Object(self.projects.iter().map(|(k, p)| (k.clone(), p.to_value())).collect()),
+        );
+        o.insert(
+            "sessions".into(),
+            Value::Object(self.sessions.iter().map(|(k, s)| (k.clone(), s.to_value())).collect()),
+        );
         Value::Object(o)
     }
 }
@@ -1163,13 +1216,16 @@ fn normalize_model_throughput(value: Option<&Value>, period: &Period) -> Option<
         let target = result.entry(key).or_default();
         target.timed_tokens += count(c.get("timedTokens"));
         target.timed_duration_ms += duration;
-        target.timed_output_tokens += normalize_timed_output(c.get("timedOutputTokens"), period.timed_output_tokens, duration);
+        target.timed_output_tokens +=
+            normalize_timed_output(c.get("timedOutputTokens"), period.timed_output_tokens, duration);
     }
     for (model, c) in result.iter_mut() {
         c.timed_tokens = c.timed_tokens.min(period.timed_tokens);
         c.timed_duration_ms = c.timed_duration_ms.min(period.timed_duration_ms);
-        let bound = period.timed_output_tokens.min(period.model_outputs.get(model).copied().unwrap_or(period.output_tokens));
-        c.timed_output_tokens = if c.timed_duration_ms > 0.0 { bound.min(round(c.timed_output_tokens).max(0.0)) } else { 0.0 };
+        let bound =
+            period.timed_output_tokens.min(period.model_outputs.get(model).copied().unwrap_or(period.output_tokens));
+        c.timed_output_tokens =
+            if c.timed_duration_ms > 0.0 { bound.min(round(c.timed_output_tokens).max(0.0)) } else { 0.0 };
     }
     if !input.is_empty() && result.is_empty() {
         return None;
@@ -1206,15 +1262,24 @@ pub fn normalize_period(input: Option<&Value>, projects_enabled: bool, now: i64)
     };
     period.total_tokens = count(coalesce(input, &["totalTokens", "total_tokens"]));
     let component_capability = input.get("capabilities").and_then(|c| c.get("tokenComponents"));
-    let legacy_shape = ["cacheReadTokens", "cache_read_tokens", "cacheWriteTokens", "cache_write_tokens", "outputTokens", "output_tokens"]
-        .iter()
-        .any(|k| input.contains_key(*k));
+    let legacy_shape = [
+        "cacheReadTokens",
+        "cache_read_tokens",
+        "cacheWriteTokens",
+        "cache_write_tokens",
+        "outputTokens",
+        "output_tokens",
+    ]
+    .iter()
+    .any(|k| input.contains_key(*k));
     period.token_components = component_capability == Some(&Value::Bool(true))
         || (component_capability != Some(&Value::Bool(false)) && (period.total_tokens == 0.0 || legacy_shape));
     period.cost_usd = as_number(coalesce(input, &["costUsd", "cost_usd", "cost"]));
     period.add_unpriced(as_number(input.get("unpricedTokens")), period.total_tokens);
-    let raw_client_unpriced = value_num_map(input.get("clientUnpricedTokens").filter(|v| v.is_object())).unwrap_or_default();
-    let raw_model_unpriced = value_num_map(input.get("modelUnpricedTokens").filter(|v| v.is_object())).unwrap_or_default();
+    let raw_client_unpriced =
+        value_num_map(input.get("clientUnpricedTokens").filter(|v| v.is_object())).unwrap_or_default();
+    let raw_model_unpriced =
+        value_num_map(input.get("modelUnpricedTokens").filter(|v| v.is_object())).unwrap_or_default();
     let raw_cm_unpriced = nested_from(input.get("clientModelUnpricedTokens"), false);
     period.merge_unpriced_maps(&raw_client_unpriced, &raw_model_unpriced, &raw_cm_unpriced);
     period.cache_read_tokens = count(coalesce(input, &["cacheReadTokens", "cache_read_tokens"]));
@@ -1222,18 +1287,26 @@ pub fn normalize_period(input: Option<&Value>, projects_enabled: bool, now: i64)
     period.output_tokens = count(coalesce(input, &["outputTokens", "output_tokens"]));
     let known = period.total_tokens.min(period.cache_read_tokens + period.cache_write_tokens + period.output_tokens);
     let unclassified_default = if period.token_components { 0.0 } else { period.total_tokens - known };
-    period.unclassified_tokens = (period.total_tokens - known).min(round(
-        coalesce(input, &["unclassifiedTokens", "unclassified_tokens"]).map_or(unclassified_default, |v| as_number(Some(v))),
-    )
-    .max(0.0));
+    period.unclassified_tokens = (period.total_tokens - known).min(
+        round(
+            coalesce(input, &["unclassifiedTokens", "unclassified_tokens"])
+                .map_or(unclassified_default, |v| as_number(Some(v))),
+        )
+        .max(0.0),
+    );
     let throughput_capability = input.get("capabilities").and_then(|c| c.get("throughput"));
-    let throughput_shape = [["timedTokens", "timed_tokens"], ["timedOutputTokens", "timed_output_tokens"], ["timedDurationMs", "timed_duration_ms"]]
-        .iter()
-        .all(|keys| keys.iter().any(|k| input.contains_key(*k)));
+    let throughput_shape = [
+        ["timedTokens", "timed_tokens"],
+        ["timedOutputTokens", "timed_output_tokens"],
+        ["timedDurationMs", "timed_duration_ms"],
+    ]
+    .iter()
+    .all(|keys| keys.iter().any(|k| input.contains_key(*k)));
     period.throughput = throughput_capability == Some(&Value::Bool(true))
         || (throughput_capability != Some(&Value::Bool(false)) && throughput_shape);
     period.timed_tokens = count(coalesce(input, &["timedTokens", "timed_tokens"]));
-    period.timed_output_tokens = period.output_tokens.min(count(coalesce(input, &["timedOutputTokens", "timed_output_tokens"])));
+    period.timed_output_tokens =
+        period.output_tokens.min(count(coalesce(input, &["timedOutputTokens", "timed_output_tokens"])));
     period.timed_duration_ms = count(coalesce(input, &["timedDurationMs", "timed_duration_ms"]));
 
     let explicit_client_unclassified = input.contains_key("clientUnclassifiedTokens");
@@ -1251,7 +1324,11 @@ pub fn normalize_period(input: Option<&Value>, projects_enabled: bool, now: i64)
             }
         }
         let tokens = get(&period.clients, &key);
-        let known = tokens.min(get(&period.client_cache_reads, &key) + get(&period.client_cache_writes, &key) + get(&period.client_outputs, &key));
+        let known = tokens.min(
+            get(&period.client_cache_reads, &key)
+                + get(&period.client_cache_writes, &key)
+                + get(&period.client_outputs, &key),
+        );
         let raw_unclassified = if explicit_client_unclassified {
             as_number(input.get("clientUnclassifiedTokens").and_then(|m| m.get(raw)))
         } else if period.token_components {
@@ -1284,7 +1361,11 @@ pub fn normalize_period(input: Option<&Value>, projects_enabled: bool, now: i64)
             }
         }
         let tokens = get(&period.models, &key);
-        let known = tokens.min(get(&period.model_cache_reads, &key) + get(&period.model_cache_writes, &key) + get(&period.model_outputs, &key));
+        let known = tokens.min(
+            get(&period.model_cache_reads, &key)
+                + get(&period.model_cache_writes, &key)
+                + get(&period.model_outputs, &key),
+        );
         let raw_unclassified = if explicit_model_unclassified {
             as_number(input.get("modelUnclassifiedTokens").and_then(|m| m.get(raw)))
         } else if period.token_components {
@@ -1305,7 +1386,9 @@ pub fn normalize_period(input: Option<&Value>, projects_enabled: bool, now: i64)
     }
     for (field, is_cost) in [("clientModels", false), ("clientModelCosts", true)] {
         for (raw_client, models) in obj(input.get(field)).into_iter().flatten() {
-            let (Some(client), Some(models)) = (normalize_client_name(raw_client), models.as_object()) else { continue };
+            let (Some(client), Some(models)) = (normalize_client_name(raw_client), models.as_object()) else {
+                continue;
+            };
             for (raw_model, value) in models {
                 let Some(model) = normalize_model_for_client(raw_model, &client) else { continue };
                 let target = if is_cost { &mut period.client_model_costs } else { &mut period.client_models };
@@ -1330,7 +1413,10 @@ pub fn normalize_period(input: Option<&Value>, projects_enabled: bool, now: i64)
     } else {
         project_rollup_from_sessions(period.sessions.values())
     };
-    if period.unclassified_tokens > 0.0 || !period.client_unclassified.is_empty() || !period.model_unclassified.is_empty() {
+    if period.unclassified_tokens > 0.0
+        || !period.client_unclassified.is_empty()
+        || !period.model_unclassified.is_empty()
+    {
         period.token_components = false;
     }
     period
@@ -1580,7 +1666,10 @@ pub fn normalize_device_record(record: &Value, now: i64) -> DeviceRecord {
         m.insert("allTimeProjectsRevision".into(), json!(rev));
     }
     if r.contains_key("allTimeProjectsIncomplete") {
-        m.insert("allTimeProjectsIncomplete".into(), json!(r.get("allTimeProjectsIncomplete") == Some(&Value::Bool(true))));
+        m.insert(
+            "allTimeProjectsIncomplete".into(),
+            json!(r.get("allTimeProjectsIncomplete") == Some(&Value::Bool(true))),
+        );
     }
     for key in ["sessionDetailsOmitted", "periodProjectsOmitted"] {
         if let Some(v) = normalize_omission_counts(r.get(key)) {
@@ -1609,7 +1698,8 @@ pub fn normalize_device_record(record: &Value, now: i64) -> DeviceRecord {
         m.insert("allTimeTokensUnavailable".into(), json!(true));
     }
     let periods = PERIODS.map(|name| {
-        let input = first_truthy(r, &[name]).or_else(|| r.get("periods").and_then(|p| p.get(name)).filter(|v| truthy(Some(v))));
+        let input =
+            first_truthy(r, &[name]).or_else(|| r.get("periods").and_then(|p| p.get(name)).filter(|v| truthy(Some(v))));
         normalize_period(input, projects_enabled, now)
     });
     DeviceRecord { meta: m, periods }
@@ -1635,7 +1725,9 @@ fn should_preserve_period(name: &str, existing: &Obj, incoming: &Obj) -> bool {
     if name == "allTime" {
         return true;
     }
-    let (Some(existing_date), Some(incoming_date)) = (record_date(existing), record_date(incoming)) else { return false };
+    let (Some(existing_date), Some(incoming_date)) = (record_date(existing), record_date(incoming)) else {
+        return false;
+    };
     let previous = existing.get("periodWindows").and_then(|w| w.get(name));
     let next = incoming.get("periodWindows").and_then(|w| w.get(name));
     if let (Some(p), Some(n)) = (previous, next)
@@ -1697,9 +1789,14 @@ fn add_client_model_usage(target: &mut Period, source: &Period, client: &str) {
     }
 }
 
-fn missing_project_attribution(source: &IndexMap<String, Project>, restored: &IndexMap<String, Project>, clients: &[String]) -> bool {
+fn missing_project_attribution(
+    source: &IndexMap<String, Project>,
+    restored: &IndexMap<String, Project>,
+    clients: &[String],
+) -> bool {
     for (raw_key, project) in source {
-        let key = tm_core::projects::canonical_project_key(if project.label.is_empty() { raw_key } else { &project.label });
+        let key =
+            tm_core::projects::canonical_project_key(if project.label.is_empty() { raw_key } else { &project.label });
         let restored = restored.get(&key);
         for client in clients {
             let expected = round(get(&project.clients, client)).max(0.0);
@@ -1756,7 +1853,8 @@ fn preserve_untracked_client_usage(existing: &DeviceRecord, incoming: &mut Devic
             let cache_read = tokens.min(get(&source.client_cache_reads, client));
             let cache_write = (tokens - cache_read).min(get(&source.client_cache_writes, client));
             let output = (tokens - cache_read - cache_write).min(get(&source.client_outputs, client));
-            let unclassified = (tokens - cache_read - cache_write - output).min(get(&source.client_unclassified, client));
+            let unclassified =
+                (tokens - cache_read - cache_write - output).min(get(&source.client_unclassified, client));
             target.cache_read_tokens += cache_read;
             target.cache_write_tokens += cache_write;
             target.output_tokens += output;
@@ -1898,7 +1996,9 @@ pub fn merge_device_record(existing: Option<&DeviceRecord>, incoming: &Value, no
             .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
             .unwrap_or_default();
         preserve_untracked_client_usage(existing, &mut next, &tracked, now);
-        if next.meta.get("allTimeProjectsRevision").is_some_and(|v| truthy(Some(v))) && !next.periods[2].projects.is_empty() {
+        if next.meta.get("allTimeProjectsRevision").is_some_and(|v| truthy(Some(v)))
+            && !next.periods[2].projects.is_empty()
+        {
             next.meta.insert("allTimeProjectsIncomplete".into(), json!(true));
         }
     }
@@ -1917,9 +2017,7 @@ fn strip_period_text(period: &Value, preserve_titles: bool) -> Value {
         for field in SESSION_TEXT_KEYS {
             session.shift_remove(field);
         }
-        if preserve_titles
-            && let Some(title) = s.get("title").and_then(Value::as_str).filter(|t| !t.is_empty())
-        {
+        if preserve_titles && let Some(title) = s.get("title").and_then(Value::as_str).filter(|t| !t.is_empty()) {
             session.insert("title".into(), json!(normalize_session_title(title)));
         }
         out.insert(key.clone(), Value::Object(session));
@@ -1951,7 +2049,12 @@ pub fn strip_session_text(record: &Value, preserve_titles: bool) -> Value {
 }
 
 /// `mergeSyncDeviceRecord`: revoke saved text before preserving usage.
-pub fn merge_sync_device_record(existing: Option<&DeviceRecord>, incoming: &Value, preserve_titles: bool, now: i64) -> DeviceRecord {
+pub fn merge_sync_device_record(
+    existing: Option<&DeviceRecord>,
+    incoming: &Value,
+    preserve_titles: bool,
+    now: i64,
+) -> DeviceRecord {
     let safe = strip_session_text(incoming, preserve_titles);
     let stripped = existing.map(|e| {
         let mut e = e.clone();
@@ -1961,13 +2064,17 @@ pub fn merge_sync_device_record(existing: Option<&DeviceRecord>, incoming: &Valu
     let mut record = merge_device_record(stripped.as_ref(), &safe, now);
     if preserve_titles && safe.get("limitsOnly") == Some(&Value::Bool(true)) {
         for (index, name) in PERIODS.iter().enumerate() {
-            let period = safe.get(*name).filter(|v| truthy(Some(v))).or_else(|| safe.get("periods").and_then(|p| p.get(*name)));
-            for (key, value) in period.and_then(|p| p.get("sessions")).and_then(Value::as_object).into_iter().flatten() {
+            let period =
+                safe.get(*name).filter(|v| truthy(Some(v))).or_else(|| safe.get("periods").and_then(|p| p.get(*name)));
+            for (key, value) in period.and_then(|p| p.get("sessions")).and_then(Value::as_object).into_iter().flatten()
+            {
                 if !truthy(value.get("title")) {
                     continue;
                 }
                 let Some(session) = normalize_session(value, key) else { continue };
-                if let Some(retained) = record.periods[index].sessions.get_mut(&session_key(&session.client, &session.session_id)) {
+                if let Some(retained) =
+                    record.periods[index].sessions.get_mut(&session_key(&session.client, &session.session_id))
+                {
                     retained.title = session.title;
                 }
             }
@@ -1984,7 +2091,9 @@ pub fn restore_device_history(record: Option<&DeviceRecord>, incoming: &Value) -
     }
     let raw = &incoming["history"];
     let history = if raw.is_null() { Value::Null } else { coerce_history(raw) };
-    if history.pointer("/summary/activeDaysComplete").is_none_or(|v| !truthy(Some(v))) || !history.get("dailyTotals").is_some_and(Value::is_array) {
+    if history.pointer("/summary/activeDaysComplete").is_none_or(|v| !truthy(Some(v)))
+        || !history.get("dailyTotals").is_some_and(Value::is_array)
+    {
         return Some(record.clone());
     }
     let mut out = record.clone();
@@ -1997,7 +2106,9 @@ pub fn is_period_expired(meta: &Obj, name: &str, now: i64) -> bool {
     if name == "allTime" {
         return false;
     }
-    if let Some(end) = meta.get("periodWindows").and_then(|w| w.get(name)).and_then(|w| w.get("endsAt")).filter(|v| truthy(Some(v))) {
+    if let Some(end) =
+        meta.get("periodWindows").and_then(|w| w.get(name)).and_then(|w| w.get("endsAt")).filter(|v| truthy(Some(v)))
+    {
         let end_ms = timestamp_ms(Some(end));
         if end_ms > 0 {
             return now >= end_ms;
@@ -2038,8 +2149,17 @@ pub fn aggregate_devices(devices: &[&DeviceRecord], stale_after_ms: i64, now: i6
         row.insert("ageMs".into(), age.map_or(Value::Null, |a| json!(a)));
         row.insert("stale".into(), json!(stale));
         for key in [
-            "trackedClients", "clientStatus", "clientHealth", "wslStatus", "projectsEnabled", "allTimeProjectsOmitted",
-            "allTimeProjectsIncomplete", "sessionDetailsOmitted", "periodProjectsOmitted", "syncUploadIntervalMs", "periodWindows",
+            "trackedClients",
+            "clientStatus",
+            "clientHealth",
+            "wslStatus",
+            "projectsEnabled",
+            "allTimeProjectsOmitted",
+            "allTimeProjectsIncomplete",
+            "sessionDetailsOmitted",
+            "periodProjectsOmitted",
+            "syncUploadIntervalMs",
+            "periodWindows",
         ] {
             copy_if(&mut row, m, key);
         }
@@ -2052,7 +2172,9 @@ pub fn aggregate_devices(devices: &[&DeviceRecord], stale_after_ms: i64, now: i6
         {
             projects_incomplete = true;
         }
-        for (field, target) in [("sessionDetailsOmitted", &mut session_omitted), ("periodProjectsOmitted", &mut project_omitted)] {
+        for (field, target) in
+            [("sessionDetailsOmitted", &mut session_omitted), ("periodProjectsOmitted", &mut project_omitted)]
+        {
             for (name, c) in m.get(field).and_then(Value::as_object).into_iter().flatten() {
                 if is_period_expired(m, name, now) {
                     continue;
@@ -2122,8 +2244,10 @@ mod tests {
 
     #[test]
     fn normalization_is_idempotent() {
-        let r = record(json!({"deviceId": "a", "today": {"totalTokens": 5, "costUsd": 0.1, "clients": {"Claude Code": 5},
-            "sessions": {"x": {"client": "codex", "sessionId": "x", "totalTokens": 5, "projectLabel": "Repo", "models": {"GPT-5": 5}}}}}));
+        let r = record(
+            json!({"deviceId": "a", "today": {"totalTokens": 5, "costUsd": 0.1, "clients": {"Claude Code": 5},
+            "sessions": {"x": {"client": "codex", "sessionId": "x", "totalTokens": 5, "projectLabel": "Repo", "models": {"GPT-5": 5}}}}}),
+        );
         let again = record(r.to_value());
         assert_eq!(r.to_value(), again.to_value());
         assert_eq!(r.periods[0].clients.get("claude"), Some(&5.0));
@@ -2143,8 +2267,16 @@ mod tests {
     #[test]
     fn limits_only_keeps_usage_and_timestamp() {
         let now = super::super::json::now_ms();
-        let first = merge_device_record(None, &json!({"deviceId": "a", "updatedAt": "2026-05-18T00:00:00.000Z", "today": {"totalTokens": 9}}), now);
-        let next = merge_device_record(Some(&first), &json!({"deviceId": "a", "limitsOnly": true, "updatedAt": "2026-05-18T01:00:00.000Z", "limits": {"providers": []}}), now);
+        let first = merge_device_record(
+            None,
+            &json!({"deviceId": "a", "updatedAt": "2026-05-18T00:00:00.000Z", "today": {"totalTokens": 9}}),
+            now,
+        );
+        let next = merge_device_record(
+            Some(&first),
+            &json!({"deviceId": "a", "limitsOnly": true, "updatedAt": "2026-05-18T01:00:00.000Z", "limits": {"providers": []}}),
+            now,
+        );
         assert_eq!(next.periods[0].total_tokens, 9.0);
         assert_eq!(next.str("updatedAt"), "2026-05-18T00:00:00.000Z");
     }
@@ -2153,8 +2285,16 @@ mod tests {
     fn untracked_clients_are_preserved_for_the_same_day() {
         let now = super::super::json::now_ms();
         let at = iso_from_ms(now);
-        let first = merge_device_record(None, &json!({"deviceId": "a", "updatedAt": at, "trackedClients": ["codex", "claude"], "allTime": {"totalTokens": 10, "clients": {"codex": 4, "claude": 6}}}), now);
-        let next = merge_device_record(Some(&first), &json!({"deviceId": "a", "updatedAt": at, "trackedClients": ["codex"], "allTime": {"totalTokens": 5, "clients": {"codex": 5}}}), now);
+        let first = merge_device_record(
+            None,
+            &json!({"deviceId": "a", "updatedAt": at, "trackedClients": ["codex", "claude"], "allTime": {"totalTokens": 10, "clients": {"codex": 4, "claude": 6}}}),
+            now,
+        );
+        let next = merge_device_record(
+            Some(&first),
+            &json!({"deviceId": "a", "updatedAt": at, "trackedClients": ["codex"], "allTime": {"totalTokens": 5, "clients": {"codex": 5}}}),
+            now,
+        );
         assert_eq!(next.periods[2].total_tokens, 11.0);
         assert_eq!(next.periods[2].clients.get("claude"), Some(&6.0));
     }
@@ -2162,8 +2302,16 @@ mod tests {
     #[test]
     fn aggregate_marks_stale_and_expires_periods() {
         let now = super::super::json::now_ms();
-        let old = merge_device_record(None, &json!({"deviceId": "old", "updatedAt": "2020-01-01T00:00:00.000Z", "receivedAt": "2020-01-01T00:00:00.000Z", "today": {"totalTokens": 3}, "allTime": {"totalTokens": 3}}), now);
-        let fresh = merge_device_record(None, &json!({"deviceId": "fresh", "today": {"totalTokens": 2}, "allTime": {"totalTokens": 2}}), now);
+        let old = merge_device_record(
+            None,
+            &json!({"deviceId": "old", "updatedAt": "2020-01-01T00:00:00.000Z", "receivedAt": "2020-01-01T00:00:00.000Z", "today": {"totalTokens": 3}, "allTime": {"totalTokens": 3}}),
+            now,
+        );
+        let fresh = merge_device_record(
+            None,
+            &json!({"deviceId": "fresh", "today": {"totalTokens": 2}, "allTime": {"totalTokens": 2}}),
+            now,
+        );
         let stats = aggregate_devices(&[&old, &fresh], DEFAULT_STALE_AFTER_MS, now);
         assert_eq!(stats["periods"]["today"]["totalTokens"], 2);
         assert_eq!(stats["periods"]["allTime"]["totalTokens"], 5);

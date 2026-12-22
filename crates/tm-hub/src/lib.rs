@@ -17,6 +17,9 @@ pub mod subscriptions;
 pub mod sync_content;
 pub mod wire;
 
-pub use hub::{DEFAULT_DATA_FILE, DEFAULT_PORT, Hub, HubConfig, HubError, current_hub_build, normalize_hub_host_https_url, resolve_bind_host};
+pub use hub::{
+    DEFAULT_DATA_FILE, DEFAULT_PORT, Hub, HubConfig, HubError, current_hub_build, normalize_hub_host_https_url,
+    resolve_bind_host,
+};
 pub use server::HubHandle;
 pub use sync_content::TitlePolicyRequest;
