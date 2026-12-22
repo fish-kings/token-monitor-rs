@@ -217,7 +217,11 @@ impl NotchView {
                 SummaryItem::Icon { .. } => (if ring { 28. } else { 17. }, 17.),
                 SummaryItem::Text { text, unit, font_style, .. } => {
                     let (family, weight) = summary_font(font_style, FontWeight::MEDIUM);
-                    let w = text_width(window, text, family, weight, 12.);
+                    let w = if styled_run(font_style) {
+                        styled_width(text, font_style, 12., 500)
+                    } else {
+                        text_width(window, text, family, weight, 12.)
+                    };
                     let u = unit.map_or(0., |u| {
                         3. + text_width(window, &t(&format!("notch.{u}")), ui.clone(), FontWeight::MEDIUM, 10.)
                     });
@@ -233,7 +237,13 @@ impl NotchView {
                     let (family, weight) = summary_font(font_style, FontWeight::SEMIBOLD);
                     let text = rows
                         .iter()
-                        .map(|(t, _)| text_width(window, t, family.clone(), weight, 9.))
+                        .map(|(t, _)| {
+                            if styled_run(font_style) {
+                                styled_width(t, font_style, 9., 600)
+                            } else {
+                                text_width(window, t, family.clone(), weight, 9.)
+                            }
+                        })
                         .fold(1.0f32, f32::max);
                     let w = text + if icon.is_some() { 17. + STACK_ICON_GAP } else { 0. };
                     (w, w)
@@ -425,13 +435,65 @@ impl Render for NotchView {
 const STACK_ICON_GAP: f32 = 2.0;
 
 /// `trayTypography.font(item, size, defaultWeight)`: the family and weight.
-/// (`horizontalScale`'s `scaleX` for condensed / menubar has no GPUI text
-/// equivalent; those styles keep their weight and natural width.)
 fn summary_font(style: &str, default: FontWeight) -> (SharedString, FontWeight) {
     match style {
         "compactMono" => ("Menlo".into(), FontWeight::SEMIBOLD),
         "menubar" => (theme::display_font(), FontWeight::BOLD),
         _ => (theme::display_font(), default),
+    }
+}
+
+/// Whether a reading needs the rasterized run: `scaleX(0.86 | 0.92)` for
+/// condensed / menubar and `word-spacing: -.45ch` for compact mono
+/// (`notchText`, `trayTypography.horizontalScale` / `spaceScale`).
+fn styled_run(style: &str) -> bool {
+    matches!(style, "condensed" | "menubar" | "compactMono")
+}
+
+fn text_font(style: &str, size: f32, default_weight: u16) -> crate::native::tray_compose::TextFont {
+    crate::native::tray_compose::TextFont::for_style(style, size, default_weight)
+}
+
+/// The styled run's logical width (`measureTrayText`).
+fn styled_width(text: &str, style: &str, size: f32, default_weight: u16) -> f32 {
+    crate::native::tray_compose::measure(text, &text_font(style, size, default_weight)) + 2.0
+}
+
+/// A rasterized run and its logical size.
+type StyledRun = (std::sync::Arc<Image>, f32, f32);
+
+thread_local! {
+    static RUNS: std::cell::RefCell<std::collections::HashMap<String, StyledRun>> = std::cell::RefCell::default();
+}
+
+/// The styled run as an image (2× backing), cached by content.
+fn styled_run_element(text: &str, style: &str, size: f32, default_weight: u16, color: Rgba) -> AnyElement {
+    const RATIO: f32 = 2.0;
+    let c =
+        ((color.r * 255.0).round() as u8, (color.g * 255.0).round() as u8, (color.b * 255.0).round() as u8, color.a);
+    let key = format!("{text}|{style}|{size}|{default_weight}|{c:?}");
+    let entry = RUNS.with(|runs| {
+        let mut runs = runs.borrow_mut();
+        if runs.len() > 256 {
+            runs.clear();
+        }
+        if let Some(e) = runs.get(&key) {
+            return Some(e.clone());
+        }
+        let font = text_font(style, size, default_weight);
+        let pixmap = crate::native::tray_compose::text_pixmap(text, &font, c, RATIO, size * 1.3)?;
+        let png = crate::native::tray_image::png(&pixmap)?;
+        let e = (
+            std::sync::Arc::new(Image::from_bytes(ImageFormat::Png, png)),
+            pixmap.width() as f32 / RATIO,
+            pixmap.height() as f32 / RATIO,
+        );
+        runs.insert(key, e.clone());
+        Some(e)
+    });
+    match entry {
+        Some((image, w, h)) => img(image).w(px(w)).h(px(h)).flex_none().into_any_element(),
+        None => div().child(text.to_string()).into_any_element(),
     }
 }
 
@@ -484,21 +546,28 @@ fn summary_part(
             .text_size(px(12. * scale))
             .font_weight(summary_font(font_style, FontWeight::MEDIUM).1)
             .whitespace_nowrap()
-            .child(
-                div()
-                    .text_color(if *alert {
-                        theme::red()
-                    } else if *available {
-                        ink.text
-                    } else {
-                        theme::alpha(ink.overlay, 0.32)
-                    })
-                    .child({
-                        let m = *measure;
-                        let format = move |v: f64| m.map_or_else(String::new, |m| m.format(v));
-                        roll(&key, text, measure.map(|m| m.value), &format, 12. * scale, animate)
-                    }),
-            )
+            .child({
+                let color = if *alert {
+                    theme::red()
+                } else if *available {
+                    ink.text
+                } else {
+                    theme::alpha(ink.overlay, 0.32)
+                };
+                if styled_run(font_style) {
+                    // `scaleX` / word spacing: the rasterized run.
+                    styled_run_element(text, font_style, 12. * scale, 500, color)
+                } else {
+                    div()
+                        .text_color(color)
+                        .child({
+                            let m = *measure;
+                            let format = move |v: f64| m.map_or_else(String::new, |m| m.format(v));
+                            roll(&key, text, measure.map(|m| m.value), &format, 12. * scale, animate)
+                        })
+                        .into_any_element()
+                }
+            })
             .when_some(*unit, |el, u| {
                 el.child(
                     div()
@@ -547,9 +616,12 @@ fn summary_part(
                         .line_height(px(10. * scale))
                         .whitespace_nowrap()
                         .children(rows.iter().map(|(text, available)| {
-                            div()
-                                .text_color(if *available { ink.text } else { theme::alpha(ink.overlay, 0.32) })
-                                .child(text.clone())
+                            let color = if *available { ink.text } else { theme::alpha(ink.overlay, 0.32) };
+                            if styled_run(font_style) {
+                                styled_run_element(text, font_style, 9. * scale, 600, color)
+                            } else {
+                                div().text_color(color).child(text.clone()).into_any_element()
+                            }
                         })),
                 )
                 .into_any_element()

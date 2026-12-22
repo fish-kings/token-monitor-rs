@@ -175,6 +175,19 @@ pub fn draw_text(pixmap: &mut Pixmap, text: &str, x: f32, y: f32, align: Align, 
     }
 }
 
+/// One line of styled text as an image at `pixel_ratio` (for surfaces whose
+/// text engine has no `scaleX` / word spacing: the notch's condensed,
+/// menubar and compact-mono readings). Returns the pixmap; its logical
+/// size is the pixel size over `pixel_ratio`.
+pub fn text_pixmap(text: &str, font: &TextFont, color: Rgba, pixel_ratio: f32, line_height: f32) -> Option<Pixmap> {
+    let scaled = TextFont { size: font.size * pixel_ratio, ..*font };
+    let width = (measure(text, &scaled).ceil() + 2.0).max(1.0);
+    let height = (line_height * pixel_ratio).ceil().max(1.0);
+    let mut pixmap = Pixmap::new(width as u32, height as u32)?;
+    draw_text(&mut pixmap, text, 1.0, height / 2.0, Align::Left, &scaled, color);
+    Some(pixmap)
+}
+
 /// `drawTrayFallbackMark`: Σ for the app, else the id's first letter.
 fn draw_fallback_mark(pixmap: &mut Pixmap, value: &str, x: f32, y: f32, size: f32, color: Rgba) {
     let mark = if value == "app" {
@@ -488,6 +501,20 @@ mod tests {
         let mut pixmap = Pixmap::new(200, 48).unwrap();
         draw_text(&mut pixmap, "42", 2.0, 25.0, Align::Left, &font, (255, 255, 255, 1.0));
         assert!(pixmap.pixels().iter().any(|p| p.alpha() > 200));
+    }
+
+    // trayTypography.js horizontalScale: condensed runs are 86% as wide.
+    #[::core::prelude::v1::test]
+    fn styled_run_images_keep_the_condensed_width() {
+        let normal =
+            text_pixmap("$1,502.72", &TextFont::for_style("normal", 12.0, 500), (255, 255, 255, 1.0), 2.0, 16.0)
+                .unwrap();
+        let condensed =
+            text_pixmap("$1,502.72", &TextFont::for_style("condensed", 12.0, 500), (255, 255, 255, 1.0), 2.0, 16.0)
+                .unwrap();
+        let ratio = (condensed.width() - 2) as f32 / (normal.width() - 2) as f32;
+        assert!((ratio - 0.86).abs() < 0.03, "{ratio}");
+        assert!(condensed.pixels().iter().any(|p| p.alpha() > 200));
     }
 
     #[::core::prelude::v1::test]
