@@ -391,7 +391,7 @@ pub fn device_view_record(row: &Value, period: &str) -> tm_core::device::DeviceR
     let kind_id = s("deviceKind");
     DeviceRecord {
         device_id: s("deviceId"),
-        display_name: String::new(),
+        display_name: s("displayName"),
         hostname: s("hostname"),
         platform: s("platform"),
         os_name: s("osName"),
@@ -404,7 +404,7 @@ pub fn device_view_record(row: &Value, period: &str) -> tm_core::device::DeviceR
         period: DevicePeriod {
             total_tokens: as_number(p.get("totalTokens")).max(0.0).round() as u64,
             cost_usd: as_number(p.get("costUsd")),
-            unpriced_tokens: 0,
+            unpriced_tokens: as_number(p.get("unpricedTokens")).max(0.0).round() as u64,
             clients: num_map(&p["clients"]),
             client_models: p["clientModels"]
                 .as_object()

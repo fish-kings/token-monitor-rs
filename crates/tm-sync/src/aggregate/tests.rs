@@ -216,6 +216,15 @@ fn devices_sort_by_id_and_convert_for_the_view() {
 }
 
 #[test]
+fn device_view_record_keeps_display_name_and_unpriced_tokens() {
+    let row = json!({ "deviceId": "d1", "displayName": "Studio", "hostname": "h",
+        "periods": { "today": { "totalTokens": 10, "costUsd": 0.5, "unpricedTokens": 4 } } });
+    let view = device_view_record(&row, "today");
+    assert_eq!(view.label(), "Studio");
+    assert_eq!(view.period.unpriced_tokens, 4);
+}
+
+#[test]
 fn sessions_are_labeled_with_their_single_source_device() {
     let now = ms("2026-05-30T00:01:00.000Z");
     let device = |id: &str, keys: &[&str]| {

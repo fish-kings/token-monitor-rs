@@ -81,6 +81,41 @@ pub fn send(transport: &dyn Transport, request: Request, timeout_ms: u64) -> Res
     transport.execute(&request, Duration::from_millis(timeout_ms))
 }
 
+/// `encodeURIComponent`.
+pub fn encode_uri_component(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for b in value.bytes() {
+        if b.is_ascii_alphanumeric() || b"-_.!~*'()".contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// Request timeout for a device removal.
+pub const DELETE_DEVICE_TIMEOUT_MS: u64 = 10_000;
+
+/// `deleteDeviceFromHub(deviceId)`: `DELETE /api/devices/:id` with the shared
+/// secret. A 404 (already gone) counts as success.
+pub fn delete_device(transport: &dyn Transport, endpoint: &HubEndpoint, device_id: &str) -> anyhow::Result<()> {
+    if !endpoint.is_configured() {
+        return Ok(());
+    }
+    let mut request = Request::get(endpoint.endpoint(&format!("/api/devices/{}", encode_uri_component(device_id))));
+    request.method = reqwest::Method::DELETE;
+    request.timeout_ms = DELETE_DEVICE_TIMEOUT_MS;
+    for (name, value) in endpoint.auth_headers() {
+        request = request.header(name, value);
+    }
+    let response = send(transport, request, DELETE_DEVICE_TIMEOUT_MS).map_err(|e| anyhow::anyhow!("{e}"))?;
+    if !response.ok() && response.status != 404 {
+        anyhow::bail!("DELETE {}", response.status);
+    }
+    Ok(())
+}
+
 /// `response.json()` or `None`.
 pub fn json_body(response: &Response) -> Option<Value> {
     serde_json::from_slice(&response.body).ok()

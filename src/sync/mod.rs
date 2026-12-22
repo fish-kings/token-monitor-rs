@@ -10,8 +10,9 @@
 //!   record (`composeLocalSyncStats`).
 //! - `host`: an embedded tm-hub listens on the LAN (or loopback behind an
 //!   HTTPS proxy) and ingests the local device in-process.
-//! - `icloud`: reserved for the iCloud Drive runtime (tm-sync `icloud`),
-//!   not started yet.
+//! - `icloud`: the local record goes to the file-backed iCloud Drive
+//!   runtime (tm-sync `icloud`, see [`icloud`]); its reconciled stats feed
+//!   the views. `TOKEN_MONITOR_ICLOUD_ROOT` redirects the container.
 //!
 //! Background threads report through one channel drained on the UI thread;
 //! every event carries the runtime generation, so a stopped runtime cannot
@@ -20,20 +21,26 @@
 //!
 //! `TOKEN_MONITOR_DEMO=1` never touches the network or the credential
 //! store: `local` mode shows the demo fleet aggregated in-process, `host`
-//! mode starts the embedded Hub on loopback (temporary data file) and
+//! mode starts the embedded Hub on loopback at the configured port
+//! (temporary data file) and
 //! ingests the fleet into it, `client` mode stays "not configured".
 
+pub mod content;
 pub mod coordinator;
 pub mod demo;
 pub mod host;
+pub mod icloud;
 pub mod period;
+pub mod profiles;
 pub mod secrets;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use gpui_kit::*;
 use serde_json::{Value, json};
+use tm_core::limits::model::LimitsSummary;
 use tm_core::usage::Period;
 use tm_core::{PeriodKind, UsageSummary};
 use tm_limits::credentials::Secret;
@@ -42,6 +49,7 @@ use tm_sync::client::scheduler::SyncUploadScheduler;
 use tm_sync::client::stream::{StatsStream, StreamUpdate};
 use tm_sync::client::uploader::{SyncUploader, UploadOptions};
 use tm_sync::client::{HubEndpoint, default_transport};
+use tm_sync::icloud::RuntimeStatus;
 use tm_sync::interval::DEFAULT_STALE_AFTER_MS;
 
 use crate::app::TokenMonitor;
@@ -68,6 +76,7 @@ enum Runtime {
     Client {
         scheduler: SyncUploadScheduler,
         _stream: StatsStream,
+        endpoint: HubEndpoint,
     },
     Host {
         handle: Arc<tm_hub::HubHandle>,
@@ -75,6 +84,7 @@ enum Runtime {
         /// The loopback demo Hub's temporary data file.
         demo_path: Option<std::path::PathBuf>,
     },
+    Icloud(icloud::Started),
 }
 
 impl Runtime {
@@ -82,7 +92,7 @@ impl Runtime {
     /// Hub, which must not block the UI.
     fn shutdown(self) {
         std::thread::spawn(move || match self {
-            Runtime::Client { mut scheduler, _stream } => {
+            Runtime::Client { mut scheduler, _stream, .. } => {
                 scheduler.stop();
                 drop(_stream);
             }
@@ -96,6 +106,7 @@ impl Runtime {
                     }
                 }
             }
+            Runtime::Icloud(started) => icloud::stop(started),
         });
     }
 }
@@ -124,6 +135,20 @@ enum SyncEvent {
         endpoint: HubEndpoint,
     },
     HostSecret(Secret),
+    /// A sync-content status (`onSyncContentPush` / request result).
+    ContentStatus {
+        status: Value,
+        message: String,
+    },
+    IcloudStarted(Box<icloud::Started>),
+    IcloudStatus(Box<RuntimeStatus>),
+    /// The iCloud record under the current id is visible; these former
+    /// identities were tombstoned.
+    RetiredPublished(Vec<String>),
+    /// A device removal finished (`deleteDeviceFromCurrentSync`).
+    DeviceRemoved {
+        id: String,
+    },
     SecretSaved {
         which: HubSecret,
         ok: bool,
@@ -162,6 +187,23 @@ pub struct SyncState {
     pub last_upload_at: Option<i64>,
     pub upload_failed: bool,
     pub save_error: Option<&'static str>,
+    /// The iCloud runtime's status (`getStatus()`), in iCloud mode.
+    pub icloud: Option<RuntimeStatus>,
+    /// `devicesBeingDeleted`
+    pub removing: BTreeSet<String>,
+    /// The aggregate's limits (`stats.limits`), what the Limits view shows
+    /// in a shared mode.
+    pub limits: Option<LimitsSummary>,
+    /// `historyEnabled` as the iCloud runtime reads it.
+    history_enabled: Arc<AtomicBool>,
+    /// Additional sync (created on first use).
+    content: Option<content::Content>,
+    /// `getSyncContentStatus()` for the current destination.
+    pub content_status: Option<Value>,
+    /// A sync-content request is running (`busy`).
+    pub content_busy: bool,
+    /// `message`: the last sync-content error key.
+    pub content_message: String,
 }
 
 impl SyncState {
@@ -260,7 +302,13 @@ impl TokenMonitor {
             projects_enabled: self.settings.collect.projects,
             tracked_clients: &self.settings.collect.clients,
             limits: self.limits.received.then_some(&self.limits.summary),
-            history: None,
+            history: self
+                .trends
+                .history
+                .as_ref()
+                .filter(|_| self.settings.history_enabled)
+                .map(tm_sync::record::history_json),
+            history_disabled: !self.settings.history_enabled,
             period_windows: Some(compute_period_windows(collected)),
             sync_upload_interval_ms: Some(interval),
         };
@@ -287,16 +335,32 @@ impl TokenMonitor {
         self.sync.build = None;
         self.sync.last_upload_at = None;
         self.sync.upload_failed = false;
+        self.sync.icloud = None;
+        self.sync.removing.clear();
+        self.sync.limits = None;
+        self.sync.content_status = None;
+        self.sync.content_message.clear();
+        if !matches!(mode, HubMode::Client | HubMode::Host) && self.sync.content.is_some() {
+            self.set_sync_content_context(Value::Null, cx);
+        }
+        self.sync.history_enabled.store(self.settings.history_enabled, Ordering::Relaxed);
         self.ensure_sync_channel(cx);
         let Some(sender) = self.sync.sender.clone() else { return };
         let demo = crate::app::demo_mode_requested();
         match mode {
             HubMode::Local if demo => self.apply_demo_fleet(),
-            HubMode::Local | HubMode::Icloud => {}
+            HubMode::Local => {}
+            HubMode::Icloud => self.start_icloud(generation, sender, demo, cx),
             HubMode::Client => {
                 if demo {
-                    self.sync.client_secret_set = Some(false);
+                    self.sync.client_secret_set.get_or_insert(false);
                 } else {
+                    // `initializeHubProfiles`: adopt the live connection.
+                    let ops = profiles::initialize(&mut self.settings.sync, &self.settings.device_id);
+                    if !ops.is_empty() {
+                        self.save_settings();
+                        cx.background_executor().spawn(async move { profiles::run(&ops) }).detach();
+                    }
                     let url = self.settings.sync.hub_url.trim().to_string();
                     cx.background_executor()
                         .spawn(async move {
@@ -333,6 +397,8 @@ impl TokenMonitor {
                             this.handle_sync_event(event, cx);
                         } else if let SyncEvent::HostStarted { handle, listener, demo_path } = event {
                             Runtime::Host { handle, listener, demo_path }.shutdown();
+                        } else if let SyncEvent::IcloudStarted(started) = event {
+                            Runtime::Icloud(*started).shutdown();
                         }
                     })
                     .is_ok();
@@ -374,6 +440,10 @@ impl TokenMonitor {
                     Vec::new()
                 };
                 let stats = handle.get_stats();
+                let device = self.local_device_id().unwrap_or_default();
+                let url = format!("http://127.0.0.1:{}", handle.local_addr().port());
+                let secret = self.sync.host_secret.as_ref().map(|s| s.expose().to_string());
+                self.set_sync_content_context(content::context("host", &url, secret.as_deref(), &device), cx);
                 self.sync.runtime = Some(Runtime::Host { handle, listener, demo_path });
                 self.sync.hub_stats = Some(stats);
                 self.publish_local_device(false);
@@ -384,8 +454,48 @@ impl TokenMonitor {
                 self.sync.host.error = Some((code, message));
             }
             SyncEvent::Build(probe) => self.sync.build = Some(probe),
-            SyncEvent::ClientReady { endpoint } => self.start_client(endpoint, cx),
+            SyncEvent::ClientReady { endpoint } => {
+                let device = self.local_device_id().unwrap_or_default();
+                let ctx = content::context("client", &endpoint.url, endpoint.secret.as_deref(), &device);
+                self.set_sync_content_context(ctx, cx);
+                self.start_client(endpoint, cx);
+            }
             SyncEvent::HostSecret(secret) => self.sync.host_secret = Some(secret),
+            SyncEvent::ContentStatus { status, message } => {
+                self.sync.content_busy = false;
+                self.sync.content_message = message;
+                self.sync.content_status = Some(status);
+            }
+            SyncEvent::IcloudStarted(started) => {
+                if self.settings.sync.icloud_writer_id.is_empty() {
+                    self.settings.sync.icloud_writer_id = started.writer_id.clone();
+                    if !crate::app::demo_mode_requested() {
+                        self.save_settings();
+                    }
+                }
+                self.sync.icloud = Some(started.runtime.status());
+                self.sync.stream_connected = self.sync.icloud.as_ref().is_some_and(|s| s.state == "available");
+                let stats = started.runtime.stats();
+                self.sync.runtime = Some(Runtime::Icloud(*started));
+                if let Some(stats) = stats {
+                    self.sync.hub_stats = Some(stats);
+                }
+                self.publish_local_device(false);
+            }
+            SyncEvent::IcloudStatus(status) => {
+                self.sync.stream_connected = status.state == "available";
+                self.sync.icloud = Some(*status);
+            }
+            SyncEvent::RetiredPublished(retired) => {
+                let before = self.settings.sync.icloud_retired_device_ids.len();
+                self.settings.sync.icloud_retired_device_ids.retain(|id| !retired.contains(id));
+                if before != self.settings.sync.icloud_retired_device_ids.len() && !crate::app::demo_mode_requested() {
+                    self.save_settings();
+                }
+            }
+            SyncEvent::DeviceRemoved { id } => {
+                self.sync.removing.remove(&id);
+            }
             SyncEvent::SecretSaved { which, ok } => match which {
                 HubSecret::Client => self.sync.client_secret_set = Some(ok),
                 HubSecret::Host => {
@@ -407,12 +517,18 @@ impl TokenMonitor {
         let upload_endpoint = endpoint.clone();
         let upload_sender = sender.clone();
         let upload_transport = transport.clone();
-        let titles = self.settings.sync.hub_sync_session_titles;
+        // `prepareUpload()`: titles only with this device's consent for this Hub.
+        let content = self.sync_content().clone();
         let scheduler = SyncUploadScheduler::new(
             self.settings.sync.sync_upload_interval_ms,
             Box::new(move |summary: &Value| {
                 let mut uploader = uploader.lock().unwrap_or_else(|e| e.into_inner());
-                let options = UploadOptions { sync_session_titles: titles, ..UploadOptions::default() };
+                let (titles, generation_id) = content.upload_permission();
+                let options = UploadOptions {
+                    sync_session_titles: titles,
+                    session_title_sync_generation: generation_id,
+                    ..UploadOptions::default()
+                };
                 let result =
                     uploader.upload(upload_transport.as_ref(), &upload_endpoint, summary, &options, &|_| {}, now_ms());
                 let ok = matches!(&result, Ok(outcome) if outcome.response.ok());
@@ -435,7 +551,7 @@ impl TokenMonitor {
             };
             let _ = stream_sender.send_blocking((generation, event));
         });
-        self.sync.runtime = Some(Runtime::Client { scheduler, _stream: stream });
+        self.sync.runtime = Some(Runtime::Client { scheduler, _stream: stream, endpoint: endpoint.clone() });
         // `getHubBuildStatus`: the unauthenticated health probe.
         let url = endpoint.url.clone();
         cx.background_executor()
@@ -508,7 +624,9 @@ impl TokenMonitor {
                 let config = tm_hub::HubConfig {
                     // The demo Hub never leaves loopback.
                     host: if demo { "127.0.0.1".into() } else { "0.0.0.0".into() },
-                    port: if demo { 0 } else { settings.hub_host_port },
+                    // The configured port in every mode, so the status row
+                    // (`info.listeningPort`) and the Port field agree.
+                    port: settings.hub_host_port,
                     secret,
                     data_path,
                     https_url: if demo { String::new() } else { settings.hub_host_https_url.clone() },
@@ -541,6 +659,144 @@ impl TokenMonitor {
                             sender.send((generation, SyncEvent::HostFailed { code: code.into(), message: text })).await;
                     }
                 }
+            })
+            .detach();
+    }
+
+    /// iCloud mode (`startIcloudCollector`): persist the writer identity,
+    /// then start the file-backed runtime off the UI thread.
+    fn start_icloud(
+        &mut self,
+        generation: u64,
+        sender: async_channel::Sender<(u64, SyncEvent)>,
+        demo: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !cfg!(target_os = "macos") {
+            return;
+        }
+        // The local device may still be detecting: resolve the id off the UI
+        // thread. The writer owns deletion snapshots across Device ID edits
+        // and is persisted once known (`IcloudStarted`).
+        let configured_id = self.settings.device_id.clone();
+        let writer_id = self.settings.sync.icloud_writer_id.clone();
+        let demo_seed = demo.then(|| {
+            let s = &self.summary;
+            demo::remote_records([s.today.totals.tokens, s.month.totals.tokens, s.all_time.totals.tokens], now_ms())
+        });
+        let mut request = icloud::StartRequest {
+            device_id: String::new(),
+            writer_id,
+            retired_device_ids: self.settings.sync.icloud_retired_device_ids.clone(),
+            history_enabled: self.sync.history_enabled.clone(),
+            demo_seed,
+            generation,
+        };
+        self.sync.icloud = None;
+        cx.background_executor()
+            .spawn(async move {
+                let mut detected = configured_id;
+                for _ in 0..100 {
+                    if detected.is_some() {
+                        break;
+                    }
+                    detected = local_device().map(|d| d.record(None).device_id);
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                let Some(device_id) = detected.filter(|id| !id.is_empty()) else { return };
+                if request.writer_id.is_empty() {
+                    request.writer_id = device_id.clone();
+                }
+                request.device_id = device_id;
+                let stats_sender = sender.clone();
+                let status_sender = sender.clone();
+                let started = icloud::start(
+                    request,
+                    Arc::new(move |stats: &Value| {
+                        let _ = stats_sender.send_blocking((generation, SyncEvent::Stats(stats.clone())));
+                    }),
+                    Arc::new(move |status: &RuntimeStatus| {
+                        let _ = status_sender
+                            .send_blocking((generation, SyncEvent::IcloudStatus(Box::new(status.clone()))));
+                    }),
+                );
+                let _ = sender.send((generation, SyncEvent::IcloudStarted(Box::new(started)))).await;
+            })
+            .detach();
+    }
+
+    /// `retainIcloudDeviceIdentity(previous, next)`: leaving iCloud mode or
+    /// changing the Device ID there retires the former identity.
+    pub(crate) fn retain_icloud_identity(&mut self, previous_mode: HubMode, previous_id: Option<String>) {
+        if previous_mode != HubMode::Icloud {
+            return;
+        }
+        let changed = previous_id != self.settings.device_id || self.settings.sync.hub_mode != HubMode::Icloud;
+        let previous = previous_id.or_else(|| local_device().map(|d| d.record(None).device_id));
+        if let Some(id) = previous.filter(|id| changed && !id.is_empty())
+            && !self.settings.sync.icloud_retired_device_ids.contains(&id)
+        {
+            self.settings.sync.icloud_retired_device_ids.push(id);
+        }
+    }
+
+    /// `deleteDeviceFromCurrentSync(deviceId)`: remove a stale remote device
+    /// (Hub `DELETE /api/devices/:id`, an iCloud tombstone, or the hosted
+    /// Hub's store). The local device and fresh devices are never removed.
+    pub(crate) fn remove_sync_device(&mut self, device_id: String, cx: &mut Context<Self>) {
+        let id = device_id.trim().to_string();
+        let local = self.local_device_id().unwrap_or_default();
+        let target = self.sync.device_rows().iter().find(|d| d["deviceId"].as_str() == Some(id.as_str()));
+        if id.is_empty() || id == local || !target.is_some_and(|d| d["stale"] == Value::Bool(true)) {
+            return;
+        }
+        if !self.sync.removing.insert(id.clone()) {
+            return;
+        }
+        let generation = self.sync.generation;
+        let Some(sender) = self.sync.sender.clone() else { return };
+        enum Target {
+            Hub(HubEndpoint),
+            Host(Arc<tm_hub::HubHandle>),
+            Icloud(tm_sync::icloud::IcloudSyncRuntime),
+        }
+        let target = match &self.sync.runtime {
+            Some(Runtime::Client { endpoint, .. }) => Target::Hub(endpoint.clone()),
+            Some(Runtime::Host { handle, .. }) => Target::Host(handle.clone()),
+            Some(Runtime::Icloud(started)) => Target::Icloud(started.runtime.clone()),
+            None => {
+                // Demo `local` fleet: drop it from the in-process aggregate.
+                if crate::app::demo_mode_requested()
+                    && let Some(stats) = self.sync.hub_stats.as_mut()
+                    && let Some(devices) = stats["devices"].as_array()
+                {
+                    let records: Vec<Value> =
+                        devices.iter().filter(|d| d["deviceId"].as_str() != Some(id.as_str())).cloned().collect();
+                    let mut next = tm_sync::aggregate::aggregate_devices(&records, DEFAULT_STALE_AFTER_MS, now_ms());
+                    next["staleAfterMs"] = json!(DEFAULT_STALE_AFTER_MS);
+                    *stats = next;
+                    self.recompose_sync_stats();
+                }
+                self.sync.removing.remove(&id);
+                cx.notify();
+                return;
+            }
+        };
+        cx.notify();
+        cx.background_executor()
+            .spawn(async move {
+                match target {
+                    Target::Hub(endpoint) => {
+                        let _ = tm_sync::client::delete_device(default_transport().as_ref(), &endpoint, &id);
+                    }
+                    Target::Host(handle) => {
+                        let _ = handle.delete_device(&id);
+                    }
+                    Target::Icloud(runtime) => {
+                        let _ = runtime.delete_device(&id);
+                    }
+                }
+                let _ = sender.send((generation, SyncEvent::DeviceRemoved { id })).await;
             })
             .detach();
     }
@@ -591,6 +847,25 @@ impl TokenMonitor {
                     }
                 });
             }
+            Some(Runtime::Icloud(started)) => {
+                // `visibleSummary`: iCloud has no upload cadence.
+                let mut summary = record;
+                summary["syncUploadIntervalMs"] = json!(0);
+                let local_id = summary["deviceId"].as_str().unwrap_or("").to_string();
+                let retired = self.settings.sync.icloud_retired_device_ids.clone();
+                let write = started.runtime.write_device(&summary, &retired);
+                let generation = self.sync.generation;
+                let sender = self.sync.sender.clone();
+                std::thread::spawn(move || {
+                    let ok = write.wait();
+                    if let Some(sender) = sender {
+                        let _ = sender.send_blocking((generation, SyncEvent::Uploaded { ok, at: now_ms() }));
+                        if ok && !retired.is_empty() && !local_id.is_empty() {
+                            let _ = sender.send_blocking((generation, SyncEvent::RetiredPublished(retired)));
+                        }
+                    }
+                });
+            }
             None => {}
         }
     }
@@ -610,6 +885,7 @@ impl TokenMonitor {
         let Some(hub) = self.sync.hub_stats.as_ref() else {
             self.sync.stats = None;
             self.sync.summary = None;
+            self.sync.limits = None;
             self.sync.ranges.clear();
             self.sync.range_devices.clear();
             return;
@@ -630,6 +906,7 @@ impl TokenMonitor {
             }
         }
         self.sync.summary = Some(period::summary_from_stats(&stats));
+        self.sync.limits = stats.get("limits").filter(|l| l.is_object()).map(LimitsSummary::from_value);
         let ranges = self.synced_history_ranges(&stats, now);
         self.sync.ranges = ranges.iter().map(|(k, rows)| (*k, coordinator::merged_fallback_period(rows))).collect();
         self.sync.range_devices = ranges;
@@ -686,31 +963,74 @@ impl TokenMonitor {
         }
     }
 
-    /// Save a client secret (`None` clears it) and reconnect.
-    pub(crate) fn save_hub_secret(&mut self, value: Option<String>, cx: &mut Context<Self>) {
-        if crate::app::demo_mode_requested() {
-            self.sync.client_secret_set = Some(value.is_some());
-            cx.notify();
+    /// The Additional sync runtime (one per app run).
+    pub(crate) fn sync_content(&mut self) -> &content::Content {
+        self.sync.content.get_or_insert_with(|| content::Content::new(crate::app::demo_mode_requested()))
+    }
+
+    /// `syncContentContext()` changed: rebind and refresh the status.
+    fn set_sync_content_context(&mut self, ctx: Value, cx: &mut Context<Self>) {
+        let content = self.sync_content().clone();
+        let generation = self.sync.generation;
+        let Some(sender) = self.sync.sender.clone() else { return };
+        let refresh = !ctx.is_null();
+        cx.background_executor()
+            .spawn(async move {
+                let status = content.set_context(ctx);
+                let status = if refresh { content.status(true) } else { status };
+                let _ = sender.send((generation, SyncEvent::ContentStatus { status, message: String::new() })).await;
+            })
+            .detach();
+    }
+
+    /// Run one sync-content request off the UI thread and report its status
+    /// (`run(action)`); `{ok, status, error}` results carry the error key.
+    pub(crate) fn run_sync_content(
+        &mut self,
+        action: impl FnOnce(&content::Content) -> Value + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        if self.sync.content_busy {
             return;
         }
+        let content = self.sync_content().clone();
         let generation = self.sync.generation;
-        cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move { secrets::write(HubSecret::Client, value.as_deref()).map(|_| value.is_some()) })
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                match result {
-                    Ok(set) => {
-                        this.sync.client_secret_set = Some(set);
-                        this.sync.save_error = None;
-                        if this.sync.generation == generation && this.settings.sync.hub_mode == HubMode::Client {
-                            this.start_sync(cx);
-                        }
-                    }
-                    Err(_) => this.sync.save_error = Some("settings.sync.saveFailed"),
+        let Some(sender) = self.sync.sender.clone() else { return };
+        self.sync.content_busy = true;
+        self.sync.content_message.clear();
+        cx.notify();
+        cx.background_executor()
+            .spawn(async move {
+                let result = action(&content);
+                let (status, message) = if result.get("status").is_some() {
+                    let ok = result["ok"] == Value::Bool(true);
+                    let error = result["error"].as_str().unwrap_or("unreachable").to_string();
+                    (result["status"].clone(), if ok { String::new() } else { error })
+                } else {
+                    (result, String::new())
+                };
+                let _ = sender.send((generation, SyncEvent::ContentStatus { status, message })).await;
+            })
+            .detach();
+    }
+
+    /// Run a Hub profile change's secret moves, then reconnect.
+    pub(crate) fn apply_secret_ops(&mut self, ops: Vec<profiles::SecretOp>, cx: &mut Context<Self>) {
+        if crate::app::demo_mode_requested() {
+            // The demo never touches the credential store.
+            for op in &ops {
+                if let profiles::SecretOp::SetClient(value) = op {
+                    self.sync.client_secret_set = Some(value.is_some());
                 }
-                cx.notify();
+            }
+            self.start_sync(cx);
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_executor().spawn(async move { profiles::run(&ops) }).await;
+            let _ = this.update(cx, |this, cx| {
+                this.sync.save_error = result.is_err().then_some("settings.sync.saveFailed");
+                this.start_sync(cx);
             });
         })
         .detach();
@@ -827,6 +1147,14 @@ mod tests {
             probe_hub_build(transport.as_ref(), &format!("http://127.0.0.1:{}", handle.local_addr().port()), 2000);
         assert_eq!(probe.runtime, "node-hub");
         assert_eq!(probe.deployment.as_deref(), Some("app"));
+        // `deleteDeviceFromHub`: DELETE /api/devices/:id (404 counts as done).
+        let base = format!("http://127.0.0.1:{}", handle.local_addr().port());
+        let endpoint = HubEndpoint::new(&base, Some(&secret));
+        tm_sync::client::delete_device(transport.as_ref(), &endpoint, "client").unwrap();
+        tm_sync::client::delete_device(transport.as_ref(), &endpoint, "client").unwrap();
+        assert_eq!(handle.get_stats()["devices"].as_array().unwrap().len(), 1);
+        let wrong = HubEndpoint::new(&base, Some("wrong"));
+        assert!(tm_sync::client::delete_device(transport.as_ref(), &wrong, "host").is_err());
         handle.stop().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -103,11 +103,7 @@ impl TokenMonitor {
                         .unwrap_or_default();
                     row["periods"]["range"] = period;
                 }
-                let mut record = tm_sync::aggregate::device_view_record(&row, name);
-                record.display_name = row["displayName"].as_str().unwrap_or("").to_string();
-                record.period.unpriced_tokens =
-                    row["periods"][name]["unpricedTokens"].as_f64().unwrap_or(0.0).max(0.0) as u64;
-                record
+                tm_sync::aggregate::device_view_record(&row, name)
             })
             .collect();
         device::sort_devices(&mut devices);

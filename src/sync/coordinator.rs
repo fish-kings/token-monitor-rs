@@ -14,11 +14,11 @@ use tm_core::usage::Period;
 
 // ------------------------------------------------------------ limits glue
 //
-// The rewrite's limits runtime (tm-limits) invalidates on settings and
-// credential changes itself; these decisions are kept for parity with the
-// desktop main process and are exercised by tests until a caller needs them.
+// `settingsLimitInvalidationPlan` drives credential-change invalidation
+// (`TokenMonitor::refresh_limit_provider`). `limitRefreshOutcome` maps a
+// runtime answer; the rewrite's limits service refreshes fire-and-forget, so
+// it has no caller yet (tests keep it in parity).
 
-#[allow(dead_code)]
 /// One limits invalidation (`settingsLimitInvalidationPlan` entries).
 #[derive(Debug, Clone, PartialEq)]
 pub struct LimitInvalidation {
@@ -30,7 +30,6 @@ pub struct LimitInvalidation {
     pub clear: bool,
 }
 
-#[allow(dead_code)]
 /// `settingsLimitInvalidationPlan(runtimeChange, ensureProvider)`:
 /// `scopes` are `(provider, preserveReadings)`.
 pub fn settings_limit_invalidation_plan(scopes: &[(String, bool)], ensure_provider: &str) -> Vec<LimitInvalidation> {
@@ -115,6 +114,7 @@ fn bucket(value: &Value) -> Bucket {
         cache_read: count(value.get("cacheReadTokens")),
         cache_write: count(value.get("cacheWriteTokens")),
         output: count(value.get("outputTokens")),
+        unclassified: count(value.get("unclassifiedTokens")),
     }
 }
 
@@ -138,6 +138,7 @@ pub fn history_from_json(history: &Value) -> Option<History> {
                 cache_read: count(row.get("cacheReadTokens")),
                 cache_write: count(row.get("cacheWriteTokens")),
                 output: count(row.get("outputTokens")),
+                unclassified: count(row.get("unclassifiedTokens")),
                 active_time_ms: count(row.get("activeTimeMs")),
                 per_client: buckets(row.get("perClient")),
                 per_model: buckets(row.get("perModel")),

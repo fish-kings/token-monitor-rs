@@ -102,6 +102,8 @@ pub struct Bucket {
     pub cache_read: u64,
     pub cache_write: u64,
     pub output: u64,
+    /// `unclassifiedTokens`: tokens whose input/output split is unknown.
+    pub unclassified: u64,
 }
 
 impl Bucket {
@@ -113,6 +115,7 @@ impl Bucket {
         self.cache_read += other.cache_read;
         self.cache_write += other.cache_write;
         self.output += other.output;
+        self.unclassified += other.unclassified;
     }
 }
 
@@ -128,6 +131,8 @@ pub struct Day {
     pub cache_read: u64,
     pub cache_write: u64,
     pub output: u64,
+    /// `unclassifiedTokens`; `tokenComponentsAvailable` is `unclassified == 0`.
+    pub unclassified: u64,
     pub active_time_ms: u64,
     pub per_client: BTreeMap<String, Bucket>,
     pub per_model: BTreeMap<String, Bucket>,
@@ -316,6 +321,15 @@ pub fn parse_graph(raw: &Value) -> Graph {
                 cache_read: count(tokens_obj.map(|t| first_num(t, &["cacheRead", "cache_read"])).unwrap_or(0.0)),
                 cache_write: count(tokens_obj.map(|t| first_num(t, &["cacheWrite", "cache_write"])).unwrap_or(0.0)),
                 output: count(sum_output(tokens_obj, &client)),
+                unclassified: tokens.min(count(
+                    match ["unclassifiedTokens", "unclassified_tokens"].iter().find_map(|k| c.get(*k)) {
+                        Some(explicit) => num(Some(explicit)),
+                        None if tokens > 0 && c.get("tokenComponentsAvailable") == Some(&Value::Bool(false)) => {
+                            tokens as f64
+                        }
+                        None => 0.0,
+                    },
+                )),
             };
             day.tokens += bucket.tokens;
             day.cost += bucket.cost;
@@ -324,6 +338,7 @@ pub fn parse_graph(raw: &Value) -> Graph {
             day.cache_read += bucket.cache_read;
             day.cache_write += bucket.cache_write;
             day.output += bucket.output;
+            day.unclassified += bucket.unclassified;
             day.per_client.entry(client).or_default().add(&bucket);
             let model_bucket = Bucket { messages: 0, ..bucket };
             day.per_model.entry(model).or_default().add(&model_bucket);

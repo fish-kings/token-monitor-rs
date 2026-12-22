@@ -93,6 +93,12 @@ token-monitor-rs/
   - **界面**：Limits 视图（按目录/所选顺序、多账号分组、过期变灰、未登录行）、Home 额度模块（rows/text/bars 三种布局）、额度历史卡片窗口（悬停 160ms 打开、点击固定、走势图 + 14 天柱状图）、设置 → AI 工具额度（开关、拖拽排序、搜索、凭据输入只显示“已设置”、刷新间隔）、`showLimitUsed`；演示数据（`TOKEN_MONITOR_DEMO=1`）。
   - **隐私**：只读其他工具的凭据来源，不刷新回写、不登录/登出（MiniMax 不再调用 `mcode` 续期）；加密用 RustCrypto（aes-gcm、sha2、hmac）。
   - 顺延 / 未移植：各 provider 的登录流程（OAuth、设备码、浏览器登录）；Claude 网页 Cookie 通道与 CLI `/usage` 兜底；Codex `app-server` 兜底；opencode Cookie 通道；antigravity 只支持 `agy usage` CLI；保存凭据时的试探探测（没有 probe 标志）；alibaba/volcengine 的账号槽快照钩子；StepFun / Sub2API 续期令牌不持久化；`limitsHistoryOpenMode`、Escape 关闭历史卡片；设置里的显示来源、邮箱遮罩、用量项、账号/来源选择器；MiniMax profiles 设置界面（已声明 `store_path`）；Windows/WSL 凭据查找。
+- **M6：已完成。** 多设备同步：
+  - **`tm-sync`**（协议/载荷/增量/汇总，无 HTTP 依赖，Hub 与客户端共用）：hubProtocol、syncPayload（含字节预算分级）、hubDelta / uploadDelta、完整 normalizePeriod、aggregateDevices（过期设备 stale）、History 统计与序列化、额度汇总、记录合并、固定区间与项目页、同步内容与标题协商、syncedFixedPeriod；客户端：上传（增量、409/413 恢复、History 省略）、调度（额度更新 1s/3s 静默批处理）、SSE 流（v4 增量、重连）、Hub 版本探测。
+  - **`tm-hub`**（内嵌 Hub，axum + rusqlite，`rs-hub.sqlite`）：与上游 Node Hub 线协议兼容，用上游自己的上传器在回环地址上实测过，设备记录与 `/api/stats` 与上游完全一致；SSE、鉴权、增量、删除设备、订阅、同步内容/设置、标题策略、项目页、关闭顺序。
+  - **iCloud**：只写 iCloud Drive `Token Monitor/rs-sync-v1/`，上游 `sync-v1/` 只读；墓碑、账本、锁、订阅快照。`TOKEN_MONITOR_ICLOUD_ROOT` 可覆盖容器目录。
+  - **界面**：设置 → 多设备同步（本地 / 连接 Hub（多个 Hub 配置）/ 本机托管 Hub / iCloud、密钥只存凭据库、状态与版本比较、设备列表与移除、图标选择、附加同步）；Devices 与 Home 显示远端设备；共享模式下 Limits 使用汇总额度。同步设置只读 `rs-settings.json`，不会沿用上游的 Hub 配置。
+  - 顺延 / 未移植：Hub 端固定区间接口（`/api/fixed-ranges`、compact ingest，表现同旧版 Hub）、`clientHealth` 完整校验、OpenCode/Qoder/MiniMax 的 Hub 额度特殊规则、附加同步里的模型别名与自定义定价（重写版尚无这两个功能）、`limitRefreshOutcome`、History 内 per-client/model 键按字母序（上游为插入序）、iCloud 监听改为 2 秒轮询、订阅条目完整校验（随 M8）。Cloudflare Worker Hub 不移植（只作为客户端对接）。
 - 工具链：GPUI 0.3 依赖 Rust 1.100 才稳定的标准库 API，项目通过 `rust-toolchain.toml` 固定在 1.100，并带上 rustfmt / clippy 组件（`rustfmt.toml` 设定行宽 120）；`cargo clippy --workspace --all-targets --features driver` 无警告。
 
 ## 5. 无法“像素级一致”的地方（提前说明）

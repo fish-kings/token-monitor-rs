@@ -297,7 +297,7 @@ impl TokenMonitor {
                                 this.trends.pending = false;
                                 this.trends.error = None;
                                 this.refresh_range_fallback();
-                                this.recompose_sync_stats();
+                                this.publish_local_device(false);
                             }
                             CollectorEvent::Error { reason, message } => {
                                 if reason == "watch" {

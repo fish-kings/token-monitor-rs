@@ -228,6 +228,7 @@ fn day_from_period(period: &Period, date: &str, previous: Option<&Day>) -> Day {
         cache_read: t.cache_read,
         cache_write: t.cache_write,
         output: t.output,
+        unclassified: 0,
     };
     let t = &period.totals;
     Day {
@@ -239,6 +240,7 @@ fn day_from_period(period: &Period, date: &str, previous: Option<&Day>) -> Day {
         cache_read: t.cache_read,
         cache_write: t.cache_write,
         output: t.output,
+        unclassified: 0,
         active_time_ms: previous.map_or(0, |p| p.active_time_ms),
         per_client: period
             .clients

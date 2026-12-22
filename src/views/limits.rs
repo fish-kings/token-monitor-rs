@@ -342,6 +342,13 @@ fn credential_resolver(registry: std::sync::Arc<Registry>) -> tm_limits::service
 }
 
 impl TokenMonitor {
+    /// What the Limits surfaces show (`state.stats.limits`): the multi-device
+    /// aggregate (`aggregateLimits`) in a shared sync mode, else this
+    /// machine's snapshot. Account settings keep reading the local one.
+    pub(crate) fn displayed_limits(&self) -> &tm_core::limits::model::LimitsSummary {
+        self.sync.limits.as_ref().filter(|_| self.sync.active()).unwrap_or(&self.limits.summary)
+    }
+
     /// Push changed limits settings (providers, refresh) to the runtime.
     pub(crate) fn reconfigure_limits(&mut self) {
         if let Some(service) = &self.limits.service {
@@ -349,10 +356,20 @@ impl TokenMonitor {
         }
     }
 
-    /// Refresh one provider now (after a credential change).
+    /// A credential change (`settingsLimitInvalidationPlan` with
+    /// `ensureLimitProvider`, then `runLimitInvalidation`): drop the
+    /// provider's readings unless preserved, then refresh it.
     pub(crate) fn refresh_limit_provider(&mut self, provider: &str, reason: &str) {
-        if let Some(service) = &self.limits.service {
-            service.refresh(RefreshScope::provider(provider), reason);
+        let Some(service) = &self.limits.service else { return };
+        for step in crate::sync::coordinator::settings_limit_invalidation_plan(&[], provider) {
+            let mut scope = RefreshScope::provider(&step.provider);
+            if let Some(source) = step.source {
+                scope.source = source.to_string();
+            }
+            if step.clear {
+                service.clear(scope.clone(), reason);
+            }
+            service.refresh(scope, reason);
         }
     }
 
@@ -442,7 +459,7 @@ impl TokenMonitor {
         }
         let now = now_ms();
         let rc = RowCtx { icons: self.settings.show_tool_icons, now, used: self.settings.show_limit_used };
-        let ordered = ordered_limit_providers(&self.limits.summary, self.settings.limit_providers.as_deref());
+        let ordered = ordered_limit_providers(self.displayed_limits(), self.settings.limit_providers.as_deref());
         if ordered.is_empty() {
             return empty_message(t(if self.limits.received { "home.noLimits" } else { "home.limitsInitializing" }));
         }

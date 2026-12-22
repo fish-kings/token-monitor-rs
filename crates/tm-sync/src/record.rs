@@ -13,6 +13,7 @@ use std::collections::BTreeMap;
 use serde_json::{Map, Value, json};
 use tm_core::UsageSummary;
 use tm_core::device::LocalDevice;
+use tm_core::history::{Bucket, History};
 use tm_core::limits::model::LimitsSummary;
 use tm_core::usage::{Period, Session, Totals};
 
@@ -146,6 +147,125 @@ pub fn period_json(period: &Period, include_sessions: bool) -> Value {
     Value::Object(p)
 }
 
+fn history_bucket(bucket: &Bucket, client: bool, components: bool) -> Value {
+    let mut b = Map::new();
+    b.insert("tokens".into(), js_number(bucket.tokens as f64));
+    b.insert("cost".into(), js_number(bucket.cost));
+    if client {
+        b.insert("messages".into(), js_number(bucket.messages as f64));
+    }
+    if components {
+        b.insert("unclassifiedTokens".into(), js_number(bucket.unclassified as f64));
+    }
+    let unpriced = bucket.unpriced.min(bucket.tokens);
+    if unpriced > 0 {
+        b.insert("unpricedTokens".into(), js_number(unpriced as f64));
+    }
+    if components {
+        for (key, value) in [
+            ("cacheReadTokens", bucket.cache_read),
+            ("cacheWriteTokens", bucket.cache_write),
+            ("outputTokens", bucket.output),
+        ] {
+            if value > 0 {
+                b.insert(key.into(), js_number(value as f64));
+            }
+        }
+    }
+    Value::Object(b)
+}
+
+fn history_buckets(map: &BTreeMap<String, Bucket>, client: bool, components: bool) -> Value {
+    Value::Object(map.iter().map(|(k, v)| (k.clone(), history_bucket(v, client, components))).collect())
+}
+
+/// A History (`history.js` `normalizeHistory` output) in upstream's wire
+/// shape: what `summary.history` carries to a Hub or iCloud.
+pub fn history_json(history: &History) -> Value {
+    let daily: Vec<Value> = history
+        .daily
+        .iter()
+        .map(|d| {
+            let mut row = Map::new();
+            row.insert("date".into(), json!(d.date));
+            row.insert("tokens".into(), js_number(d.tokens as f64));
+            row.insert("cost".into(), js_number(d.cost));
+            if d.unpriced > 0 {
+                row.insert("unpricedTokens".into(), js_number(d.unpriced as f64));
+            }
+            row.insert("messages".into(), js_number(d.messages as f64));
+            row.insert("cacheReadTokens".into(), js_number(d.cache_read as f64));
+            row.insert("cacheWriteTokens".into(), js_number(d.cache_write as f64));
+            row.insert("outputTokens".into(), js_number(d.output as f64));
+            row.insert("unclassifiedTokens".into(), js_number(d.unclassified as f64));
+            row.insert("tokenComponentsAvailable".into(), json!(d.unclassified == 0));
+            row.insert("activeTimeMs".into(), js_number(d.active_time_ms as f64));
+            row.insert("perClient".into(), history_buckets(&d.per_client, true, true));
+            row.insert("perModel".into(), history_buckets(&d.per_model, false, true));
+            row.insert("tokenIntensity".into(), json!(d.token_intensity));
+            row.insert("costIntensity".into(), json!(d.cost_intensity));
+            row.insert("intensity".into(), json!(d.cost_intensity));
+            Value::Object(row)
+        })
+        .collect();
+    let daily_totals: Vec<Value> = history
+        .daily_totals
+        .iter()
+        .map(|d| {
+            json!({
+                "date": d.date,
+                "tokens": js_number(d.tokens as f64),
+                "cost": js_number(d.cost),
+                "activeTimeMs": js_number(d.active_time_ms as f64),
+            })
+        })
+        .collect();
+    let monthly: Vec<Value> = history
+        .monthly
+        .iter()
+        .map(|m| {
+            let mut row = Map::new();
+            row.insert("month".into(), json!(m.month));
+            row.insert("tokens".into(), js_number(m.tokens as f64));
+            row.insert("cost".into(), js_number(m.cost));
+            row.insert("activeTimeMs".into(), js_number(m.active_time_ms as f64));
+            row.insert("perClient".into(), history_buckets(&m.per_client, true, false));
+            row.insert("perModel".into(), history_buckets(&m.per_model, false, false));
+            if m.unpriced > 0 {
+                row.insert("unpricedTokens".into(), js_number(m.unpriced as f64));
+            }
+            Value::Object(row)
+        })
+        .collect();
+    let s = &history.summary;
+    let mut summary = Map::new();
+    summary.insert("totalTokens".into(), js_number(s.total_tokens as f64));
+    summary.insert("totalCost".into(), js_number(s.total_cost));
+    summary.insert("activeDays".into(), js_number(s.active_days as f64));
+    summary.insert("activeDaysComplete".into(), json!(true));
+    summary.insert("currentStreak".into(), js_number(s.current_streak as f64));
+    summary.insert("longestStreak".into(), js_number(s.longest_streak as f64));
+    if s.unpriced > 0 {
+        summary.insert("unpricedTokens".into(), js_number(s.unpriced as f64));
+    }
+    summary.insert("peakDayTokens".into(), js_number(s.peak_day_tokens as f64));
+    summary.insert("favoriteModel".into(), json!(s.favorite_model));
+    summary.insert("messages".into(), js_number(s.messages as f64));
+    summary.insert("activeTimeMs".into(), js_number(s.active_time_ms as f64));
+    if let Some(m) = &s.time_metrics {
+        summary.insert(
+            "timeMetrics".into(),
+            json!({
+                "totalActiveTimeMs": m.total_active_time_ms,
+                "longestContinuousMs": m.longest_continuous_ms,
+                "maxConcurrentSessions": m.max_concurrent_sessions,
+                "sessionCount": m.session_count,
+            }),
+        );
+    }
+    json!({ "daily": daily, "dailyTotals": daily_totals, "monthly": monthly, "summary": summary })
+}
+
 /// Everything the device record needs besides the usage snapshot.
 #[derive(Debug, Clone, Default)]
 pub struct RecordContext<'a> {
@@ -158,8 +278,11 @@ pub struct RecordContext<'a> {
     pub projects_enabled: bool,
     pub tracked_clients: &'a [String],
     pub limits: Option<&'a LimitsSummary>,
-    /// Upstream-shaped History (`history.js` output), when available.
+    /// Upstream-shaped History (`history.js` output), when collected
+    /// ([`history_json`]).
     pub history: Option<Value>,
+    /// `historyEnabled === false`: `historyAvailable: false`, `history: null`.
+    pub history_disabled: bool,
     /// `periodWindows` (`{today: {key, startsAt, endsAt}, month: …}`).
     pub period_windows: Option<Value>,
     pub sync_upload_interval_ms: Option<u64>,
@@ -193,8 +316,10 @@ pub fn device_record(summary: &UsageSummary, ctx: &RecordContext<'_>) -> Value {
     if let Some(windows) = &ctx.period_windows {
         r.insert("periodWindows".into(), windows.clone());
     }
-    r.insert("historyAvailable".into(), json!(ctx.history.is_some()));
-    if let Some(history) = &ctx.history {
+    r.insert("historyAvailable".into(), json!(!ctx.history_disabled));
+    if ctx.history_disabled {
+        r.insert("history".into(), Value::Null);
+    } else if let Some(history) = &ctx.history {
         r.insert("history".into(), history.clone());
     }
     r.insert("today".into(), period_json(&summary.today, true));
@@ -256,5 +381,28 @@ mod tests {
         assert!(wire["today"]["sessions"]["codex:s1"].get("title").is_none());
         assert_eq!(wire["limits"]["providers"], json!([]));
         assert_eq!(js_number(5.0), json!(5));
+    }
+
+    /// `history_json(normalize_history(parse_graph(graph)))` equals
+    /// upstream's `normalizeHistory(parseGraphResult(graph))` (generated with
+    /// node from upstream `history.js`).
+    #[test]
+    fn history_json_matches_upstream_wire_shape() {
+        let fixture: Value = serde_json::from_str(include_str!("test_data/upstream_history.json")).unwrap();
+        let graph = tm_core::history::parse_graph(&fixture["graph"]);
+        let history = tm_core::history::normalize_history(&graph, "2026-12-03", tm_core::history::DEFAULT_CAP_DAYS);
+        let ours = history_json(&history);
+        // Same fields and values; per-client/model maps are key-ordered here.
+        assert_eq!(ours, fixture["history"]);
+    }
+
+    #[test]
+    fn disabled_history_is_null_and_unavailable() {
+        let ctx = RecordContext { device_id: "a", history_disabled: true, ..Default::default() };
+        let record = device_record(&UsageSummary::default(), &ctx);
+        assert_eq!(record["historyAvailable"], false);
+        assert_eq!(record["history"], Value::Null);
+        let ctx = RecordContext { device_id: "a", history: Some(json!({ "daily": [] })), ..Default::default() };
+        assert_eq!(device_record(&UsageSummary::default(), &ctx)["historyAvailable"], true);
     }
 }

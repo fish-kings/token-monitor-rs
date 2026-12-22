@@ -138,7 +138,7 @@ impl TokenMonitor {
     fn home_limit_rows(&self, now: i64, compact: bool) -> Vec<AccountRow> {
         let icons = self.settings.show_tool_icons;
         let used = self.settings.show_limit_used;
-        let ordered = ordered_limit_providers(&self.limits.summary, self.settings.limit_providers.as_deref());
+        let ordered = ordered_limit_providers(self.displayed_limits(), self.settings.limit_providers.as_deref());
         let mut rows: Vec<(usize, AccountRow)> = Vec::new();
         for (id, entries) in &ordered {
             for (i, provider) in entries.iter().enumerate() {

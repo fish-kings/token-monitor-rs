@@ -8,91 +8,26 @@
 //!
 //! Secrets are never shown: the client secret field is a write-only masked
 //! input with a "Configured" state, and the host secret shows masked with a
-//! copy button. Hub profiles and Additional sync (sync content) are not
-//! ported yet.
+//! copy button. Hub profiles (`syncHubProfileControls`), the synced
+//! device list's icon picker and Remove button, and Additional sync
+//! (`syncContentForm.js`) are here too.
 
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use serde_json::Value;
 
-use super::controls::{SelectOption, item_title, note, page_card, settings_item};
+use super::controls::{SelectOption, item_desc, item_title, note, page_card, settings_item, switch};
 use crate::app::TokenMonitor;
 use crate::assets::ui_icon;
-use crate::i18n::{resolved_language, t, t_with};
+use crate::i18n::{t, t_with};
 use crate::settings::sync::{HubMode, SyncSettings};
 use crate::sync::host::order_addresses;
 use crate::theme::{self, alpha};
 
-/// Keys upstream adds at the top of its dictionaries, which the extracted
-/// locale files do not carry yet: `(key, [(locale, text)])`.
-const EXTRA_KEYS: &[(&str, [&str; 7])] = &[
-    (
-        "settings.sync.httpsProxyTitle",
-        [
-            "HTTPS reverse proxy",
-            "HTTPS 反向代理",
-            "HTTPS 反向代理",
-            "HTTPS 역방향 프록시",
-            "HTTPS リバースプロキシ",
-            "Proxy inverso HTTPS",
-            "Proxy reverso HTTPS",
-        ],
-    ),
-    ("settings.sync.httpsProxyOptional", ["Optional", "選填", "选填", "선택 사항", "任意", "Opcional", "Opcional"]),
-    ("settings.sync.httpsProxyEnabled", ["Enabled", "已啟用", "已启用", "사용 중", "有効", "Activado", "Ativado"]),
-    (
-        "settings.sync.httpsHubUrl",
-        [
-            "HTTPS address",
-            "HTTPS 位址",
-            "HTTPS 地址",
-            "HTTPS 주소",
-            "HTTPS アドレス",
-            "Dirección HTTPS",
-            "Endereço HTTPS",
-        ],
-    ),
-    (
-        "settings.sync.httpsHubNote",
-        [
-            "Enter the HTTPS address of a reverse proxy on this computer. Forward it to the Hub’s local port. Leave this blank for direct LAN access.",
-            "輸入這部電腦上反向代理的 HTTPS 位址，並將代理轉送至 Hub 的本機連接埠。留空可直接透過區域網路連線。",
-            "输入此电脑上反向代理的 HTTPS 地址，并将代理转发到 Hub 的本机端口。留空可通过局域网直接连接。",
-            "이 컴퓨터에서 실행하는 역방향 프록시의 HTTPS 주소를 입력하고 Hub의 로컬 포트로 전달하세요. LAN으로 직접 연결하려면 비워 두세요.",
-            "このコンピューター上のリバースプロキシの HTTPS アドレスを入力し、Hub のローカルポートへ転送してください。LAN から直接接続する場合は空欄にします。",
-            "Introduce la dirección HTTPS de un proxy inverso en este equipo y reenvía el tráfico al puerto local del Hub. Déjala en blanco para el acceso directo por LAN.",
-            "Informe o endereço HTTPS de um proxy reverso neste computador e encaminhe o tráfego para a porta local do Hub. Deixe em branco para acesso direto pela rede local.",
-        ],
-    ),
-    (
-        "settings.sync.listeningLoopback",
-        [
-            "Hub listening locally on port {port}",
-            "Hub 在本機連接埠 {port} 監聽",
-            "Hub 正在本机端口 {port} 监听",
-            "Hub가 로컬 포트 {port}에서 수신 중",
-            "Hub はローカルポート {port} で待ち受けています",
-            "Hub a la escucha en el puerto local {port}",
-            "Hub ouvindo na porta local {port}",
-        ],
-    ),
-];
-
-/// `t` with [`EXTRA_KEYS`] as the fallback.
+/// `t` with `{name}` arguments.
 fn tx(key: &str, args: &[(&str, &str)]) -> SharedString {
-    let text = t_with(key, args);
-    if text.as_ref() != key {
-        return text;
-    }
-    let Some((_, texts)) = EXTRA_KEYS.iter().find(|(k, _)| *k == key) else { return text };
-    let index =
-        ["en", "zh-TW", "zh-CN", "ko", "ja", "es", "pt-BR"].iter().position(|l| *l == resolved_language()).unwrap_or(0);
-    let mut out = texts[index].to_string();
-    for (name, value) in args {
-        out = out.replace(&format!("{{{name}}}"), value);
-    }
-    out.into()
+    t_with(key, args)
 }
 
 /// `STREAM_REASON_KEYS`
@@ -147,6 +82,10 @@ pub struct SyncPanelState {
     pub device_id: Option<Entity<InputState>>,
     pub port: Option<Entity<InputState>>,
     pub https_url: Option<Entity<InputState>>,
+    /// `#hubProfileNameInput`
+    pub profile_name: Option<Entity<InputState>>,
+    /// `hubProfileAdding`
+    pub adding: bool,
     /// `clientConnectionEditing`
     pub editing: bool,
     /// `hubAddressesExpanded`
@@ -157,6 +96,14 @@ pub struct SyncPanelState {
     pub error: Option<SharedString>,
     /// The value just copied (feedback on the copy button).
     pub copied: Option<String>,
+    /// The device whose icon picker is open.
+    pub icon_menu: Option<String>,
+    /// `#syncContentDetails` open.
+    pub content_open: bool,
+    /// The session-title privacy confirmation (`showDecision`) is open.
+    pub content_confirm: bool,
+    /// The device whose Remove button is armed (`data-confirm`).
+    pub remove_armed: Option<String>,
     pub(crate) _subscriptions: Vec<Subscription>,
 }
 
@@ -169,7 +116,17 @@ struct PanelRow {
     synced_at: String,
     is_local: bool,
     stale: bool,
+    /// `deviceKind` as the device reports it (`computer` when unknown).
+    device_kind: String,
 }
+
+/// `HUB_PROFILE_ADD_VALUE`
+const HUB_PROFILE_ADD_VALUE: &str = "__add__";
+
+/// `DEVICE_DELETE_CONFIRMATION_MS`
+const DEVICE_DELETE_CONFIRMATION_MS: u64 = 3_000;
+/// The icon picker's `choices`.
+const DEVICE_ICON_CHOICES: [&str; 7] = ["desktop", "laptop", "mini", "workstation", "linux", "server", "cloud"];
 
 /// `deviceRows(devices, {localDeviceId})`: this device first, then online
 /// devices by most recent sync, then offline ones.
@@ -181,8 +138,7 @@ fn panel_rows(devices: &[Value], local_id: &str) -> Vec<PanelRow> {
         .map(|d| {
             let key = s(d, "deviceId");
             let is_local = !local_id.is_empty() && key == local_id;
-            let mut record = tm_sync::aggregate::device_view_record(d, "today");
-            record.display_name = s(d, "displayName");
+            let record = tm_sync::aggregate::device_view_record(d, "today");
             let runtime = tm_core::device::runtime_label(&s(d, "agentRuntime"));
             let version = s(d, "agentVersion");
             let version = [runtime, if version.is_empty() { String::new() } else { format!("v{version}") }]
@@ -205,6 +161,7 @@ fn panel_rows(devices: &[Value], local_id: &str) -> Vec<PanelRow> {
                 synced_at,
                 is_local,
                 stale: d.get("stale") == Some(&Value::Bool(true)),
+                device_kind: tm_core::device::DeviceKind::normalize(&s(d, "deviceKind")).id().to_string(),
                 key,
             }
         })
@@ -401,7 +358,15 @@ impl TokenMonitor {
         state.error = None;
         state.copied = None;
         state.https_open = !sync.hub_host_https_url.is_empty();
-        let values: [(&str, String, bool, String); 5] = [
+        state.adding = false;
+        let profile_name = sync
+            .hub_profiles
+            .iter()
+            .find(|p| p.id == sync.active_hub_profile_id)
+            .map(|p| p.name.clone())
+            .unwrap_or_default();
+        let values: [(&str, String, bool, String); 6] = [
+            ("profile_name", profile_name, false, t("settings.sync.hubNamePlaceholder").to_string()),
             ("hub_url", sync.hub_url.clone(), false, "http://hub-host:17321".into()),
             ("secret", String::new(), true, t("settings.sync.secretPlaceholder").to_string()),
             ("device_id", device_id, false, t("settings.sync.deviceIdPlaceholder").to_string()),
@@ -414,6 +379,7 @@ impl TokenMonitor {
                 "secret" => &mut state.secret,
                 "device_id" => &mut state.device_id,
                 "port" => &mut state.port,
+                "profile_name" => &mut state.profile_name,
                 _ => &mut state.https_url,
             };
             match slot {
@@ -447,13 +413,22 @@ impl TokenMonitor {
         if mode == self.settings.sync.hub_mode {
             return;
         }
+        let previous = (self.settings.sync.hub_mode, self.settings.device_id.clone());
         self.settings.sync.hub_mode = mode;
         // `lastPostedDeviceId` names a device on the previous destination.
         self.settings.sync.last_posted_device_id.clear();
         self.settings_panel.sync.error = None;
         self.settings_panel.sync.editing = false;
+        self.settings_panel.sync.adding = false;
+        // Returning to client mode reconnects as the active Hub profile.
+        let ops = if mode == HubMode::Client {
+            crate::sync::profiles::on_enter_client(&mut self.settings.sync, &mut self.settings.device_id)
+        } else {
+            Vec::new()
+        };
+        self.retain_icloud_identity(previous.0, previous.1);
         self.save_settings();
-        self.start_sync(cx);
+        if ops.is_empty() { self.start_sync(cx) } else { self.apply_secret_ops(ops, cx) }
     }
 
     /// `#syncUploadIntervalInput` change.
@@ -470,6 +445,36 @@ impl TokenMonitor {
         cx.notify();
     }
 
+    /// `changeHubProfile(action)`: select or remove a saved Hub.
+    fn change_hub_profile(&mut self, action: crate::sync::profiles::ProfileAction, cx: &mut Context<Self>) {
+        match crate::sync::profiles::apply(&mut self.settings.sync, &mut self.settings.device_id, action, None) {
+            Ok(ops) => {
+                self.settings_panel.sync.error = None;
+                self.save_settings();
+                self.apply_secret_ops(ops, cx);
+            }
+            Err(_) => self.settings_panel.sync.error = Some(t("settings.sync.saveFailed")),
+        }
+        cx.notify();
+    }
+
+    /// `#hubProfileSelect` change (`HUB_PROFILE_ADD_VALUE` begins an add).
+    fn pick_hub_profile(&mut self, value: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if value == HUB_PROFILE_ADD_VALUE {
+            // `beginHubProfileAdd`: an empty form for a new Hub.
+            let state = &mut self.settings_panel.sync;
+            state.adding = true;
+            state.editing = true;
+            for input in [&state.profile_name, &state.hub_url, &state.secret].into_iter().flatten() {
+                input.update(cx, |s, cx| s.set_value("", window, cx));
+            }
+        } else if value != self.settings.sync.active_hub_profile_id {
+            self.change_hub_profile(crate::sync::profiles::ProfileAction::Select(value.to_string()), cx);
+            self.open_sync_settings(window, cx);
+        }
+        cx.notify();
+    }
+
     /// `#saveSettingsButton`: the connection (client), the hosted Hub's
     /// port and HTTPS address (host) and the Device ID.
     fn save_sync_connection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -479,6 +484,8 @@ impl TokenMonitor {
         let device_id = Self::input_value(&panel.device_id, cx);
         let port = Self::input_value(&panel.port, cx);
         let https = Self::input_value(&panel.https_url, cx);
+        let profile_name = Self::input_value(&panel.profile_name, cx);
+        let adding = panel.adding;
         let mode = self.settings.sync.hub_mode;
         let mut next = self.settings.sync.clone();
         if mode == HubMode::Client {
@@ -489,6 +496,7 @@ impl TokenMonitor {
             }
             next.hub_url = hub_url;
         }
+        let previous = (self.settings.sync.hub_mode, self.settings.device_id.clone());
         if mode == HubMode::Host {
             next.hub_host_port = crate::settings::sync::normalize_hub_port(Some(&Value::String(port))).max(1);
             match tm_hub::normalize_hub_host_https_url(&https) {
@@ -500,7 +508,25 @@ impl TokenMonitor {
                 }
             }
         }
-        let device_id = (!device_id.is_empty()).then_some(device_id);
+        let mut device_id = (!device_id.is_empty()).then_some(device_id);
+        // `prepareHubProfilePatch`: the connection is saved as a Hub profile.
+        let mut ops = Vec::new();
+        if mode == HubMode::Client {
+            use crate::sync::profiles::{ProfileAction, apply};
+            let action = if adding {
+                ProfileAction::Add { name: profile_name }
+            } else {
+                ProfileAction::Save { name: profile_name }
+            };
+            match apply(&mut next, &mut device_id, action, (!secret.is_empty()).then(|| secret.clone())) {
+                Ok(steps) => ops = steps,
+                Err(_) => {
+                    self.settings_panel.sync.error = Some(t("settings.sync.saveFailed"));
+                    cx.notify();
+                    return;
+                }
+            }
+        }
         let destination_changed = SyncSettings::hub_base(&next.hub_url)
             != SyncSettings::hub_base(&self.settings.sync.hub_url)
             || device_id != self.settings.device_id;
@@ -512,13 +538,15 @@ impl TokenMonitor {
         self.settings.device_id = device_id;
         self.settings_panel.sync.error = None;
         self.settings_panel.sync.editing = false;
+        self.settings_panel.sync.adding = false;
+        self.retain_icloud_identity(previous.0, previous.1);
         self.save_settings();
         if let Some(input) = self.settings_panel.sync.secret.clone() {
             input.update(cx, |s, cx| s.set_value("", window, cx));
         }
-        if !secret.is_empty() && mode == HubMode::Client {
-            // Restarts the connection once the secret is stored.
-            self.save_hub_secret(Some(secret), cx);
+        if !ops.is_empty() {
+            // Restarts the connection once the secrets are stored.
+            self.apply_secret_ops(ops, cx);
         } else if changed {
             self.start_sync(cx);
         }
@@ -581,7 +609,7 @@ impl TokenMonitor {
         };
         let form = self.render_device_form(mode, cx);
         let error = self.settings_panel.sync.error.clone().or_else(|| self.sync.save_error.map(t));
-        let devices = mode.is_shared().then(|| self.render_sync_devices());
+        let devices = mode.is_shared().then(|| self.render_sync_devices(cx));
 
         // `#syncMap.settings-page-card.sync-map`
         let map = page_card()
@@ -624,7 +652,289 @@ impl TokenMonitor {
             );
             page_card().mt(px(8.)).child(settings_item(title, select, false))
         });
-        div().flex().flex_col().pt(px(2.)).child(map).children(interval)
+        let content = self.render_sync_content(cx);
+        div().flex().flex_col().pt(px(2.)).child(map).children(interval).child(content)
+    }
+
+    /// `syncContentForm.toggle(kind, enabled)`.
+    fn toggle_sync_content(&mut self, kind: &'static str, enabled: bool, cx: &mut Context<Self>) {
+        let identity = self.sync.content_status.as_ref().and_then(|s| s["identity"].as_str()).unwrap_or("").to_string();
+        if !enabled {
+            self.run_sync_content(move |c| c.configure(kind, false, &identity, false), cx);
+        } else if kind == "sessionTitles" {
+            // The privacy confirmation comes first.
+            self.settings_panel.sync.content_confirm = true;
+            cx.notify();
+        }
+    }
+
+    /// `#syncContentGroup` (`syncContentForm.render`): what syncs on its own,
+    /// the hosted Hub's title permission and this device's optional content.
+    fn render_sync_content(&mut self, cx: &mut Context<Self>) -> Div {
+        let mode = self.settings.sync.hub_mode;
+        let shared = matches!(mode, HubMode::Client | HubMode::Host);
+        let open = self.settings_panel.sync.content_open;
+        let status = self.sync.content_status.clone().filter(|_| shared);
+        let busy = self.sync.content_busy;
+        let message = self.sync.content_message.clone();
+        let flag = |k: &str| status.as_ref().is_some_and(|s| s[k] == Value::Bool(true));
+        let enabled = |kind: &str| status.as_ref().is_some_and(|s| s["enabled"][kind] == Value::Bool(true));
+        let connection_error = status.as_ref().and_then(|s| s["connectionError"].as_str()).unwrap_or("").to_string();
+        let identity = status.as_ref().and_then(|s| s["identity"].as_str()).unwrap_or("").to_string();
+        let available = flag("supported")
+            && !identity.is_empty()
+            && !["unreachable", "unsupported", "unauthorized", "hub_changed"].contains(&connection_error.as_str());
+        let kinds = ["sessionTitles", "modelAliases", "customPricing"];
+        let enabled_count = status.as_ref().map(|_| kinds.iter().filter(|k| enabled(k)).count());
+        let cleanup_pending = flag("currentTitleCleanupPending");
+        // `issue`: a request error, else the connection or sync error.
+        let error_key = |e: &str| {
+            if ["unsupported", "unreachable", "conflict", "cleanup_pending", "hub_changed", "unauthorized"].contains(&e)
+            {
+                e.to_string()
+            } else {
+                "unreachable".to_string()
+            }
+        };
+        let sync_error = match &status {
+            None => "checking".to_string(),
+            Some(s) => s["error"].as_str().filter(|e| !e.is_empty()).map(error_key).unwrap_or_default(),
+        };
+        let issue = if !message.is_empty() {
+            error_key(&message)
+        } else if !shared {
+            String::new()
+        } else if !connection_error.is_empty() {
+            connection_error.clone()
+        } else if sync_error == "cleanup_pending" && !cleanup_pending {
+            String::new()
+        } else {
+            sync_error
+        };
+        let text = |key: &str| t(&format!("settings.sync.content.{key}"));
+        let summary = enabled_count.filter(|_| shared).map(|count| {
+            div()
+                .px(px(6.))
+                .rounded_full()
+                .bg(alpha(theme::overlay_rgb(), 0.08))
+                .text_size(theme::ts(9.))
+                .text_color(theme::muted())
+                .child(t_with(
+                    "settings.sync.content.enabledCount",
+                    &[("count", &count.to_string()), ("total", &kinds.len().to_string())],
+                ))
+        });
+        let header = div()
+            .id("sync-content-toggle")
+            .test_support()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.))
+            .cursor_pointer()
+            .text_size(theme::ts(11.))
+            .text_color(theme::text())
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                let state = &mut this.settings_panel.sync;
+                state.content_open = !state.content_open;
+                if state.content_open {
+                    // `setExpanded(true)` refreshes the status.
+                    this.run_sync_content(|c| c.status(true), cx);
+                } else {
+                    state.content_confirm = false;
+                }
+                cx.notify();
+            }))
+            .child(text("title"))
+            .child(
+                div().flex().items_center().gap(px(6.)).children(summary).child(
+                    svg()
+                        .path(ui_icon("actions", "chevron-down"))
+                        .size(px(12.))
+                        .text_color(theme::muted())
+                        .with_transformation(Transformation::rotate(radians(if open {
+                            std::f32::consts::PI
+                        } else {
+                            0.
+                        }))),
+                ),
+            );
+        let mut body = div().flex().flex_col().gap(px(8.)).pt(px(8.));
+        if open {
+            if shared {
+                // `#syncContentAutomatic`
+                body = body.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.))
+                        .child(div().text_size(theme::ts(11.)).child(t("settings.sync.automatic.title")))
+                        .children(["usage", "detail", "limits"].map(|k| {
+                            div()
+                                .flex()
+                                .gap(px(6.))
+                                .text_size(theme::ts(10.))
+                                .text_color(theme::muted())
+                                .child(div().flex_none().child("•"))
+                                .child(div().flex_1().min_w_0().child(t(&format!("settings.sync.automatic.{k}"))))
+                        })),
+                );
+            } else {
+                body = body.child(note(text("localNote")));
+            }
+            if shared && enabled_count == Some(0) && available && issue.is_empty() {
+                body = body.child(note(text("empty")));
+            }
+            if !issue.is_empty() && issue != "cleanup_pending" {
+                let paused = enabled_count.unwrap_or(0) > 0
+                    && issue == connection_error
+                    && ["unreachable", "unsupported", "unauthorized", "hub_changed"].contains(&issue.as_str());
+                let line = if paused {
+                    t_with("settings.sync.content.paused", &[("reason", &text(&issue))]).to_string()
+                } else {
+                    text(&issue).to_string()
+                };
+                let retry = (shared && issue != "checking" && issue != "hostSaveFailed").then(|| {
+                    text_button("sync-content-retry", text("retry"), false).on_click(
+                        cx.listener(|this, _: &ClickEvent, _, cx| this.run_sync_content(|c| c.status(true), cx)),
+                    )
+                });
+                body = body.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(note(line).id("sync-content-status").test_support())
+                        .children(retry),
+                );
+            }
+            if shared {
+                let mut options = div().flex().flex_col();
+                if mode == HubMode::Host {
+                    let on = self.settings.sync.hub_sync_session_titles;
+                    let toggle = switch("sync-content-host-permission", on, busy).on_click(cx.listener(
+                        |this, _: &ClickEvent, _, cx| {
+                            if this.sync.content_busy {
+                                return;
+                            }
+                            this.settings.sync.hub_sync_session_titles = !this.settings.sync.hub_sync_session_titles;
+                            this.save_settings();
+                            let enabled = this.settings.sync.hub_sync_session_titles;
+                            this.sync_content().receiver_permission_changed(enabled);
+                            // The hosted Hub restarts with the new receiver policy.
+                            this.start_sync(cx);
+                        },
+                    ));
+                    options = options
+                        .child(settings_item(text("hostPermission"), toggle, false).child(item_desc(text("hostNote"))));
+                }
+                let server_titles = flag("serverTitlesEnabled");
+                for (index, kind) in kinds.into_iter().enumerate() {
+                    let on = enabled(kind);
+                    // The rewrite has no model aliases or custom pricing to share yet.
+                    let supported_here = kind == "sessionTitles";
+                    let disabled = busy
+                        || identity.is_empty()
+                        || (!on
+                            && (!available
+                                || !supported_here
+                                || (kind == "sessionTitles" && (!server_titles || cleanup_pending))));
+                    let (title, desc) = match kind {
+                        "sessionTitles" => (
+                            "sessionTitles",
+                            if status.is_some() && flag("supported") && !server_titles {
+                                "titleUnavailable"
+                            } else {
+                                "titleNote"
+                            },
+                        ),
+                        "modelAliases" => ("modelAliases", "aliasesNote"),
+                        _ => ("customPricing", "pricingNote"),
+                    };
+                    let toggle = switch(SharedString::from(format!("sync-content-{kind}")), on, disabled).when(
+                        !disabled,
+                        |el| {
+                            el.on_click(
+                                cx.listener(move |this, _: &ClickEvent, _, cx| this.toggle_sync_content(kind, !on, cx)),
+                            )
+                        },
+                    );
+                    options = options.child(
+                        settings_item(text(title), toggle, index > 0 || mode == HubMode::Host)
+                            .child(item_desc(text(desc))),
+                    );
+                }
+                body = body.child(options);
+                if self.settings_panel.sync.content_confirm {
+                    // `showDecision('sessionTitles')`: the privacy warning.
+                    let destination = status.as_ref().and_then(|s| s["destination"].as_str()).unwrap_or("").to_string();
+                    body = body.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.))
+                            .p(px(10.))
+                            .border_1()
+                            .border_color(theme::line())
+                            .rounded(px(8.))
+                            .bg(alpha(theme::overlay_rgb(), 0.04))
+                            .child(
+                                div()
+                                    .text_size(theme::ts(11.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(text("titleWarning")),
+                            )
+                            .child(note(t_with(
+                                "settings.sync.content.titleWarningBody",
+                                &[("destination", &destination)],
+                            )))
+                            .child(
+                                div()
+                                    .flex()
+                                    .justify_end()
+                                    .gap(px(6.))
+                                    .child(
+                                        text_button("sync-content-cancel", t("settings.common.cancel"), false)
+                                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                                this.settings_panel.sync.content_confirm = false;
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        text_button("sync-content-confirm", text("enableTitles"), true)
+                                            .test_support()
+                                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                                this.settings_panel.sync.content_confirm = false;
+                                                let identity = identity.clone();
+                                                this.run_sync_content(
+                                                    move |c| c.configure("sessionTitles", true, &identity, true),
+                                                    cx,
+                                                );
+                                            })),
+                                    ),
+                            ),
+                    );
+                }
+                if cleanup_pending {
+                    body = body.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.))
+                            .child(note(text("cleanup_pending")).text_color(rgb(0xf4a073)))
+                            .child(div().flex().justify_end().child(
+                                text_button("sync-content-cleanup-retry", text("cleanupRetry"), false).on_click(
+                                    cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.run_sync_content(|c| c.retry_cleanup(), cx)
+                                    }),
+                                ),
+                            )),
+                    );
+                }
+            }
+        }
+        page_card().mt(px(8.)).child(header).when(open, |el| el.child(body))
     }
 
     /// `#syncPanelConnection` (client mode): signal, endpoint, state pill,
@@ -700,12 +1010,39 @@ impl TokenMonitor {
             .filter(|(_, _, tone, _)| *tone != "ok")
             .map(|(key, target, tone, _)| hub_status(t_with(key, &[("target", &t(target))]), tone));
         let editing = self.settings_panel.sync.editing || !configured;
+        // `#hubProfilePicker`: names the connection while not editing.
+        let picker = (!self.settings.sync.hub_profiles.is_empty() && !editing).then(|| {
+            let mut options: Vec<SelectOption> = self
+                .settings
+                .sync
+                .hub_profiles
+                .iter()
+                .map(|p| {
+                    let endpoint = SyncSettings::endpoint_host(&p.hub_url);
+                    let label = if p.name.is_empty() { endpoint.clone() } else { p.name.clone() };
+                    let option = SelectOption::new(p.id.clone(), label);
+                    if !p.name.is_empty() && p.name != endpoint { option.described(endpoint) } else { option }
+                })
+                .collect();
+            options.push(SelectOption::new(HUB_PROFILE_ADD_VALUE, format!("{}…", t("settings.sync.addHub"))));
+            let active = self.settings.sync.active_hub_profile_id.clone();
+            self.render_select(
+                "hub-profile-select",
+                &active,
+                options,
+                |this, value, window, cx| this.pick_hub_profile(value, window, cx),
+                cx,
+            )
+        });
         let text = div()
             .flex()
             .flex_col()
             .gap(px(2.))
             .pt(px(1.))
-            .child(node_title(title))
+            .map(|el| match picker {
+                Some(picker) => el.child(div().flex().min_w_0().child(picker)),
+                None => el.child(node_title(title)),
+            })
             .child(
                 // `.sync-node-meta`
                 div()
@@ -1041,17 +1378,41 @@ impl TokenMonitor {
     /// `#icloudFields` (`renderIcloudStatus`): the iCloud runtime is not
     /// started yet, so the status waits.
     fn render_icloud_target(&self) -> Div {
+        // `renderIcloudStatus`
         let supported = cfg!(target_os = "macos");
-        let status = t(if supported { "settings.sync.icloudWaiting" } else { "settings.sync.icloudUnsupported" });
+        let info = self.sync.icloud.as_ref();
+        let state = info.map(|i| i.state.as_str()).unwrap_or("waiting");
+        let key = if !supported {
+            "settings.sync.icloudUnsupported"
+        } else {
+            match state {
+                "available" => "settings.sync.icloudAvailable",
+                "initializing" | "starting" => "settings.sync.icloudInitializing",
+                "unavailable" => "settings.sync.icloudUnavailable",
+                "error" => "settings.sync.icloudError",
+                _ => "settings.sync.icloudWaiting",
+            }
+        };
+        let (color, title_color) = match (supported, state) {
+            (true, "available") => (theme::success(), theme::text()),
+            (true, "error") => (rgb(0xf47788), theme::red()),
+            _ => (rgb(0xa3adbb), theme::text()),
+        };
+        let root = info.map(|i| i.root.trim().to_string()).unwrap_or_default();
+        let root_line = if root.is_empty() {
+            t("settings.sync.icloudRootWaiting").to_string()
+        } else {
+            format!("{}: {root}", t("settings.sync.icloudRoot"))
+        };
         sync_node(
-            node_icon(ui_icon("sync", "icloud"), rgb(0xa3adbb), false),
+            node_icon(ui_icon("sync", "icloud"), color, false),
             div()
                 .flex()
                 .flex_col()
                 .gap(px(2.))
                 .pt(px(1.))
-                .child(node_title(status))
-                .when(supported, |el| el.child(node_sub(t("settings.sync.icloudRootWaiting"))))
+                .child(node_title(t(key)).id("icloud-status").test_support().text_color(title_color))
+                .when(supported, |el| el.child(node_sub(root_line)))
                 .child(node_sub(t("settings.sync.icloudNote"))),
         )
     }
@@ -1074,15 +1435,36 @@ impl TokenMonitor {
             }));
         let clear = (secret_set && editing).then(|| {
             text_button("sync-secret-clear", t("devices.remove"), false)
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.save_hub_secret(None, cx)))
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    use crate::sync::profiles::SecretOp;
+                    let mut ops = vec![SecretOp::SetClient(None)];
+                    let active = this.settings.sync.active_hub_profile_id.clone();
+                    if !active.is_empty() {
+                        ops.push(SecretOp::SetProfile(active, None));
+                    }
+                    this.apply_secret_ops(ops, cx);
+                }))
                 .into_any_element()
+        });
+        let profiles = self.settings.sync.hub_profiles.len();
+        let active = self.settings.sync.active_hub_profile_id.clone();
+        let remove_hub = (editing && !panel.adding && profiles >= 2 && !active.is_empty()).then(|| {
+            text_button("hub-profile-remove", t("settings.sync.removeHub"), false).test_support().on_click(cx.listener(
+                move |this, _: &ClickEvent, _, cx| {
+                    this.settings_panel.sync.editing = false;
+                    this.change_hub_profile(crate::sync::profiles::ProfileAction::Delete(active.clone()), cx);
+                },
+            ))
         });
         let mut form = map_form().pb(px(12.));
         if editing {
-            form = form.child(field(t("settings.sync.hubUrl"), panel.hub_url.as_ref(), None)).child(
-                field(t("settings.sync.secret"), panel.secret.as_ref(), clear)
-                    .child(div().flex().justify_end().child(secret_status)),
-            );
+            form = form
+                .child(field(t("settings.sync.hubName"), panel.profile_name.as_ref(), None))
+                .child(field(t("settings.sync.hubUrl"), panel.hub_url.as_ref(), None))
+                .child(
+                    field(t("settings.sync.secret"), panel.secret.as_ref(), clear)
+                        .child(div().flex().justify_end().child(secret_status)),
+                );
         }
         form =
             form.child(field(t("settings.sync.deviceId"), panel.device_id.as_ref(), None)).child(
@@ -1090,10 +1472,14 @@ impl TokenMonitor {
                     .flex()
                     .justify_end()
                     .gap(px(6.))
-                    .when(editing && configured, |el| {
+                    .children(remove_hub)
+                    .when(editing && (configured || self.settings_panel.sync.adding), |el| {
                         el.child(text_button("sync-connection-cancel", t("settings.common.cancel"), false).on_click(
-                            cx.listener(|this, _: &ClickEvent, _, cx| {
+                            cx.listener(|this, _: &ClickEvent, window, cx| {
+                                // `cancelClientConnectionEdit`
                                 this.settings_panel.sync.editing = false;
+                                this.settings_panel.sync.adding = false;
+                                this.open_sync_settings(window, cx);
                                 cx.notify();
                             }),
                         ))
@@ -1105,9 +1491,185 @@ impl TokenMonitor {
         form
     }
 
+    /// `createDeviceRemoveButton`: the first click arms, the second removes;
+    /// the confirmation lapses after three seconds.
+    fn click_device_remove(&mut self, id: String, cx: &mut Context<Self>) {
+        if self.sync.removing.contains(&id) {
+            return;
+        }
+        if self.settings_panel.sync.remove_armed.as_deref() != Some(id.as_str()) {
+            self.settings_panel.sync.remove_armed = Some(id.clone());
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(std::time::Duration::from_millis(DEVICE_DELETE_CONFIRMATION_MS)).await;
+                let _ = this.update(cx, |this, cx| {
+                    if this.settings_panel.sync.remove_armed.as_deref() == Some(id.as_str()) {
+                        this.settings_panel.sync.remove_armed = None;
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        } else {
+            self.settings_panel.sync.remove_armed = None;
+            self.remove_sync_device(id, cx);
+        }
+        cx.notify();
+    }
+
+    /// `saveDeviceIcon(deviceId, kind, detectedKind)`.
+    fn save_device_icon(&mut self, id: &str, kind: &str, detected: &str, cx: &mut Context<Self>) {
+        self.settings_panel.sync.icon_menu = None;
+        self.settings.sync.set_device_icon(id, kind, detected);
+        self.save_settings();
+        cx.notify();
+    }
+
+    /// `.sync-device-icon-control`: the device-kind picker of one row.
+    fn render_device_icon_picker(&self, row: &PanelRow, cx: &mut Context<Self>) -> AnyElement {
+        let key = row.key.clone();
+        let detected = row.device_kind.clone();
+        let current = {
+            let saved = self.settings.sync.device_icon_override(&key);
+            let kind = if saved == "auto" { detected.as_str() } else { saved };
+            tm_core::device::DeviceKind::normalize(kind).icon_kind()
+        };
+        let open = self.settings_panel.sync.icon_menu.as_deref() == Some(key.as_str());
+        let trigger_key = key.clone();
+        let trigger = div()
+            .id(SharedString::from(format!("sync-device-icon-{key}")))
+            .test_support()
+            .flex()
+            .items_center()
+            .gap(px(3.))
+            .w(px(36.))
+            .min_h(px(24.))
+            .p(px(4.))
+            .rounded(px(5.))
+            .cursor_pointer()
+            .text_color(theme::muted())
+            .when(open, |el| el.bg(alpha(theme::overlay_rgb(), 0.08)))
+            .hover(|s| s.bg(alpha(theme::overlay_rgb(), 0.06)).text_color(theme::text()))
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                let menu = &mut this.settings_panel.sync.icon_menu;
+                *menu = if menu.as_deref() == Some(trigger_key.as_str()) { None } else { Some(trigger_key.clone()) };
+                cx.notify();
+            }))
+            .child(
+                svg().path(SharedString::from(current.icon_path())).size(px(13.)).flex_none().text_color(theme::text()),
+            )
+            .child(svg().path(ui_icon("actions", "chevron-down")).size(px(10.)).flex_none());
+        let menu = open.then(|| {
+            let options = DEVICE_ICON_CHOICES.iter().map(|kind| {
+                let kind_value = tm_core::device::DeviceKind::normalize(kind);
+                let selected = kind_value == current;
+                // `getOptionMeta.annotation`
+                let annotation = if detected == "computer" {
+                    (*kind == "desktop").then(|| t("devices.icon.default"))
+                } else {
+                    (*kind == detected).then(|| t("devices.icon.detected"))
+                };
+                let (id, picked, detected) = (key.clone(), kind.to_string(), detected.clone());
+                div()
+                    .id(SharedString::from(format!("sync-device-icon-{key}-option-{kind}")))
+                    .test_support()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .min_h(px(26.))
+                    .px(px(8.))
+                    .py(px(4.))
+                    .rounded(px(5.))
+                    .cursor_pointer()
+                    .map(|el| {
+                        if selected {
+                            el.bg(alpha(theme::accent_rgb(), 0.12)).text_color(theme::accent())
+                        } else {
+                            el.hover(|s| s.bg(alpha(theme::overlay_rgb(), 0.07)))
+                        }
+                    })
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.save_device_icon(&id, &picked, &detected, cx);
+                    }))
+                    .child(svg().path(SharedString::from(kind_value.icon_path())).size(px(13.)).flex_none())
+                    .child(div().flex_1().min_w_0().child(t(&format!("devices.kind.{kind}"))))
+                    .children(
+                        annotation
+                            .map(|a| div().flex_none().text_size(theme::ts(9.5)).text_color(theme::muted()).child(a)),
+                    )
+            });
+            deferred(
+                anchored().snap_to_window_with_margin(px(8.)).child(
+                    div()
+                        .id(SharedString::from(format!("sync-device-icon-{key}-menu")))
+                        .occlude()
+                        // `align: 'end'`: the menu's right edge meets the trigger's.
+                        .mt(px(28.))
+                        .ml(px(-144.))
+                        .p(px(4.))
+                        .w(px(180.))
+                        .flex()
+                        .flex_col()
+                        .border_1()
+                        .border_color(alpha(theme::line_rgb(), 0.22))
+                        .rounded(px(7.))
+                        .bg(alpha(theme::glass_rgb(), 0.96))
+                        .shadow_lg()
+                        .text_size(theme::ts(11.))
+                        .text_color(theme::text())
+                        .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                            this.settings_panel.sync.icon_menu = None;
+                            cx.notify();
+                        }))
+                        .children(options),
+                ),
+            )
+            .with_priority(2)
+        });
+        div().relative().flex_none().ml_auto().child(trigger).children(menu).into_any_element()
+    }
+
+    /// `.device-delete-button` of a stale remote row.
+    fn render_device_remove(&self, row: &PanelRow, cx: &mut Context<Self>) -> AnyElement {
+        let key = row.key.clone();
+        let armed = self.settings_panel.sync.remove_armed.as_deref() == Some(key.as_str());
+        let busy = self.sync.removing.contains(&key);
+        div()
+            .id(SharedString::from(format!("sync-device-remove-{key}")))
+            .test_support()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(5.))
+            .min_h(px(24.))
+            .px(px(6.))
+            .py(px(3.))
+            .rounded(px(4.))
+            .text_size(theme::ts(9.5))
+            .map(|el| {
+                if armed {
+                    el.text_color(theme::red()).bg(alpha(theme::overlay_rgb(), 0.06))
+                } else {
+                    el.text_color(theme::muted())
+                }
+            })
+            .when(busy, |el| el.opacity(0.5))
+            .when(!busy, |el| {
+                el.cursor_pointer()
+                    .hover(|s| s.text_color(theme::red()).bg(alpha(theme::overlay_rgb(), 0.06)))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.click_device_remove(key.clone(), cx)))
+            })
+            .child(svg().path(ui_icon("actions", "trash")).size(px(12.)).flex_none().text_color(if armed {
+                theme::red()
+            } else {
+                theme::muted()
+            }))
+            .child(t(if armed { "devices.removeConfirm" } else { "devices.remove" }))
+            .into_any_element()
+    }
+
     /// `#syncDevicePanel`: heading with the online count and one row per
     /// synced device, hanging off the map's rail.
-    fn render_sync_devices(&self) -> Div {
+    fn render_sync_devices(&self, cx: &mut Context<Self>) -> Div {
         let local = self.local_device_id().unwrap_or_default();
         let rows = if self.sync.active() { panel_rows(self.sync.device_rows(), &local) } else { Vec::new() };
         let online = rows.iter().filter(|r| !r.stale).count();
@@ -1172,6 +1734,8 @@ impl TokenMonitor {
                     .into_any_element(),
                 None => div().size(px(7.)).rounded_full().bg(alpha(theme::accent_rgb(), 0.85)).into_any_element(),
             };
+            let picker = self.render_device_icon_picker(&row, cx);
+            let remove = (row.stale && !row.is_local).then(|| self.render_device_remove(&row, cx));
             // The rail runs through the icon column, broken around the mark.
             let rail_col = div()
                 .relative()
@@ -1225,7 +1789,8 @@ impl TokenMonitor {
                                             .text_color(theme::accent())
                                             .child(t("settings.sync.panel.thisDevice")),
                                     )
-                                }),
+                                })
+                                .child(picker),
                         )
                         .child(
                             div()
@@ -1250,7 +1815,8 @@ impl TokenMonitor {
                                         el.bg(theme::success())
                                     }
                                 }))
-                                .child(presence),
+                                .child(div().flex_1().min_w_0().truncate().child(presence))
+                                .children(remove),
                         ),
                 )
         }));
@@ -1278,8 +1844,18 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
-    fn extra_keys_and_presentation() {
-        assert_eq!(tx("settings.sync.listeningLoopback", &[("port", "1")]), "Hub listening locally on port 1");
+    fn locale_keys_and_presentation() {
+        // Present in every locale (no fallback table).
+        for code in ["en", "zh-TW", "zh-CN", "ko", "ja", "es", "pt-BR"] {
+            let text = std::fs::read_to_string(format!("assets/locales/{code}.json")).unwrap();
+            let messages: Value = serde_json::from_str(&text).unwrap();
+            for key in
+                ["settings.sync.listeningLoopback", "settings.sync.httpsProxyTitle", "settings.sync.httpsHubNote"]
+            {
+                assert!(messages[key].is_string(), "{code} {key}");
+            }
+        }
+        assert!(tx("settings.sync.listeningLoopback", &[("port", "1")]).contains('1'));
         assert_eq!(build_target_key("node-hub", Some("app")), "settings.sync.hubBuild.targetAppHosted");
         assert_eq!(stream_reason_key("server_error"), Some("settings.sync.offline.serverError"));
         assert_eq!(interval_key(600_000), Some("settings.sync.uploadInterval.10m"));

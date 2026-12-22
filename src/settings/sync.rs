@@ -4,15 +4,20 @@
 //!
 //! Same JSON keys and values as upstream: `hubMode` (`local` | `client` |
 //! `host` | `icloud`), `hubUrl`, `hubHostPort`, `hubHostHttpsUrl`,
-//! `hubSyncSessionTitles`, `syncUploadIntervalMs`, `lastPostedDeviceId`.
+//! `hubSyncSessionTitles`, `syncUploadIntervalMs`, `lastPostedDeviceId`,
+//! `hubProfiles` / `activeHubProfileId` (`hubProfiles.js`), `icloudWriterId`,
+//! `icloudRetiredDeviceIds`, `deviceIconOverrides` (`deviceIcons.js`).
 //!
 //! Two deliberate differences:
-//! - The shared secrets (`secret`, `hubHostSecret`) never live in settings:
-//!   they are kept in the rewrite's credential store (keychain service
-//!   `Token Monitor RS`, see [`crate::sync::secrets`]).
+//! - The shared secrets (`secret`, `hubHostSecret`, each Hub profile's
+//!   `secret`) never live in settings: they are kept in the rewrite's
+//!   credential store (keychain service `Token Monitor RS`, see
+//!   [`crate::sync::secrets`]).
 //! - These keys are read from the rewrite's own `rs-settings.json` only,
 //!   never from the upstream app's `settings.json`, so an upstream Hub
 //!   connection is not silently adopted (the default is `local`).
+
+use std::collections::BTreeMap;
 
 use serde_json::{Map, Value, json};
 
@@ -87,6 +92,51 @@ pub struct SyncSettings {
     /// `lastPostedDeviceId`: the device id last uploaded to the current
     /// destination (cleared when the destination changes).
     pub last_posted_device_id: String,
+    /// `hubProfiles` (the secret of each lives in the credential store).
+    pub hub_profiles: Vec<HubProfile>,
+    /// `activeHubProfileId`
+    pub active_hub_profile_id: String,
+    /// `icloudWriterId`: owns this Mac's iCloud deletion/subscription files.
+    pub icloud_writer_id: String,
+    /// `icloudRetiredDeviceIds`: former iCloud identities awaiting cleanup.
+    pub icloud_retired_device_ids: Vec<String>,
+    /// `deviceIconOverrides`: `{scope: {deviceId: kind}}` (`deviceIcons.js`).
+    pub device_icon_overrides: BTreeMap<String, BTreeMap<String, String>>,
+}
+
+/// One saved Hub connection (`hubProfiles[]` without `secret`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HubProfile {
+    pub id: String,
+    pub name: String,
+    pub hub_url: String,
+    pub device_id: String,
+}
+
+/// `DEVICE_KINDS` an icon override may name.
+const DEVICE_ICON_KINDS: [&str; 8] =
+    ["computer", "desktop", "laptop", "mini", "workstation", "linux", "server", "cloud"];
+
+/// `normalizeDeviceIconOverrides`
+pub fn normalize_device_icon_overrides(input: Option<&Value>) -> BTreeMap<String, BTreeMap<String, String>> {
+    let Some(scopes) = input.and_then(Value::as_object) else { return BTreeMap::new() };
+    scopes
+        .iter()
+        .take(128)
+        .map(|(scope, values)| {
+            let values = values
+                .as_object()
+                .into_iter()
+                .flatten()
+                .filter_map(|(id, kind)| {
+                    let kind = kind.as_str()?;
+                    (id.len() <= 256 && DEVICE_ICON_KINDS.contains(&kind)).then(|| (id.clone(), kind.to_string()))
+                })
+                .take(256)
+                .collect();
+            (scope.clone(), values)
+        })
+        .collect()
 }
 
 fn env(name: &str) -> Option<String> {
@@ -115,6 +165,11 @@ impl Default for SyncSettings {
                 env("TOKEN_MONITOR_SYNC_UPLOAD_INTERVAL_MS").map(Value::String).as_ref(),
             ),
             last_posted_device_id: String::new(),
+            hub_profiles: Vec::new(),
+            active_hub_profile_id: String::new(),
+            icloud_writer_id: String::new(),
+            icloud_retired_device_ids: Vec::new(),
+            device_icon_overrides: BTreeMap::new(),
         }
     }
 }
@@ -147,6 +202,31 @@ impl SyncSettings {
             s.sync_upload_interval_ms = tm_sync::interval::normalize_interval_value(saved.get("syncUploadIntervalMs"));
         }
         s.last_posted_device_id = str_of("lastPostedDeviceId").unwrap_or_default();
+        s.hub_profiles = saved
+            .get("hubProfiles")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|p| {
+                let f = |k: &str| p.get(k).and_then(Value::as_str).map(str::to_string);
+                Some(HubProfile { id: f("id")?, name: f("name")?, hub_url: f("hubUrl")?, device_id: f("deviceId")? })
+            })
+            .collect();
+        let active = str_of("activeHubProfileId").unwrap_or_default();
+        if s.hub_profiles.iter().any(|p| p.id == active) {
+            s.active_hub_profile_id = active;
+        }
+        s.icloud_writer_id = str_of("icloudWriterId").unwrap_or_default();
+        s.icloud_retired_device_ids = saved
+            .get("icloudRetiredDeviceIds")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter(|id| !id.trim().is_empty())
+            .map(str::to_string)
+            .collect();
+        s.device_icon_overrides = normalize_device_icon_overrides(saved.get("deviceIconOverrides"));
         s
     }
 
@@ -158,6 +238,54 @@ impl SyncSettings {
         out.insert("hubSyncSessionTitles".into(), json!(self.hub_sync_session_titles));
         out.insert("syncUploadIntervalMs".into(), json!(self.sync_upload_interval_ms));
         out.insert("lastPostedDeviceId".into(), json!(self.last_posted_device_id));
+        out.insert(
+            "hubProfiles".into(),
+            Value::Array(
+                self.hub_profiles
+                    .iter()
+                    .map(|p| json!({ "id": p.id, "name": p.name, "hubUrl": p.hub_url, "deviceId": p.device_id }))
+                    .collect(),
+            ),
+        );
+        out.insert("activeHubProfileId".into(), json!(self.active_hub_profile_id));
+        out.insert("icloudWriterId".into(), json!(self.icloud_writer_id));
+        out.insert("icloudRetiredDeviceIds".into(), json!(self.icloud_retired_device_ids));
+        out.insert("deviceIconOverrides".into(), json!(self.device_icon_overrides));
+    }
+
+    /// `deviceIconScope`: the shared destination the icon overrides belong
+    /// to (`icloud`, the Hub URL, or `local`).
+    pub fn device_icon_scope(&self) -> String {
+        let url = match self.hub_mode {
+            HubMode::Icloud => return "icloud".into(),
+            HubMode::Host => format!("http://127.0.0.1:{}", self.hub_host_port),
+            HubMode::Client => self.hub_url.trim().to_string(),
+            HubMode::Local => String::new(),
+        };
+        let url = url.trim_end_matches('/').to_string();
+        if url.is_empty() { "local".into() } else { url }
+    }
+
+    /// `deviceIconOverride(settings, deviceId)`: the saved kind or `auto`.
+    pub fn device_icon_override(&self, device_id: &str) -> &str {
+        self.device_icon_overrides
+            .get(&self.device_icon_scope())
+            .and_then(|values| values.get(device_id))
+            .map(String::as_str)
+            .unwrap_or("auto")
+    }
+
+    /// `deviceIconPatch`: save `kind` for `device_id` in the current scope
+    /// (`auto` or the detected kind removes the override).
+    pub fn set_device_icon(&mut self, device_id: &str, kind: &str, detected: &str) {
+        let scope = self.device_icon_scope();
+        let detected = if detected == "computer" || detected.is_empty() { "desktop" } else { detected };
+        let values = self.device_icon_overrides.entry(scope).or_default();
+        if kind == "auto" || kind == detected || !DEVICE_ICON_KINDS.contains(&kind) {
+            values.remove(device_id);
+        } else {
+            values.insert(device_id.to_string(), kind.to_string());
+        }
     }
 
     /// `hubBase`: origin + path without a trailing slash.

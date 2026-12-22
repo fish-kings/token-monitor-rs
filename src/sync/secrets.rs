@@ -36,6 +36,26 @@ pub fn write(which: HubSecret, value: Option<&str>) -> anyhow::Result<()> {
     }
 }
 
+fn profile_path(id: &str) -> Option<CredentialPath> {
+    CredentialPath::new(&["hub", "profiles", id, "secret"])
+}
+
+/// A Hub profile's saved secret (`hubProfiles[].secret`). Blocking.
+pub fn read_profile(id: &str) -> Option<Secret> {
+    let store = crate::views::limits::credential_store()?;
+    store.read(&profile_path(id)?).ok().flatten().and_then(|s| s.trimmed())
+}
+
+/// Store (`Some`) or remove (`None`) a Hub profile's secret. Blocking.
+pub fn write_profile(id: &str, value: Option<&str>) -> anyhow::Result<()> {
+    let store = crate::views::limits::credential_store().ok_or_else(|| anyhow::anyhow!("no credential store"))?;
+    let path = profile_path(id).ok_or_else(|| anyhow::anyhow!("invalid credential path"))?;
+    match value.map(str::trim).filter(|v| !v.is_empty()) {
+        Some(value) => store.write(&path, &Secret::new(value)).map(|_| ()),
+        None => store.remove(&path).map(|_| ()),
+    }
+}
+
 /// `generateHubSecret`: 24 random bytes, base64url without padding.
 pub fn generate() -> String {
     let mut bytes = [0u8; 24];
