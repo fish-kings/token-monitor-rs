@@ -79,6 +79,8 @@ pub struct HistoryState {
 pub(crate) struct HistoryHooks {
     owner: WeakEntity<TokenMonitor>,
     bounds: Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
+    /// `limitsHistoryOpenMode` (`windowsView.js:1168–1195`).
+    mode: crate::views::limits::prefs::HistoryOpenMode,
 }
 
 /// Whether a row has a reading the history card can show
@@ -94,16 +96,19 @@ pub(crate) fn has_history(provider: &LimitProvider) -> bool {
 impl HistoryHooks {
     /// Hover, click and bounds tracking on a history-capable row.
     pub(crate) fn attach(&self, row: Stateful<Div>, provider: &LimitProvider) -> Stateful<Div> {
-        if !has_history(provider) {
+        use crate::views::limits::prefs::HistoryOpenMode;
+        if !has_history(provider) || self.mode == HistoryOpenMode::Off {
             return row;
         }
+        let click_only = self.mode == HistoryOpenMode::Click;
         let key = history_row_key(provider);
         let (hover_owner, click_owner) = (self.owner.clone(), self.owner.clone());
         let (hover_key, click_key, bounds_key) = (key.clone(), key.clone(), key);
         let bounds = self.bounds.clone();
         row.relative()
             .on_hover(move |hovered, window, cx| {
-                let _ = hover_owner.update(cx, |this, cx| this.limit_history_hover(&hover_key, *hovered, window, cx));
+                let _ = hover_owner
+                    .update(cx, |this, cx| this.limit_history_hover(&hover_key, *hovered, click_only, window, cx));
             })
             .on_click(move |_, window, cx| {
                 let _ = click_owner.update(cx, |this, cx| this.limit_history_click(&click_key, window, cx));
@@ -134,11 +139,18 @@ pub(crate) struct HistoryPayload {
     color: Rgba,
 }
 
+impl HistoryState {
+    /// `limitsHistoryActiveKey`: the row whose card is open.
+    pub(crate) fn active_key(&self) -> Option<String> {
+        self.card.as_ref().and(self.active.clone())
+    }
+}
+
 impl TokenMonitor {
     pub(crate) fn limit_history_hooks(&self, cx: &Context<Self>) -> HistoryHooks {
         let bounds = self.limits.history.row_bounds.clone();
         bounds.borrow_mut().clear();
-        HistoryHooks { owner: cx.entity().downgrade(), bounds }
+        HistoryHooks { owner: cx.entity().downgrade(), bounds, mode: self.limits.prefs.history_open_mode }
     }
 
     /// The history store, once a snapshot has been recorded (read by the
@@ -170,7 +182,14 @@ impl TokenMonitor {
     }
 
     /// `pointerenter` / `pointerleave` on a row.
-    fn limit_history_hover(&mut self, key: &str, hovered: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn limit_history_hover(
+        &mut self,
+        key: &str,
+        hovered: bool,
+        click_only: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let state = &mut self.limits.history;
         if !hovered {
             if state.hovered_row.as_deref() == Some(key) {
@@ -185,7 +204,8 @@ impl TokenMonitor {
             state.close_task = None;
             return;
         }
-        if state.activated {
+        // In click mode hovering only keeps an open card alive.
+        if state.activated || click_only {
             return;
         }
         // Another row's card is open: switch at once; else wait 160 ms.
@@ -258,6 +278,12 @@ impl TokenMonitor {
                 cx.observe_window_bounds(window, |this, _, cx| this.hide_limit_history(cx)),
                 cx.observe_window_activation(window, |this, window, cx| {
                     if !window.is_window_active() {
+                        this.hide_limit_history(cx);
+                    }
+                }),
+                // Escape closes the card.
+                cx.observe_keystrokes(|this, event, _, cx| {
+                    if event.keystroke.key == "escape" && this.limits.history.card.is_some() {
                         this.hide_limit_history(cx);
                     }
                 }),

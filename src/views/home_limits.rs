@@ -42,6 +42,50 @@ struct WindowLine {
     /// A money/amount reading: its meter stays on "remaining".
     fixed: bool,
     kind: WindowKind,
+    /// `data-limit-motion-key`.
+    key: String,
+    /// `remainingPercent` as read (the low/exhausted warning).
+    raw_remaining: Option<f64>,
+    /// `limitWindowPaceRemainingPercent`.
+    pace: Option<f64>,
+    resets_at: String,
+}
+
+/// `limitWarning`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Warning {
+    Low,
+    Exhausted,
+}
+
+fn limit_warning(remaining: Option<f64>) -> Option<Warning> {
+    let r = remaining.filter(|r| r.is_finite())?;
+    if r <= 0.0 {
+        Some(Warning::Exhausted)
+    } else if r < 20.0 {
+        Some(Warning::Low)
+    } else {
+        None
+    }
+}
+
+/// `limitWindowPaceRemainingPercent` (`homeOverview.js:140`): where an even
+/// burn through a rolling window would leave the remaining share now.
+fn pace_remaining_percent(window: &LimitWindow, now: i64) -> Option<f64> {
+    if !window.show_meter || window.is_credits() {
+        return None;
+    }
+    if window.boundary_kind.as_deref().is_some_and(|k| k != "reset") {
+        return None;
+    }
+    let minutes = window.window_minutes.filter(|m| m.is_finite() && *m > 0.0)?;
+    let reset = window.resets_at_ms()?;
+    let left = (reset - now) as f64;
+    let duration = minutes * 60_000.0;
+    if left < 0.0 || left > duration {
+        return None;
+    }
+    Some((left / duration * 100.0).clamp(0.0, 100.0))
 }
 
 /// One account block (`homeLimitAccounts` row).
@@ -158,6 +202,14 @@ impl TokenMonitor {
                             return None;
                         };
                         Some(WindowLine {
+                            key: format!(
+                                "{}\0{}",
+                                crate::views::limits::motion::provider_key(provider),
+                                crate::views::limits::motion::window_key("", w)
+                            ),
+                            raw_remaining: w.remaining_percent.or(w.used_percent.map(|u| 100.0 - u)),
+                            pace: if w.is_credits() { None } else { pace_remaining_percent(w, now) },
+                            resets_at: w.resets_at.clone().unwrap_or_default(),
                             label: window_line_label(w, id, &windows),
                             classic_label: classic_window_label(w, id),
                             reset: reset_line(w, now),
@@ -216,14 +268,20 @@ impl TokenMonitor {
         let heading =
             Some(t(if used { "settings.limits.barsUsed" } else { "settings.limits.barsRemaining" }).to_string());
         if mode != "rows" {
-            let body = classic_limits_body(rows, icons, mode == "bars", used);
+            let body = classic_limits_body(rows, icons, mode == "bars", used, self.limits.prefs.show_home_limit_bars);
             return self.home_module_shell("limits", "home.limits", View::Limits, heading, body, cx);
         }
         let count = rows.len();
+        let highlight = self.limits.prefs.show_home_limit_bars;
+        let mut motion = self.limits.home_motion.borrow_mut();
+        motion.begin();
         let body = div().flex().flex_col().min_w_0().children(rows.into_iter().enumerate().map(|(i, row)| {
             let head = account_head(&row, icons);
+            let group = SharedString::from(format!("home-limit-hover-{}", row.key));
+            let vendor = crate::ui::vendor_fill(row.provider);
             div()
                 .id(SharedString::from(format!("home-limit-{}", row.key)))
+                .group(group.clone())
                 .relative()
                 .flex()
                 .flex_col()
@@ -232,22 +290,77 @@ impl TokenMonitor {
                 .when(i > 0, |el| el.pt(px(9.)).child(home_feathered_rule()))
                 .when(i + 1 < count, |el| el.pb(px(10.)))
                 .child(head)
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(3.))
-                        .children(row.windows.into_iter().map(|line| home_limit_window(line, used))),
-                )
+                .child(div().flex().flex_col().gap(px(3.)).children(row.windows.into_iter().map(|line| {
+                    let frame = if line.remaining.is_some() {
+                        let percent_used = used && !line.fixed;
+                        let fill = line.remaining.map(|r| if percent_used { 100.0 - r } else { r }).unwrap_or(0.0);
+                        motion.frame(&line.key, line.raw_remaining, &line.resets_at, fill.clamp(0.0, 100.0))
+                    } else {
+                        Default::default()
+                    };
+                    home_limit_window(line, used, highlight, frame, &group, vendor)
+                })))
         }));
+        motion.end();
+        let animating = motion.animating();
+        drop(motion);
+        self.schedule_home_limit_frames(animating, cx);
         self.home_module_shell("limits", "home.limits", View::Limits, heading, body, cx)
     }
 }
 
-/// `.home-limit-window`: label, reset, meter, reading on shared columns.
-fn home_limit_window(line: WindowLine, used: bool) -> AnyElement {
+impl TokenMonitor {
+    /// Keep Home painting while its meters move.
+    fn schedule_home_limit_frames(&self, animating: bool, cx: &mut Context<Self>) {
+        let mut task = self.limits.home_frame_task.borrow_mut();
+        if !animating {
+            *task = None;
+            return;
+        }
+        if task.is_some() {
+            return;
+        }
+        *task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(std::time::Duration::from_millis(16)).await;
+            let _ = this.update(cx, |this, cx| {
+                *this.limits.home_frame_task.borrow_mut() = None;
+                if this.view == View::Home {
+                    cx.notify();
+                }
+            });
+        }));
+    }
+}
+
+/// `.home-limit-window`: label, reset, meter, reading on shared columns;
+/// with `showHomeLimitBars` a low (< 20 %) window reads yellow and an
+/// exhausted one red (`app.js:7436–7452`).
+fn home_limit_window(
+    line: WindowLine,
+    used: bool,
+    highlight: bool,
+    frame: crate::views::limits::motion::HomeFrame,
+    group: &SharedString,
+    vendor: Rgba,
+) -> AnyElement {
     let untouched = line.remaining == Some(100.0) && !line.fixed;
     let percent_used = used && !line.fixed;
+    let warning = if highlight { limit_warning(line.raw_remaining) } else { None };
+    let value_color = match warning {
+        Some(Warning::Exhausted) => theme::red(),
+        Some(Warning::Low) => mix(theme::yellow(), theme::text(), 0.62),
+        None if untouched => theme::readable_muted(),
+        None => theme::text(),
+    };
+    let bar = match warning {
+        Some(Warning::Exhausted) => Some(theme::red()),
+        Some(Warning::Low) => Some(theme::yellow()),
+        None => None,
+    };
+    let value = match frame.number {
+        Some(n) if !line.fixed => crate::views::limits::format_percent(n),
+        _ => line.value.clone(),
+    };
     div()
         .flex()
         .min_w_0()
@@ -281,7 +394,10 @@ fn home_limit_window(line: WindowLine, used: bool) -> AnyElement {
                 .child(line.reset),
         )
         .child(match line.remaining {
-            Some(remaining) => home_limit_track(if percent_used { 100.0 - remaining } else { remaining }, untouched),
+            Some(_) => {
+                let pace = line.pace.filter(|_| !line.fixed).map(|p| if percent_used { 100.0 - p } else { p });
+                home_limit_track(frame, untouched, bar, warning == Some(Warning::Low), pace, group, vendor)
+            }
             None => div().flex_1().into_any_element(),
         })
         .child(
@@ -293,9 +409,9 @@ fn home_limit_window(line: WindowLine, used: bool) -> AnyElement {
                 .justify_end()
                 .text_size(theme::ts(10.))
                 .line_height(theme::ts(12.))
-                .text_color(if untouched { theme::readable_muted() } else { theme::text() })
+                .text_color(value_color)
                 .font_features(tabular_nums())
-                .child(line.value),
+                .child(value),
         )
         .into_any_element()
 }
@@ -330,14 +446,14 @@ fn account_head(row: &AccountRow, icons: bool) -> Div {
 /// `renderClassicHomeLimits` (`.home-module-limits-classic`): each
 /// account's compact pick two to a row, the reading beside its label and
 /// the reset underneath, with (`bars`) or without a meter.
-fn classic_limits_body(rows: Vec<AccountRow>, icons: bool, bars: bool, used: bool) -> Div {
+fn classic_limits_body(rows: Vec<AccountRow>, icons: bool, bars: bool, used: bool, highlight: bool) -> Div {
     let count = rows.len();
     div().flex().flex_col().min_w_0().children(rows.into_iter().enumerate().map(|(i, row)| {
         let color = crate::ui::vendor_fill(row.provider);
         let head = account_head(&row, icons);
         let lone = row.windows.len() == 1;
         let mut cells: Vec<AnyElement> =
-            row.windows.into_iter().map(|line| classic_window(line, color, bars, used)).collect();
+            row.windows.into_iter().map(|line| classic_window(line, color, bars, used, highlight)).collect();
         let mut grid = Vec::new();
         while !cells.is_empty() {
             let first = cells.remove(0);
@@ -368,7 +484,12 @@ fn classic_limits_body(rows: Vec<AccountRow>, icons: bool, bars: bool, used: boo
 
 /// One classic `.home-limit-window`: label and reading, the meter (bars),
 /// then the period's reset line.
-fn classic_window(line: WindowLine, color: Rgba, bars: bool, used: bool) -> AnyElement {
+fn classic_window(line: WindowLine, color: Rgba, bars: bool, used: bool, highlight: bool) -> AnyElement {
+    let value_color = match limit_warning(line.raw_remaining).filter(|_| highlight) {
+        Some(Warning::Exhausted) => theme::red(),
+        Some(Warning::Low) => mix(theme::yellow(), theme::text(), 0.62),
+        None => theme::text(),
+    };
     let meter = line.remaining.filter(|_| bars).map(|remaining| {
         let fill = if used && !line.fixed { 100.0 - remaining } else { remaining };
         let tone = if matches!(line.kind, WindowKind::Session | WindowKind::Daily) { 0.95 } else { 0.68 };
@@ -403,7 +524,7 @@ fn classic_window(line: WindowLine, color: Rgba, bars: bool, used: bool) -> AnyE
                         .flex_none()
                         .text_size(theme::ts(10.))
                         .line_height(theme::ts(11.))
-                        .text_color(theme::text())
+                        .text_color(value_color)
                         .font_features(tabular_nums())
                         .child(line.value),
                 ),
@@ -424,23 +545,132 @@ fn classic_window(line: WindowLine, color: Rgba, bars: bool, used: bool) -> AnyE
         .into_any_element()
 }
 
-/// `.home-limit-track`: a 4px groove with a monochrome fill that brightens
-/// into its tail.
-fn home_limit_track(remaining: f64, untouched: bool) -> AnyElement {
-    let bar = theme::text();
-    let fraction = (remaining / 100.0).clamp(0.0, 1.0) as f32;
+/// `color-mix(in srgb, a p, b)`.
+fn mix(a: Rgba, b: Rgba, p: f32) -> Rgba {
+    Rgba {
+        r: a.r * p + b.r * (1. - p),
+        g: a.g * p + b.g * (1. - p),
+        b: a.b * p + b.b * (1. - p),
+        a: a.a * p + b.a * (1. - p),
+    }
+}
+
+/// `.home-limit-track`: a 4px groove with a fill that brightens into its
+/// tail (status colour when highlighted, vendor colour while the account is
+/// hovered), the draining ghost, the refill sheen, the lit tip, and the
+/// even-pace tick shown on hover.
+fn home_limit_track(
+    frame: crate::views::limits::motion::HomeFrame,
+    untouched: bool,
+    status: Option<Rgba>,
+    low: bool,
+    pace: Option<f64>,
+    group: &SharedString,
+    vendor: Rgba,
+) -> AnyElement {
+    let bar = status.unwrap_or_else(theme::text);
+    let fraction = (frame.fill / 100.0).clamp(0.0, 1.0) as f32;
+    let gradient = |bar: Rgba| {
+        linear_gradient(90., linear_color_stop(Rgba { a: bar.a * 0.72, ..bar }, 0.7), linear_color_stop(bar, 1.))
+    };
+    let glow = |a: f32| {
+        vec![BoxShadow {
+            color: Hsla::from(Rgba { a: a * 0.55, ..bar }),
+            offset: point(px(5.), px(0.)),
+            blur_radius: px(9.),
+            spread_radius: px(-2.),
+            inset: false,
+        }]
+    };
+    let tip = (low || frame.flare > 0.0).then(|| glow(if low { 1.0 } else { frame.flare }));
     div()
         .flex_1()
         .min_w(px(28.))
         .h(px(4.))
-        .rounded(px(2.))
-        .bg(alpha(theme::overlay_rgb(), 0.085))
+        .relative()
         .when(untouched, |el| el.opacity(0.72))
-        .child(div().h_full().w(relative(fraction)).rounded(px(2.)).bg(linear_gradient(
-            90.,
-            linear_color_stop(Rgba { a: bar.a * 0.72, ..bar }, 0.7),
-            linear_color_stop(bar, 1.),
-        )))
+        .child(
+            // `.home-limit-meter`
+            div()
+                .absolute()
+                .inset_0()
+                .rounded(px(2.))
+                .overflow_hidden()
+                .bg(alpha(theme::overlay_rgb(), 0.085))
+                .group_hover(group.clone(), move |s| s.bg(Rgba { a: 0.16, ..vendor }))
+                .children(frame.ghost.map(|(width, opacity)| {
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left_0()
+                        .w(relative((width / 100.0).clamp(0.0, 1.0) as f32))
+                        .rounded(px(2.))
+                        .bg(Rgba { a: 0.5 * opacity, ..bar })
+                }))
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left_0()
+                        .w(relative(fraction))
+                        .rounded(px(2.))
+                        .overflow_hidden()
+                        .bg(gradient(bar))
+                        .when(status.is_none(), |el| el.group_hover(group.clone(), move |s| s.bg(gradient(vendor))))
+                        .children(frame.sheen.map(|x| {
+                            div().absolute().top_0().bottom_0().left(relative(x)).w(relative(0.3)).bg(linear_gradient(
+                                90.,
+                                linear_color_stop(Rgba { r: 1., g: 1., b: 1., a: 0. }, 0.),
+                                linear_color_stop(Rgba { r: 1., g: 1., b: 1., a: 0.6 }, 0.5),
+                            ))
+                        })),
+                ),
+        )
+        .when_some(tip, |el, shadow| {
+            el.child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .h_full()
+                    .left(relative((fraction - 0.0).max(0.0)))
+                    .ml(px(-14.))
+                    .w(px(14.))
+                    .rounded(px(2.))
+                    .shadow(shadow),
+            )
+        })
+        .when_some(pace, |el, pace| {
+            // `.home-limit-pace`: the tick above the groove, on hover.
+            el.child(
+                div()
+                    .absolute()
+                    .top(px(-4.))
+                    .left(relative((pace / 100.0).clamp(0.0, 1.0) as f32))
+                    .ml(px(-0.5))
+                    .w(px(1.))
+                    .h(px(3.))
+                    .rounded(px(1.))
+                    .bg(theme::readable_muted())
+                    .opacity(0.)
+                    .group_hover(group.clone(), |s| s.opacity(1.)),
+            )
+            .child(
+                // The notch cut through the groove (`mask-image`): a 2px gap
+                // in the panel's colour.
+                div()
+                    .absolute()
+                    .top_0()
+                    .h_full()
+                    .left(relative((pace / 100.0).clamp(0.0, 1.0) as f32))
+                    .ml(px(-1.))
+                    .w(px(2.))
+                    .bg(alpha(theme::glass_rgb(), 1.))
+                    .opacity(0.)
+                    .group_hover(group.clone(), |s| s.opacity(1.)),
+            )
+        })
         .into_any_element()
 }
 
