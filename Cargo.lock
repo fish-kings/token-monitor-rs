@@ -7504,7 +7504,6 @@ dependencies = [
  "tm-core",
  "tm-sync",
  "tokio",
- "unicode-normalization",
  "uuid",
 ]
 

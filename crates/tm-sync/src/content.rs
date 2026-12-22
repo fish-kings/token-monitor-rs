@@ -103,9 +103,9 @@ pub fn normalize_account_display_name(value: &str) -> String {
     if !clean.is_empty() && clean.chars().count() <= 32 { clean } else { String::new() }
 }
 
+/// `\p{M}`: any combining mark (General_Category = Mark).
 fn is_mark(c: char) -> bool {
-    // Combining marks (\p{M}) in the common blocks.
-    matches!(c as u32, 0x0300..=0x036F | 0x1AB0..=0x1AFF | 0x1DC0..=0x1DFF | 0x20D0..=0x20FF | 0xFE20..=0xFE2F)
+    unicode_normalization::char::is_combining_mark(c)
 }
 
 fn js_cmp(a: &str, b: &str) -> std::cmp::Ordering {
@@ -354,6 +354,28 @@ pub fn parse_title_policy_request(payload: &Value) -> Result<(bool, Option<Strin
     Ok((enabled, owner.and_then(Value::as_str).map(String::from), claim.is_some()))
 }
 
+/// A parsed `PUT /api/sync/titles/:deviceId` body
+/// ([`parse_title_policy_request`] as a struct).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TitlePolicyRequest {
+    pub enabled: bool,
+    pub owner: Option<String>,
+    pub claim: bool,
+}
+
+impl TitlePolicyRequest {
+    /// `parseTitlePolicyRequest`.
+    pub fn parse(payload: &Value) -> Result<Self, ContentError> {
+        let (enabled, owner, claim) = parse_title_policy_request(payload)?;
+        Ok(Self { enabled, owner, claim })
+    }
+
+    /// `updateTitlePolicy(previous, request)`.
+    pub fn apply(&self, previous: Option<&Value>) -> Result<(Value, bool), ContentError> {
+        update_title_policy(previous, self.enabled, self.owner.as_deref(), self.claim)
+    }
+}
+
 /// `updateTitlePolicy`: `(current, changed)`.
 pub fn update_title_policy(
     previous: Option<&Value>,
@@ -526,5 +548,9 @@ mod tests {
             (true, Some(owner.into()), true)
         );
         assert!(parse_title_policy_request(&json!({ "enabled": false, "owner": owner, "claim": true })).is_err());
+        let request =
+            TitlePolicyRequest::parse(&json!({ "enabled": true, "owner": owner, "claim": true })).expect("req");
+        assert_eq!(request.apply(Some(&on)).expect("apply"), (claimed, true));
+        assert!(is_mark('\u{0903}'), "spacing marks are combining marks too");
     }
 }

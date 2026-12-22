@@ -17,22 +17,22 @@ use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
 
 use crate::json::{now_iso, now_ms, truthy};
-use crate::project_pages::{ProjectSnapshot, ProjectUploads, expand_project_page, project_snapshot_matches};
 use crate::store::{DocName, Loaded, Store};
 use crate::subscriptions::{
     empty_subscription_document, find_unsupported_currency, is_stale_subscription_write, subscription_document,
 };
-use crate::sync_content::{
+use tm_sync::aggregate::{aggregate_device_records, normalize_device_record};
+use tm_sync::content::{
     ContentError, SHARED_SYNC_KINDS, TitlePolicyRequest, accepts_session_titles, empty_shared_sync_document,
     next_shared_sync_document, next_title_policy, normalize_title_policy, suspend_title_policy,
-    sync_content_capability, update_title_policy,
+    sync_content_capability,
 };
-use tm_sync::aggregate::{aggregate_device_records, normalize_device_record};
 use tm_sync::delta::{UploadBaselines, UploadError};
 use tm_sync::history::{aggregate_history, device_history_revision, history_preview, history_revision};
 use tm_sync::limits::project_limit_plan_labels;
 use tm_sync::merge::{has_session_titles, merge_sync_device_record, restore_device_history, strip_record_titles};
 use tm_sync::payload::strip_session_text_from_device_record;
+use tm_sync::project_pages::{ProjectUploads, expand_project_page, project_snapshot_matches, verify_project_rows};
 use tm_sync::protocol::{
     FanoutInput, SSE_BACKLOG_LIMIT_BYTES, SseClientKinds, SseFrames, encode_sse_event, hub_stats_content_key,
     prepare_sse_fanout, sse_frame_for_client,
@@ -129,10 +129,12 @@ impl std::error::Error for HubError {}
 
 impl From<ContentError> for HubError {
     fn from(error: ContentError) -> Self {
-        match error {
-            ContentError::BadRequest(m) => HubError::BadRequest(m),
-            ContentError::Stale(current) => HubError::Stale(current),
-            ContentError::Forbidden(code, m) => HubError::Forbidden(code, m),
+        match error.code {
+            "bad_request" => HubError::BadRequest(error.message),
+            "stale_write" => HubError::Stale(error.current.unwrap_or(Value::Null)),
+            "title_owner_changed" => HubError::Forbidden("title_owner_changed", error.message),
+            // Exhausted revisions/generations: upstream throws (500).
+            _ => HubError::Storage(anyhow::anyhow!(error.message)),
         }
     }
 }
@@ -172,7 +174,8 @@ pub(crate) struct State {
     subscriptions: Value,
     sync_settings: IndexMap<String, Value>,
     title_policies: IndexMap<String, Value>,
-    project_pages: IndexMap<String, ProjectSnapshot>,
+    /// Published rollups: `{revision, pageCount, pages}`.
+    project_pages: IndexMap<String, Value>,
     /// Retained unknown sections (fixed ranges are not ported).
     fixed_ranges: IndexMap<String, Value>,
     store: Option<Store>,
@@ -293,10 +296,8 @@ impl Hub {
         let revisions: Map<String, Value> = state
             .project_pages
             .iter()
-            .filter(|(id, snapshot)| {
-                project_snapshot_matches(state.devices.get(*id).and_then(Value::as_object), Some(&snapshot.revision))
-            })
-            .map(|(id, snapshot)| (id.clone(), json!(snapshot.revision)))
+            .filter(|(id, snapshot)| project_snapshot_matches(state.devices.get(*id), Some(snapshot)))
+            .map(|(id, snapshot)| (id.clone(), snapshot["revision"].clone()))
             .collect();
         stats["allTimeProjectRevisions"] = Value::Object(revisions);
         stats["fixedRangeRevisions"] = json!({});
@@ -346,7 +347,7 @@ impl Hub {
     }
 
     /// `getProjectPages(id)`: the readable published rollup.
-    pub fn get_project_pages(&self, device_id: &str) -> Option<ProjectSnapshot> {
+    pub fn get_project_pages(&self, device_id: &str) -> Option<Value> {
         let state = self.lock();
         project_pages_for(&state, device_id).cloned()
     }
@@ -433,7 +434,7 @@ impl Hub {
             let preserve = accepts_session_titles(
                 self.inner.server_titles,
                 state.title_policies.get(&device_id),
-                payload.get("sessionTitleSyncGeneration"),
+                crate::json::safe_integer(payload.get("sessionTitleSyncGeneration")),
             );
             merge_sync_device_record(previous.as_ref(), &Value::Object(incoming), preserve, now_ms())
         };
@@ -510,7 +511,7 @@ impl Hub {
             return Err(HubError::BadRequest("unknown shared settings kind".into()));
         }
         let mut state = self.lock();
-        let next = next_shared_sync_document(kind, &settings_doc(&state, kind), payload)?;
+        let next = next_shared_sync_document(kind, &settings_doc(&state, kind), payload, &now_iso())?;
         let previous = state.sync_settings.insert(kind.into(), next.clone());
         if let Err(error) =
             self.persist_now(&mut state, vec![(DocName::Section("syncSettings", kind.into()), Some(next.clone()))])
@@ -532,7 +533,7 @@ impl Hub {
         }
         let mut state = self.lock();
         let previous = state.title_policies.get(device_id).cloned();
-        let (next, changed) = update_title_policy(previous.as_ref(), request)?;
+        let (next, changed) = request.apply(previous.as_ref())?;
         if !changed {
             return Ok(next);
         }
@@ -592,20 +593,30 @@ impl Hub {
         let mut state = self.lock();
         let published = state.project_pages.get(device_id).cloned();
         let page = payload.get("page").and_then(Value::as_u64).map(|p| p as usize);
-        let base_rows = published.as_ref().zip(page).and_then(|(p, i)| p.pages.get(i));
-        let Some(expanded) = expand_project_page(payload, published.as_ref().map(|p| p.revision.as_str()), base_rows)
-        else {
+        let base_rows = published
+            .as_ref()
+            .zip(page)
+            .and_then(|(p, i)| p.get("pages").and_then(|pages| pages.get(i)))
+            .and_then(Value::as_array);
+        let base_revision = published.as_ref().and_then(|p| p.get("revision")).and_then(Value::as_str);
+        let Some(expanded) = expand_project_page(payload, base_revision, base_rows.map(Vec::as_slice)) else {
             return Ok((409, false));
         };
-        let device = state.devices.get(device_id).and_then(Value::as_object).cloned();
-        let result = state.project_uploads.accept(device_id, &expanded, device.as_ref(), published.as_ref());
-        let Some(snapshot) = result.snapshot else { return Ok((result.status, result.complete)) };
-        let flat: Vec<Value> = snapshot.pages.iter().flatten().cloned().collect();
-        if sha256_hex(Value::Array(flat).to_string().as_bytes()) != snapshot.revision {
+        let device = state.devices.get(device_id).cloned();
+        let result = state.project_uploads.accept(device_id, &expanded, device.as_ref(), published.as_ref(), now_ms());
+        let complete = result.complete.unwrap_or(false);
+        let Some(snapshot) = result.snapshot else { return Ok((result.status, complete)) };
+        let flat: Vec<Value> = snapshot["pages"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|p| p.as_array().cloned().unwrap_or_default())
+            .collect();
+        if verify_project_rows(&flat, snapshot["revision"].as_str().unwrap_or_default()).is_none() {
             return Ok((400, false));
         }
         state.project_pages.insert(device_id.into(), snapshot.clone());
-        let docs = vec![(DocName::Section("projectPages", device_id.into()), Some(snapshot.to_value()))];
+        let docs = vec![(DocName::Section("projectPages", device_id.into()), Some(snapshot))];
         if let Err(error) = self.queue_persist(&mut state, docs) {
             match published {
                 Some(p) => state.project_pages.insert(device_id.into(), p),
@@ -615,7 +626,7 @@ impl Hub {
         }
         self.queue_stats_broadcast(&mut state);
         self.notify(state, "all-time-projects", None);
-        Ok((result.status, result.complete))
+        Ok((result.status, complete))
     }
 
     // -- upload deltas ------------------------------------------------------
@@ -628,14 +639,14 @@ impl Hub {
         let preserve = accepts_session_titles(
             self.inner.server_titles,
             state.title_policies.get(device_id),
-            payload.get("sessionTitleSyncGeneration"),
+            crate::json::safe_integer(payload.get("sessionTitleSyncGeneration")),
         );
         let stripped = strip_session_text_from_device_record(payload, preserve);
         state.uploads.commit(device_id, &stripped)
     }
 
     pub(crate) fn project_revision_for(&self, state: &State, device_id: &str) -> Value {
-        project_pages_for(state, device_id).map_or(Value::Null, |p| json!(p.revision))
+        project_pages_for(state, device_id).map_or(Value::Null, |p| p["revision"].clone())
     }
 
     pub(crate) fn stats_for_response(&self, state: &State) -> Value {
@@ -946,10 +957,9 @@ fn settings_doc(state: &State, kind: &str) -> Value {
     state.sync_settings.get(kind).cloned().unwrap_or_else(empty_shared_sync_document)
 }
 
-fn project_pages_for<'a>(state: &'a State, device_id: &str) -> Option<&'a ProjectSnapshot> {
+fn project_pages_for<'a>(state: &'a State, device_id: &str) -> Option<&'a Value> {
     let snapshot = state.project_pages.get(device_id)?;
-    project_snapshot_matches(state.devices.get(device_id).and_then(Value::as_object), Some(&snapshot.revision))
-        .then_some(snapshot)
+    project_snapshot_matches(state.devices.get(device_id), Some(snapshot)).then_some(snapshot)
 }
 
 fn doc_value(state: &State, name: &DocName) -> Option<Value> {
@@ -958,7 +968,7 @@ fn doc_value(state: &State, name: &DocName) -> Option<Value> {
         DocName::Subscriptions => Some(state.subscriptions.clone()),
         DocName::Section(section, id) => match *section {
             "devices" => state.devices.get(id).cloned(),
-            "projectPages" => state.project_pages.get(id).map(ProjectSnapshot::to_value),
+            "projectPages" => state.project_pages.get(id).cloned(),
             "syncSettings" => state.sync_settings.get(id).cloned(),
             "syncTitlePolicies" => state.title_policies.get(id).cloned(),
             "fixedRanges" => state.fixed_ranges.get(id).cloned(),
@@ -978,7 +988,7 @@ fn prepare_store(state: &mut State, loaded: Loaded, server_titles: bool) -> Vec<
     for (id, policy) in sections.remove("syncTitlePolicies").unwrap_or_default() {
         let policy = if !server_titles && policy.get("enabled") == Some(&Value::Bool(true)) {
             changed.push(DocName::Section("syncTitlePolicies", id.clone()));
-            suspend_title_policy(&policy)
+            suspend_title_policy(Some(&policy)).unwrap_or(policy)
         } else {
             policy
         };
@@ -987,7 +997,7 @@ fn prepare_store(state: &mut State, loaded: Loaded, server_titles: bool) -> Vec<
     let now = now_ms();
     for (id, value) in sections.remove("devices").unwrap_or_default() {
         let mut record = normalize_device_record(&value, now);
-        let keep_titles = server_titles && normalize_title_policy(state.title_policies.get(&id)).0;
+        let keep_titles = server_titles && normalize_title_policy(state.title_policies.get(&id))["enabled"] == true;
         if !keep_titles && has_session_titles(&record) {
             strip_record_titles(&mut record);
             changed.push(device_docs(&id));
@@ -998,9 +1008,15 @@ fn prepare_store(state: &mut State, loaded: Loaded, server_titles: bool) -> Vec<
         state.sync_settings.insert(id, value);
     }
     for (id, value) in sections.remove("projectPages").unwrap_or_default() {
-        if let Some(snapshot) = ProjectSnapshot::from_value(&value) {
-            state.project_pages.insert(id, snapshot);
-        }
+        // A stored rollup is `{revision, pageCount, pages}`; `pageCount`
+        // always follows the pages actually kept.
+        let (Some(revision), Some(pages)) =
+            (value.get("revision").and_then(Value::as_str), value.get("pages").and_then(Value::as_array))
+        else {
+            continue;
+        };
+        let pages: Vec<Value> = pages.iter().map(|p| Value::Array(p.as_array().cloned().unwrap_or_default())).collect();
+        state.project_pages.insert(id, json!({"revision": revision, "pageCount": pages.len(), "pages": pages}));
     }
     state.fixed_ranges = sections.remove("fixedRanges").unwrap_or_default();
     changed

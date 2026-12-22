@@ -1,7 +1,7 @@
 //! The few JavaScript value semantics the Hub's HTTP and document layers
 //! need beyond `tm_sync`: integer-preserving number encoding, `Date`
-//! parsing/`toISOString()`, truthiness on optional fields and UTF-16 string
-//! order. Record, History and limits logic lives in `tm_sync`.
+//! parsing/`toISOString()` and truthiness on optional fields. Record,
+//! History, limits, project pages and sync content live in `tm_sync`.
 
 use chrono::{DateTime, NaiveDate, SecondsFormat, TimeZone, Utc};
 use serde_json::Value;
@@ -65,11 +65,6 @@ pub fn parse_ms_text(text: &str) -> Option<i64> {
         }
     }
     DateTime::parse_from_rfc2822(t).ok().map(|d| d.timestamp_millis())
-}
-
-/// JS string comparison (`<`) is by UTF-16 code units.
-pub fn js_cmp(a: &str, b: &str) -> std::cmp::Ordering {
-    a.encode_utf16().cmp(b.encode_utf16())
 }
 
 #[cfg(test)]

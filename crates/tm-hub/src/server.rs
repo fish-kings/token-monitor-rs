@@ -21,8 +21,9 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::hub::{Hub, HubConfig, HubError, current_hub_build, normalize_hub_host_https_url, resolve_bind_host};
 use crate::json::{js_normalize, now_iso, truthy};
-use crate::sync_content::parse_title_policy_request;
+use tm_sync::content::TitlePolicyRequest;
 use tm_sync::delta::{MAX_JSON_BODY_BYTES, UPLOAD_HEADER, UPLOAD_VERSION};
+use tm_sync::project_pages::project_page_response;
 use tm_sync::protocol::{
     HUB_RESPONSE_HEADER, HUB_STREAM_HEADER, accepts_encoding, wants_delta_events, wants_freshness_events,
     wants_minimal_response,
@@ -241,28 +242,15 @@ async fn handle(State(hub): State<Hub>, request: Request) -> Response {
         }
         if method == Method::GET {
             let snapshot = hub.get_project_pages(&id);
-            let Some(snapshot) = snapshot else {
-                return send_json(&headers, 404, &json!({"error": "project_page_unavailable"}), false);
-            };
-            let Some(page) = query_param(&query, "page") else {
-                return send_json(
-                    &headers,
-                    200,
-                    &json!({"revision": snapshot.revision, "pageCount": snapshot.pages.len()}),
-                    false,
-                );
-            };
-            if query_param(&query, "revision").as_deref() != Some(snapshot.revision.as_str()) {
-                return send_json(&headers, 409, &json!({"error": "project_page_unavailable"}), false);
-            }
-            let index = (page == "0"
-                || (!page.starts_with('0') && !page.is_empty() && page.bytes().all(|b| b.is_ascii_digit())))
-            .then(|| page.parse::<usize>().ok())
-            .flatten()
-            .filter(|i| *i < snapshot.pages.len());
-            return match index {
-                Some(i) => send_json(&headers, 200, &json!({"rows": snapshot.pages[i]}), false),
-                None => send_json(&headers, 404, &json!({"error": "project_page_unavailable"}), false),
+            let page = query_param(&query, "page");
+            let revision = query_param(&query, "revision");
+            return match project_page_response(snapshot.as_ref(), revision.as_deref(), page.as_deref()) {
+                (200, Some(Value::Number(n))) => {
+                    let rows = snapshot.as_ref().and_then(|s| s["pages"].get(n.as_u64().unwrap_or(0) as usize));
+                    send_json(&headers, 200, &json!({"rows": rows.cloned().unwrap_or_else(|| json!([]))}), false)
+                }
+                (200, Some(body)) => send_json(&headers, 200, &body, false),
+                (status, _) => send_json(&headers, status, &json!({"error": "project_page_unavailable"}), false),
             };
         }
     }
@@ -295,7 +283,7 @@ async fn handle(State(hub): State<Hub>, request: Request) -> Response {
         let result = if let Some(kind) = &settings_kind {
             hub.set_sync_settings(kind, &payload)
         } else {
-            parse_title_policy_request(&payload)
+            TitlePolicyRequest::parse(&payload)
                 .map_err(HubError::from)
                 .and_then(|request| hub.set_sync_title_policy(title_device.as_deref().unwrap_or(""), &request))
         };
