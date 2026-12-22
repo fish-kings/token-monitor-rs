@@ -84,7 +84,11 @@ pub struct SessionArchiveHook {
     tracked: BTreeSet<String>,
     cursor_events: crate::archive::CursorUsageEvents,
     omp_root: PathBuf,
+    /// `codexLocalSessionKeys`: sessions whose source keeps its own ledger.
+    source_keys: Mutex<Option<SourceKeys>>,
 }
+
+type SourceKeys = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
 
 fn omp_root() -> PathBuf {
     let home =
@@ -103,6 +107,7 @@ impl SessionArchiveHook {
             tracked: tracked.iter().cloned().collect(),
             cursor_events: crate::archive::CursorUsageEvents::new(crate::archive::CursorUsageEvents::default_dir()),
             omp_root: omp_root(),
+            source_keys: Mutex::new(None),
         }
     }
 
@@ -115,11 +120,18 @@ impl SessionArchiveHook {
             tracked: tracked.iter().cloned().collect(),
             cursor_events: crate::archive::CursorUsageEvents::new(crate::archive::CursorUsageEvents::default_dir()),
             omp_root: omp_root(),
+            source_keys: Mutex::new(None),
         }
     }
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Sessions another ledger owns (the Codex Dots hook's session keys):
+    /// never captured, never cleared.
+    pub fn set_source_keys(&self, keys: SourceKeys) {
+        *lock(&self.source_keys) = Some(keys);
     }
 
     fn with_store<R>(&self, f: impl FnOnce(&mut SessionUsageArchive) -> R) -> Option<R> {
@@ -202,8 +214,13 @@ impl CollectorHook for SessionArchiveHook {
         let now = stamp_at(&tick.collected_at);
         let kind = if tick.kind == TickKind::Full { ScanKind::Full } else { ScanKind::Watch };
         self.with_store(|store| {
-            let record =
-                ScanRecord { native_range_days: tick.native_days.as_deref(), ..ScanRecord::summary(kind, summary) };
+            let source_archived_keys =
+                lock(&self.source_keys).as_ref().map(|f| f().into_iter().collect()).unwrap_or_default();
+            let record = ScanRecord {
+                native_range_days: tick.native_days.as_deref(),
+                source_archived_keys,
+                ..ScanRecord::summary(kind, summary)
+            };
             if let Err(error) = store.capture(&record, &now) {
                 // A failed write must not publish a half-updated projection.
                 log(&format!("session archive write failed: {error:#}"));

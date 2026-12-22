@@ -110,10 +110,8 @@ impl Tokscale {
             args.extend(extra.iter().cloned());
             args.push("--client".into());
             args.push(filter);
-            let output = self
-                .command()
-                .args(&args)
-                .output()
+            // `tokscaleProcess.js`: report scans run below normal priority.
+            let output = crate::subprocess::output_lowered(self.command().args(&args))
                 .with_context(|| format!("failed to start {}", self.bin.display()))?;
             if output.status.success() {
                 return serde_json::from_slice(&output.stdout).context("tokscale returned malformed JSON");
@@ -149,10 +147,7 @@ impl Tokscale {
             if filter.is_empty() {
                 return Ok(None);
             }
-            let output = self
-                .command()
-                .args(args_for(&filter))
-                .output()
+            let output = crate::subprocess::output_lowered(self.command().args(args_for(&filter)))
                 .with_context(|| format!("failed to start {}", self.bin.display()))?;
             if output.status.success() {
                 return serde_json::from_slice(&output.stdout).map(Some).context("tokscale returned malformed JSON");

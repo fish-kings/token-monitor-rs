@@ -6,6 +6,7 @@
 pub mod cells;
 pub mod controller;
 pub mod geometry;
+pub mod material;
 pub mod native;
 pub mod settings;
 pub mod shapes;

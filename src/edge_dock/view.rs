@@ -20,14 +20,34 @@ const RING_RADIUS: f32 = 18.5;
 pub struct SurfaceView {
     dock: Entity<DockState>,
     surface: Surface,
-    glass: Option<bool>,
+    /// The window's native material and the display scale its mask uses.
+    material: std::cell::RefCell<super::material::SurfaceMaterial>,
+    scale: std::cell::Cell<f64>,
     _observe: Subscription,
 }
 
 impl SurfaceView {
     pub fn new(dock: Entity<DockState>, surface: Surface, cx: &mut Context<Self>) -> Self {
         let observe = cx.observe(&dock, |_, _, cx| cx.notify());
-        SurfaceView { dock, surface, glass: None, _observe: observe }
+        SurfaceView { dock, surface, material: Default::default(), scale: std::cell::Cell::new(2.0), _observe: observe }
+    }
+
+    /// Commit this frame's silhouette to the native material; returns
+    /// (`payload.glass`, `payload.liquidGlass`).
+    fn shape(&self, cmds: &[Cmd], width: f64, height: f64, cx: &App) -> (bool, bool) {
+        let liquid = self.dock.read(cx).liquid.clone();
+        let mut m = self.material.borrow_mut();
+        m.shape(self.surface, cmds, width, height, self.scale.get(), liquid.as_ref());
+        (m.native(), m.liquid(self.surface))
+    }
+}
+
+/// The fill and outline a surface paints over its material
+/// (`edge-dock-no-material` / `edge-dock-liquid-glass`).
+fn surface_paint(material: (bool, bool)) -> (Rgba, Option<Rgba>) {
+    match material {
+        (_, true) => (Rgba { a: 0.0, ..theme::glass() }, None),
+        (native, false) => (surface_fill(native), Some(theme::line())),
     }
 }
 
@@ -197,7 +217,6 @@ impl SurfaceView {
     ) -> AnyElement {
         let s = paint.scale as f32;
         let m = paint.metrics;
-        let material = self.dock.read(cx).glass;
         let (width, height) = (paint.width, paint.height);
         let left = paint.side == Side::Left;
         let body = paint.body_length;
@@ -210,11 +229,14 @@ impl SurfaceView {
             &shapes::rail_commands(width, body, left, m.shoulder, m.rail_radius, true, paint.floating_progress),
             dy,
         );
+        let (fill, line) = surface_paint(self.shape(&cmds, width, height, cx));
         let shape = canvas(
             |_, _, _| {},
             move |b, _, window, _| {
-                paint_commands(window, b.origin, &cmds, surface_fill(material), None);
-                paint_commands(window, b.origin, &outline, Rgba { a: 0.0, ..theme::line() }, Some(theme::line()));
+                paint_commands(window, b.origin, &cmds, fill, None);
+                if let Some(line) = line {
+                    paint_commands(window, b.origin, &outline, Rgba { a: 0.0, ..line }, Some(line));
+                }
             },
         )
         .absolute()
@@ -333,12 +355,12 @@ impl SurfaceView {
 
     fn render_peek(&self, cx: &mut Context<Self>) -> AnyElement {
         let dock = self.dock.read(cx);
-        let material = dock.glass;
         let entity = self.dock.clone();
         if dock.ctrl.peek_mode == PeekMode::Refresh {
             // `.edge-dock-refresh`: a round button under the rail.
             let size = dock.ctrl.metrics().refresh_size;
             let cmds = shapes::refresh_commands(size, size);
+            let (fill, line) = surface_paint(self.shape(&cmds, size, size, cx));
             return div()
                 .id("edge-dock-refresh")
                 .relative()
@@ -350,9 +372,7 @@ impl SurfaceView {
                 .child(
                     canvas(
                         |_, _, _| {},
-                        move |b, _, window, _| {
-                            paint_commands(window, b.origin, &cmds, surface_fill(material), Some(theme::line()))
-                        },
+                        move |b, _, window, _| paint_commands(window, b.origin, &cmds, fill, line),
                     )
                     .absolute()
                     .size_full(),
@@ -369,15 +389,14 @@ impl SurfaceView {
         let Some((side, peek, handle)) = dock.ctrl.handle_paint() else { return div().into_any_element() };
         let cmds =
             shapes::peek_commands(peek.width, peek.height, side == Side::Left, false, handle.width, handle.height);
+        let (fill, line) = surface_paint(self.shape(&cmds, peek.width, peek.height, cx));
         div()
             .id("edge-dock-handle")
             .size_full()
             .child(
                 canvas(
                     |_, _, _| {},
-                    move |b, _, window, _| {
-                        paint_commands(window, b.origin, &cmds, surface_fill(material), Some(theme::line()))
-                    },
+                    move |b, _, window, _| paint_commands(window, b.origin, &cmds, fill, line),
                 )
                 .size_full(),
             )
@@ -393,7 +412,6 @@ impl SurfaceView {
         };
         let Some(bubble) = layout.bubble else { return div().into_any_element() };
         let show_used = dock.show_used;
-        let material = dock.glass;
         let s = dock.ctrl.bubble_scale() as f32;
         let bm = super::geometry::scaled_metrics(dock.ctrl.bubble_scale());
         let left = layout.side == Side::Left;
@@ -407,10 +425,8 @@ impl SurfaceView {
             bm.bubble_neck,
             bm.bubble_radius,
         );
-        let shape = canvas(
-            |_, _, _| {},
-            move |b, _, window, _| paint_commands(window, b.origin, &cmds, surface_fill(material), Some(theme::line())),
-        )
+        let (fill, line) = surface_paint(self.shape(&cmds, w, bubble.rect.height, cx));
+        let shape = canvas(|_, _, _| {}, move |b, _, window, _| paint_commands(window, b.origin, &cmds, fill, line))
         .absolute()
         .size_full();
         let mut card = div()
@@ -543,15 +559,13 @@ impl SurfaceView {
 
 impl Render for SurfaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // The native material behind the silhouette (`buildWindows`).
-        let glass = self.dock.read(cx).glass;
-        if self.glass != Some(glass) {
-            self.glass = Some(glass);
-            window.set_background_appearance(if glass {
-                WindowBackgroundAppearance::Blurred
-            } else {
-                WindowBackgroundAppearance::Transparent
-            });
+        // The native material behind the silhouette (`buildWindows`,
+        // `setPeekMode`); each surface masks it to its own outline below.
+        {
+            let dock = self.dock.read(cx);
+            let refresh = dock.ctrl.peek_mode == PeekMode::Refresh;
+            self.scale.set(f64::from(window.scale_factor()));
+            self.material.borrow_mut().sync(window, self.surface, dock.glass, dock.liquid.as_ref(), refresh);
         }
         match self.surface {
             Surface::Peek => self.render_peek(cx),

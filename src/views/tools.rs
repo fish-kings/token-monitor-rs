@@ -57,7 +57,7 @@ fn group_qoder_rows(rows: Vec<(String, Totals)>, separate: bool) -> Vec<(String,
 impl TokenMonitor {
     /// `separateQoderClients` (default off: Qoder and Qoder CN share a row).
     fn separate_qoder(&self) -> bool {
-        false
+        self.settings.separate_qoder_clients
     }
 
     /// `toolRowsForPeriod`: clients with usage minus `hiddenClients`,

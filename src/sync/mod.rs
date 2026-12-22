@@ -311,6 +311,8 @@ impl TokenMonitor {
             history_disabled: !self.settings.history_enabled,
             period_windows: Some(compute_period_windows(collected)),
             sync_upload_interval_ms: Some(interval),
+            client_status: (!self.client_status.is_empty()).then(|| serde_json::json!(self.client_status)),
+            client_health: self.client_health.clone(),
         };
         Some(tm_sync::record::device_record(&self.summary, &ctx))
     }

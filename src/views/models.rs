@@ -82,40 +82,10 @@ pub(crate) fn row_fraction(value: u64, max: u64) -> f32 {
 
 impl TokenMonitor {
     /// `effectiveRankingMetric(rows, metric) === 'cost'`.
-    /// `modelAliases` / `modelAliasGrouping` from the saved settings
-    /// (`rs-settings.json`, else the installed app's `settings.json`; read
-    /// only, re-read when the file changes).
-    fn model_alias_settings(&self) -> (serde_json::Value, String) {
-        type Cached = Option<(std::path::PathBuf, Option<std::time::SystemTime>, serde_json::Value, String)>;
-        static CACHE: std::sync::Mutex<Cached> = std::sync::Mutex::new(None);
-        let path = [self.settings.rs_path.as_ref(), self.settings.source.as_ref()]
-            .into_iter()
-            .flatten()
-            .find(|p| p.exists())
-            .cloned();
-        let Some(path) = path else { return (serde_json::Value::Null, "off".into()) };
-        let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
-        let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((p, t, aliases, grouping)) = cache.as_ref()
-            && *p == path
-            && *t == mtime
-        {
-            return (aliases.clone(), grouping.clone());
-        }
-        let saved: serde_json::Value =
-            std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-        let aliases = saved.get("modelAliases").cloned().unwrap_or_default();
-        let grouping =
-            model_alias::normalize_grouping(saved.get("modelAliasGrouping").and_then(|v| v.as_str()).unwrap_or(""))
-                .to_string();
-        *cache = Some((path, mtime, aliases.clone(), grouping.clone()));
-        (aliases, grouping)
-    }
-
     /// The alias resolver for the shown data (`aliasPlan`: explicit aliases
     /// plus those inferred from the summary's model ids).
     pub(crate) fn model_alias_resolver(&self) -> AliasResolver {
-        let (aliases, grouping) = self.model_alias_settings();
+        let (aliases, grouping) = (&self.settings.model_aliases, self.settings.model_alias_grouping.as_str());
         let ids = if grouping == "off" { Vec::new() } else { model_alias::summary_model_ids(&self.summary) };
         let mut ids = ids;
         if grouping != "off" {
@@ -123,7 +93,7 @@ impl TokenMonitor {
             model_alias::period_model_ids(self.current_period(), &mut set);
             ids = set.into_iter().collect();
         }
-        AliasResolver::from_settings(&aliases, &grouping, &ids)
+        AliasResolver::from_settings(aliases, grouping, &ids)
     }
 
     /// The current period with model aliases applied (`projectModelAliasStats`).

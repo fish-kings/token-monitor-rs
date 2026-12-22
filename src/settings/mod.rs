@@ -128,6 +128,16 @@ pub struct Settings {
     /// App updates (`appUpdate`, `automaticAppUpdates`, `appUpdateRepo`; M7d,
     /// `rs-settings.json` only, see [`crate::updater::settings`]).
     pub app_update: crate::updater::settings::AppUpdateSettings,
+    /// `modelAliases`: `{ alias: canonical }` (normalized on use).
+    pub model_aliases: Value,
+    /// `modelAliasGrouping`: `off` | `duplicates` | `prefix`.
+    pub model_alias_grouping: String,
+    /// `separateQoderClients`: Qoder and Qoder CN as two Tools rows.
+    pub separate_qoder_clients: bool,
+    /// `seededClientSplits`: split ids already evaluated (`seedSplitClients`).
+    pub seeded_client_splits: String,
+    /// `codexDotsEnabled`: run the Codex Dots live observer.
+    pub codex_dots_enabled: bool,
     /// The upstream `settings.json`, when one was read.
     pub source: Option<PathBuf>,
     /// Where `save` writes (`<data dir>/rs-settings.json`).
@@ -212,6 +222,12 @@ impl Default for Settings {
             notch: crate::notch::settings::NotchSettings::default(),
             floating_bubble: crate::floating_bubble::settings::FloatingBubbleSettings::default(),
             app_update: crate::updater::settings::AppUpdateSettings::default(),
+            model_aliases: Value::Object(Map::new()),
+            model_alias_grouping: "off".into(),
+            separate_qoder_clients: false,
+            seeded_client_splits: String::new(),
+            // `codexDotsEnabled: env.TOKEN_MONITOR_CODEX_LOCAL_USAGE === '1'`.
+            codex_dots_enabled: std::env::var("TOKEN_MONITOR_CODEX_LOCAL_USAGE").is_ok_and(|v| v == "1"),
             source: None,
             rs_path: None,
         }
@@ -246,6 +262,26 @@ impl Settings {
         settings.app_update = app_update;
         settings.source = upstream.map(|_| upstream_path);
         settings.rs_path = Some(dir.join(RS_FILE));
+        // `seedSplitClients`: every launch is evaluated; the marker records
+        // the decision so a later deliberate untrack is respected.
+        let seed = tm_core::client_prefs::seed_split_clients(&settings.collect.clients, &settings.seeded_client_splits);
+        if !seed.evaluated.is_empty() {
+            settings.collect.clients = seed.clients;
+            let mut applied: Vec<String> = settings
+                .seeded_client_splits
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .collect();
+            for id in seed.evaluated {
+                if !applied.contains(&id) {
+                    applied.push(id);
+                }
+            }
+            settings.seeded_client_splits = applied.join(",");
+            let _ = settings.save();
+        }
         settings
     }
 
@@ -270,6 +306,24 @@ impl Settings {
             settings.collect.projects = projects;
         }
         settings.device_id = str_of("deviceId").map(str::trim).filter(|s| !s.is_empty()).map(String::from);
+        if let Some(aliases) = saved.get("modelAliases").filter(|v| v.is_object()) {
+            settings.model_aliases = aliases.clone();
+        }
+        settings.model_alias_grouping =
+            tm_core::model_alias::normalize_grouping(str_of("modelAliasGrouping").unwrap_or("")).to_string();
+        settings.separate_qoder_clients = bool_of("separateQoderClients") == Some(true);
+        settings.seeded_client_splits = str_of("seededClientSplits").unwrap_or("").to_string();
+        // `parseBoolean(merged.codexDotsEnabled, false)`; absent keeps the
+        // environment default.
+        match saved.get("codexDotsEnabled") {
+            Some(Value::Bool(b)) => settings.codex_dots_enabled = *b,
+            None | Some(Value::Null) => {}
+            Some(Value::String(s)) if s.is_empty() => {}
+            Some(other) => {
+                let text = other.as_str().map(String::from).unwrap_or_else(|| other.to_string());
+                settings.codex_dots_enabled = ["1", "true", "yes", "on"].contains(&text.trim().to_lowercase().as_str());
+            }
+        }
         // `toolIconsEnabled`: on unless explicitly turned off.
         settings.show_tool_icons = bool_of("showToolIcons") != Some(false);
         if let Some(order) = saved.get("homeModuleOrder").and_then(id_list) {
@@ -438,6 +492,11 @@ impl Settings {
         out.insert("hiddenClients".into(), json!(self.hidden_clients));
         out.insert("pinnedClients".into(), json!(self.pinned_clients));
         out.insert("clientDisplayOrder".into(), json!(self.client_display_order));
+        out.insert("modelAliases".into(), self.model_aliases.clone());
+        out.insert("modelAliasGrouping".into(), json!(self.model_alias_grouping));
+        out.insert("separateQoderClients".into(), json!(self.separate_qoder_clients));
+        out.insert("seededClientSplits".into(), json!(self.seeded_client_splits));
+        out.insert("codexDotsEnabled".into(), json!(self.codex_dots_enabled));
         self.appearance.write_json(out);
         out.insert("periodMonthMode".into(), json!(self.period_month_mode));
         out.insert("sessionUsageArchiveEnabled".into(), json!(self.session_archive_enabled));
@@ -481,13 +540,16 @@ impl Settings {
     }
 }
 
-/// The upstream app's cached live exchange rates (`exchange-rates.json`):
-/// `(rates by code, date)`. Read only.
+/// The cached live exchange rates: `rs-exchange-rates.json` (refreshed by
+/// the app), else the installed app's `exchange-rates.json` (read only).
+/// `(rates by code, date)`.
 pub fn cached_exchange_rates() -> Option<(Map<String, Value>, String)> {
-    let cache = read_object(&shared_data_dir()?.join("exchange-rates.json"))?;
-    let rates = cache.get("rates")?.as_object()?.clone();
-    let date = cache.get("date").and_then(Value::as_str).unwrap_or("").to_string();
-    Some((rates, date))
+    let cache = tm_core::currency::read_rate_cache(&shared_data_dir()?);
+    if cache.rates.is_empty() {
+        return None;
+    }
+    let rates = cache.rates.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
+    Some((rates, cache.date))
 }
 
 /// Write via a sibling temporary file and a rename.

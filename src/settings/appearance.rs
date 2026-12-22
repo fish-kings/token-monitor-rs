@@ -11,6 +11,7 @@ use gpui_kit::*;
 use serde_json::{Map, Value};
 use tm_core::theme_presets::{self as presets, Overrides, PaletteSlot, Scheme};
 
+use crate::native::glass::{self, MaterialOptions, MaterialType, NativeMaterialState};
 use crate::theme::{self, Tokens};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -31,6 +32,14 @@ pub struct AppearanceSettings {
     pub glass_blur: f64,
     /// `systemGlass`: native blur behind the window, else transparent.
     pub system_glass: bool,
+    /// `macBackdrop`: `vibrancy` | `liquid-glass` | `liquid-glass-clear`.
+    pub mac_backdrop: String,
+    /// `macGlassTint` / `macClearGlassTint` (0–100): each Liquid Glass
+    /// style's native tint.
+    pub mac_glass_tint: f64,
+    pub mac_clear_glass_tint: f64,
+    /// `windowsBackdrop`: `acrylic` | `accent` | `mica` | `mica-alt`.
+    pub windows_backdrop: String,
     /// `textSize`: standard / larger / largest.
     pub text_size: String,
     /// `interfaceFontFamily` (CSS list, empty = app default).
@@ -62,6 +71,10 @@ impl Default for AppearanceSettings {
             glass_opacity: if cfg!(target_os = "linux") { 68.0 } else { 35.0 },
             glass_blur: 0.0,
             system_glass: true,
+            mac_backdrop: glass::MAC_BACKDROP_VIBRANCY.into(),
+            mac_glass_tint: 20.0,
+            mac_clear_glass_tint: 35.0,
+            windows_backdrop: glass::WINDOWS_BACKDROP_ACRYLIC.into(),
             text_size: "standard".into(),
             interface_font_family: String::new(),
             display_font_family: presets::DEFAULT_DISPLAY_FONT.into(),
@@ -104,6 +117,16 @@ impl AppearanceSettings {
             glass_opacity: percent(saved.get("glassOpacity"), d.glass_opacity),
             glass_blur: percent(saved.get("glassBlur"), d.glass_blur),
             system_glass: bool_or("systemGlass", true),
+            mac_backdrop: glass::normalize_mac_backdrop_mode(str_of("macBackdrop")).into(),
+            mac_glass_tint: glass::normalize_liquid_glass_tint(
+                saved.get("macGlassTint"),
+                glass::MAC_BACKDROP_LIQUID_GLASS,
+            ),
+            mac_clear_glass_tint: glass::normalize_liquid_glass_tint(
+                saved.get("macClearGlassTint"),
+                glass::MAC_BACKDROP_LIQUID_GLASS_CLEAR,
+            ),
+            windows_backdrop: glass::normalize_windows_backdrop_mode(str_of("windowsBackdrop")).into(),
             text_size: presets::normalize_text_size(str_of("textSize")).into(),
             interface_font_family: presets::normalize_font_family(str_of("interfaceFontFamily").unwrap_or("")),
             display_font_family: match str_of("displayFontFamily") {
@@ -129,6 +152,10 @@ impl AppearanceSettings {
         out.insert("glassOpacity".into(), json_number(self.glass_opacity));
         out.insert("glassBlur".into(), json_number(self.glass_blur));
         out.insert("systemGlass".into(), self.system_glass.into());
+        out.insert("macBackdrop".into(), self.mac_backdrop.clone().into());
+        out.insert("macGlassTint".into(), json_number(self.mac_glass_tint));
+        out.insert("macClearGlassTint".into(), json_number(self.mac_clear_glass_tint));
+        out.insert("windowsBackdrop".into(), self.windows_backdrop.clone().into());
         out.insert("textSize".into(), self.text_size.clone().into());
         out.insert("interfaceFontFamily".into(), self.interface_font_family.clone().into());
         out.insert("displayFontFamily".into(), self.display_font_family.clone().into());
@@ -269,20 +296,94 @@ impl AppearanceSettings {
         let scheme = scheme_of(window.appearance());
         *applied_scheme_cell().write().unwrap() = scheme;
         let tokens = self.tokens(scheme, cx);
+        let tokens = self.material_tokens(tokens, &material_cell().read().unwrap().clone());
         let light = tokens.light;
         theme::set_tokens(tokens);
         *current().write().unwrap() = Some(self.clone());
-        window.set_background_appearance(if self.system_glass {
-            WindowBackgroundAppearance::Blurred
-        } else {
-            WindowBackgroundAppearance::Transparent
-        });
+        // The native material replaces GPUI's own blur (`applyNativeMaterial`).
+        window.set_background_appearance(WindowBackgroundAppearance::Transparent);
+        let material = self.sync_native_material(scheme, window);
+        if material != *material_cell().read().unwrap() {
+            *material_cell().write().unwrap() = material.clone();
+            // `usesNativeMaterial`: Liquid Glass / Reduce Transparency own the
+            // depth (`depth = 32`) and the shell's fill.
+            let mut tokens = theme::tokens();
+            tokens = self.material_tokens(tokens, &material);
+            theme::set_tokens(tokens);
+        }
         // Library components (text fields) follow the light/dark surface.
         let mode = if light { ThemeMode::Light } else { ThemeMode::Dark };
         if Theme::global(cx).mode != mode {
             Theme::change(mode, None, cx);
         }
         window.refresh();
+    }
+
+    /// The palette background a native tint follows (`palette.bg`).
+    pub fn palette_bg(&self, scheme: Scheme) -> u32 {
+        let palette = self.palette(self.slot(scheme));
+        palette.get("bg").and_then(|v| presets::parse_hex(v)).unwrap_or(0x121212)
+    }
+
+    /// `nativeMaterialOptions(source)` for the main window.
+    pub fn material_options(&self, scheme: Scheme) -> MaterialOptions {
+        let bg = self.palette_bg(scheme);
+        MaterialOptions {
+            enabled: self.system_glass,
+            opaque: false,
+            liquid_glass: glass::is_liquid_glass_backdrop(&self.mac_backdrop),
+            style: glass::liquid_glass_style(&self.mac_backdrop),
+            tint_opacity: Some(self.liquid_glass_tint(&self.mac_backdrop)),
+            tint_background: Some(presets::hex(bg)),
+            dark_scheme: scheme == Scheme::Dark,
+            reduced_transparency: glass::reduce_transparency(),
+            high_contrast: glass::high_contrast(),
+            dark: !presets::is_light(bg),
+            radius: if crate::floating_bubble::is_collapsed() { 17.0 } else { 14.0 },
+            shape: None,
+        }
+    }
+
+    /// `liquidGlassTint(settings, mode)` (0–1).
+    pub fn liquid_glass_tint(&self, mode: &str) -> f64 {
+        glass::liquid_glass_tint(self.mac_glass_tint, self.mac_clear_glass_tint, mode)
+    }
+
+    /// `applyNativeMaterial()` for the main window: the macOS material and
+    /// the Windows backdrop.
+    fn sync_native_material(&self, scheme: Scheme, window: &mut Window) -> NativeMaterialState {
+        let state = glass::sync_window_material(window, &self.material_options(scheme));
+        #[cfg(windows)]
+        glass::sync_windows_backdrop(window, self.system_glass, &self.windows_backdrop);
+        state
+    }
+
+    /// Re-sync the material without recomputing the palette (shown,
+    /// restored, hidden, minimized, focus changes).
+    pub fn sync_current_material(window: &mut Window) {
+        let settings = current().read().unwrap().clone();
+        if let Some(settings) = settings {
+            settings.sync_material(window);
+        }
+    }
+
+    fn sync_material(&self, window: &mut Window) {
+        let material = self.sync_native_material(applied_scheme(), window);
+        if material != *material_cell().read().unwrap() {
+            *material_cell().write().unwrap() = material.clone();
+            theme::set_tokens(self.material_tokens(theme::tokens(), &material));
+            window.refresh();
+        }
+    }
+
+    /// `applyAppearanceSettings`: a system-managed material fixes the depth.
+    fn material_tokens(&self, mut tokens: Tokens, material: &NativeMaterialState) -> Tokens {
+        let blur = if material.uses_native_material() { 32.0 } else { self.glass_blur };
+        let (line_alpha, line_strong_alpha, control_alpha) = presets::depth_alphas(blur);
+        tokens.line_alpha = line_alpha;
+        tokens.line_strong_alpha = line_strong_alpha;
+        tokens.control_alpha = control_alpha;
+        tokens
     }
 
     /// Apply at startup and re-apply whenever the OS appearance changes
@@ -297,6 +398,27 @@ impl AppearanceSettings {
                 }
             })
             .detach();
+    }
+}
+
+fn material_cell() -> &'static RwLock<NativeMaterialState> {
+    static MATERIAL: OnceLock<RwLock<NativeMaterialState>> = OnceLock::new();
+    MATERIAL.get_or_init(|| RwLock::new(NativeMaterialState::default()))
+}
+
+/// The main window's material (`appearance:nativeMaterial`).
+pub fn native_material() -> NativeMaterialState {
+    material_cell().read().unwrap().clone()
+}
+
+/// `.shell` background: clear over Liquid Glass, opaque glass under
+/// Reduce Transparency or an opaque material (`styles.css`).
+pub fn shell_background(glass: Rgba) -> Rgba {
+    let m = native_material();
+    match m.kind {
+        MaterialType::LiquidGlass if !m.reduced_transparency => Rgba { a: 0.0, ..glass },
+        _ if m.reduced_transparency || m.kind == MaterialType::Opaque => Rgba { a: 1.0, ..glass },
+        _ => glass,
     }
 }
 

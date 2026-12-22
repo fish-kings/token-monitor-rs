@@ -263,7 +263,12 @@ enum Command {
     Watch(WatchSignal),
     TickDone(u64, Box<TickOutcome>),
     HistoryDone(u64, Box<HistoryOutcome>),
-    Refresh { full: bool },
+    Refresh {
+        full: bool,
+    },
+    /// A client's own source reported new usage (the Codex Dots observer's
+    /// `onChange`): a Today tick targeted at it.
+    ClientChanged(String),
     PricingChanged,
     AmpDone(u64, Option<AmpSyncResult>),
     Stop,
@@ -405,6 +410,16 @@ impl CollectorHandle {
     /// reusing a valid anchor (App/tray refresh).
     pub fn refresh(&self, full: bool) {
         let _ = self.commands.send(Command::Refresh { full });
+    }
+
+    /// A callback asking for a Today tick targeted at `client`
+    /// (`intervalActivity.record([client])` + `scheduleTick`).
+    pub fn client_waker(&self, client: &str) -> Box<dyn Fn() + Send + Sync> {
+        let tx = std::sync::Mutex::new(self.commands.clone());
+        let client = client.to_string();
+        Box::new(move || {
+            let _ = tx.lock().unwrap_or_else(|e| e.into_inner()).send(Command::ClientChanged(client.clone()));
+        })
     }
 
     pub fn stop(&self) {
@@ -632,6 +647,18 @@ impl Control {
                     request.explicit_full = full;
                     request.force_history = full;
                     self.request(request);
+                }
+                Some(Command::ClientChanged(client)) => {
+                    let targets = vec![client.clone()];
+                    // `intervalActivity.record` (Smart) / `scheduleTick` (Live).
+                    match self.config.mode {
+                        CollectionMode::Smart => self.interval_activity.record(&targets),
+                        CollectionMode::Live => {
+                            self.live_batch.record(&targets);
+                            self.debounce.on_event(Instant::now(), self.in_flight.is_some());
+                        }
+                        CollectionMode::Interval => {}
+                    }
                 }
                 Some(Command::PricingChanged) => {
                     let mut request = TickRequest::new("pricing-change", false, None);

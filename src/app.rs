@@ -81,6 +81,14 @@ pub struct TokenMonitor {
     pub(crate) collector: Option<CollectorHandle>,
     /// The running collector's session archive (Settings → Clear retained data).
     pub(crate) archive_hook: Option<Arc<SessionArchiveHook>>,
+    /// The clients the running collector tracks (`updateArchivedClientUsage`
+    /// compares them with the next set).
+    pub(crate) collector_clients: Vec<String>,
+    /// The last tick's `clientStatus` / `clientHealth` (device record).
+    pub(crate) client_status: BTreeMap<String, &'static str>,
+    pub(crate) client_health: Option<serde_json::Value>,
+    /// `rateRefreshTimer`: the six-hourly exchange-rate refresh.
+    _exchange_rates: Task<()>,
     /// Multi-device sync (`src/sync/`).
     pub(crate) sync: crate::sync::SyncState,
     /// Tray, window behaviours, shortcut, login item (`src/native/`).
@@ -156,9 +164,15 @@ impl TokenMonitor {
             _collector: collector_task,
             collector,
             archive_hook,
+            collector_clients: Vec::new(),
+            client_status: BTreeMap::new(),
+            client_health: None,
+            _exchange_rates: Task::ready(()),
             sync: crate::sync::SyncState::default(),
             native: crate::native::NativeState::default(),
         };
+        this.collector_clients = this.settings.collect.clients.clone();
+        this._exchange_rates = Self::start_exchange_rate_refresh(cx);
         this.trends.pending = this.tokscale.is_some() && this.settings.history_enabled;
         this.ensure_demo_history();
         this.refresh_range_fallback();
@@ -198,6 +212,7 @@ impl TokenMonitor {
     /// stopped and finishes its anchor write before the new one restores it;
     /// a running Settings → Full scan forces the first tick to be full.
     pub(crate) fn restart_collector(&mut self, cx: &mut Context<Self>) {
+        self.update_archived_clients();
         if let Some(tokscale) = self.tokscale.clone() {
             let force_full = self.settings_panel.full_scan == FullScan::Running;
             let (task, handle, archive) = Self::spawn_collector(
@@ -215,6 +230,74 @@ impl TokenMonitor {
                 self.trends.pending = true;
             }
         }
+    }
+
+    /// `updateArchivedClientUsage`: when the tracked clients changed, prune
+    /// what is tracked again and snapshot the removed clients from the last
+    /// collected record (only a real collection, never the demo or a
+    /// preview-only state).
+    fn update_archived_clients(&mut self) {
+        let next = self.settings.collect.clients.clone();
+        let previous = std::mem::replace(&mut self.collector_clients, next.clone());
+        if previous == next {
+            return;
+        }
+        let Some(dir) = crate::settings::shared_data_dir() else { return };
+        let last = match (&self.data, self.collected_at) {
+            (DataState::Live, Some(at)) => Some((&self.summary, at)),
+            _ => None,
+        };
+        let store = tm_collector::client_archive::ClientArchiveStore::in_data_dir(&dir);
+        if let Err(error) = store.update_tracked(&previous, &next, last) {
+            eprintln!("[token-monitor] archived client usage update failed: {error}");
+        }
+    }
+
+    /// `refreshExchangeRates` now (fetches only when the cache is stale) and
+    /// every six hours; the result feeds the effective currency rate.
+    fn start_exchange_rate_refresh(cx: &mut Context<Self>) -> Task<()> {
+        if demo_mode_requested() {
+            return Task::ready(());
+        }
+        cx.spawn(async move |this, cx| {
+            loop {
+                let refreshed = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let dir = crate::settings::shared_data_dir()?;
+                        let client = tm_limits::http::HttpClient::for_env(&tm_limits::process_env());
+                        let get = |url: &str| -> Result<serde_json::Value, String> {
+                            use tm_limits::http::Transport;
+                            let timeout = std::time::Duration::from_millis(tm_core::currency::RATE_FETCH_TIMEOUT_MS);
+                            let response = client
+                                .execute(&tm_limits::http::Request::get(url), timeout)
+                                .map_err(|e| format!("{e:?}"))?;
+                            if !response.ok() {
+                                return Err(format!("HTTP {}", response.status));
+                            }
+                            response.json().map_err(|e| format!("{e:?}"))
+                        };
+                        let now = chrono::Utc::now().timestamp_millis();
+                        Some(tm_core::currency::refresh_exchange_rates(&dir, false, now, &get))
+                    })
+                    .await;
+                let alive = this
+                    .update(cx, |this, cx| {
+                        if refreshed.is_some() {
+                            this.settings_panel.exchange_rates = crate::settings::cached_exchange_rates();
+                            this.apply_currency();
+                            cx.notify();
+                        }
+                    })
+                    .is_ok();
+                if !alive {
+                    return;
+                }
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(tm_core::currency::RATE_REFRESH_INTERVAL_MS))
+                    .await;
+            }
+        })
     }
 
     /// Start the collector runtime (`tm_collector::runtime`) on the
@@ -254,10 +337,28 @@ impl TokenMonitor {
             hooks.push(Arc::new(WslHook::new(tokscale.clone(), options.clone())));
         }
         let mut archive = None;
+        let mut dots_hook = None;
+        // `dailyHistoryArchiveEnabled: sessionUsageArchiveEnabled !== false`.
+        if !settings.session_archive_enabled {
+            config.daily_archive = None;
+        }
         if let Some(dir) = &data_dir {
             hooks.push(Arc::new(ProjectRootHook::in_data_dir(dir)));
+            // `projectSummary`: archived (untracked) clients first, then the
+            // Codex Dots ledger, then the session archive.
+            hooks.push(Arc::new(tm_collector::client_archive::ClientArchiveHook::in_data_dir(dir, &options.clients)));
+            let dots = Arc::new(tm_collector::codex_dots::CodexDotsHook::in_data_dir(
+                dir,
+                tokscale.clone(),
+                options.clone(),
+                settings.codex_dots_enabled,
+            ));
+            hooks.push(dots.clone());
+            dots_hook = Some(dots.clone());
             if settings.session_archive_enabled {
                 let hook = Arc::new(SessionArchiveHook::in_data_dir(dir, &options.clients));
+                let keys = dots.clone();
+                hook.set_source_keys(Arc::new(move || keys.session_keys()));
                 archive = Some(hook.clone());
                 hooks.push(hook);
             }
@@ -267,6 +368,9 @@ impl TokenMonitor {
             hooks.push(Arc::new(scan_paths));
         }
         let handle = CollectorHandle::start(tokscale, config, hooks, predecessor);
+        if let Some(dots) = &dots_hook {
+            dots.set_wake(handle.client_waker("codex"));
+        }
         let events = handle.events();
         let task = cx.spawn(async move |this, cx| {
             while let Ok(event) = events.recv().await {
@@ -283,6 +387,10 @@ impl TokenMonitor {
                                 this.refresh_range_fallback();
                             }
                             CollectorEvent::Tick(report) => {
+                                this.client_status = report.client_status;
+                                if report.client_health.is_some() {
+                                    this.client_health = report.client_health;
+                                }
                                 this.summary = report.summary;
                                 this.data = DataState::Live;
                                 this.collected_at = Some(report.collected_at);
@@ -1024,7 +1132,7 @@ impl Render for TokenMonitor {
             .pb(px(14.))
             .overflow_hidden()
             .rounded(px(14.))
-            .bg(theme::glass())
+            .bg(crate::settings::appearance::shell_background(theme::glass()))
             .font_family(theme::ui_font())
             .text_size(ts(11.))
             .line_height(relative(1.2))

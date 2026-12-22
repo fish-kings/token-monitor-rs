@@ -7,6 +7,7 @@
 pub mod controller;
 pub mod data;
 pub mod geometry;
+pub mod material;
 pub mod screen;
 pub mod settings;
 pub mod view;

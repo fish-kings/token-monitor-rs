@@ -74,7 +74,7 @@ impl Render for BubbleView {
         };
         self.report_size(width, cx);
 
-        let glass = theme::glass();
+        let glass = crate::settings::appearance::shell_background(theme::glass());
         let fill = if monitor_glass { glass } else { Rgba { a: glass.a.max(0.9), ..glass } };
         let inner: AnyElement = match content {
             BubbleContent::Icon => div().px(px(2.)).child("Σ").into_any_element(),

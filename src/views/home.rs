@@ -384,7 +384,8 @@ impl TokenMonitor {
         if loading {
             return self.home_ghost_module(kind, title, view, &t("home.usageCollecting"), count, cx);
         }
-        let period = self.current_period();
+        let period = self.aliased_period();
+        let period = period.as_ref();
         let rows = if kind == "tool" { tool_rows(period, count, icons) } else { model_rows(period, count, icons) };
         if rows.is_empty() {
             let reason = t(if kind == "tool" { "home.noTools" } else { "home.noModels" });

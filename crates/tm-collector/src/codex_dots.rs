@@ -12,11 +12,8 @@
 //! The ledger is `rs-codex-local-usage.sqlite`; when it does not exist yet
 //! the installed app's `codex-local-usage.sqlite` is read read-only.
 //!
-//! Not ported here: the live observer (`localUsageSource.js`), which
-//! subscribes to the Codex app-server over a WebSocket
-//! (`wss://codex-cloud-backend.chatgpt.com/`) with the Codex OAuth token. It
-//! needs a WebSocket client dependency and the opt-in `codexDotsEnabled`
-//! setting; [`LedgerStore::observe`] is the write path it feeds.
+//! The live observer (`localUsageSource.js`) is [`observer`]; it runs only
+//! with `codexDotsEnabled`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -30,6 +27,8 @@ use tm_core::UsageSummary;
 use tm_core::usage::{Period, period_from_report, period_has_usage};
 
 use crate::runtime::{CollectorHook, TickInfo};
+
+pub mod observer;
 
 pub const FILE_NAME: &str = "rs-codex-local-usage.sqlite";
 pub const UPSTREAM_FILE_NAME: &str = "codex-local-usage.sqlite";
@@ -684,23 +683,59 @@ impl PricingCache {
 /// are dropped when it holds usage (`composeNativeRanges`). Register it
 /// before the session archive (whose `codexLocalSessionKeys` it fills via
 /// [`CodexDotsHook::session_keys`]).
+type Wake = Box<dyn Fn() + Send + Sync>;
+
 pub struct CodexDotsHook {
-    store: LedgerStore,
+    store: std::sync::Arc<LedgerStore>,
     tokscale: std::sync::Arc<crate::Tokscale>,
     options: crate::CollectOptions,
     pricing: PricingCache,
     keys: Mutex<Vec<String>>,
+    /// The live observer (`codexDotsEnabled`, Codex tracked).
+    source: Mutex<Option<observer::LocalUsageSource>>,
+    /// `onChange`: the observer recorded usage → a Codex Today tick.
+    wake: std::sync::Arc<Mutex<Option<Wake>>>,
 }
 
 impl CodexDotsHook {
-    pub fn in_data_dir(dir: &Path, tokscale: std::sync::Arc<crate::Tokscale>, options: crate::CollectOptions) -> Self {
+    /// `observe` is `codexDotsEnabled`: the observer runs only when it is on
+    /// and Codex is tracked; the ledger is read either way.
+    pub fn in_data_dir(
+        dir: &Path,
+        tokscale: std::sync::Arc<crate::Tokscale>,
+        options: crate::CollectOptions,
+        observe: bool,
+    ) -> Self {
+        let store = std::sync::Arc::new(LedgerStore::in_data_dir(dir));
+        let wake: std::sync::Arc<Mutex<Option<Wake>>> = std::sync::Arc::default();
+        let source = (observe && options.clients.iter().any(|c| c == "codex")).then(|| {
+            let wake = wake.clone();
+            let on_change = std::sync::Arc::new(move || {
+                if let Some(f) = wake.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                    f();
+                }
+            });
+            observer::LocalUsageSource::start(store.clone(), observer::ObserverOptions::production(on_change))
+        });
         Self {
-            store: LedgerStore::in_data_dir(dir),
+            store,
             tokscale,
             options,
             pricing: PricingCache::default(),
             keys: Mutex::new(Vec::new()),
+            source: Mutex::new(source),
+            wake,
         }
+    }
+
+    /// What the observer's `onChange` runs (the collector's client tick).
+    pub fn set_wake(&self, wake: Box<dyn Fn() + Send + Sync>) {
+        *self.wake.lock().unwrap_or_else(|e| e.into_inner()) = Some(wake);
+    }
+
+    /// `getDiagnostics()` of the observer, when it runs.
+    pub fn diagnostics(&self) -> Option<observer::Diagnostics> {
+        self.source.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|s| s.diagnostics())
     }
 
     /// The ledger's session keys of the last tick.

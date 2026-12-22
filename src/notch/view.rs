@@ -61,6 +61,8 @@ type Roller<'a> = dyn Fn(&str, &str, Option<f64>, &dyn Fn(f64) -> String, f32, b
 
 pub struct NotchView {
     state: Entity<NotchState>,
+    /// The shell's native material (vibrancy or shaped Liquid Glass).
+    material: super::material::NotchMaterial,
     reported: Option<Slots>,
     rolls: std::cell::RefCell<Rolls>,
     wave_bars: Vec<super::native::WaveBar>,
@@ -70,7 +72,7 @@ pub struct NotchView {
 impl NotchView {
     pub fn new(state: Entity<NotchState>, cx: &mut Context<Self>) -> Self {
         let observe = cx.observe(&state, |_, _, cx| cx.notify());
-        NotchView { state, reported: None, rolls: Default::default(), wave_bars: Vec::new(), _observe: observe }
+        NotchView { state, material: Default::default(), reported: None, rolls: Default::default(), wave_bars: Vec::new(), _observe: observe }
     }
 }
 
@@ -110,6 +112,92 @@ fn paint_commands(window: &mut Window, origin: gpui_kit::Point<Pixels>, cmds: &[
         && let Ok(path) = build(PathBuilder::stroke(px(1.)), false)
     {
         window.paint_path(path, line);
+    }
+}
+
+fn build_path(origin: gpui_kit::Point<Pixels>, cmds: &[Cmd], builder: PathBuilder, close: bool) -> Option<Path> {
+    let at = |x: f64, y: f64| point(origin.x + px(x as f32), origin.y + px(y as f32));
+    let mut builder = builder;
+    for c in cmds {
+        match *c {
+            Cmd::M(x, y) => builder.move_to(at(x, y)),
+            Cmd::L(x, y) => builder.line_to(at(x, y)),
+            Cmd::C(a, b, c2, d, e, f) => builder.cubic_bezier_to(at(e, f), at(a, b), at(c2, d)),
+            Cmd::Z if close => builder.close(),
+            Cmd::Z => {}
+        }
+    }
+    builder.build().ok()
+}
+
+/// Paint `cmds` with a vertical multi-stop gradient (`gradientUnits:
+/// userSpaceOnUse`): one clipped two-stop gradient per stop interval, with
+/// the end colours extended beyond the first and last stop.
+fn paint_vertical_gradient(
+    window: &mut Window,
+    bounds: Bounds<Pixels>,
+    cmds: &[Cmd],
+    stroke: Option<f32>,
+    stops: &[(f64, Rgba)],
+) {
+    let ys = cmds.iter().filter_map(|c| match *c {
+        Cmd::M(_, y) | Cmd::L(_, y) | Cmd::C(_, _, _, _, _, y) => Some(y),
+        Cmd::Z => None,
+    });
+    let (top, bottom) = ys.fold((f64::INFINITY, f64::NEG_INFINITY), |(t, b), y| (t.min(y), b.max(y)));
+    if !(bottom > top) || stops.is_empty() {
+        return;
+    }
+    let span = bottom - top;
+    let build = || match stroke {
+        Some(w) => build_path(bounds.origin, cmds, PathBuilder::stroke(px(w)), false),
+        None => build_path(bounds.origin, cmds, PathBuilder::fill(), true),
+    };
+    let band = |window: &mut Window, from: f64, to: f64, background: Background| {
+        let (from, to) = (from.max(top - 2.0), to.min(bottom + 2.0));
+        if to <= from {
+            return;
+        }
+        let clip = Bounds::from_corners(
+            point(bounds.origin.x - px(2.), bounds.origin.y + px(from as f32)),
+            point(bounds.origin.x + bounds.size.width + px(2.), bounds.origin.y + px(to as f32)),
+        );
+        if let Some(path) = build() {
+            window.with_content_mask(Some(ContentMask { bounds: clip }), |window| window.paint_path(path, background));
+        }
+    };
+    let first = stops[0];
+    let last = stops[stops.len() - 1];
+    band(window, f64::NEG_INFINITY, first.0, first.1.into());
+    for pair in stops.windows(2) {
+        let ((ya, ca), (yb, cb)) = (pair[0], pair[1]);
+        if yb <= ya {
+            continue;
+        }
+        let pa = ((ya - top) / span) as f32;
+        let pb = ((yb - top) / span) as f32;
+        band(window, ya, yb, linear_gradient(180., linear_color_stop(ca, pa), linear_color_stop(cb, pb)));
+    }
+    band(window, last.0, f64::INFINITY, last.1.into());
+}
+
+/// `.notch-hardware-shade` + `.notch-glass-rim` (`paintHardwareShade`):
+/// a black scrim from the camera band fading as the panel opens, and a
+/// faint white rim fading in with it.
+fn paint_hardware_shade(window: &mut Window, bounds: Bounds<Pixels>, cmds: &[Cmd], h: (f64, f64, f64, f64, f64)) {
+    let (cap_end, fade_end, rim_top, rim_bottom, progress) = h;
+    let shade: Vec<(f64, Rgba)> = crate::native::glass::hardware_shade_stops(progress)
+        .iter()
+        .map(|&(offset, alpha)| (cap_end + (fade_end - cap_end) * offset, Rgba { r: 0., g: 0., b: 0., a: alpha as f32 }))
+        .collect();
+    paint_vertical_gradient(window, bounds, cmds, None, &shade);
+    if progress > 0.0 {
+        let white = |a: f64| Rgba { r: 1., g: 1., b: 1., a: (a * progress) as f32 };
+        let rim: Vec<(f64, Rgba)> = [(0.0, 0.0), (0.45, 0.025), (0.8, 0.1), (1.0, 0.22)]
+            .iter()
+            .map(|&(offset, alpha)| (rim_top + (rim_bottom - rim_top) * offset, white(alpha)))
+            .collect();
+        paint_vertical_gradient(window, bounds, cmds, Some(0.75), &rim);
     }
 }
 
@@ -329,23 +417,59 @@ impl Render for NotchView {
         let view_state = st.view.clone();
         let show_used = st.show_used;
         let attached = layout.geometry.notched && layout.geometry.gap_width > 0.0;
-        let black = settings.style == "black" || layout.geometry.notched;
-        let ink = Ink::new(black);
         let notched = layout.geometry.notched;
-        // `.edge-dock-shape-fill`: pure black joins the camera housing; other
-        // styles paint the widget glass, opaque enough without a material.
-        let fill = if black {
-            rgba(0x000000ff)
+        let style_black = settings.style == "black";
+        // `.is-notch-attached` / `notch-black`: the camera housing keeps light ink.
+        let ink = Ink::new(style_black || notched);
+        // The native material under the outline (`shape('notch', ...)`).
+        let appearance = st.appearance.clone();
+        let viewport = st.ctrl.viewport();
+        let shell_hidden = st.ctrl.shell_hidden();
+        self.material.sync(window, &appearance, &settings.style);
+        let paint = viewport
+            .map(|v| {
+                let scale = f64::from(window.scale_factor());
+                self.material.shape(&appearance, &settings.style, &layout, &frame, v.width, v.height, scale, shell_hidden)
+            })
+            .unwrap_or_default();
+        // `.edge-dock-shape-fill`: pure black for `notch-black`; clear over
+        // Liquid Glass; the widget glass over vibrancy, at least 90% opaque
+        // without a material. An attached light palette uses the dark
+        // surface (`notch-hardware-light`).
+        let glass = theme::glass();
+        let glass = if notched && !style_black && theme::tokens().light {
+            Rgba { a: glass.a, ..rgb(0x303438) }
         } else {
-            let g = theme::glass();
-            Rgba { a: g.a.max(0.9), ..g }
+            glass
         };
-        let line = (!black).then(theme::line);
+        let fill = if style_black {
+            rgba(0x000000ff)
+        } else if paint.liquid {
+            Rgba { a: 0.0, ..glass }
+        } else if paint.native {
+            glass
+        } else {
+            Rgba { a: glass.a.max(0.9), ..glass }
+        };
+        let line = (!style_black && !paint.liquid && !notched).then(theme::line);
+        // The SVG camera scrim and rim for vibrancy; native glass paints its own.
+        let hardware = (notched && !style_black && !paint.native_hardware_shade).then(|| {
+            let (cap_end, fade_end, rim_top, rim_bottom) =
+                crate::native::glass::notch_glass_geometry(layout.geometry.height, frame.body_height);
+            (cap_end, fade_end, rim_top, rim_bottom, frame.progress.clamp(0.0, 1.0))
+        });
         let commands = frame.commands.clone();
-        let shell =
-            canvas(|_, _, _| {}, move |b, _, window, _| paint_commands(window, b.origin, &commands, fill, line))
-                .absolute()
-                .size_full();
+        let shell = canvas(
+            |_, _, _| {},
+            move |b, _, window, _| {
+                paint_commands(window, b.origin, &commands, fill, line);
+                if let Some(h) = hardware {
+                    paint_hardware_shade(window, b, &commands, h);
+                }
+            },
+        )
+        .absolute()
+        .size_full();
         let mut root = div()
             .id("notch-root")
             .relative()

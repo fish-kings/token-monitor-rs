@@ -14,6 +14,7 @@ use super::cells::{CellInputs, DockCell, LiveRate, build_cells};
 use super::controller::{DockController, Dropped, Haptic, RailPaint, Surface};
 use super::geometry::{Point as DockPoint, Rect};
 use super::history::{HOVER_MS, InlineHistory};
+use super::material::DockGlass;
 use super::native::{self, Display, NativeWindow};
 use super::settings::{EdgeDockSettings, can_use_edge_dock};
 use crate::app::TokenMonitor;
@@ -70,6 +71,8 @@ pub struct EdgeDock {
     live_rate: LiveRate,
     /// Today's timed counters last fed to the live-rate tracker.
     rate_seen: (u64, u64),
+    /// The material last pushed to the docks (`glass`, shaped-glass options).
+    material: Option<(bool, Option<DockGlass>)>,
     _observe: Subscription,
     /// Re-projects on a clock: running sessions and the live rate expire.
     _clock: Task<()>,
@@ -98,6 +101,7 @@ impl EdgeDock {
             cells: Rc::new(Vec::new()),
             live_rate: LiveRate::default(),
             rate_seen: (0, 0),
+            material: None,
             _observe: observe,
             _clock: clock,
         };
@@ -108,7 +112,7 @@ impl EdgeDock {
     /// `controller.sync()` / `setCells`: follow settings and data.
     fn sync(&mut self, monitor: &Entity<TokenMonitor>, cx: &mut Context<Self>) {
         let now = chrono::Utc::now().timestamp_millis();
-        let (settings, cells, show_used, glass, source) = {
+        let (settings, cells, show_used, glass, liquid, source) = {
             let m = monitor.read(cx);
             let today = m.summary.period(tm_core::PeriodKind::Today);
             let counters = (today.timed_output_tokens, today.timed_duration_ms);
@@ -132,13 +136,14 @@ impl EdgeDock {
             let own =
                 if cfg!(target_os = "windows") { &s.edge_dock.windows_backdrop } else { &s.edge_dock.mac_backdrop };
             let glass = if own == "inherit" { s.appearance.system_glass } else { own != "transparent" };
+            let liquid = dock_glass(&s.appearance, &s.edge_dock.mac_backdrop);
             let source = HistorySource {
                 providers: Rc::new(limits.providers.clone()),
                 store: m.limit_history_store(),
                 demo: crate::app::demo_mode_requested() || matches!(m.data, crate::app::DataState::Demo),
                 stamp: format!("{:?}|{}", limits.updated_at, limits.providers.len()),
             };
-            (s.edge_dock.clone(), build_cells(&input), s.show_limit_used, glass, source)
+            (s.edge_dock.clone(), build_cells(&input), s.show_limit_used, glass, liquid, source)
         };
         // A refresh the button started has settled once nothing is probing.
         let probing = monitor.read(cx).limits.probing > 0;
@@ -158,6 +163,19 @@ impl EdgeDock {
         }
         let settings_changed = self.settings.as_ref() != Some(&settings);
         let cells_changed = *self.cells != cells;
+        // The material follows the widget's appearance too (`updateGlassAppearance`).
+        let material = (glass, liquid.clone());
+        let material_changed = self.material.as_ref() != Some(&material);
+        if material_changed {
+            self.material = Some(material);
+            for dock in &self.docks {
+                dock.update(cx, |d, cx| {
+                    d.glass = glass;
+                    d.liquid = liquid.clone();
+                    cx.notify();
+                });
+            }
+        }
         if !settings_changed && !cells_changed && !self.docks.is_empty() {
             return;
         }
@@ -187,6 +205,7 @@ impl EdgeDock {
                     dock.update(cx, |d, cx| {
                         d.show_used = show_used;
                         d.glass = glass;
+                        d.liquid = liquid.clone();
                         d.set_history_source(source.clone(), cx);
                         d.update_inputs(s, c, settings_changed, cx)
                     });
@@ -199,6 +218,7 @@ impl EdgeDock {
                     dock.update(cx, |d, cx| {
                         d.show_used = show_used;
                         d.glass = glass;
+                        d.liquid = liquid.clone();
                         d.set_history_source(source.clone(), cx);
                     });
                     kept.push(dock);
@@ -253,6 +273,8 @@ pub struct DockState {
     /// Native material behind the surfaces (`buildWindows` material key):
     /// the dock's own style, or the widget's System Glass on `inherit`.
     pub glass: bool,
+    /// Shaped Liquid Glass options, or `None` for the masked vibrancy.
+    pub liquid: Option<DockGlass>,
     full_screen_read_at: f64,
     /// When the refresh button started a limits refresh still in flight.
     pub refresh_started: Option<f64>,
@@ -299,6 +321,7 @@ impl DockState {
             history_windows: HashMap::new(),
             history_source: HistorySource::default(),
             glass: true,
+            liquid: None,
             cells,
             windows: Vec::new(),
             natives: [None, None, None],
@@ -706,4 +729,24 @@ fn open_surface(dock: Entity<DockState>, surface: Surface, cx: &mut Context<Dock
         .ok();
     })
     .detach();
+}
+
+/// `liquidGlass()` for the dock (`main.js`): shaped Liquid Glass when the
+/// dock's style resolves to one, Reduce Transparency is off and macOS 26+.
+pub fn dock_glass(appearance: &crate::settings::appearance::AppearanceSettings, own: &str) -> Option<DockGlass> {
+    use crate::native::glass;
+    let mode = glass::edge_dock_backdrop_mode(&appearance.mac_backdrop, own);
+    let wanted = cfg!(target_os = "macos")
+        && glass::is_liquid_glass_backdrop(mode)
+        && !glass::reduce_transparency()
+        && glass::liquid_glass_supported();
+    wanted.then(|| {
+        let bg = appearance.palette_bg(crate::settings::appearance::applied_scheme());
+        DockGlass {
+            dark: !tm_core::theme_presets::is_light(bg),
+            style: glass::liquid_glass_style(mode),
+            tint_opacity: appearance.liquid_glass_tint(mode),
+            tint_background: tm_core::theme_presets::hex(bg),
+        }
+    })
 }

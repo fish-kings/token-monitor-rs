@@ -131,15 +131,23 @@ impl Notch {
         };
         self.refresh_live(monitor, now, cx);
         let show_used = monitor.read(cx).settings.show_limit_used;
+        let appearance = monitor.read(cx).settings.appearance.clone();
         match &self.state {
             Some(state) => state.update(cx, |s, cx| {
                 s.show_used = show_used;
+                if s.appearance != appearance {
+                    s.appearance = appearance;
+                    cx.notify();
+                }
                 s.update_inputs(settings, data, cx)
             }),
             None => {
                 let weak = self.monitor.clone();
                 let state = cx.new(|cx| NotchState::new(settings, data, weak, cx));
-                state.update(cx, |s, _| s.show_used = show_used);
+                state.update(cx, |s, _| {
+                    s.show_used = show_used;
+                    s.appearance = appearance;
+                });
                 self.state = Some(state);
             }
         }
@@ -293,6 +301,8 @@ pub struct NotchState {
     pub data: Rc<NotchData>,
     pub view: PanelView,
     pub show_used: bool,
+    /// The widget appearance the shell's material follows.
+    pub appearance: crate::settings::appearance::AppearanceSettings,
     monitor: WeakEntity<TokenMonitor>,
     window: Option<AnyWindowHandle>,
     native: Option<NativeWindow>,
@@ -346,6 +356,7 @@ impl NotchState {
             data: Rc::new(data),
             view: PanelView::default(),
             show_used: false,
+            appearance: Default::default(),
             monitor,
             window: None,
             native: None,

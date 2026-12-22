@@ -286,6 +286,10 @@ pub struct RecordContext<'a> {
     /// `periodWindows` (`{today: {key, startsAt, endsAt}, month: …}`).
     pub period_windows: Option<Value>,
     pub sync_upload_interval_ms: Option<u64>,
+    /// `clientStatus`: `active` / `waiting` / `missing` per tracked client.
+    pub client_status: Option<Value>,
+    /// `clientHealth` (`deriveClientHealth`), attached after `history`.
+    pub client_health: Option<Value>,
 }
 
 /// The collector `summary` for this device.
@@ -310,6 +314,9 @@ pub fn device_record(summary: &UsageSummary, ctx: &RecordContext<'_>) -> Value {
     }
     r.insert("projectsEnabled".into(), json!(ctx.projects_enabled));
     r.insert("trackedClients".into(), json!(ctx.tracked_clients));
+    if let Some(status) = &ctx.client_status {
+        r.insert("clientStatus".into(), status.clone());
+    }
     if let Some(interval) = ctx.sync_upload_interval_ms {
         r.insert("syncUploadIntervalMs".into(), json!(interval));
     }
@@ -321,6 +328,9 @@ pub fn device_record(summary: &UsageSummary, ctx: &RecordContext<'_>) -> Value {
         r.insert("history".into(), Value::Null);
     } else if let Some(history) = &ctx.history {
         r.insert("history".into(), history.clone());
+    }
+    if let Some(health) = &ctx.client_health {
+        r.insert("clientHealth".into(), health.clone());
     }
     r.insert("today".into(), period_json(&summary.today, true));
     r.insert("month".into(), period_json(&summary.month, true));
@@ -370,6 +380,15 @@ mod tests {
             ..Default::default()
         };
         let record = device_record(&sample(), &ctx);
+        assert!(record.get("clientHealth").is_none());
+        let health = json!({ "version": 1, "clients": {} });
+        let with = RecordContext {
+            client_status: Some(json!({ "codex": "active" })),
+            client_health: Some(health.clone()),
+            ..ctx.clone()
+        };
+        let full = device_record(&sample(), &with);
+        assert_eq!((full["clientStatus"]["codex"].clone(), full["clientHealth"].clone()), (json!("active"), health));
         assert_eq!(record["today"]["totalTokens"], 120);
         assert_eq!(record["today"]["costUsd"], 0.5);
         assert_eq!(record["today"]["clients"]["codex"], 120);

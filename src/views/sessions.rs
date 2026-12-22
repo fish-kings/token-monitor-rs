@@ -72,7 +72,7 @@ impl TokenMonitor {
 
     /// `renderRows` for the session breakdown.
     fn sessions_list_model(&mut self) -> ListModel {
-        let rows = rules::rows_for_period(self.current_period(), clock(), self.sessions.sort);
+        let rows = rules::rows_for_period(&self.aliased_period(), clock(), self.sessions.sort);
         let tools = rules::tool_filter_clients(&rows);
         // `sessionToolFilter.render`: a filter whose tool left the list resets.
         if let Some(filter) = &self.sessions.tool_filter

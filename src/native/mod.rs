@@ -3,6 +3,7 @@
 //! window through [`NativeState`] and the `impl TokenMonitor` block below.
 
 pub mod autostart;
+pub mod glass;
 mod controls;
 pub mod shortcuts;
 pub mod tray;

@@ -37,7 +37,7 @@ fn main() {
                 traffic_light_position: None,
             }),
             app_owns_titlebar_drag: true,
-            window_background: WindowBackgroundAppearance::Blurred,
+            window_background: WindowBackgroundAppearance::Transparent,
             window_min_size: Some(size(px(MIN_WINDOW.0), px(MIN_WINDOW.1))),
             app_id: Some("com.javis603.token-monitor".into()),
             show,
@@ -49,6 +49,13 @@ fn main() {
             window.set_native_titlebar_visibility(false);
             settings.appearance.install(window, cx);
             let monitor = cx.new(|cx| app::TokenMonitor::new(settings, window, cx));
+            // `attachNativeMaterialVisibility`: re-sync on show / hide / focus.
+            monitor.update(cx, |_, cx| {
+                cx.observe_window_activation(window, |_, window, _| {
+                    settings::appearance::AppearanceSettings::sync_current_material(window)
+                })
+                .detach()
+            });
             // M7b: the edge dock follows the app's settings and data.
             let dock_source = monitor.clone();
             cx.defer(move |cx| edge_dock::install(&dock_source, cx));
