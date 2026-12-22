@@ -60,6 +60,9 @@ impl TokenMonitor {
         if matches!(self.data, DataState::Loading) {
             return Vec::new();
         }
+        if self.sync.active() {
+            return self.synced_device_records();
+        }
         let period = DevicePeriod::from_period(self.current_period());
         // The local record's `updatedAt`: when the last collection succeeded.
         let updated_at = self.collected_at.map(|at| at.timestamp_millis());
@@ -76,8 +79,44 @@ impl TokenMonitor {
         devices
     }
 
+    /// `deviceRowsForPeriod` in a shared sync mode: every device of the
+    /// aggregate (remote ones with their stale flag), most tokens first.
+    fn synced_device_records(&self) -> Vec<DeviceRecord> {
+        let name = match self.period {
+            tm_core::PeriodKind::Today => "today",
+            tm_core::PeriodKind::Month => "month",
+            tm_core::PeriodKind::AllTime => "allTime",
+            _ => "range",
+        };
+        let ranges = self.sync.range_devices.get(&self.period);
+        let mut devices: Vec<DeviceRecord> = self
+            .sync
+            .device_rows()
+            .iter()
+            .map(|row| {
+                let mut row = row.clone();
+                if name == "range" {
+                    let id = row["deviceId"].clone();
+                    let period = ranges
+                        .and_then(|rows| rows.iter().find(|r| r["deviceId"] == id))
+                        .map(|r| r["period"].clone())
+                        .unwrap_or_default();
+                    row["periods"]["range"] = period;
+                }
+                let mut record = tm_sync::aggregate::device_view_record(&row, name);
+                record.display_name = row["displayName"].as_str().unwrap_or("").to_string();
+                record.period.unpriced_tokens =
+                    row["periods"][name]["unpricedTokens"].as_f64().unwrap_or(0.0).max(0.0) as u64;
+                record
+            })
+            .collect();
+        device::sort_devices(&mut devices);
+        devices
+    }
+
     /// `#breakdown` for the Devices view.
     pub(crate) fn render_devices(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        self.ensure_local_sync_record();
         let devices = self.device_records();
         if devices.is_empty() {
             return empty_message(t(match self.data {

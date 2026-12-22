@@ -3,6 +3,7 @@ mod assets;
 mod i18n;
 mod settings;
 mod settings_panel;
+mod sync;
 mod theme;
 mod ui;
 mod views;

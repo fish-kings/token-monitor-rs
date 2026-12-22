@@ -415,6 +415,7 @@ impl TokenMonitor {
                 cx,
             );
         }
+        self.ensure_local_sync_record();
         let local_id = self.settings.device_id.clone().or_else(|| local_device().map(|d| d.record(None).device_id));
         // `homeDeviceRows`: devices with usage, local and online first on ties.
         let mut all: Vec<_> =

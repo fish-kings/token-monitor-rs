@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
 pub mod appearance;
+pub mod sync;
 
 use tm_collector::graph::normalize_history_interval_ms;
 use tm_collector::{CollectOptions, DEFAULT_ALL_TIME_SINCE};
@@ -112,6 +113,9 @@ pub struct Settings {
     /// `homeLimitDisplayMode`: `default` (the recommended `rows`), `rows`,
     /// `text` or `bars` (see [`resolve_home_limit_display_mode`]).
     pub home_limit_display_mode: String,
+    /// Multi-device sync (`hubMode`, `hubUrl`, …); read from
+    /// `rs-settings.json` only (see [`sync`]).
+    pub sync: sync::SyncSettings,
     /// The upstream `settings.json`, when one was read.
     pub source: Option<PathBuf>,
     /// Where `save` writes (`<data dir>/rs-settings.json`).
@@ -190,6 +194,7 @@ impl Default for Settings {
             limits_provider_settings: Map::new(),
             show_limit_used: false,
             home_limit_display_mode: "default".into(),
+            sync: sync::SyncSettings::default(),
             source: None,
             rs_path: None,
         }
@@ -210,10 +215,12 @@ impl Settings {
         let upstream = read_object(&upstream_path);
         let overlay = read_object(&dir.join(RS_FILE)).unwrap_or_default();
         let mut merged = upstream.clone().unwrap_or_default();
+        let sync = sync::SyncSettings::from_json(&overlay);
         for (key, value) in overlay {
             merged.insert(key, value);
         }
         let mut settings = Self::from_json(&Value::Object(merged));
+        settings.sync = sync;
         settings.source = upstream.map(|_| upstream_path);
         settings.rs_path = Some(dir.join(RS_FILE));
         settings
@@ -416,6 +423,7 @@ impl Settings {
         out.insert("showLimitUsed".into(), json!(self.show_limit_used));
         out.insert("homeLimitDisplayMode".into(), json!(self.home_limit_display_mode));
         out.insert("homeLimitDisplayModeDefaulted".into(), json!(true));
+        self.sync.write_json(out);
     }
 
     /// Write `rs-settings.json` (never the upstream `settings.json`).

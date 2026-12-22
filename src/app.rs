@@ -81,6 +81,8 @@ pub struct TokenMonitor {
     pub(crate) collector: Option<CollectorHandle>,
     /// The running collector's session archive (Settings → Clear retained data).
     pub(crate) archive_hook: Option<Arc<SessionArchiveHook>>,
+    /// Multi-device sync (`src/sync/`).
+    pub(crate) sync: crate::sync::SyncState,
 }
 
 /// Where the selected range's numbers come from (`fixedPeriodSnapshot`).
@@ -152,6 +154,7 @@ impl TokenMonitor {
             _collector: collector_task,
             collector,
             archive_hook,
+            sync: crate::sync::SyncState::default(),
         };
         this.trends.pending = this.tokscale.is_some() && this.settings.history_enabled;
         this.ensure_demo_history();
@@ -160,6 +163,7 @@ impl TokenMonitor {
         this.apply_compact_units();
         this.ensure_view_visible();
         this.start_limits(cx);
+        this.start_sync(cx);
         this
     }
 
@@ -283,6 +287,7 @@ impl TokenMonitor {
                                     this.settings_panel.full_scan = FullScan::Idle;
                                 }
                                 this.refresh_range_fallback();
+                                this.publish_local_device(false);
                             }
                             CollectorEvent::History { history, .. } => {
                                 if !this.settings.history_enabled {
@@ -292,6 +297,7 @@ impl TokenMonitor {
                                 this.trends.pending = false;
                                 this.trends.error = None;
                                 this.refresh_range_fallback();
+                                this.recompose_sync_stats();
                             }
                             CollectorEvent::Error { reason, message } => {
                                 if reason == "watch" {
@@ -326,6 +332,12 @@ impl TokenMonitor {
     /// the History-derived range.
     pub(crate) fn current_period(&self) -> &Period {
         static EMPTY: std::sync::LazyLock<Period> = std::sync::LazyLock::new(Period::default);
+        // A shared sync mode presents the multi-device aggregate.
+        if self.sync.active()
+            && let Some(period) = self.synced_period(self.period)
+        {
+            return period;
+        }
         if !self.period.is_range() {
             return self.summary.period(self.period);
         }

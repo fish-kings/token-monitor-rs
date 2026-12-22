@@ -3,8 +3,8 @@
 //!
 //! Collapsible section cards, one open at a time (`setSettingsSectionExpanded`),
 //! each with its icon, title and a summary on the right. Sections whose
-//! features arrive in later milestones (Window, Subscriptions, Sync)
-//! and Plugins (not ported) are not rendered.
+//! features arrive in later milestones (Window, Subscriptions) and Plugins
+//! (not ported) are not rendered.
 
 pub mod appearance;
 mod collection;
@@ -12,6 +12,7 @@ pub(crate) mod controls;
 mod general;
 mod limits;
 pub(crate) mod main_screen;
+mod sync;
 
 use gpui_kit::component::input::InputState;
 use gpui_kit::prelude::*;
@@ -30,12 +31,13 @@ pub enum Section {
     Appearance,
     Collection,
     Limits,
+    Sync,
 }
 
 impl Section {
     /// Upstream order (`SETTINGS_SECTION_IDS`, rendered sections only).
-    const ALL: [Section; 5] =
-        [Section::General, Section::Main, Section::Appearance, Section::Collection, Section::Limits];
+    const ALL: [Section; 6] =
+        [Section::General, Section::Main, Section::Appearance, Section::Collection, Section::Limits, Section::Sync];
 
     /// `data-settings-section`
     fn id(self) -> &'static str {
@@ -45,6 +47,7 @@ impl Section {
             Section::Appearance => "appearance",
             Section::Collection => "tools",
             Section::Limits => "limits",
+            Section::Sync => "sync",
         }
     }
 
@@ -55,6 +58,7 @@ impl Section {
             Section::Appearance => "settings.appearance.title",
             Section::Collection => "settings.sections.collection",
             Section::Limits => "settings.limits.title",
+            Section::Sync => "settings.sync.title",
         }
     }
 
@@ -66,6 +70,7 @@ impl Section {
             Section::Appearance => "appearance",
             Section::Collection => "collection",
             Section::Limits => "limits",
+            Section::Sync => "sync",
         }
     }
 }
@@ -107,6 +112,8 @@ pub struct SettingsPanelState {
     pub archive_clear_failed: bool,
     /// The Limits section's per-visit state.
     pub limits: limits::LimitsPanelState,
+    /// The Sync section's fields and per-visit state.
+    pub sync: sync::SyncPanelState,
     pub(crate) _subscriptions: Vec<Subscription>,
 }
 
@@ -155,6 +162,7 @@ impl TokenMonitor {
         }
         self.sync_rate_input(window, cx);
         self.open_limits_settings(window, cx);
+        self.open_sync_settings(window, cx);
     }
 
     fn toggle_section(&mut self, section: Section, cx: &mut Context<Self>) {
@@ -187,6 +195,7 @@ impl TokenMonitor {
                 )
             }
             Section::Limits => self.limits_settings_summary(),
+            Section::Sync => self.sync_settings_summary(),
         }
     }
 
@@ -290,6 +299,7 @@ impl TokenMonitor {
                 Section::Appearance => div().child(self.render_appearance_section(cx)),
                 Section::Collection => self.render_collection_section(cx),
                 Section::Limits => self.render_limits_section(cx),
+                Section::Sync => self.render_sync_section(cx),
             };
             // `.settings-section-details-inner`
             div().flex().flex_col().min_w_0().px(px(11.)).pt(px(2.)).pb(px(10.)).child(content)

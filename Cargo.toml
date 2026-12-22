@@ -36,6 +36,12 @@ serde_json.workspace = true
 tm-collector.workspace = true
 tm-core.workspace = true
 tm-limits.workspace = true
+tm-sync = { path = "crates/tm-sync" }
+tm-hub = { path = "crates/tm-hub" }
+async-channel = "2"
+getrandom = "0.3"
+iana-time-zone = "0.1"
+libc = "0.2"
 
 [features]
 # GPUI Kit's in-process driver (debug builds only): screenshots and simulated

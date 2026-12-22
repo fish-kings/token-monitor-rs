@@ -389,6 +389,7 @@ impl TokenMonitor {
                                 this.limits.summary = summary;
                                 this.limits.received = true;
                                 this.record_limit_history(cx);
+                                this.publish_local_device(true);
                             }
                             LimitsUpdate::Event(event) => {
                                 use tm_limits::runtime::RuntimeEvent;
