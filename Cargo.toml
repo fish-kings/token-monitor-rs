@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/tm-core", "crates/tm-collector", "crates/tm-limits"]
+members = ["crates/tm-core", "crates/tm-collector", "crates/tm-limits", "crates/tm-sync", "crates/tm-hub"]
 resolver = "2"
 
 [workspace.package]
