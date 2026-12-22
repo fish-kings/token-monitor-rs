@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{Map, Value, json};
 pub mod appearance;
 pub mod sync;
+pub mod window;
 
 use tm_collector::graph::normalize_history_interval_ms;
 use tm_collector::{CollectOptions, DEFAULT_ALL_TIME_SINCE};
@@ -116,6 +117,10 @@ pub struct Settings {
     /// Multi-device sync (`hubMode`, `hubUrl`, …); read from
     /// `rs-settings.json` only (see [`sync`]).
     pub sync: sync::SyncSettings,
+    /// Window, tray and startup preferences (M7a, see [`window`]).
+    pub window: window::WindowSettings,
+    /// Edge dock (`edgeDock*`, M7b, see [`crate::edge_dock::settings`]).
+    pub edge_dock: crate::edge_dock::settings::EdgeDockSettings,
     /// The upstream `settings.json`, when one was read.
     pub source: Option<PathBuf>,
     /// Where `save` writes (`<data dir>/rs-settings.json`).
@@ -195,6 +200,8 @@ impl Default for Settings {
             show_limit_used: false,
             home_limit_display_mode: "default".into(),
             sync: sync::SyncSettings::default(),
+            window: window::WindowSettings::default(),
+            edge_dock: crate::edge_dock::settings::EdgeDockSettings::default(),
             source: None,
             rs_path: None,
         }
@@ -216,11 +223,13 @@ impl Settings {
         let overlay = read_object(&dir.join(RS_FILE)).unwrap_or_default();
         let mut merged = upstream.clone().unwrap_or_default();
         let sync = sync::SyncSettings::from_json(&overlay);
+        let window_bounds = window::bounds_from(&overlay);
         for (key, value) in overlay {
             merged.insert(key, value);
         }
         let mut settings = Self::from_json(&Value::Object(merged));
         settings.sync = sync;
+        settings.window.window_bounds = window_bounds;
         settings.source = upstream.map(|_| upstream_path);
         settings.rs_path = Some(dir.join(RS_FILE));
         settings
@@ -297,6 +306,10 @@ impl Settings {
         settings.pinned_clients = saved.get("pinnedClients").and_then(id_list).unwrap_or_default();
         settings.client_display_order = saved.get("clientDisplayOrder").and_then(id_list).unwrap_or_default();
         settings.appearance = appearance::AppearanceSettings::from_json(saved);
+        settings.window = window::WindowSettings::from_json(saved);
+        if let Some(map) = saved.as_object() {
+            settings.edge_dock = crate::edge_dock::settings::EdgeDockSettings::from_json(map);
+        }
         settings.period_month_mode =
             tm_core::PeriodKind::month_mode(str_of("periodMonthMode").unwrap_or("month")).id().to_string();
         settings.session_archive_enabled = bool_of("sessionUsageArchiveEnabled") != Some(false);
@@ -424,6 +437,8 @@ impl Settings {
         out.insert("homeLimitDisplayMode".into(), json!(self.home_limit_display_mode));
         out.insert("homeLimitDisplayModeDefaulted".into(), json!(true));
         self.sync.write_json(out);
+        self.window.write_json(out);
+        self.edge_dock.write_json(out);
     }
 
     /// Write `rs-settings.json` (never the upstream `settings.json`).

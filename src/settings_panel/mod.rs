@@ -13,6 +13,7 @@ mod general;
 mod limits;
 pub(crate) mod main_screen;
 mod sync;
+pub(crate) mod window;
 
 use gpui_kit::component::input::InputState;
 use gpui_kit::prelude::*;
@@ -28,6 +29,7 @@ use crate::views::View;
 pub enum Section {
     General,
     Main,
+    Window,
     Appearance,
     Collection,
     Limits,
@@ -36,14 +38,22 @@ pub enum Section {
 
 impl Section {
     /// Upstream order (`SETTINGS_SECTION_IDS`, rendered sections only).
-    const ALL: [Section; 6] =
-        [Section::General, Section::Main, Section::Appearance, Section::Collection, Section::Limits, Section::Sync];
+    const ALL: [Section; 7] = [
+        Section::General,
+        Section::Main,
+        Section::Window,
+        Section::Appearance,
+        Section::Collection,
+        Section::Limits,
+        Section::Sync,
+    ];
 
     /// `data-settings-section`
     fn id(self) -> &'static str {
         match self {
             Section::General => "general",
             Section::Main => "main",
+            Section::Window => "window",
             Section::Appearance => "appearance",
             Section::Collection => "tools",
             Section::Limits => "limits",
@@ -55,6 +65,7 @@ impl Section {
         match self {
             Section::General => "settings.sections.general",
             Section::Main => "settings.sections.main",
+            Section::Window => "settings.sections.window",
             Section::Appearance => "settings.appearance.title",
             Section::Collection => "settings.sections.collection",
             Section::Limits => "settings.limits.title",
@@ -67,6 +78,7 @@ impl Section {
         match self {
             Section::General => "general",
             Section::Main => "main",
+            Section::Window => "window",
             Section::Appearance => "appearance",
             Section::Collection => "collection",
             Section::Limits => "limits",
@@ -114,6 +126,8 @@ pub struct SettingsPanelState {
     pub limits: limits::LimitsPanelState,
     /// The Sync section's fields and per-visit state.
     pub sync: sync::SyncPanelState,
+    /// The Window section's shortcut recorder.
+    pub shortcut: window::ShortcutRecorder,
     pub(crate) _subscriptions: Vec<Subscription>,
 }
 
@@ -174,11 +188,18 @@ impl TokenMonitor {
     /// `settingsSectionSummary(section)`
     fn section_summary(&self, section: Section) -> SharedString {
         match section {
-            Section::General => format!("v{}", env!("CARGO_PKG_VERSION")).into(),
+            Section::General => {
+                if crate::native::autostart::supported() && self.settings.window.start_at_login {
+                    t("settings.startup.startAtLogin")
+                } else {
+                    format!("v{}", env!("CARGO_PKG_VERSION")).into()
+                }
+            }
             Section::Main => {
                 let (visible, total) = self.view_counts();
                 t_with("settings.summary.views", &[("visible", &visible.to_string()), ("total", &total.to_string())])
             }
+            Section::Window => self.window_settings_summary(),
             Section::Appearance => self.settings.appearance.summary(crate::settings::appearance::applied_scheme()),
             Section::Collection => {
                 let tracked = self.settings.collect.clients.len();
@@ -296,6 +317,7 @@ impl TokenMonitor {
             let content = match section {
                 Section::General => self.render_general_section(cx),
                 Section::Main => self.render_main_section(cx),
+                Section::Window => self.render_window_section(cx),
                 Section::Appearance => div().child(self.render_appearance_section(cx)),
                 Section::Collection => self.render_collection_section(cx),
                 Section::Limits => self.render_limits_section(cx),

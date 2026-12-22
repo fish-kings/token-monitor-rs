@@ -83,6 +83,8 @@ pub struct TokenMonitor {
     pub(crate) archive_hook: Option<Arc<SessionArchiveHook>>,
     /// Multi-device sync (`src/sync/`).
     pub(crate) sync: crate::sync::SyncState,
+    /// Tray, window behaviours, shortcut, login item (`src/native/`).
+    pub(crate) native: crate::native::NativeState,
 }
 
 /// Where the selected range's numbers come from (`fixedPeriodSnapshot`).
@@ -98,7 +100,7 @@ pub(crate) enum RangeSource {
 }
 
 impl TokenMonitor {
-    pub fn new(settings: Settings, _window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(settings: Settings, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let tokscale = if demo_mode_requested() { None } else { Tokscale::locate().map(Arc::new) };
         let (summary, data) = match tokscale {
             Some(_) => (UsageSummary::default(), DataState::Loading),
@@ -155,6 +157,7 @@ impl TokenMonitor {
             collector,
             archive_hook,
             sync: crate::sync::SyncState::default(),
+            native: crate::native::NativeState::default(),
         };
         this.trends.pending = this.tokscale.is_some() && this.settings.history_enabled;
         this.ensure_demo_history();
@@ -164,6 +167,7 @@ impl TokenMonitor {
         this.ensure_view_visible();
         this.start_limits(cx);
         this.start_sync(cx);
+        this.start_native(window, cx);
         this
     }
 
@@ -515,6 +519,8 @@ impl TokenMonitor {
                 el.child(div().mt(px(4.)).text_size(ts(11.)).text_color(theme::red()).truncate().child(error))
             });
 
+        // Desktop-pinned windows do not move (`WINDOW_BEHAVIOR_PROFILES`).
+        let draggable = crate::native::window_behavior::profile(&self.settings.window.window_behavior).draggable;
         div()
             .id("titlebar")
             .relative()
@@ -523,10 +529,10 @@ impl TokenMonitor {
             .justify_between()
             .gap(px(12.))
             .min_h(px(30.))
-            .on_mouse_down(MouseButton::Left, |event, window, _| {
+            .on_mouse_down(MouseButton::Left, move |event, window, _| {
                 if event.click_count == 2 {
                     window.titlebar_double_click();
-                } else {
+                } else if draggable {
                     window.start_window_move();
                 }
             })
@@ -688,8 +694,12 @@ impl TokenMonitor {
                 this.window_actions_visible = *hovered;
                 cx.notify();
             }))
+            .child(self.render_pin_button(cx))
             .child(button("min-button", "−").on_click(|_, window, _| window.minimize_window()))
-            .child(button("close-button", "×").on_click(|_, window, _| window.remove_window()))
+            .child(
+                button("close-button", "×")
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.close_main_window(window, cx))),
+            )
     }
 
     // ---------------------------------------------------------------- total
@@ -822,46 +832,7 @@ impl TokenMonitor {
             .text_color(theme::muted())
             .child(self.render_view_switcher(cx))
             .children(view_footer)
-            .child(
-                // `.icon-button.settings-icon-button`
-                div()
-                    .id("settings-button")
-                    .test_support()
-                    .w(px(34.))
-                    .h(px(30.))
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .justify_center()
-                    .border_1()
-                    .rounded(px(7.))
-                    .cursor_pointer()
-                    .map(|el| {
-                        if self.settings_open {
-                            el.border_color(alpha(theme::accent_rgb(), 0.58)).bg(alpha(theme::accent_rgb(), 0.08))
-                        } else {
-                            el.border_color(theme::line()).bg(alpha(theme::overlay_rgb(), theme::control_alpha()))
-                        }
-                    })
-                    .hover(|s| s.border_color(theme::line_strong()).bg(alpha(theme::overlay_rgb(), 0.072)))
-                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                        this.settings_open = !this.settings_open;
-                        if this.settings_open {
-                            this.view_menu_open = false;
-                            this.open_settings_panel(window, cx);
-                        } else {
-                            this.settings_panel.open_select = None;
-                        }
-                        cx.notify();
-                    }))
-                    .child(
-                        svg().path(ui_icon("actions", "settings")).size(px(13.)).text_color(if self.settings_open {
-                            theme::accent()
-                        } else {
-                            theme::text()
-                        }),
-                    ),
-            )
+            .child(self.render_utility_actions(cx))
     }
 
     /// `.view-switcher`: current view plus a disclosure that opens the menu.

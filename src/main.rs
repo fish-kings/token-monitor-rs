@@ -1,6 +1,8 @@
 mod app;
 mod assets;
+mod edge_dock;
 mod i18n;
+mod native;
 mod settings;
 mod settings_panel;
 mod sync;
@@ -18,7 +20,11 @@ fn main() {
     gpui_kit::application().with_assets(assets::Assets).run(|cx| {
         gpui_kit::init(cx);
         let settings = settings::Settings::load();
-        let bounds = Bounds::centered(None, size(px(DEFAULT_WINDOW.0), px(DEFAULT_WINDOW.1)), cx);
+        // `restoredBounds(settings.windowBounds)`; the driver keeps the default.
+        let saved = if native::driver_session() { None } else { settings.window.window_bounds };
+        let bounds = native::window_behavior::restored_bounds(saved, DEFAULT_WINDOW, MIN_WINDOW, cx);
+        // A tray-only popover starts hidden (`enterTrayMode`).
+        let show = !(settings.window.tray_mode && !native::driver_session());
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: Some(TitlebarOptions {
@@ -30,13 +36,19 @@ fn main() {
             window_background: WindowBackgroundAppearance::Blurred,
             window_min_size: Some(size(px(MIN_WINDOW.0), px(MIN_WINDOW.1))),
             app_id: Some("com.javis603.token-monitor".into()),
+            show,
+            focus: show,
             ..Default::default()
         };
         gpui_kit::open_window(options, cx, move |window, cx| {
             // The widget draws its own title row and window buttons.
             window.set_native_titlebar_visibility(false);
             settings.appearance.install(window, cx);
-            cx.new(|cx| app::TokenMonitor::new(settings, window, cx))
+            let monitor = cx.new(|cx| app::TokenMonitor::new(settings, window, cx));
+            // M7b: the edge dock follows the app's settings and data.
+            let dock_source = monitor.clone();
+            cx.defer(move |cx| edge_dock::install(&dock_source, cx));
+            monitor
         })
         .detach_and_log_err(cx);
         cx.on_window_closed(|cx, _| {
@@ -45,6 +57,8 @@ fn main() {
             }
         })
         .detach();
-        cx.activate(true);
+        if show {
+            cx.activate(true);
+        }
     });
 }

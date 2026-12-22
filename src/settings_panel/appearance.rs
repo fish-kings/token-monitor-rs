@@ -1058,6 +1058,8 @@ impl TokenMonitor {
         let icons = self.settings.show_tool_icons;
         let live_dot = self.settings.appearance.show_live_dot;
         let title_icon = self.settings.appearance.title_icon_only;
+        // `settingsInTitlebar` (M7a).
+        let swap = self.settings.window.settings_in_titlebar;
         card()
             .child(accordion_toggle(
                 "appearance-advanced-toggle",
@@ -1069,7 +1071,19 @@ impl TokenMonitor {
                 }),
             ))
             .when(open, |el| {
-                el.child(settings_row().mt(px(8.)).child(row_title(t("settings.appearance.liveIndicator"))).child(
+                el.child(
+                    settings_row().mt(px(8.)).child(row_title(t("settings.appearance.swapSettingsRefresh"))).child(
+                        switch("swap-settings-refresh-switch", swap).on_click(cx.listener(
+                            |this, _: &ClickEvent, _, cx| {
+                                let w = &mut this.settings.window;
+                                w.settings_in_titlebar = !w.settings_in_titlebar;
+                                this.save_settings();
+                                cx.notify();
+                            },
+                        )),
+                    ),
+                )
+                .child(settings_row().border_t_1().child(row_title(t("settings.appearance.liveIndicator"))).child(
                     switch("live-dot-switch", live_dot).on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                         let a = &mut this.settings.appearance;
                         a.show_live_dot = !a.show_live_dot;

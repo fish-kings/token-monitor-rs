@@ -42,6 +42,19 @@ async-channel = "2"
 getrandom = "0.3"
 iana-time-zone = "0.1"
 libc = "0.2"
+# M7a: tray template images (bars, provider marks) are composed off-screen.
+tiny-skia = "0.12"
+resvg = "0.49"
+raw-window-handle = "0.6"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# M7a: menu-bar status item, window levels, Carbon hotkeys, login item.
+objc2 = "0.6"
+block2 = "0.6"
+# M7b: the edge dock reaches its GPUI windows' NSWindow (bounds, alpha, mouse pass-through).
+raw-window-handle = "0.6"
+objc2-foundation = { version = "0.3", features = ["NSString", "NSData", "NSGeometry", "NSObject", "NSThread", "NSAttributedString", "NSDictionary", "NSError"] }
+objc2-app-kit = { version = "0.3", features = ["NSStatusBar", "NSStatusItem", "NSStatusBarButton", "NSButton", "NSControl", "NSView", "NSResponder", "NSMenu", "NSMenuItem", "NSImage", "NSApplication", "NSRunningApplication", "NSWindow", "NSEvent", "NSCell", "NSFont", "NSAttributedString", "NSScreen", "NSGraphics"] }
 
 [features]
 # GPUI Kit's in-process driver (debug builds only): screenshots and simulated

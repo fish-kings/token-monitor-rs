@@ -1,7 +1,8 @@
 //! General section (`#generalSettingsDetails`). Only the Preferences card's
-//! language picker is ported: start at login, app updates, Discord, proxy and
-//! About belong to later milestones.
+//! language picker and start at login are ported: app updates, Discord, proxy
+//! and About belong to later milestones.
 
+use gpui_kit::prelude::*;
 use gpui_kit::*;
 
 use super::controls::{SelectOption, group_header, item_title, page_card, settings_item};
@@ -35,7 +36,31 @@ impl TokenMonitor {
             page_card()
                 .mt(px(6.))
                 .child(group_header(t("settings.general.preferences")))
-                .child(settings_item(title, select, false).mt(px(4.))),
+                .child(settings_item(title, select, false).mt(px(4.)))
+                .child(self.render_start_at_login(cx)),
+        )
+    }
+
+    /// `#startupGroup`: disabled (with its "packaged builds" note) where no
+    /// login item can be registered (`loginItemSupported`).
+    fn render_start_at_login(&mut self, cx: &mut Context<Self>) -> Div {
+        let supported = crate::native::autostart::supported();
+        let on = supported && self.settings.window.start_at_login;
+        let reset = on.then_some((
+            "reset-start-at-login",
+            (|this: &mut TokenMonitor, window: &mut Window, cx: &mut Context<TokenMonitor>| {
+                this.set_start_at_login(false, window, cx)
+            }) as super::controls::OnAct,
+        ));
+        let toggle = super::controls::switch("start-at-login-switch", on, !supported).when(supported, |el| {
+            el.on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.set_start_at_login(!on, window, cx)))
+        });
+        settings_item(item_title(t("settings.startup.startAtLogin"), reset, cx), toggle, true).child(
+            super::controls::item_desc(t(if supported {
+                "settings.startup.launchAtSignIn"
+            } else {
+                "settings.startup.available"
+            })),
         )
     }
 

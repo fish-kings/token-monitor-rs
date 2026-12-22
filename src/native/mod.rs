@@ -1,0 +1,440 @@
+//! Native surfaces and app behaviour (M7a): the tray item, window
+//! behaviours, the global shortcut and start at login, wired to the main
+//! window through [`NativeState`] and the `impl TokenMonitor` block below.
+
+pub mod autostart;
+mod controls;
+pub mod shortcuts;
+pub mod tray;
+pub mod tray_image;
+pub mod tray_text;
+pub mod window_behavior;
+
+use std::time::{Duration, Instant};
+
+use gpui_kit::*;
+
+use crate::app::TokenMonitor;
+use crate::i18n::{t, t_with};
+use crate::views::View;
+use tray::{MenuState, Tray, TrayEvent, TrayImage};
+use window_behavior::CloseAction;
+
+/// `persistBoundsSoon`'s 400ms debounce.
+const PERSIST_BOUNDS_MS: u64 = 400;
+/// `popoverBlurMatchesPress`'s window for a blur caused by the tray press.
+const BLUR_PRESS_MS: u128 = 750;
+
+/// True under the GPUI Kit driver: the window must stay where screenshots
+/// expect it (no restored bounds, no hidden tray-mode start).
+pub fn driver_session() -> bool {
+    std::env::var_os("GPUI_KIT_DRIVER").is_some()
+}
+
+#[derive(Default)]
+pub struct NativeState {
+    tray: Option<Tray>,
+    tray_tx: Option<async_channel::Sender<TrayEvent>>,
+    /// The key of the last composed tray image (skips re-rasterizing).
+    tray_key: String,
+    tray_image: Option<TrayImage>,
+    shortcut: Option<shortcuts::Registration>,
+    /// `recentPopoverBlur`: when the popover hid on blur.
+    hidden_by_blur_at: Option<Instant>,
+    persist_bounds: Option<Task<()>>,
+    /// The pointer is over `.utility-actions`.
+    utility_hovered: bool,
+    /// The settings the window was last configured from.
+    applied: Option<crate::settings::window::WindowSettings>,
+    _tasks: Vec<Task<()>>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl TokenMonitor {
+    pub(crate) fn native_utility_hovered(&self) -> bool {
+        self.native.utility_hovered
+    }
+
+    pub(crate) fn set_native_utility_hovered(&mut self, hovered: bool) {
+        self.native.utility_hovered = hovered;
+    }
+
+    /// `windowToggleShortcutStatus(shortcut, registered)`.
+    pub(crate) fn native_shortcut_status(&self, shortcut: &str) -> &'static str {
+        match &self.native.shortcut {
+            Some(reg) => reg.status(shortcut),
+            None if shortcut.is_empty() => "off",
+            None => "unregistered",
+        }
+    }
+
+    /// `startAtLogin` change from Settings (`applyLoginItem`).
+    pub(crate) fn set_start_at_login(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings.window.start_at_login = on;
+        self.window_settings_changed(window, cx);
+    }
+
+    /// Called once from `TokenMonitor::new`.
+    pub(crate) fn start_native(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Tray clicks and menu rows.
+        let (tx, rx) = async_channel::unbounded::<TrayEvent>();
+        self.native.tray_tx = Some(tx);
+        let task = cx.spawn_in(window, async move |this, cx| {
+            while let Ok(event) = rx.recv().await {
+                if this.update_in(cx, |this, window, cx| this.handle_tray_event(event, window, cx)).is_err() {
+                    break;
+                }
+            }
+        });
+        self.native._tasks.push(task);
+
+        // The global shortcut.
+        let (registration, presses) = shortcuts::Registration::new();
+        self.native.shortcut = Some(registration);
+        let task = cx.spawn_in(window, async move |this, cx| {
+            while presses.recv().await.is_ok() {
+                if this.update_in(cx, |this, window, cx| this.toggle_from_shortcut(window, cx)).is_err() {
+                    break;
+                }
+            }
+        });
+        self.native._tasks.push(task);
+
+        // The tray follows the numbers even while the window is hidden (and so
+        // not rendering); unchanged images are not recomposed.
+        let task = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                if this.update(cx, |this, cx| this.update_tray(cx)).is_err() {
+                    break;
+                }
+            }
+        });
+        self.native._tasks.push(task);
+
+        // `syncLoginItemSettingFromOs`
+        let actual = autostart::enabled();
+        if self.settings.window.start_at_login != actual {
+            self.settings.window.start_at_login = actual;
+            self.save_settings();
+        }
+
+        // Hide on blur (tray mode), remember bounds.
+        let sub = cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() || !this.settings.window.tray_mode {
+                return;
+            }
+            if window_behavior::is_shown(window) {
+                window_behavior::hide(window);
+                this.native.hidden_by_blur_at = Some(Instant::now());
+                this.apply_activation_policy(false, cx);
+            }
+        });
+        self.native._subscriptions.push(sub);
+        let sub = cx.observe_window_bounds(window, |this, window, cx| this.persist_bounds_soon(window, cx));
+        self.native._subscriptions.push(sub);
+
+        self.apply_window_settings(window, cx);
+        if self.settings.window.tray_mode && !driver_session() {
+            // `enterTrayMode`: the popover starts hidden.
+            cx.defer_in(window, |this, window, cx| {
+                window_behavior::hide(window);
+                this.apply_activation_policy(false, cx);
+            });
+        }
+    }
+
+    /// `applyWindowSettings` + tray create/destroy + activation policy +
+    /// shortcut registration + login item, after any window setting change.
+    pub(crate) fn apply_window_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings.window.normalize();
+        let w = self.settings.window.clone();
+        window_behavior::apply_profile(window, window_behavior::profile(&w.window_behavior));
+        if w.show_tray_icon && self.native.tray.is_none() {
+            self.native.tray = self.native.tray_tx.clone().and_then(Tray::new);
+            self.native.tray_key.clear();
+            eprintln!("[tray] created: {}", self.native.tray.is_some());
+        } else if !w.show_tray_icon && self.native.tray.take().is_some() {
+            eprintln!("[tray] removed");
+        }
+        let shown = window_behavior::is_shown(window);
+        self.apply_activation_policy(shown, cx);
+        if let Some(reg) = self.native.shortcut.as_mut() {
+            reg.configure(&w.window_toggle_shortcut);
+        }
+        let previous_login = self.native.applied.as_ref().map(|a| a.start_at_login);
+        if previous_login.is_some_and(|p| p != w.start_at_login) {
+            self.settings.window.start_at_login = autostart::apply(w.start_at_login);
+        }
+        self.native.applied = Some(self.settings.window.clone());
+        self.update_tray(cx);
+    }
+
+    /// `applyMacActivationPolicy`: Dock icon shown or hidden.
+    fn apply_activation_policy(&self, main_window_visible: bool, cx: &mut App) {
+        let accessory = window_behavior::activation_accessory(&self.settings.window, main_window_visible);
+        cx.set_activation_policy(if accessory { ActivationPolicy::Accessory } else { ActivationPolicy::Regular });
+    }
+
+    /// Save a window-settings edit and apply it.
+    pub(crate) fn window_settings_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.apply_window_settings(window, cx);
+        self.save_settings();
+        cx.notify();
+    }
+
+    /// `persistBoundsSoon`: 400ms after the last move/resize. Tray popovers
+    /// keep only their size (the origin follows the tray icon).
+    fn persist_bounds_soon(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if driver_session() || window.is_maximized() || window.is_fullscreen() {
+            return;
+        }
+        let task = cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(PERSIST_BOUNDS_MS)).await;
+            let _ = this.update_in(cx, |this, window, _| {
+                let b = window.bounds();
+                let prev = this.settings.window.window_bounds;
+                let (width, height) = (f64::from(b.size.width), f64::from(b.size.height));
+                let next = if this.settings.window.tray_mode {
+                    crate::settings::window::SavedBounds {
+                        x: prev.and_then(|p| p.x),
+                        y: prev.and_then(|p| p.y),
+                        width,
+                        height,
+                    }
+                } else {
+                    crate::settings::window::SavedBounds {
+                        x: Some(f64::from(b.origin.x)),
+                        y: Some(f64::from(b.origin.y)),
+                        width,
+                        height,
+                    }
+                };
+                if prev != Some(next) {
+                    this.settings.window.window_bounds = Some(next);
+                    this.save_settings();
+                }
+            });
+        });
+        self.native.persist_bounds = Some(task);
+    }
+
+    /// `showPopover` / `focusExistingWindow`.
+    pub(crate) fn show_main_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings.window.tray_mode {
+            #[cfg(target_os = "macos")]
+            if let Some(frame) = self.native.tray.as_ref().and_then(|t| t.frame()) {
+                window_behavior::position_popover(window, frame);
+            }
+        }
+        self.apply_activation_policy(true, cx);
+        window_behavior::show(window);
+        cx.notify();
+    }
+
+    pub(crate) fn hide_main_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        window_behavior::hide(window);
+        self.apply_activation_policy(false, cx);
+    }
+
+    /// The titlebar close button (`mainWindowCloseAction`).
+    pub(crate) fn close_main_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match window_behavior::close_action(&self.settings.window) {
+            CloseAction::HidePopover | CloseAction::HideWindow => self.hide_main_window(window, cx),
+            CloseAction::CloseWindow => window.remove_window(),
+        }
+    }
+
+    /// The pin button: `saveSettings({ windowBehavior: nextWindowBehavior(...) })`.
+    pub(crate) fn cycle_window_behavior(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let next = crate::settings::window::next_window_behavior(&self.settings.window.window_behavior);
+        self.settings.window.window_behavior = next.into();
+        self.window_settings_changed(window, cx);
+    }
+
+    /// `windowToggleShortcutAction`
+    fn toggle_from_shortcut(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        eprintln!("[shortcut] pressed");
+        if self.settings.window.tray_mode {
+            self.toggle_popover(window, cx, false);
+        } else if window_behavior::is_shown(window) && !window_behavior::is_minimized(window) {
+            self.hide_main_window(window, cx);
+        } else {
+            self.show_main_window(window, cx);
+        }
+    }
+
+    /// `popoverToggleAction`: a tray press whose blur already hid the
+    /// popover closes it rather than reopening it.
+    fn toggle_popover(&mut self, window: &mut Window, cx: &mut Context<Self>, from_tray: bool) {
+        let blur_matched = from_tray
+            && self.native.hidden_by_blur_at.take().is_some_and(|at| at.elapsed().as_millis() <= BLUR_PRESS_MS);
+        let visible = window_behavior::is_shown(window);
+        let focused = window.is_window_active();
+        let hide = if from_tray { visible || blur_matched } else { visible && focused };
+        if hide {
+            if visible {
+                self.hide_main_window(window, cx);
+            }
+        } else {
+            self.show_main_window(window, cx);
+        }
+    }
+
+    fn handle_tray_event(&mut self, event: TrayEvent, window: &mut Window, cx: &mut Context<Self>) {
+        eprintln!("[tray] event {event:?}");
+        match event {
+            // `trayToggleAction`
+            TrayEvent::Toggle => {
+                if self.settings.window.tray_mode {
+                    self.toggle_popover(window, cx, true);
+                } else {
+                    self.show_main_window(window, cx);
+                }
+            }
+            TrayEvent::Refresh => self.refresh_now(cx),
+            TrayEvent::OpenView(id) => {
+                let view = View::ALL.into_iter().find(|v| crate::settings_panel::main_screen::view_id(*v) == id);
+                if let Some(view) = view {
+                    self.settings_open = false;
+                    self.set_view(view, false, cx);
+                }
+                self.show_main_window(window, cx);
+            }
+            // The Dashboard renders in the main window (M8).
+            TrayEvent::OpenDashboard => self.show_main_window(window, cx),
+            TrayEvent::SetTrayContent(value) => {
+                self.settings.window.tray_content = crate::settings::window::normalize_tray_content(&value).into();
+                self.window_settings_changed(window, cx);
+            }
+            // `onSetWindowPresentation`
+            TrayEvent::SetPresentation(value) => {
+                let w = &mut self.settings.window;
+                if value == "tray" {
+                    w.show_tray_icon = true;
+                    w.tray_mode = true;
+                } else {
+                    w.tray_mode = false;
+                    w.window_behavior = crate::settings::window::normalize_window_behavior(&value, "floating").into();
+                }
+                self.window_settings_changed(window, cx);
+            }
+            TrayEvent::OpenSettings => {
+                if !self.settings_open {
+                    self.settings_open = true;
+                    self.view_menu_open = false;
+                    self.open_settings_panel(window, cx);
+                }
+                self.show_main_window(window, cx);
+            }
+            TrayEvent::Quit => cx.quit(),
+        }
+    }
+
+    /// The footer's Refresh button / the tray's Refresh now
+    /// (`refreshStats({ force: true })`).
+    pub(crate) fn refresh_now(&mut self, cx: &mut Context<Self>) {
+        if let Some(collector) = &self.collector {
+            collector.refresh(false);
+        }
+        self.refresh_limits();
+        cx.notify();
+    }
+
+    /// `updateTray`: title, image and menu from the current numbers.
+    pub(crate) fn update_tray(&mut self, _cx: &mut Context<Self>) {
+        if self.native.tray.is_none() {
+            return;
+        }
+        let w = &self.settings.window;
+        let mode = w.tray_content.clone();
+        let stats = tray_text::TrayStats {
+            today: &self.summary.today,
+            month: &self.summary.month,
+            all_time: &self.summary.all_time,
+            providers: &self.limits.summary.providers,
+        };
+        let options = tray_text::TrayTextOptions {
+            limit_providers: self.settings.limit_providers.clone(),
+            show_limit_used: self.settings.show_limit_used,
+        };
+        let text = tray_text::format_tray_text(&stats, &mode, &options);
+        let (key, compose): (String, Box<dyn Fn() -> Option<tiny_skia::Pixmap>>) = if tray_text::is_bars_mode(&mode)
+            && text.is_empty()
+        {
+            let selection = match mode.as_str() {
+                "barsSession" => tray_text::pick_by_kind_priority(
+                    stats.providers,
+                    &[tm_core::limits::model::WindowKind::Session, tm_core::limits::model::WindowKind::Weekly],
+                ),
+                "barsWeekly" => {
+                    tray_text::pick_worst_limit_provider(stats.providers, Some(tm_core::limits::model::WindowKind::Weekly))
+                        .map(|(s, _)| s)
+                }
+                "barsAllSessions" => None,
+                _ => tray_text::pick_worst_limit_provider(stats.providers, None).map(|(s, _)| s),
+            };
+            let show_used = options.show_limit_used;
+            if mode == "barsAllSessions" {
+                let picks = tray_text::pick_configured_limit_providers(stats.providers, &options);
+                let key = format!(
+                    "{mode}|{show_used}|{}",
+                    picks
+                        .iter()
+                        .map(|p| format!("{}:{:?}:{:?}", p.selection.provider.provider, p.remaining, p.selection.secondary_percent))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                );
+                let image = tray_image::all_sessions_icon(&picks, show_used);
+                (key, Box::new(move || image.clone()))
+            } else {
+                let key = selection.as_ref().map(|s| {
+                    format!("{mode}|{show_used}|{}:{:?}:{:?}", s.provider.provider, s.primary_percent, s.secondary_percent)
+                });
+                let image = selection.as_ref().and_then(|s| tray_image::bars_icon(s, show_used));
+                (key.unwrap_or_default(), Box::new(move || image.clone()))
+            }
+        } else {
+            // Usage modes show the top provider's mark; everything else the
+            // app mark (`getDefaultTrayIcon`), which is also upstream's
+            // fallback while a generated image is unavailable.
+            let provider = tray_text::pick_usage_provider_id(&stats, &mode);
+            let badge = w.show_tray_provider_badge;
+            let key = format!("usage|{provider:?}|{badge}");
+            (key, Box::new(move || provider.as_deref().and_then(|id| tray_image::provider_icon(id, badge))))
+        };
+        if key != self.native.tray_key {
+            // `shouldUseTemplateTrayIcon(id)`: generated images always, marks unless badged.
+            let template = tray_text::is_generated_mode(&mode) || !w.show_tray_provider_badge;
+            self.native.tray_image = compose().and_then(|p| {
+                Some(TrayImage { png: tray_image::png(&p)?, width: p.width(), height: p.height(), template })
+            });
+            self.native.tray_key = key;
+        }
+        let menu_state = MenuState {
+            refreshing: self.limits.probing > 0,
+            views: tray::OPEN_VIEW_MENU_ITEMS
+                .iter()
+                .map(|(id, _)| {
+                    let view = View::ALL.into_iter().find(|v| crate::settings_panel::main_screen::view_id(*v) == *id);
+                    (*id, view.is_some_and(|v| !self.view_disabled(v)))
+                })
+                .collect(),
+            tray_content: mode.clone(),
+            presentation: if w.tray_mode { "tray".into() } else { w.window_behavior.clone() },
+            version: env!("CARGO_PKG_VERSION").into(),
+        };
+        let menu = tray::build_menu(&menu_state, &|k| t(k).to_string(), &|v| {
+            t_with("trayMenu.version", &[("version", v)]).to_string()
+        });
+        let image = self.native.tray_image.clone();
+        if let Some(tray) = self.native.tray.as_mut() {
+            let before = tray.title();
+            tray.set_appearance(&text, image);
+            if before != text {
+                eprintln!("[tray] title {text:?} ({mode})");
+            }
+            tray.set_menu(menu);
+        }
+    }
+}
