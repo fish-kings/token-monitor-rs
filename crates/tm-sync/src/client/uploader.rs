@@ -7,22 +7,29 @@
 //! 400/404/405/409/413, the legacy 1 MiB retry after a 413, and History
 //! omission while an acknowledged History is younger than 15 minutes.
 //!
-//! Not ported here (later work, needs the fixed-range/project-page clients):
-//! fixed-range side uploads (`ack.fixedRanges`), all-time project pages
-//! (`ack.allTimeProjectPages`) and the compact-calendar ingest. This client
-//! therefore never sends `x-token-monitor-fixed-ranges`, so hubs do not ask
-//! for them.
+//! After an acknowledged ingest it also publishes the side channels the Hub
+//! asks for: all-time project pages (`ack.allTimeProjectPages`), fixed-range
+//! and daily-session pages (`ack.fixedRanges`, with page/index deltas and
+//! batches when negotiated) and the compact-calendar ingest
+//! (`/api/ingest/compact`). Records with native ranges carry
+//! `x-token-monitor-fixed-ranges: 1`.
 
 use serde_json::{Value, json};
 use tm_limits::error::ProbeError;
 use tm_limits::http::{Redirect, Request, Response, Transport};
 
+use super::fixed_ranges::{RangeTitleOptions, upload_fixed_range_version};
+use super::project_pages::send_project_pages;
 use super::{HubEndpoint, json_body, send};
+use crate::delta::MAX_JSON_BODY_BYTES;
 use crate::delta::{UPLOAD_HEADER, UPLOAD_VERSION, js_string, stats_patch, truthy};
+use crate::fixed_range::{FIXED_RANGE_HEADER, FIXED_RANGE_VERSION};
+use crate::payload::history_for_sync;
 use crate::payload::{
     HISTORY_RECONCILE_MS, PayloadOptions, SerializedPayload, history_for_upload, history_key, legacy_retry_options,
     serialize_sync_payload,
 };
+use crate::project_pages::{ProjectUpload, project_page_upload};
 use crate::protocol::{HUB_RESPONSE_HEADER, HUB_RESPONSE_MINIMAL};
 
 /// Per-request upload timeout (`AbortSignal.timeout(15_000)`).
@@ -60,6 +67,9 @@ pub struct SyncUploader {
     identity: Option<(String, String, Option<String>)>,
     acknowledged: Option<(String, i64)>,
     delta_baseline: Option<(String, Value)>,
+    acknowledged_fixed_range_at: Option<String>,
+    fixed_range_baseline: Option<Vec<Value>>,
+    project_baseline: Option<ProjectUpload>,
     generation: u64,
 }
 
@@ -71,8 +81,11 @@ impl SyncUploader {
     /// `upload.resetHistory({preserveDelta})`.
     pub fn reset_history(&mut self, preserve_delta: bool) {
         self.acknowledged = None;
+        self.acknowledged_fixed_range_at = None;
         if !preserve_delta {
             self.delta_baseline = None;
+            self.fixed_range_baseline = None;
+            self.project_baseline = None;
         }
         self.generation += 1;
     }
@@ -82,13 +95,23 @@ impl SyncUploader {
         self.delta_baseline.is_some()
     }
 
-    fn headers(endpoint: &HubEndpoint) -> Vec<(String, String)> {
+    /// The caller's request headers (`postToHub`).
+    fn base_headers(endpoint: &HubEndpoint) -> Vec<(String, String)> {
         let mut h = vec![
             ("content-type".to_string(), "application/json".to_string()),
             (HUB_RESPONSE_HEADER.to_string(), HUB_RESPONSE_MINIMAL.to_string()),
-            (UPLOAD_HEADER.to_string(), UPLOAD_VERSION.to_string()),
         ];
         h.extend(endpoint.auth_headers());
+        h
+    }
+
+    /// The ingest headers: base + upload version (+ fixed ranges).
+    fn headers(endpoint: &HubEndpoint, summary: &Value) -> Vec<(String, String)> {
+        let mut h = Self::base_headers(endpoint);
+        h.push((UPLOAD_HEADER.to_string(), UPLOAD_VERSION.to_string()));
+        if summary.get("nativeRanges").is_some_and(truthy) {
+            h.push((FIXED_RANGE_HEADER.to_string(), FIXED_RANGE_VERSION.to_string()));
+        }
         h
     }
 
@@ -155,10 +178,12 @@ impl SyncUploader {
             .as_ref()
             .filter(|(_, at)| now_ms >= *at && now_ms - at < HISTORY_RECONCILE_MS)
             .map(|(k, _)| k.clone());
+        let projects = project_page_upload(summary);
         let mut payload_options = PayloadOptions {
             sync_session_titles: options.sync_session_titles,
             session_title_sync_generation: options.session_title_sync_generation,
             paged_sessions: options.paged_sessions,
+            all_time_projects_revision: projects.as_ref().map(|p| p.revision.clone()),
             ..Default::default()
         };
         // `postSyncPayload`: omit an already acknowledged History (legacy hubs).
@@ -169,7 +194,7 @@ impl SyncUploader {
         {
             payload_options.omit_history = true;
         }
-        let headers = Self::headers(endpoint);
+        let headers = Self::headers(endpoint, summary);
         let result = (|| {
             let mut serialized = serialize_sync_payload(summary, &payload_options);
             let (mut response, mut delta) = self.send_body(transport, &url, &headers, &serialized, &id)?;
@@ -218,7 +243,163 @@ impl SyncUploader {
                 }
             }
         }
-        Ok(UploadOutcome { response, payload: serialized.payload, retried, delta })
+        let mut outcome = UploadOutcome { response, payload: serialized.payload, retried, delta };
+        let base_headers = Self::base_headers(endpoint);
+        let ack_ok = ack.as_ref().is_some_and(|a| {
+            a.get("ok") == Some(&Value::Bool(true)) && a.get("deviceId").and_then(Value::as_str) == Some(id.as_str())
+        });
+        let ack_field = |k: &str| ack.as_ref().and_then(|a| a.get(k));
+        let flag = |k: &str| ack_field(k) == Some(&json!(1));
+        // All-time project pages.
+        if let Some(projects) = projects.as_ref().filter(|p| {
+            ack_ok
+                && generation == self.generation
+                && flag("allTimeProjectPages")
+                && ack_field("allTimeProjectsRevision").and_then(Value::as_str) != Some(p.revision.as_str())
+                && outcome.payload.get("allTimeProjectsRevision").and_then(Value::as_str) == Some(p.revision.as_str())
+        }) {
+            match send_project_pages(
+                transport,
+                &endpoint.url,
+                &id,
+                projects,
+                &base_headers,
+                self.project_baseline.as_ref(),
+            ) {
+                Ok(()) if generation == self.generation => self.project_baseline = Some(projects.clone()),
+                Ok(()) => {}
+                Err(e) => logger(&format!("all-time project upload deferred: {}", e.message)),
+            }
+        }
+        // Fixed ranges / daily session ranges.
+        let daily = flag("dailySessionRanges") && summary.get("dailySessionPeriods").is_some_and(truthy);
+        let mut fixed_range_record = summary.clone();
+        if !daily && let Some(m) = fixed_range_record.as_object_mut() {
+            m.shift_remove("dailySessionPeriods");
+        }
+        let fixed_range_at = serde_json::to_string(&json!([
+            summary.get("updatedAt").cloned().unwrap_or(Value::Null),
+            options.session_title_sync_generation,
+            summary.get("projectsEnabled") != Some(&Value::Bool(false)),
+            summary.get("nativeRangeWindows").cloned().unwrap_or(Value::Null),
+            daily
+        ]))
+        .unwrap_or_default();
+        let baseline_revision =
+            self.fixed_range_baseline.as_ref().and_then(|b| b.first()).and_then(|p| p.get("revision")).cloned();
+        let confirmed = self.acknowledged_fixed_range_at.as_deref() == Some(fixed_range_at.as_str())
+            && ack_field("fixedRangeRevision").is_none_or(|r| Some(r) == baseline_revision.as_ref());
+        let mut ready = confirmed;
+        if generation == self.generation
+            && ack_ok
+            && flag("fixedRanges")
+            && summary.get("deviceId").and_then(Value::as_str) == Some(id.as_str())
+            && summary.get("nativeRanges").is_some_and(truthy)
+            && !confirmed
+        {
+            let titles = RangeTitleOptions {
+                sync_session_titles: options.sync_session_titles,
+                session_title_sync_generation: options.session_title_sync_generation,
+            };
+            let previous = if flag("fixedRangeDelta") {
+                self.fixed_range_baseline.clone().unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let result = (|| {
+                let mut committed = upload_fixed_range_version(
+                    transport,
+                    &endpoint.url,
+                    &fixed_range_record,
+                    &base_headers,
+                    titles,
+                    &previous,
+                    flag("fixedRangeBatch"),
+                    flag("fixedRangeIndexDelta"),
+                )?;
+                if committed.is_none() && daily {
+                    ready = false;
+                    let mut plain = summary.clone();
+                    if let Some(m) = plain.as_object_mut() {
+                        m.shift_remove("dailySessionPeriods");
+                    }
+                    committed = upload_fixed_range_version(
+                        transport,
+                        &endpoint.url,
+                        &plain,
+                        &base_headers,
+                        titles,
+                        &[],
+                        false,
+                        false,
+                    )?;
+                } else if committed.is_some() {
+                    ready = true;
+                }
+                Ok::<_, ProbeError>(committed)
+            })();
+            match result {
+                Ok(committed) => {
+                    if committed.is_some() && generation == self.generation {
+                        self.acknowledged_fixed_range_at =
+                            if daily && !ready { None } else { Some(fixed_range_at.clone()) };
+                        self.fixed_range_baseline = if flag("fixedRangeDelta") { committed.clone() } else { None };
+                    }
+                    if !ready {
+                        let detail = if daily && committed.is_some() { "daily session ranges" } else { "fixed ranges" };
+                        logger(&format!("fixed range upload deferred: could not publish {detail}"));
+                    }
+                }
+                Err(e) => logger(&format!("fixed range upload deferred: {}", e.message)),
+            }
+        }
+        // Compact-calendar ingest: restore the omitted all-time daily totals.
+        let omitted = outcome
+            .payload
+            .get("history")
+            .and_then(|h| h.get("dailyTotalsOmitted"))
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+        if daily
+            && ready
+            && self.delta_baseline.is_some()
+            && ack_field("historyCalendarRetained") != Some(&Value::Bool(true))
+            && omitted > 0.0
+            && generation == self.generation
+        {
+            let original =
+                history_for_sync(summary.get("history").unwrap_or(&Value::Null), summary.get("periodWindows"));
+            let complete = original.get("summary").and_then(|s| s.get("activeDaysComplete")).is_some_and(truthy);
+            if complete && original.get("dailyTotals").is_some_and(Value::is_array) {
+                let mut compact = outcome.payload.clone();
+                for name in ["today", "month"] {
+                    if let Some(m) = compact.get_mut(name).and_then(Value::as_object_mut) {
+                        m.shift_remove("sessions");
+                    }
+                }
+                if let Some(h) = compact.get_mut("history").and_then(Value::as_object_mut) {
+                    h.shift_remove("dailyTotalsOmitted");
+                    h.insert("dailyTotals".into(), original["dailyTotals"].clone());
+                }
+                compact["history"]["summary"]["activeDaysComplete"] = json!(true);
+                let (revision, baseline) = self.delta_baseline.clone().expect("baseline");
+                let body = serde_json::to_string(&json!({ "deviceId": id, "baseRevision": revision,
+                    "patch": stats_patch(&baseline, &compact) }))
+                .unwrap_or_default();
+                if body.len() > MAX_JSON_BODY_BYTES {
+                    logger("compact ingest deferred: History calendar patch exceeds the Hub upload limit");
+                } else {
+                    let mut h = base_headers.clone();
+                    h.push((FIXED_RANGE_HEADER.to_string(), FIXED_RANGE_VERSION.to_string()));
+                    match Self::post(transport, &format!("{url}/compact"), &h, &body) {
+                        Ok(r) if r.ok() => outcome.response = r,
+                        Ok(r) => logger(&format!("compact ingest deferred: Hub returned {}", r.status)),
+                        Err(e) => logger(&format!("compact ingest deferred: {}", e.message)),
+                    }
+                }
+            }
+        }
+        Ok(outcome)
     }
 }
 
@@ -366,5 +547,47 @@ mod tests {
         // No fixture for /delta: the fixture transport fails like ECONNREFUSED.
         assert!(up.upload(t.as_ref(), &endpoint, &changed, &UploadOptions::default(), &|_| {}, 1).is_err());
         assert!(!up.has_delta_baseline());
+    }
+
+    #[test]
+    fn side_channels_follow_the_ack() {
+        let t = FixtureTransport::new();
+        let endpoint = HubEndpoint::new(HUB, None);
+        let mut summary = crate::test_fixtures::device();
+        summary["allTime"] =
+            json!({ "totalTokens": 1, "projects": { "app": { "label": "App".repeat(4000), "tokens": 1 } } });
+        let projects = project_page_upload(&summary).expect("projects");
+        t.respond_json(
+            &format!("{HUB}/api/ingest"),
+            200,
+            &json!({ "ok": true, "deviceId": "dev",
+            "allTimeProjectPages": 1, "fixedRanges": 1 }),
+        );
+        t.respond_json(
+            &format!("{HUB}/api/all-time-projects?deviceId=dev"),
+            200,
+            &json!({ "ok": true, "complete": true }),
+        );
+        t.respond_json(&format!("{HUB}/api/fixed-ranges?deviceId=dev"), 200, &json!({ "ok": true, "complete": true }));
+        let mut up = SyncUploader::new();
+        // A tight budget forces the project rollup out of the inline payload.
+        let logs = std::cell::RefCell::new(Vec::<String>::new());
+        let opts = UploadOptions::default();
+        let out = up
+            .upload(t.as_ref(), &endpoint, &summary, &opts, &|m| logs.borrow_mut().push(m.into()), 0)
+            .expect("upload");
+        assert!(logs.borrow().is_empty(), "{:?}", logs.borrow());
+        let requests = t.requests.lock().expect("lock").clone();
+        assert!(requests[0].headers.iter().any(|(k, v)| k == FIXED_RANGE_HEADER && v == "1"));
+        let urls: Vec<&str> = requests.iter().map(|r| r.url.as_str()).collect();
+        assert!(urls.contains(&"https://hub.invalid/api/fixed-ranges?deviceId=dev"), "{urls:?}");
+        if out.payload.get("allTimeProjectsRevision").and_then(Value::as_str) == Some(projects.revision.as_str()) {
+            assert!(urls.contains(&"https://hub.invalid/api/all-time-projects?deviceId=dev"));
+        }
+        // Confirmed fixed ranges are not re-sent for the same observation.
+        let before = t.requests.lock().expect("lock").len();
+        up.upload(t.as_ref(), &endpoint, &summary, &opts, &|_| {}, 1).expect("again");
+        let after: Vec<String> = t.requests.lock().expect("lock")[before..].iter().map(|r| r.url.clone()).collect();
+        assert!(!after.iter().any(|u| u.contains("fixed-ranges")), "{after:?}");
     }
 }

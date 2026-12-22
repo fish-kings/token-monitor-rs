@@ -5,12 +5,12 @@
 //! `encodeFixedRangeSnapshot`, `decodeFixedRangePeriod`,
 //! `legacyFixedRangeView`, `validFixedRangeIndex`, `admitFixedRangeIndex`,
 //! `admitFixedRangePage`, `rangesMatchDeviceDay`, `removedPagedClients`, row
-//! keys/ordering. Period normalization uses [`crate::aggregate::normalize_period`].
+//! keys/ordering. Period normalization uses [`crate::normalize`].
 //! Pure: shared with the Hub server.
 
 use serde_json::{Map, Value, json};
 
-use crate::aggregate::{merge_periods, normalize_period};
+use crate::normalize::{NormalizeOptions, merge_periods, normalize_period, normalize_period_with};
 use crate::payload::strip_session_text_from_device_record;
 
 pub const FIXED_RANGE_NAMES: [&str; 4] = ["yesterday", "week", "last7", "last30"];
@@ -149,10 +149,8 @@ pub fn encode_fixed_range_snapshot(
         if start.is_empty() || end.is_empty() || end < start || !safe_nonneg_int(period.get("totalTokens")) {
             continue;
         }
-        let mut normalized = normalize_period(&strip_period(&period, preserve_titles));
-        if !projects_enabled {
-            normalized["projects"] = json!({});
-        }
+        let options = NormalizeOptions { projects_enabled, ..Default::default() };
+        let mut normalized = normalize_period_with(&strip_period(&period, preserve_titles), options);
         let obj = normalized.as_object_mut().expect("period object");
         let sessions = obj.shift_remove("sessions").and_then(|v| v.as_object().cloned()).unwrap_or_default();
         let projects = obj.shift_remove("projects").and_then(|v| v.as_object().cloned()).unwrap_or_default();
@@ -355,7 +353,7 @@ pub fn admit_fixed_range_page(value: &Value, preserve_titles: bool, projects_ena
             return None;
         }
         let period = strip_period(&json!({ kind: { key: row[3] } }), preserve_titles);
-        let normalized = normalize_period(&period);
+        let normalized = normalize_period_with(&period, NormalizeOptions { projects_enabled, ..Default::default() });
         let rows = normalized.get(kind).and_then(Value::as_object)?;
         if rows.len() != 1 || !rows.contains_key(key) {
             return None;
@@ -436,7 +434,7 @@ mod tests {
             .expect("week");
         assert_eq!(week["totalTokens"], 30);
         assert_eq!(week["sessions"]["codex:s20"]["totalTokens"], 20);
-        assert!(week["sessions"]["codex:s20"].get("title").is_none());
+        assert_eq!(week["sessions"]["codex:s20"]["title"], "", "titles are stripped");
         assert_eq!(week["projects"]["app"]["tokens"], 30);
         assert!(decode_fixed_range_period(&snap.ranges, &[], "week").is_none());
         assert!(decode_fixed_range_period(&snap.ranges, &snap.pages, "nope").is_none());
@@ -446,10 +444,10 @@ mod tests {
 
     #[test]
     fn small_pages_split_and_oversized_rows_fail() {
-        let snap = encode_fixed_range_snapshot(&record(), 200, false).expect("encode");
+        let snap = encode_fixed_range_snapshot(&record(), 900, false).expect("encode");
         assert!(snap.pages.len() > 2);
         for page in &snap.pages {
-            assert!(crate::delta::json_bytes(&page_json(page)) <= 200);
+            assert!(crate::delta::json_bytes(&page_json(page)) <= 900);
         }
         assert!(valid_fixed_range_index(&Value::Object(snap.ranges.clone()), snap.pages.len() as i64));
         assert!(!valid_fixed_range_index(&Value::Object(snap.ranges.clone()), snap.pages.len() as i64 + 1));
@@ -488,7 +486,7 @@ mod tests {
     fn page_admission() {
         let page = json!([["week", "sessions", "codex:s1", { "client": "codex", "sessionId": "s1", "totalTokens": 5, "title": "x" }]]);
         let admitted = admit_fixed_range_page(&page, false, true).expect("admit");
-        assert!(admitted[0].3.get("title").is_none());
+        assert_eq!(admitted[0].3["title"], "");
         assert!(admit_fixed_range_page(&json!([]), false, true).is_none());
         assert!(admit_fixed_range_page(&json!([["bogus", "sessions", "k", {}]]), false, true).is_none());
         assert!(

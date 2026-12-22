@@ -1,320 +1,30 @@
 //! Multi-device aggregation: the Hub's `/api/stats` shape.
 //!
-//! Ports upstream `usage.js` `aggregateDevices` with its record/period
-//! plumbing (`normalizeDeviceRecord` identity fields, `isPeriodExpired`,
-//! `addPeriodInto`, `addProjectInto`, cost rounding) and uses
-//! `tm_core::limits::model::aggregate_limits` for the limits rollup.
+//! Ports upstream `usage.js` `normalizeDeviceRecord`, `isPeriodExpired`,
+//! `normalizePeriodWindows` (IANA zones validated with `chrono-tz`, like
+//! `Intl.DateTimeFormat`) and `aggregateDevices`, on top of
+//! [`crate::normalize`] (`normalizePeriod`, `addPeriodInto`) and
+//! `tm_core::limits::model::aggregate_limits`. Also `sessionDeviceSources.js`.
 //!
-//! Scope note: upstream's full `normalizePeriod` (Tokscale row extraction,
-//! alias reconciliation, live-activity arbitration, prompt-cache and
-//! unpriced-token maps, client-health validation) is not re-implemented here.
-//! Incoming periods are coerced field-by-field to the canonical numeric/map
-//! shape; unknown fields of a device record are not carried into the
-//! aggregate. Pure: no HTTP, shared with the Hub server.
-
-use std::collections::BTreeMap;
+//! `clientHealth` is carried through when it is an object (upstream's
+//! `clientHealth.js` validator is not ported yet); `history` follows
+//! `coerceHistory`. Pure: no HTTP, shared with the Hub server.
 
 use serde_json::{Map, Value, json};
 use tm_core::limits::model::{DeviceLimits, aggregate_limits, normalize_limits_summary};
 
 use crate::delta::{js_string, truthy};
-use crate::interval::{json_number, normalize_interval_value, stale_after_ms_for_sync_upload};
+use crate::interval::{normalize_interval_value, stale_after_ms_for_sync_upload};
+use crate::normalize::{
+    NormalizeOptions, PeriodState, add_period_into, as_number, empty_period, iso, normalize_client_name,
+    normalize_iso_timestamp, normalize_period_with, round_period_costs,
+};
 use crate::payload::PERIODS;
-use crate::record::{js_number, round6};
 
-const NUMBER_FIELDS: [&str; 8] = [
-    "totalTokens",
-    "costUsd",
-    "cacheReadTokens",
-    "cacheWriteTokens",
-    "outputTokens",
-    "unclassifiedTokens",
-    "timedOutputTokens",
-    "timedDurationMs",
-];
-const CLIENT_MAPS: [&str; 6] =
-    ["clients", "clientCosts", "clientCacheReads", "clientCacheWrites", "clientOutputs", "clientUnclassifiedTokens"];
-const MODEL_MAPS: [&str; 6] =
-    ["models", "modelCosts", "modelCacheReads", "modelCacheWrites", "modelOutputs", "modelUnclassifiedTokens"];
-const SESSION_COUNTERS: [&str; 10] = [
-    "totalTokens",
-    "costUsd",
-    "messageCount",
-    "inputTokens",
-    "outputTokens",
-    "cacheReadTokens",
-    "cacheWriteTokens",
-    "reasoningTokens",
-    "timedOutputTokens",
-    "timedDurationMs",
-];
-
-/// `asNumber(value, 0)`: finite numbers and numeric strings.
-fn as_number(value: Option<&Value>) -> f64 {
-    let n = json_number(value);
-    if n.is_finite() { n } else { 0.0 }
-}
+pub use crate::normalize::{merge_periods, normalize_period};
 
 fn timestamp_ms(value: Option<&Value>) -> Option<i64> {
-    let s = value.and_then(Value::as_str).filter(|s| !s.is_empty())?;
-    chrono::DateTime::parse_from_rfc3339(s).ok().map(|d| d.timestamp_millis())
-}
-
-/// The accumulator for one period (`emptyPeriod` with f64 counters).
-#[derive(Debug, Clone, Default)]
-struct PeriodAcc {
-    numbers: BTreeMap<&'static str, f64>,
-    timed_tokens: f64,
-    model_throughput: Option<Map<String, Value>>,
-    maps: BTreeMap<&'static str, Map<String, Value>>,
-    client_models: Map<String, Value>,
-    client_model_costs: Map<String, Value>,
-    projects: Map<String, Value>,
-    sessions: Map<String, Value>,
-    token_components: bool,
-    throughput: bool,
-}
-
-fn add_to(map: &mut Map<String, Value>, key: &str, amount: f64) {
-    let current = map.get(key).map(|v| as_number(Some(v))).unwrap_or(0.0);
-    map.insert(key.to_string(), js_number(current + amount));
-}
-
-fn add_map(target: &mut Map<String, Value>, source: Option<&Value>) {
-    for (k, v) in source.and_then(Value::as_object).into_iter().flatten() {
-        add_to(target, k, as_number(Some(v)));
-    }
-}
-
-fn merge_session(target: &mut Value, source: &Value) {
-    for field in SESSION_COUNTERS {
-        let sum = as_number(target.get(field)) + as_number(source.get(field));
-        target[field] = js_number(sum);
-    }
-    for map in ["models", "modelCosts", "providers"] {
-        let mut m = target.get(map).and_then(Value::as_object).cloned().unwrap_or_default();
-        add_map(&mut m, source.get(map));
-        target[map] = Value::Object(m);
-    }
-    let started = |v: &Value| timestamp_ms(v.get("startedAt"));
-    if let Some(s) = started(source)
-        && started(target).is_none_or(|t| s < t)
-    {
-        target["startedAt"] = source["startedAt"].clone();
-    }
-    let last = |v: &Value| timestamp_ms(v.get("lastUsedAt"));
-    if let Some(s) = last(source)
-        && last(target).is_none_or(|t| s > t)
-    {
-        target["lastUsedAt"] = source["lastUsedAt"].clone();
-        if let Some(live) = source.get("liveActivity") {
-            target["liveActivity"] = live.clone();
-        }
-    }
-}
-
-/// `addProjectInto` (keys canonicalized by trimmed label).
-fn add_project_into(projects: &mut Map<String, Value>, raw_key: &str, source: &Value) {
-    if !source.is_object() {
-        return;
-    }
-    let label = source.get("label").map(js_string).unwrap_or_default().trim().to_string();
-    let label = if label.is_empty() { raw_key.trim().to_string() } else { label };
-    let key = label.to_lowercase();
-    if key.is_empty() {
-        return;
-    }
-    let target =
-        projects.entry(key).or_insert_with(|| json!({ "label": label, "tokens": 0, "costUsd": 0.0, "clients": {} }));
-    // `deterministicProjectLabel`: the code-unit-smaller label wins.
-    let current = target.get("label").map(js_string).unwrap_or_default();
-    if current.is_empty() || label < current {
-        target["label"] = json!(label);
-    }
-    let tokens = as_number(source.get("tokens").or_else(|| source.get("totalTokens"))).round().max(0.0);
-    target["tokens"] = js_number(as_number(target.get("tokens")) + tokens);
-    let cost = as_number(source.get("costUsd").or_else(|| source.get("cost")));
-    target["costUsd"] = json!(as_number(target.get("costUsd")) + cost);
-    if let Some(models) = source.get("models").filter(|m| m.is_object()) {
-        let mut m = target.get("models").and_then(Value::as_object).cloned().unwrap_or_default();
-        add_map(&mut m, Some(models));
-        target["models"] = Value::Object(m);
-    }
-    let mut clients = target.get("clients").and_then(Value::as_object).cloned().unwrap_or_default();
-    for (client, t) in source.get("clients").and_then(Value::as_object).into_iter().flatten() {
-        let Some(name) = tm_core::usage::normalize_client_name(client) else { continue };
-        add_to(&mut clients, &name, as_number(Some(t)).round().max(0.0));
-    }
-    target["clients"] = Value::Object(clients);
-}
-
-impl PeriodAcc {
-    fn new() -> Self {
-        PeriodAcc { model_throughput: Some(Map::new()), token_components: true, throughput: true, ..Default::default() }
-    }
-
-    fn add(&mut self, source: &Value) {
-        let caps = source.get("capabilities");
-        let cap = |name: &str| caps.and_then(|c| c.get(name)).is_none_or(|v| v == &Value::Bool(true));
-        self.token_components &= cap("tokenComponents");
-        self.throughput &= cap("throughput");
-        for f in NUMBER_FIELDS {
-            *self.numbers.entry(f).or_default() += as_number(source.get(f));
-        }
-        self.timed_tokens += as_number(source.get("timedTokens"));
-        match source.get("modelThroughput").and_then(Value::as_object) {
-            None => self.model_throughput = None,
-            Some(src) => {
-                if let Some(target) = &mut self.model_throughput {
-                    for (model, counters) in src {
-                        let entry = target.entry(model.clone()).or_insert_with(
-                            || json!({ "timedTokens": 0, "timedOutputTokens": 0, "timedDurationMs": 0 }),
-                        );
-                        for f in ["timedTokens", "timedOutputTokens", "timedDurationMs"] {
-                            entry[f] = js_number(as_number(entry.get(f)) + as_number(counters.get(f)));
-                        }
-                    }
-                }
-            }
-        }
-        for name in CLIENT_MAPS.into_iter().chain(MODEL_MAPS) {
-            add_map(self.maps.entry(name).or_default(), source.get(name));
-        }
-        for (target, field) in
-            [(&mut self.client_models, "clientModels"), (&mut self.client_model_costs, "clientModelCosts")]
-        {
-            for (client, models) in source.get(field).and_then(Value::as_object).into_iter().flatten() {
-                let entry = target.entry(client.clone()).or_insert_with(|| json!({}));
-                if let Some(m) = entry.as_object_mut() {
-                    add_map(m, Some(models));
-                }
-            }
-        }
-        for (key, project) in source.get("projects").and_then(Value::as_object).into_iter().flatten() {
-            add_project_into(&mut self.projects, key, project);
-        }
-        for (key, session) in source.get("sessions").and_then(Value::as_object).into_iter().flatten() {
-            if !session.is_object() {
-                continue;
-            }
-            match self.sessions.get_mut(key) {
-                Some(existing) => merge_session(existing, session),
-                None => {
-                    self.sessions.insert(key.clone(), session.clone());
-                }
-            }
-        }
-    }
-
-    /// The finished period with upstream's rounding.
-    fn finish(self) -> Value {
-        let mut p = Map::new();
-        p.insert(
-            "capabilities".into(),
-            json!({ "tokenComponents": self.token_components, "throughput": self.throughput }),
-        );
-        for f in NUMBER_FIELDS {
-            let v = self.numbers.get(f).copied().unwrap_or(0.0);
-            let v = match f {
-                "totalTokens" => v.round(),
-                "costUsd" => round6(v),
-                _ => v,
-            };
-            p.insert(f.into(), js_number(v));
-        }
-        p.insert("timedTokens".into(), js_number(self.timed_tokens));
-        if let Some(mt) = self.model_throughput {
-            let fixed = mt
-                .into_iter()
-                .map(|(k, v)| {
-                    let c: Map<String, Value> = v
-                        .as_object()
-                        .into_iter()
-                        .flatten()
-                        .map(|(f, n)| (f.clone(), js_number(as_number(Some(n)))))
-                        .collect();
-                    (k, Value::Object(c))
-                })
-                .collect();
-            p.insert("modelThroughput".into(), Value::Object(fixed));
-        }
-        let mut maps = self.maps;
-        for name in CLIENT_MAPS.into_iter().chain(MODEL_MAPS) {
-            let cost = name.ends_with("Costs");
-            let map = maps.remove(name).unwrap_or_default();
-            let fixed = map
-                .into_iter()
-                .map(|(k, v)| {
-                    let n = as_number(Some(&v));
-                    (k, js_number(if cost { round6(n) } else { n }))
-                })
-                .collect();
-            p.insert(name.into(), Value::Object(fixed));
-        }
-        let nested = |m: Map<String, Value>, cost: bool| -> Value {
-            Value::Object(
-                m.into_iter()
-                    .map(|(c, models)| {
-                        let fixed: Map<String, Value> = models
-                            .as_object()
-                            .into_iter()
-                            .flatten()
-                            .map(|(k, v)| {
-                                let n = as_number(Some(v));
-                                (k.clone(), js_number(if cost { round6(n) } else { n }))
-                            })
-                            .collect();
-                        (c, Value::Object(fixed))
-                    })
-                    .collect(),
-            )
-        };
-        p.insert("clientModels".into(), nested(self.client_models, false));
-        p.insert("clientModelCosts".into(), nested(self.client_model_costs, true));
-        let projects = self
-            .projects
-            .into_iter()
-            .map(|(k, mut v)| {
-                v["costUsd"] = js_number(round6(as_number(v.get("costUsd"))));
-                v["tokens"] = js_number(as_number(v.get("tokens")));
-                (k, v)
-            })
-            .collect();
-        p.insert("projects".into(), Value::Object(projects));
-        let sessions = self
-            .sessions
-            .into_iter()
-            .map(|(k, mut s)| {
-                s["costUsd"] = js_number(round6(as_number(s.get("costUsd"))));
-                if let Some(costs) = s.get("modelCosts").and_then(Value::as_object).cloned() {
-                    s["modelCosts"] = Value::Object(
-                        costs.into_iter().map(|(m, c)| (m, js_number(round6(as_number(Some(&c)))))).collect(),
-                    );
-                }
-                (k, s)
-            })
-            .collect();
-        p.insert("sessions".into(), Value::Object(sessions));
-        Value::Object(p)
-    }
-}
-
-/// `normalizePeriod` (canonical numeric/map shape; see the module note).
-pub fn normalize_period(period: &Value) -> Value {
-    let mut acc = PeriodAcc::new();
-    if period.is_object() {
-        acc.add(period);
-    }
-    acc.finish()
-}
-
-/// `mergePeriods(...periods)`: the sum of the given periods.
-pub fn merge_periods<'a>(periods: impl IntoIterator<Item = &'a Value>) -> Value {
-    let mut acc = PeriodAcc::new();
-    for p in periods.into_iter().filter(|p| p.is_object()) {
-        acc.add(p);
-    }
-    acc.finish()
+    Some(crate::normalize::timestamp_ms(value)).filter(|ms| *ms != 0)
 }
 
 fn utc_day(ms: i64) -> String {
@@ -339,32 +49,39 @@ pub fn is_period_expired(record: &Value, period: &str, now_ms: i64) -> bool {
     }
 }
 
-fn omission_counts(value: Option<&Value>) -> Option<Map<String, Value>> {
-    let out: Map<String, Value> = value?
-        .as_object()?
-        .iter()
-        .filter(|(k, _)| PERIODS.contains(&k.as_str()))
-        .filter_map(|(k, v)| {
-            let n = as_number(Some(v));
-            (n > 0.0 && n.fract() == 0.0).then(|| (k.clone(), js_number(n)))
-        })
-        .collect();
-    (!out.is_empty()).then_some(out)
+/// `normalizePeriodOmissionCounts` (Today and Month only).
+fn omission_counts(value: Option<&Value>) -> Option<Value> {
+    let v = value.filter(|v| v.is_object())?;
+    let mut out = Map::new();
+    for name in ["today", "month"] {
+        let n = crate::normalize::js_round(as_number(v.get(name))).max(0.0);
+        if n > 0.0 {
+            out.insert(name.into(), json!(n as i64));
+        }
+    }
+    (!out.is_empty()).then_some(Value::Object(out))
 }
 
-/// `normalizePeriodWindows`: Today/Month `{endsAt, key}` plus `timeZone`.
-/// (Upstream also drops a zone `Intl` rejects; without an IANA database the
-/// zone is kept when it is a plausible name.)
+/// Whether `Intl.DateTimeFormat` would accept `zone`.
+pub fn valid_time_zone(zone: &str) -> bool {
+    zone.parse::<chrono_tz::Tz>().is_ok() || zone.eq_ignore_ascii_case("utc")
+}
+
+/// `normalizePeriodWindows`: Today/Month `{endsAt, key}` plus a valid IANA
+/// `timeZone`.
 pub fn normalize_period_windows(value: &Value) -> Option<Value> {
+    if !value.is_object() {
+        return None;
+    }
     let mut out = Map::new();
     for name in ["today", "month"] {
         let Some(window) = value.get(name).filter(|w| w.is_object()) else { continue };
-        let Some(ends) = timestamp_ms(window.get("endsAt")).filter(|ms| *ms > 0) else { continue };
-        let iso = chrono::DateTime::from_timestamp_millis(ends)
-            .map(|d| d.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string())
-            .unwrap_or_default();
+        let ends = normalize_iso_timestamp(window.get("endsAt"));
+        if ends.is_empty() {
+            continue;
+        }
         let mut w = Map::new();
-        w.insert("endsAt".into(), json!(iso));
+        w.insert("endsAt".into(), json!(ends));
         if let Some(key) = window.get("key").filter(|k| truthy(k)) {
             w.insert("key".into(), json!(js_string(key)));
         }
@@ -374,42 +91,112 @@ pub fn normalize_period_windows(value: &Value) -> Option<Value> {
         return None;
     }
     let zone: String = value.get("timeZone").map(js_string).unwrap_or_default().trim().chars().take(128).collect();
-    if !zone.is_empty() && zone.chars().all(|c| c.is_ascii_alphanumeric() || "/_+-".contains(c)) {
+    if !zone.is_empty() && valid_time_zone(&zone) {
         out.insert("timeZone".into(), json!(zone));
     }
     Some(Value::Object(out))
 }
 
-/// `normalizeDeviceRecord`'s identity half plus each period's source value.
-fn normalize_record(record: &Value, now_iso: &str) -> Value {
+/// `coerceHistory`.
+pub fn coerce_history(raw: &Value) -> Value {
+    let arr = |k: &str| raw.get(k).filter(|v| v.is_array()).cloned().unwrap_or_else(|| json!([]));
+    let mut h = json!({ "daily": arr("daily"), "monthly": arr("monthly"),
+        "summary": raw.get("summary").filter(|v| v.is_object()).cloned().unwrap_or_else(|| json!({})) });
+    if let Some(t) = raw.get("dailyTotals").filter(|v| v.is_array()) {
+        h["dailyTotals"] = t.clone();
+    }
+    if let Some(o) = raw.get("dailyTotalsOmitted").filter(|v| v.as_f64().is_some_and(f64::is_finite)) {
+        h["dailyTotalsOmitted"] = o.clone();
+    }
+    if let Some(r) = raw.get("dailyTotalsRevision").and_then(Value::as_str)
+        && r.len() == 64
+        && r.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        h["dailyTotalsRevision"] = json!(r);
+    }
+    h
+}
+
+fn client_list(value: Option<&Value>) -> Vec<Value> {
+    value
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(|c| normalize_client_name(Some(c))).map(Value::String).collect())
+        .unwrap_or_default()
+}
+
+/// `normalizeTrackedClients`.
+pub fn normalize_tracked_clients(value: Option<&Value>) -> Value {
+    let items: Vec<Value> = match value {
+        Some(Value::Array(a)) => a.clone(),
+        Some(v) => js_string(v).split(',').map(|s| json!(s)).collect(),
+        None => Vec::new(),
+    };
+    let mut out: Vec<Value> = Vec::new();
+    for name in items.iter().filter_map(|c| normalize_client_name(Some(c))) {
+        if !out.iter().any(|o| o == &json!(name)) {
+            out.push(json!(name));
+        }
+    }
+    Value::Array(out)
+}
+
+/// `normalizeDeviceRecord(record)`.
+pub fn normalize_device_record(record: &Value, now_ms: i64) -> Value {
     let get = |k: &str| record.get(k);
+    let now_iso = iso(now_ms);
     let id = get("deviceId").filter(|v| truthy(v)).or_else(|| get("id")).map(js_string).filter(|s| !s.is_empty());
-    let string = |k: &str| get(k).map(js_string).unwrap_or_default();
+    let string = |k: &str| get(k).filter(|v| truthy(v)).map(js_string).unwrap_or_default();
     let mut n = Map::new();
     n.insert("deviceId".into(), json!(id.unwrap_or_else(|| "unknown".into())));
     n.insert("hostname".into(), json!(string("hostname")));
     n.insert("platform".into(), json!(string("platform")));
-    let updated = get("updatedAt").filter(|v| truthy(v)).cloned().unwrap_or_else(|| json!(now_iso));
-    let received = get("receivedAt").filter(|v| truthy(v)).cloned().unwrap_or_else(|| json!(now_iso));
-    n.insert("updatedAt".into(), updated);
-    n.insert("receivedAt".into(), received);
+    n.insert("updatedAt".into(), get("updatedAt").filter(|v| truthy(v)).cloned().unwrap_or_else(|| json!(now_iso)));
+    n.insert("receivedAt".into(), get("receivedAt").filter(|v| truthy(v)).cloned().unwrap_or_else(|| json!(now_iso)));
     n.insert("agentVersion".into(), get("agentVersion").filter(|v| truthy(v)).cloned().unwrap_or_else(|| json!("")));
     n.insert("agentRuntime".into(), json!(string("agentRuntime")));
+    n.insert("periods".into(), json!({}));
     n.insert("limits".into(), normalize_limits_summary(get("limits").unwrap_or(&Value::Null)).to_value());
-    for k in ["osName", "osVersion"] {
-        if let Some(v) = get(k) {
-            n.insert(k.into(), json!(js_string(v).trim()));
-        }
+    if get("osName").is_some() {
+        n.insert("osName".into(), json!(string("osName").trim().chars().take(64).collect::<String>()));
     }
-    if let Some(kind) = get("deviceKind") {
-        let id = js_string(kind).trim().to_lowercase();
+    if get("deviceKind").is_some() {
+        let id = string("deviceKind");
         let known = tm_core::device::DeviceKind::ALL.iter().any(|k| k.id() == id);
         n.insert("deviceKind".into(), json!(if known { id } else { "computer".into() }));
     }
-    for k in ["trackedClients", "clientStatus", "clientHealth", "wslStatus"] {
-        if let Some(v) = get(k) {
-            n.insert(k.into(), v.clone());
-        }
+    if get("osVersion").is_some() {
+        n.insert("osVersion".into(), json!(string("osVersion").trim().chars().take(128).collect::<String>()));
+    }
+    if get("trackedClients").is_some() {
+        n.insert("trackedClients".into(), normalize_tracked_clients(get("trackedClients")));
+    }
+    if let Some(v) = get("clientStatus") {
+        let status: Map<String, Value> = v
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter_map(|(c, s)| {
+                let name = normalize_client_name(Some(&json!(c)))?;
+                s.as_str().filter(|s| ["active", "waiting", "missing"].contains(s)).map(|s| (name, json!(s)))
+            })
+            .collect();
+        n.insert("clientStatus".into(), Value::Object(status));
+    }
+    if let Some(h) = get("clientHealth").filter(|h| h.is_object()) {
+        n.insert("clientHealth".into(), h.clone());
+    }
+    if let Some(v) = get("wslStatus") {
+        let state = v
+            .get("state")
+            .and_then(Value::as_str)
+            .filter(|s| ["active", "no-data", "not-running", "not-installed", "disabled"].contains(s));
+        let wsl = match state {
+            Some(state) => {
+                json!({ "state": state, "detected": client_list(v.get("detected")), "withData": client_list(v.get("withData")) })
+            }
+            None => Value::Null,
+        };
+        n.insert("wslStatus".into(), wsl);
     }
     if let Some(v) = get("projectsEnabled") {
         n.insert("projectsEnabled".into(), json!(v != &Value::Bool(false)));
@@ -417,46 +204,80 @@ fn normalize_record(record: &Value, now_iso: &str) -> Value {
     if let Some(v) = get("allTimeProjectsOmitted") {
         n.insert("allTimeProjectsOmitted".into(), json!(v == &Value::Bool(true)));
     }
+    let projects_enabled = n.get("projectsEnabled") != Some(&Value::Bool(false));
+    if n.get("allTimeProjectsOmitted") == Some(&Value::Bool(true))
+        && projects_enabled
+        && let Some(r) = get("allTimeProjectsRevision").and_then(Value::as_str)
+        && r.len() == 64
+        && r.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        n.insert("allTimeProjectsRevision".into(), json!(r));
+    }
     if let Some(v) = get("allTimeProjectsIncomplete") {
         n.insert("allTimeProjectsIncomplete".into(), json!(v == &Value::Bool(true)));
     }
     for k in ["sessionDetailsOmitted", "periodProjectsOmitted"] {
-        if let Some(o) = omission_counts(get(k)) {
-            n.insert(k.into(), Value::Object(o));
+        if let Some(o) = get(k).and_then(|v| omission_counts(Some(v))) {
+            n.insert(k.into(), o);
         }
     }
     if get("syncUploadIntervalMs").is_some() {
         n.insert("syncUploadIntervalMs".into(), json!(normalize_interval_value(get("syncUploadIntervalMs"))));
     }
+    if let Some(v) = get("historyAvailable") {
+        n.insert("historyAvailable".into(), json!(v == &Value::Bool(true)));
+    }
+    if let Some(h) = get("history") {
+        let mut history = if h.is_null() { Value::Null } else { coerce_history(h) };
+        if !history.is_null() && get("historyAvailable") == Some(&Value::Bool(false)) {
+            history["summary"]["activeDaysComplete"] = json!(false);
+        }
+        n.insert("history".into(), history);
+    }
     if let Some(w) = get("periodWindows").and_then(normalize_period_windows) {
         n.insert("periodWindows".into(), w);
     }
-    let mut periods = Map::new();
+    let all_time = get("allTime").filter(|p| truthy(p)).or_else(|| get("periods").and_then(|p| p.get("allTime")));
+    let all_total =
+        all_time.and_then(|a| a.get("totalTokens").filter(|v| !v.is_null()).or_else(|| a.get("total_tokens")));
+    if get("allTimeTokensUnavailable") == Some(&Value::Bool(true))
+        || !crate::normalize::as_number_or(all_total, f64::NAN).is_finite()
+    {
+        n.insert("allTimeTokensUnavailable".into(), json!(true));
+    }
+    let options = NormalizeOptions { projects_enabled, now_ms };
     for name in PERIODS {
         let src = get(name).filter(|p| truthy(p)).or_else(|| record.get("periods").and_then(|p| p.get(name)));
-        let mut acc = PeriodAcc::new();
-        if let Some(src) = src {
-            acc.add(src);
-        }
-        periods.insert(name.into(), acc.finish());
+        n["periods"][name] = normalize_period_with(src.unwrap_or(&Value::Null), options);
     }
-    n.insert("periods".into(), Value::Object(periods));
     Value::Object(n)
 }
 
+const ROW_FIELDS: [&str; 11] = [
+    "trackedClients",
+    "clientStatus",
+    "clientHealth",
+    "wslStatus",
+    "projectsEnabled",
+    "allTimeProjectsOmitted",
+    "allTimeProjectsIncomplete",
+    "sessionDetailsOmitted",
+    "periodProjectsOmitted",
+    "syncUploadIntervalMs",
+    "periodWindows",
+];
+
 /// `aggregateDevices(devices, staleAfterMs, nowMs)`.
 pub fn aggregate_devices(devices: &[Value], stale_after_ms: u64, now_ms: i64) -> Value {
-    let now_iso = chrono::DateTime::from_timestamp_millis(now_ms)
-        .map(|d| d.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string())
-        .unwrap_or_default();
-    let mut accs: Vec<PeriodAcc> = PERIODS.iter().map(|_| PeriodAcc::new()).collect();
+    let mut periods: Vec<(Value, PeriodState)> =
+        PERIODS.iter().map(|_| (empty_period(), PeriodState::default())).collect();
     let mut rows: Vec<Value> = Vec::new();
     let mut projects_incomplete = false;
     let mut session_omitted = Map::new();
     let mut project_omitted = Map::new();
     let mut limit_rows = Vec::new();
     for record in devices {
-        let n = normalize_record(record, &now_iso);
+        let n = normalize_device_record(record, now_ms);
         let at = n.get("receivedAt").filter(|v| truthy(v)).or_else(|| n.get("updatedAt"));
         let age = timestamp_ms(at).map(|t| now_ms - t);
         let interval = n.get("syncUploadIntervalMs").and_then(Value::as_u64);
@@ -478,19 +299,7 @@ pub fn aggregate_devices(devices: &[Value], stale_after_ms: u64, now_ms: i64) ->
         copy(&mut row, "receivedAt");
         row.insert("ageMs".into(), age.map_or(Value::Null, Value::from));
         row.insert("stale".into(), json!(stale));
-        for k in [
-            "trackedClients",
-            "clientStatus",
-            "clientHealth",
-            "wslStatus",
-            "projectsEnabled",
-            "allTimeProjectsOmitted",
-            "allTimeProjectsIncomplete",
-            "sessionDetailsOmitted",
-            "periodProjectsOmitted",
-            "syncUploadIntervalMs",
-            "periodWindows",
-        ] {
+        for k in ROW_FIELDS {
             copy(&mut row, k);
         }
         row.insert("periods".into(), n["periods"].clone());
@@ -509,12 +318,14 @@ pub fn aggregate_devices(devices: &[Value], stale_after_ms: u64, now_ms: i64) ->
                 if is_period_expired(&n, period, now_ms) {
                     continue;
                 }
-                add_to(target, period, as_number(Some(count)));
+                let cur = target.get(period).map(|v| as_number(Some(v))).unwrap_or(0.0);
+                target.insert(period.clone(), crate::record::js_number(cur + as_number(Some(count))));
             }
         }
         for (i, name) in PERIODS.iter().enumerate() {
             if !is_period_expired(&n, name, now_ms) {
-                accs[i].add(&n["periods"][*name]);
+                let (target, state) = &mut periods[i];
+                add_period_into(target, &n["periods"][*name], now_ms, state);
             }
         }
         limit_rows.push(DeviceLimits {
@@ -526,13 +337,14 @@ pub fn aggregate_devices(devices: &[Value], stale_after_ms: u64, now_ms: i64) ->
         rows.push(Value::Object(row));
     }
     rows.sort_by(|a, b| js_string(&a["deviceId"]).cmp(&js_string(&b["deviceId"])));
-    let mut periods = Map::new();
-    for (name, acc) in PERIODS.iter().zip(accs) {
-        periods.insert((*name).into(), acc.finish());
-    }
     let mut out = Map::new();
-    out.insert("updatedAt".into(), json!(now_iso));
-    out.insert("periods".into(), Value::Object(periods));
+    out.insert("updatedAt".into(), json!(iso(now_ms)));
+    let mut period_map = Map::new();
+    for (name, (mut period, _)) in PERIODS.iter().zip(periods) {
+        round_period_costs(&mut period);
+        period_map.insert((*name).into(), period);
+    }
+    out.insert("periods".into(), Value::Object(period_map));
     out.insert("devices".into(), Value::Array(rows));
     out.insert("projectsIncomplete".into(), json!(projects_incomplete));
     // Aggregated rows always carry `stale` (tm-core omits `false`).
@@ -543,14 +355,11 @@ pub fn aggregate_devices(devices: &[Value], stale_after_ms: u64, now_ms: i64) ->
         }
     }
     out.insert("limits".into(), limits);
-    let fix = |m: Map<String, Value>| -> Value {
-        Value::Object(m.into_iter().map(|(k, v)| (k, js_number(as_number(Some(&v))))).collect())
-    };
     if !session_omitted.is_empty() {
-        out.insert("sessionDetailsOmitted".into(), fix(session_omitted));
+        out.insert("sessionDetailsOmitted".into(), Value::Object(session_omitted));
     }
     if !project_omitted.is_empty() {
-        out.insert("periodProjectsOmitted".into(), fix(project_omitted));
+        out.insert("periodProjectsOmitted".into(), Value::Object(project_omitted));
     }
     Value::Object(out)
 }

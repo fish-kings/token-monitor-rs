@@ -219,8 +219,10 @@ fn devices_sort_by_id_and_convert_for_the_view() {
 fn sessions_are_labeled_with_their_single_source_device() {
     let now = ms("2026-05-30T00:01:00.000Z");
     let device = |id: &str, keys: &[&str]| {
-        let sessions: serde_json::Map<String, Value> =
-            keys.iter().map(|k| (k.to_string(), json!({ "client": "codex", "totalTokens": 1 }))).collect();
+        let sessions: serde_json::Map<String, Value> = keys
+            .iter()
+            .map(|k| (format!("codex:{k}"), json!({ "client": "codex", "sessionId": k, "totalTokens": 1 })))
+            .collect();
         json!({ "deviceId": id, "platform": "darwin-arm64", "updatedAt": "2026-05-30T00:00:00.000Z",
             "today": { "totalTokens": keys.len(), "sessions": sessions } })
     };
@@ -228,9 +230,54 @@ fn sessions_are_labeled_with_their_single_source_device() {
     let labeled = project_session_device_stats(&stats);
     let sessions = &labeled["periods"]["today"]["sessions"];
     assert_eq!(
-        sessions["a"]["sourceDevice"],
+        sessions["codex:a"]["sourceDevice"],
         json!({ "deviceId": "mac", "name": "mac", "platform": "darwin-arm64", "deviceKind": "computer" })
     );
-    assert_eq!(sessions["b"]["sourceDevice"]["deviceId"], "pc");
-    assert!(sessions["shared"].get("sourceDevice").is_none());
+    assert_eq!(sessions["codex:b"]["sourceDevice"]["deviceId"], "pc");
+    assert!(sessions["codex:shared"].get("sourceDevice").is_none());
+}
+
+#[test]
+fn invalid_producer_time_zone_is_omitted() {
+    let mut device = stale_snapshot_device(json!({}));
+    device["periodWindows"]["timeZone"] = json!("Not/A_TimeZone");
+    let a = aggregate_devices(&[device], 600_000, ms("2026-06-21T12:00:00.000Z"));
+    assert!(a["devices"][0]["periodWindows"].get("timeZone").is_none());
+    assert!(valid_time_zone("America/New_York"));
+    assert!(valid_time_zone("UTC"));
+}
+
+#[test]
+fn zero_usage_live_session_stays_unarchived_in_either_order() {
+    let archived = json!({ "deviceId": "archived", "allTime": { "sessions": { "codex:s1": {
+        "client": "codex", "sessionId": "s1", "totalTokens": 10, "archived": true } } } });
+    let live = json!({ "deviceId": "live", "allTime": { "sessions": { "codex:s1": {
+        "client": "codex", "sessionId": "s1", "totalTokens": 0 } } } });
+    let now = ms("2026-06-21T12:00:00.000Z");
+    for order in [[&live, &archived], [&archived, &live]] {
+        let devices: Vec<Value> = order.iter().map(|d| (*d).clone()).collect();
+        let a = aggregate_devices(&devices, 0, now);
+        assert!(a["periods"]["allTime"]["sessions"]["codex:s1"].get("archived").is_none());
+    }
+}
+
+#[test]
+fn device_record_normalization_fields() {
+    let n = normalize_device_record(
+        &json!({ "id": "x", "trackedClients": "Claude Code, codex,claude", "clientStatus": { "Codex": "active", "zed": "bogus" },
+            "wslStatus": { "state": "active", "detected": ["Codex"], "withData": [] }, "osName": " macOS ",
+            "history": { "daily": [1], "dailyTotalsRevision": "nope" }, "historyAvailable": false,
+            "sessionDetailsOmitted": { "today": 2, "allTime": 9 }, "deviceKind": "toaster" }),
+        ms("2026-06-21T12:00:00.000Z"),
+    );
+    assert_eq!(n["deviceId"], "x");
+    assert_eq!(n["trackedClients"], json!(["claude", "codex"]));
+    assert_eq!(n["clientStatus"], json!({ "codex": "active" }));
+    assert_eq!(n["wslStatus"]["detected"], json!(["codex"]));
+    assert_eq!(n["osName"], "macOS");
+    assert_eq!(n["deviceKind"], "computer");
+    assert_eq!(n["history"], json!({ "daily": [1], "monthly": [], "summary": { "activeDaysComplete": false } }));
+    assert_eq!(n["sessionDetailsOmitted"], json!({ "today": 2 }));
+    assert_eq!(n["allTimeTokensUnavailable"], true);
+    assert_eq!(n["receivedAt"], "2026-06-21T12:00:00.000Z");
 }
