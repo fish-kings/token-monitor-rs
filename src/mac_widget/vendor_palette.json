@@ -1,0 +1,238 @@
+{
+ "default": {
+  "color": "#6ab4f0"
+ },
+ "claude": {
+  "color": "#cc7c5e"
+ },
+ "codex": {
+  "color": "#49a3b0"
+ },
+ "opencode": {
+  "ink": true
+ },
+ "hermes": {
+  "color": "#d4af37",
+  "icon": "hermes-agent"
+ },
+ "openclaw": {
+  "color": "#ff4d4d"
+ },
+ "cursor": {
+  "ink": true
+ },
+ "antigravity": {
+  "color": "#4285f4"
+ },
+ "gemini": {
+  "modelIcon": "gemini",
+  "modelColor": "#4285f4",
+  "icon": "gemini-cli",
+  "ink": true,
+  "fullColor": true
+ },
+ "cline": {
+  "color": "#53616D"
+ },
+ "amp": {
+  "color": "#F34E3F"
+ },
+ "droid": {
+  "ink": true
+ },
+ "kimi": {
+  "ink": true
+ },
+ "qwen": {
+  "color": "#7771F4"
+ },
+ "grok": {
+  "ink": true
+ },
+ "copilot": {
+  "ink": true
+ },
+ "pi": {
+  "ink": true
+ },
+ "omp": {
+  "color": "#ED4ABF"
+ },
+ "senpi": {
+  "color": "#00D4FF"
+ },
+ "goose": {
+  "color": "#FFFFFF"
+ },
+ "zed": {
+  "color": "#5C8BFF"
+ },
+ "kilo": {
+  "color": "#F8F676"
+ },
+ "commandcode": {
+  "color": "#9D66E7"
+ },
+ "mimo": {
+  "ink": true,
+  "icon": "xiaomi"
+ },
+ "muse": {
+  "color": "#0866FF",
+  "icon": "meta"
+ },
+ "zcode": {
+  "ink": true,
+  "icon": "zai"
+ },
+ "kiro": {
+  "color": "#A66AFF"
+ },
+ "codebuddy": {
+  "color": "#8064FF"
+ },
+ "workbuddy": {
+  "color": "#0DC8A5"
+ },
+ "proma": {
+  "ink": true
+ },
+ "catpaw": {
+  "color": "#00FFA2"
+ },
+ "qoder": {
+  "color": "#2ADB5C"
+ },
+ "qodercn": {
+  "color": "#2ADB5C"
+ },
+ "reasonix": {
+  "color": "#4d6bfe"
+ },
+ "dsh": {
+  "color": "#4d6bfe"
+ },
+ "cherrystudio": {
+  "color": "#EA5E5D"
+ },
+ "lmstudio": {
+  "color": "#8074E8"
+ },
+ "unsloth": {
+  "color": "#40B85A"
+ },
+ "devin": {
+  "ink": true
+ },
+ "fx": {
+  "ink": true
+ },
+ "mcode": {
+  "color": "#f23f5d",
+  "icon": "minimax"
+ },
+ "mistral": {
+  "color": "#fa520f"
+ },
+ "prime-agent": {
+  "ink": true
+ },
+ "jcode": {
+  "ink": true
+ },
+ "junie": {
+  "color": "#47E054"
+ },
+ "opencodereview": {
+  "color": "#2BDE5E"
+ },
+ "raven": {
+  "color": "#D99400"
+ },
+ "augment": {
+  "color": "#1AA049"
+ },
+ "openrouter": {
+  "color": "#6566F1"
+ },
+ "deepseek": {
+  "color": "#4d6bfe"
+ },
+ "ernie": {
+  "color": "#167ADF"
+ },
+ "xai": {
+  "ink": true
+ },
+ "meta": {
+  "color": "#4385DB"
+ },
+ "moonshot": {
+  "ink": true
+ },
+ "zai": {
+  "ink": true
+ },
+ "zaiteam": {
+  "ink": true,
+  "icon": "zai"
+ },
+ "cohere": {
+  "color": "#66937D"
+ },
+ "xiaomi": {
+  "ink": true
+ },
+ "minimax": {
+  "color": "#f23f5d"
+ },
+ "doubao": {
+  "color": "#5064FF"
+ },
+ "hunyuan": {
+  "color": "#277DE3"
+ },
+ "volcengine": {
+  "color": "#2A88FF"
+ },
+ "ollama": {
+  "ink": true
+ },
+ "trae": {
+  "color": "#32F08C"
+ },
+ "alibaba": {
+  "color": "#7771F4"
+ },
+ "stepfun": {
+  "ink": true
+ },
+ "nvidia": {
+  "color": "#74B71B"
+ },
+ "thinkingmachines": {
+  "ink": true
+ },
+ "typesafe": {
+  "ink": true
+ },
+ "notion": {
+  "color": "#FFFFFF"
+ },
+ "manus": {
+  "color": "#FFFFFF"
+ },
+ "hark": {
+  "ink": true
+ },
+ "opendesign": {
+  "color": "#FFFFFF"
+ },
+ "thirdparty": {
+  "color": "#8090A6"
+ },
+ "factory": {
+  "ink": true,
+  "icon": "droid"
+ }
+}

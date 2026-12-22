@@ -1,13 +1,17 @@
 mod app;
 mod assets;
 mod edge_dock;
+mod floating_bubble;
 mod i18n;
+mod mac_widget;
 mod native;
+mod notch;
 mod settings;
 mod settings_panel;
 mod sync;
 mod theme;
 mod ui;
+mod updater;
 mod views;
 
 use gpui_kit::*;
@@ -48,6 +52,17 @@ fn main() {
             // M7b: the edge dock follows the app's settings and data.
             let dock_source = monitor.clone();
             cx.defer(move |cx| edge_dock::install(&dock_source, cx));
+            // M7c: the notch panel follows the same settings and data.
+            let notch_source = monitor.clone();
+            cx.defer(move |cx| notch::install(&notch_source, cx));
+            // M7d: the floating bubble collapses this window into a pill.
+            floating_bubble::install(&monitor, window, cx);
+            // M7d: the macOS Widget snapshot (inert without an rs App Group).
+            let widget_source = monitor.clone();
+            cx.defer(move |cx| mac_widget::install(&widget_source, cx));
+            // M7d: update checks against this rewrite's own releases.
+            let update_source = monitor.clone();
+            cx.defer(move |cx| updater::install(&update_source, cx));
             monitor
         })
         .detach_and_log_err(cx);

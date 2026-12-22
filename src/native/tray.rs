@@ -18,6 +18,8 @@ pub enum TrayEvent {
     OpenDashboard,
     SetTrayContent(String),
     SetPresentation(String),
+    /// `onSetNotch(patch)`: one `notch*` key and its new value.
+    SetNotch(&'static str, serde_json::Value),
     OpenSettings,
     Quit,
 }
@@ -32,6 +34,53 @@ pub struct MenuState {
     /// `trayMode ? 'tray' : windowBehavior`
     pub presentation: String,
     pub version: String,
+    /// The notch quick controls (`notchSupported` on macOS).
+    pub notch: Option<NotchMenuState>,
+}
+
+/// `notchEnabled`, `notchHoverAction`, `notchSummaryEnabled`,
+/// `notchHideSummaryInFullScreen` as the menu reads them.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct NotchMenuState {
+    pub enabled: bool,
+    pub hover_action: String,
+    pub summary_enabled: bool,
+    pub hide_summary_in_full_screen: bool,
+}
+
+/// The `Notch Panel` submenu (`notchItem`).
+fn notch_menu(n: &NotchMenuState, t: &dyn Fn(&str) -> String) -> MenuEntry {
+    let toggle = |key: &'static str, label: &str, checked: bool| MenuEntry::Item {
+        label: t(label),
+        enabled: true,
+        checked: Some(checked),
+        event: Some(TrayEvent::SetNotch(key, serde_json::Value::Bool(!checked))),
+        quit_key: false,
+    };
+    let mut items = vec![toggle("notchEnabled", "trayMenu.notchShow", n.enabled), MenuEntry::Separator];
+    for (value, label) in [("peek", "trayMenu.notchHoverPeek"), ("open", "trayMenu.notchHoverOpen")] {
+        items.push(MenuEntry::Item {
+            label: t(label),
+            enabled: true,
+            checked: Some(n.hover_action == value),
+            event: Some(TrayEvent::SetNotch("notchHoverAction", serde_json::Value::from(value))),
+            quit_key: false,
+        });
+    }
+    items.extend([
+        MenuEntry::Separator,
+        toggle("notchSummaryEnabled", "settings.notch.showSummary", n.summary_enabled),
+        toggle("notchHideSummaryInFullScreen", "settings.notch.hideSummaryInFullScreen", n.hide_summary_in_full_screen),
+        MenuEntry::Separator,
+        MenuEntry::Item {
+            label: t("trayMenu.settings"),
+            enabled: true,
+            checked: None,
+            event: Some(TrayEvent::OpenSettings),
+            quit_key: false,
+        },
+    ]);
+    MenuEntry::Submenu { label: t("settings.notch.title"), items }
 }
 
 /// One menu row (`buildTrayMenuTemplate` entries).
@@ -136,6 +185,10 @@ pub fn build_menu(state: &MenuState, t: &dyn Fn(&str) -> String, version: &dyn F
                 .map(|(v, key)| radio(t(key), state.presentation == *v, TrayEvent::SetPresentation(v.to_string())))
                 .collect(),
         },
+    ]
+    .into_iter()
+    .chain(state.notch.as_ref().filter(|_| cfg!(target_os = "macos")).map(|n| notch_menu(n, t)))
+    .chain([
         MenuEntry::Separator,
         MenuEntry::Item { label: version(&state.version), enabled: false, checked: None, event: None, quit_key: false },
         item(t("trayMenu.settings"), TrayEvent::OpenSettings),
@@ -146,7 +199,8 @@ pub fn build_menu(state: &MenuState, t: &dyn Fn(&str) -> String, version: &dyn F
             event: Some(TrayEvent::Quit),
             quit_key: cfg!(target_os = "macos"),
         },
-    ]
+    ])
+    .collect()
 }
 
 /// A composed tray image.
@@ -412,6 +466,7 @@ mod tests {
             tray_content: "cost".into(),
             presentation: "tray".into(),
             version: "0.1.0".into(),
+            notch: None,
         };
         let menu = build_menu(&state, &|k| k.to_string(), &|v| format!("v{v}"));
         assert_eq!(menu.len(), 10);
@@ -421,5 +476,25 @@ mod tests {
         let MenuEntry::Submenu { items, .. } = &menu[1] else { panic!() };
         assert!(matches!(&items[5], MenuEntry::Item { enabled: false, .. }));
         assert!(matches!(&menu[9], MenuEntry::Item { event: Some(TrayEvent::Quit), .. }));
+    }
+
+    // notchTrayMenu.test.js: the Notch submenu's rows and patches.
+    #[::core::prelude::v1::test]
+    fn notch_submenu() {
+        let notch = NotchMenuState { enabled: false, hover_action: "open".into(), summary_enabled: true, ..Default::default() };
+        let state = MenuState { notch: Some(notch), ..Default::default() };
+        let menu = build_menu(&state, &|k| k.to_string(), &|v| v.to_string());
+        if !cfg!(target_os = "macos") {
+            return;
+        }
+        let MenuEntry::Submenu { label, items } = &menu[6] else { panic!() };
+        assert_eq!(label, "settings.notch.title");
+        assert_eq!(items.len(), 9);
+        assert!(matches!(&items[0], MenuEntry::Item { checked: Some(false),
+            event: Some(TrayEvent::SetNotch("notchEnabled", serde_json::Value::Bool(true))), .. }));
+        assert!(matches!(&items[3], MenuEntry::Item { checked: Some(true), .. }));
+        assert!(matches!(&items[6], MenuEntry::Item { checked: Some(false),
+            event: Some(TrayEvent::SetNotch("notchHideSummaryInFullScreen", serde_json::Value::Bool(true))), .. }));
+        assert!(matches!(&items[8], MenuEntry::Item { event: Some(TrayEvent::OpenSettings), .. }));
     }
 }

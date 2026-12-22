@@ -121,6 +121,13 @@ pub struct Settings {
     pub window: window::WindowSettings,
     /// Edge dock (`edgeDock*`, M7b, see [`crate::edge_dock::settings`]).
     pub edge_dock: crate::edge_dock::settings::EdgeDockSettings,
+    /// Notch panel (`notch*`, M7c, see [`crate::notch::settings`]).
+    pub notch: crate::notch::settings::NotchSettings,
+    /// Floating bubble (`floatingBubble*`, M7d, see [`crate::floating_bubble::settings`]).
+    pub floating_bubble: crate::floating_bubble::settings::FloatingBubbleSettings,
+    /// App updates (`appUpdate`, `automaticAppUpdates`, `appUpdateRepo`; M7d,
+    /// `rs-settings.json` only, see [`crate::updater::settings`]).
+    pub app_update: crate::updater::settings::AppUpdateSettings,
     /// The upstream `settings.json`, when one was read.
     pub source: Option<PathBuf>,
     /// Where `save` writes (`<data dir>/rs-settings.json`).
@@ -202,6 +209,9 @@ impl Default for Settings {
             sync: sync::SyncSettings::default(),
             window: window::WindowSettings::default(),
             edge_dock: crate::edge_dock::settings::EdgeDockSettings::default(),
+            notch: crate::notch::settings::NotchSettings::default(),
+            floating_bubble: crate::floating_bubble::settings::FloatingBubbleSettings::default(),
+            app_update: crate::updater::settings::AppUpdateSettings::default(),
             source: None,
             rs_path: None,
         }
@@ -224,12 +234,16 @@ impl Settings {
         let mut merged = upstream.clone().unwrap_or_default();
         let sync = sync::SyncSettings::from_json(&overlay);
         let window_bounds = window::bounds_from(&overlay);
+        let bubble_bounds = crate::floating_bubble::settings::bounds_from(&overlay);
+        let app_update = crate::updater::settings::AppUpdateSettings::from_overlay(&overlay);
         for (key, value) in overlay {
             merged.insert(key, value);
         }
         let mut settings = Self::from_json(&Value::Object(merged));
         settings.sync = sync;
         settings.window.window_bounds = window_bounds;
+        settings.floating_bubble.bounds = bubble_bounds;
+        settings.app_update = app_update;
         settings.source = upstream.map(|_| upstream_path);
         settings.rs_path = Some(dir.join(RS_FILE));
         settings
@@ -309,6 +323,8 @@ impl Settings {
         settings.window = window::WindowSettings::from_json(saved);
         if let Some(map) = saved.as_object() {
             settings.edge_dock = crate::edge_dock::settings::EdgeDockSettings::from_json(map);
+            settings.notch = crate::notch::settings::NotchSettings::from_json(map);
+            settings.floating_bubble = crate::floating_bubble::settings::FloatingBubbleSettings::from_json(saved);
         }
         settings.period_month_mode =
             tm_core::PeriodKind::month_mode(str_of("periodMonthMode").unwrap_or("month")).id().to_string();
@@ -439,6 +455,9 @@ impl Settings {
         self.sync.write_json(out);
         self.window.write_json(out);
         self.edge_dock.write_json(out);
+        self.notch.write_json(out);
+        self.floating_bubble.write_json(out);
+        self.app_update.write_json(out);
     }
 
     /// Write `rs-settings.json` (never the upstream `settings.json`).

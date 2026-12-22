@@ -126,6 +126,8 @@ impl TokenMonitor {
                     .child(group_header(t("settings.display.presenceTitle")))
                     // `#edgeDockFeature` comes first, as upstream (`src/edge_dock/settings_panel.rs`).
                     .children(self.render_edge_dock_feature(cx).map(|f| f.mt(px(8.))))
+                    .children(self.render_notch_feature(cx).map(|f| f.mt(px(8.)))) // `#notchFeature` (src/notch/settings_panel.rs)
+                    .child(self.render_floating_bubble_feature(cx).mt(px(8.)))
                     .child(self.render_tray_feature(cx).mt(px(8.))),
             )
     }

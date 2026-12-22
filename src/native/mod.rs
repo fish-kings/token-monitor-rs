@@ -319,6 +319,15 @@ impl TokenMonitor {
                 }
                 self.window_settings_changed(window, cx);
             }
+            TrayEvent::SetNotch(key, value) => {
+                // `notchMenuPatch`: one key, normalized like a load.
+                let mut saved = serde_json::Map::new();
+                self.settings.notch.write_json(&mut saved);
+                saved.insert(key.into(), value);
+                self.settings.notch = crate::notch::settings::NotchSettings::from_json(&saved);
+                self.save_settings();
+                cx.notify();
+            }
             TrayEvent::OpenSettings => {
                 if !self.settings_open {
                     self.settings_open = true;
@@ -429,6 +438,15 @@ impl TokenMonitor {
             tray_content: mode.clone(),
             presentation: if w.tray_mode { "tray".into() } else { w.window_behavior.clone() },
             version: env!("CARGO_PKG_VERSION").into(),
+            notch: crate::notch::settings::notch_supported().then(|| {
+                let n = &self.settings.notch;
+                tray::NotchMenuState {
+                    enabled: n.enabled,
+                    hover_action: n.hover_action.clone(),
+                    summary_enabled: n.summary_enabled,
+                    hide_summary_in_full_screen: n.hide_summary_in_full_screen,
+                }
+            }),
         };
         let menu = tray::build_menu(&menu_state, &|k| t(k).to_string(), &|v| {
             t_with("trayMenu.version", &[("version", v)]).to_string()

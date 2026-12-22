@@ -39,6 +39,8 @@ impl TokenMonitor {
                 .child(settings_item(title, select, false).mt(px(4.)))
                 .child(self.render_start_at_login(cx)),
         )
+        // `.app-update-settings` (`src/updater/settings_panel.rs`).
+        .child(self.render_app_update_card(cx))
     }
 
     /// `#startupGroup`: disabled (with its "packaged builds" note) where no
