@@ -453,7 +453,7 @@ mod tests {
         let mut o = ProbeOptions::default();
         o.settings.insert("openrouterProfiles".into(), json!({ "work": { "apiKey": "sk-work" }, "home": { "apiKey": "sk-home" }, "dup": { "apiKey": "sk-env", "enabled": false } }));
         let accounts = configured_accounts(&o, &env);
-        assert_eq!(accounts.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["home", "work", "environment"]);
+        assert_eq!(accounts.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["work", "home", "environment"]);
         o.refresh_scope = Some(RefreshScope {
             account_key: hash_key(&["openrouter", "sk-work"]),
             ..RefreshScope::provider("openrouter")

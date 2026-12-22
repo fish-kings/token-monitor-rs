@@ -827,9 +827,9 @@ mod tests {
         let rows = fetch_opencode_limits(&o, &ctx, creds.clone(), 0).unwrap();
         assert_eq!(rows.len(), 2);
         let names: Vec<&str> = rows.iter().map(|r| r["accountName"].as_str().unwrap()).collect();
-        assert_eq!(names, vec!["Home", "Work"]);
-        assert_eq!(rows[1]["accountKey"], hash_key(&["opencode", &go_api_identity("ambient-key")]));
-        assert_eq!(rows[1]["planLabel"], "Go");
+        assert_eq!(names, vec!["Work", "Home"]);
+        assert_eq!(rows[0]["accountKey"], hash_key(&["opencode", &go_api_identity("ambient-key")]));
+        assert_eq!(rows[0]["planLabel"], "Go");
 
         // Nothing configured.
         let rows = fetch_opencode_limits(&ProbeOptions::default(), &ctx, GoCredentials::default(), 0).unwrap();

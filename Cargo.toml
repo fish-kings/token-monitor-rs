@@ -10,7 +10,7 @@ version = "0.1.0"
 [workspace.dependencies]
 anyhow = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["preserve_order"] }  # JS-like insertion order, matching upstream
 tm-core = { path = "crates/tm-core" }
 tm-collector = { path = "crates/tm-collector" }
 tm-limits = { path = "crates/tm-limits" }

@@ -88,6 +88,11 @@ token-monitor-rs/
   - Full scan 按钮改为 `CollectorHandle::refresh(true)`（不再重启采集器）。
   - 验证：`TM_VERIFY=1 cargo run -p tm-collector --example runtime` 中每个增量 tick 的 Today/Month/All Time 与 4 个固定区间都和随后的全量扫描一致；运行中 `lsof` 只看到 `rs-*` 文件，上游 `collector-anchor.json` / `session-usage-archive.sqlite` / `settings.json` / `project-roots.json` 从不被本应用写入。
   - 顺延：自定义区间标签页布局（`periodTabOrder`）、Antigravity 自同步运行（selfsync 未移植）、Cursor 源事件的追补定时器（目前等下一个 tick 或 5 分钟节流）、健康面板其他分组（来源探测、同步状态、修复）、每日历史归档（`daily-history-calendars.json`）、Codex Dots 本地账本、旧版 `session-usage-archive.json` 迁移；WSL 只在 macOS 上编译过非 Windows 分支，未在 Windows 实测。
+- **M5：已完成。** 额度（Limits）全量移植：`tm_core::limits` 数据模型，`tm-limits` 运行时（调度、账号槽、重试、重置/燃烧率计时、按需刷新）、HTTP（代理、Retry-After、逐请求跳转策略 follow/manual/error）、凭据库（钥匙串 `Token Monitor RS` / `rs-credentials.json`）、额度历史（`rs-limits-history.sqlite`，首次只读播种上游历史）。
+  - **Provider**：上游全部 37 个有额度功能的 provider（claude、codex、cursor、copilot、gemini、kimi、zai、grok、minimax、alibaba、openrouter、deepseek、volcengine、mimo、opencode、antigravity、workbuddy、thirdparty 等），用上游测试载荷做单元测试（tm-limits 共 332 个测试）；Claude 用真实账号做过一次只读请求核对。
+  - **界面**：Limits 视图（按目录/所选顺序、多账号分组、过期变灰、未登录行）、Home 额度模块（rows/text/bars 三种布局）、额度历史卡片窗口（悬停 160ms 打开、点击固定、走势图 + 14 天柱状图）、设置 → AI 工具额度（开关、拖拽排序、搜索、凭据输入只显示“已设置”、刷新间隔）、`showLimitUsed`；演示数据（`TOKEN_MONITOR_DEMO=1`）。
+  - **隐私**：只读其他工具的凭据来源，不刷新回写、不登录/登出（MiniMax 不再调用 `mcode` 续期）；加密用 RustCrypto（aes-gcm、sha2、hmac）。
+  - 顺延 / 未移植：各 provider 的登录流程（OAuth、设备码、浏览器登录）；Claude 网页 Cookie 通道与 CLI `/usage` 兜底；Codex `app-server` 兜底；opencode Cookie 通道；antigravity 只支持 `agy usage` CLI；保存凭据时的试探探测（没有 probe 标志）；alibaba/volcengine 的账号槽快照钩子；StepFun / Sub2API 续期令牌不持久化；`limitsHistoryOpenMode`、Escape 关闭历史卡片；设置里的显示来源、邮箱遮罩、用量项、账号/来源选择器；MiniMax profiles 设置界面（已声明 `store_path`）；Windows/WSL 凭据查找。
 - 工具链：GPUI 0.3 依赖 Rust 1.100 才稳定的标准库 API，项目通过 `rust-toolchain.toml` 固定在 1.100，并带上 rustfmt / clippy 组件（`rustfmt.toml` 设定行宽 120）；`cargo clippy --workspace --all-targets --features driver` 无警告。
 
 ## 5. 无法“像素级一致”的地方（提前说明）
