@@ -376,7 +376,7 @@ impl TokenMonitor {
     }
 
     /// `#notchMoreOptionsGroup`
-    fn notch_more_options(&self, n: &NotchSettings, cx: &mut Context<Self>) -> Div {
+    fn notch_more_options(&mut self, n: &NotchSettings, cx: &mut Context<Self>) -> Div {
         let open = NOTCH_UI.with(|s| s.borrow().1);
         let toggle = div()
             .id("notch-more-options")
@@ -482,7 +482,7 @@ impl TokenMonitor {
             SelectOption::new("custom", t("settings.notch.summaryMode.custom"))
                 .described(t("settings.notch.summaryMode.customNote")),
         ];
-        group.child(settings_item(
+        let group = group.child(settings_item(
             item_title(t("settings.notch.summaryMode"), None, cx),
             self.render_select(
                 "notch-summary-mode-select",
@@ -495,6 +495,12 @@ impl TokenMonitor {
                 cx,
             ),
             false,
-        ))
+        ));
+        // `#notchComposerDetails`: the custom summary's composer.
+        if n.summary_mode == "custom" {
+            let composer = self.render_tray_composer(crate::settings_panel::tray_composer::Surface::Notch, cx);
+            return group.child(composer);
+        }
+        group
     }
 }

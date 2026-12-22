@@ -215,8 +215,9 @@ impl NotchView {
                     (w, w)
                 }
                 SummaryItem::Icon { .. } => (if ring { 28. } else { 17. }, 17.),
-                SummaryItem::Text { text, unit, .. } => {
-                    let w = text_width(window, text, display.clone(), FontWeight::MEDIUM, 12.);
+                SummaryItem::Text { text, unit, font_style, .. } => {
+                    let (family, weight) = summary_font(font_style, FontWeight::MEDIUM);
+                    let w = text_width(window, text, family, weight, 12.);
                     let u = unit.map_or(0., |u| {
                         3. + text_width(window, &t(&format!("notch.{u}")), ui.clone(), FontWeight::MEDIUM, 10.)
                     });
@@ -226,6 +227,19 @@ impl NotchView {
                 SummaryItem::Bars { icon, .. } => {
                     let layout = crate::native::tray_image::bars_layout(20, true);
                     let w = layout.bars_width as f32 + if icon.is_some() { 17. + 6. } else { 0. };
+                    (w, w)
+                }
+                SummaryItem::Stack { icon, font_style, rows, .. } => {
+                    let (family, weight) = summary_font(font_style, FontWeight::SEMIBOLD);
+                    let text = rows
+                        .iter()
+                        .map(|(t, _)| text_width(window, t, family.clone(), weight, 9.))
+                        .fold(1.0f32, f32::max);
+                    let w = text + if icon.is_some() { 17. + STACK_ICON_GAP } else { 0. };
+                    (w, w)
+                }
+                SummaryItem::Spacer { dot, size } => {
+                    let w = spacer_width(*dot, size);
                     (w, w)
                 }
                 SummaryItem::Activity { running, waiting, .. } => {
@@ -253,7 +267,7 @@ impl NotchView {
                 .map(|i| FitItem {
                     width: (widths[*i].0 * zoom) as f64,
                     minimum: (widths[*i].1 * zoom) as f64,
-                    spacer: false,
+                    spacer: matches!(summary.items[*i], SummaryItem::Spacer { .. }),
                 })
                 .collect()
         };
@@ -407,6 +421,33 @@ impl Render for NotchView {
 
 // ------------------------------------------------------------------ summary
 
+/// `trayTypography.iconGap(20)`
+const STACK_ICON_GAP: f32 = 2.0;
+
+/// `trayTypography.font(item, size, defaultWeight)`: the family and weight.
+/// (`horizontalScale`'s `scaleX` for condensed / menubar has no GPUI text
+/// equivalent; those styles keep their weight and natural width.)
+fn summary_font(style: &str, default: FontWeight) -> (SharedString, FontWeight) {
+    match style {
+        "compactMono" => ("Menlo".into(), FontWeight::SEMIBOLD),
+        "menubar" => (theme::display_font(), FontWeight::BOLD),
+        _ => (theme::display_font(), default),
+    }
+}
+
+/// `trayTypography.spacerWidth(item, 20)`
+fn spacer_width(dot: bool, size: &str) -> f32 {
+    let ratio = match (dot, size) {
+        (true, "narrow") => 0.18,
+        (true, "wide") => 0.34,
+        (true, _) => 0.24,
+        (false, "narrow") => 0.07,
+        (false, "wide") => 0.27,
+        (false, _) => 0.14,
+    };
+    (20.0f32 * ratio).round().max(2.0)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn summary_part(
     item: &SummaryItem,
@@ -436,12 +477,12 @@ fn summary_part(
                 mark(provider, 17. * scale, ink)
             }
         }
-        SummaryItem::Text { text, unit, alert, available, measure } => div()
+        SummaryItem::Text { text, unit, alert, available, measure, font_style } => div()
             .flex()
             .items_baseline()
-            .font_family(theme::display_font())
+            .font_family(summary_font(font_style, FontWeight::MEDIUM).0)
             .text_size(px(12. * scale))
-            .font_weight(FontWeight::MEDIUM)
+            .font_weight(summary_font(font_style, FontWeight::MEDIUM).1)
             .whitespace_nowrap()
             .child(
                 div()
@@ -487,6 +528,40 @@ fn summary_part(
                 })))
                 .into_any_element()
         }
+        SummaryItem::Stack { icon, font_style, left, rows } => {
+            // `.notch-stack`: two 9px rows beside the mark.
+            let (family, weight) = summary_font(font_style, FontWeight::SEMIBOLD);
+            div()
+                .flex()
+                .items_center()
+                .gap(px(STACK_ICON_GAP * scale))
+                .when_some(icon.as_ref(), |el, p| el.child(mark(p, 17. * scale, ink)))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .map(|el| if *left { el.items_start() } else { el.items_end() })
+                        .font_family(family)
+                        .font_weight(weight)
+                        .text_size(px(9. * scale))
+                        .line_height(px(10. * scale))
+                        .whitespace_nowrap()
+                        .children(rows.iter().map(|(text, available)| {
+                            div()
+                                .text_color(if *available { ink.text } else { theme::alpha(ink.overlay, 0.32) })
+                                .child(text.clone())
+                        })),
+                )
+                .into_any_element()
+        }
+        SummaryItem::Spacer { dot, size } => div()
+            .w(px(spacer_width(*dot, size) * scale))
+            .flex()
+            .justify_center()
+            .text_size(px(12. * scale))
+            .text_color(ink.text)
+            .child(if *dot { "·" } else { " " })
+            .into_any_element(),
         SummaryItem::Activity { running, waiting, provider } => {
             let accent = client_color(provider);
             if *running == 1 && *waiting == 0 {

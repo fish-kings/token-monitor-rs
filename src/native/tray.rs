@@ -36,6 +36,34 @@ pub struct MenuState {
     pub version: String,
     /// The notch quick controls (`notchSupported` on macOS).
     pub notch: Option<NotchMenuState>,
+    /// The Codex accounts as `(label, active)` (`codexItem`, shown with two
+    /// or more). Read-only: the rewrite never switches Codex's own login.
+    pub codex_accounts: Vec<(String, bool)>,
+}
+
+/// `codexItem`: the active account in the title, every account listed
+/// (checked = active, disabled: no switching).
+fn codex_menu(accounts: &[(String, bool)], t: &dyn Fn(&str) -> String) -> Option<MenuEntry> {
+    if accounts.len() < 2 {
+        return None;
+    }
+    let label = match accounts.iter().find(|(_, active)| *active) {
+        Some((name, _)) => t("trayMenu.codexAccountCurrent").replace("{account}", name),
+        None => t("trayMenu.codexAccount"),
+    };
+    Some(MenuEntry::Submenu {
+        label,
+        items: accounts
+            .iter()
+            .map(|(name, active)| MenuEntry::Item {
+                label: name.clone(),
+                enabled: false,
+                checked: Some(*active),
+                event: None,
+                quit_key: false,
+            })
+            .collect(),
+    })
 }
 
 /// `notchEnabled`, `notchHoverAction`, `notchSummaryEnabled`,
@@ -170,6 +198,10 @@ pub fn build_menu(state: &MenuState, t: &dyn Fn(&str) -> String, version: &dyn F
                 .collect(),
         },
         item(t("dashboard.menuLabel"), TrayEvent::OpenDashboard),
+    ]
+    .into_iter()
+    .chain(codex_menu(&state.codex_accounts, t))
+    .chain([
         MenuEntry::Separator,
         MenuEntry::Submenu {
             label: t("trayMenu.trayDisplay"),
@@ -185,8 +217,7 @@ pub fn build_menu(state: &MenuState, t: &dyn Fn(&str) -> String, version: &dyn F
                 .map(|(v, key)| radio(t(key), state.presentation == *v, TrayEvent::SetPresentation(v.to_string())))
                 .collect(),
         },
-    ]
-    .into_iter()
+    ])
     .chain(state.notch.as_ref().filter(|_| cfg!(target_os = "macos")).map(|n| notch_menu(n, t)))
     .chain([
         MenuEntry::Separator,
@@ -467,9 +498,19 @@ mod tests {
             presentation: "tray".into(),
             version: "0.1.0".into(),
             notch: None,
+            codex_accounts: Vec::new(),
         };
         let menu = build_menu(&state, &|k| k.to_string(), &|v| format!("v{v}"));
         assert_eq!(menu.len(), 10);
+        // Two Codex accounts add the read-only account submenu after Dashboard.
+        let codex = MenuState {
+            codex_accounts: vec![("a@x.com".into(), false), ("b@x.com".into(), true)],
+            ..Default::default()
+        };
+        let with_codex = build_menu(&codex, &|k| k.to_string(), &|v| v.to_string());
+        let MenuEntry::Submenu { label, items } = &with_codex[3] else { panic!() };
+        assert_eq!(label, "trayMenu.codexAccountCurrent");
+        assert!(matches!(&items[1], MenuEntry::Item { checked: Some(true), enabled: false, event: None, .. }));
         let MenuEntry::Submenu { items, .. } = &menu[4] else { panic!() };
         assert_eq!(items.len(), 17);
         assert!(matches!(&items[1], MenuEntry::Item { checked: Some(true), .. }));

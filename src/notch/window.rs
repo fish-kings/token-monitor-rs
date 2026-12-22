@@ -119,6 +119,7 @@ impl Notch {
                 limit_providers: s.limit_providers.as_deref(),
                 show_used: s.show_limit_used,
                 tray_content: &s.window.tray_content,
+                tray_custom_layout: &s.window.tray_custom_layout,
                 history,
                 live_rate: self.live_rate.reading(now),
                 now_ms: now,

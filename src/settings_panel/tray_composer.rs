@@ -63,8 +63,6 @@ const DRAG_THRESHOLD: f32 = 4.0;
 pub enum Surface {
     Tray,
     FloatingBubble,
-    /// `#notchComposer`: mounted by the notch's settings (pending there).
-    #[allow(dead_code)]
     Notch,
 }
 

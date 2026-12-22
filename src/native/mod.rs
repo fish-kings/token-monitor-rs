@@ -476,6 +476,7 @@ impl TokenMonitor {
             tray_content: mode.clone(),
             presentation: if w.tray_mode { "tray".into() } else { w.window_behavior.clone() },
             version: env!("CARGO_PKG_VERSION").into(),
+            codex_accounts: codex_menu_accounts(&self.limits.summary.providers),
             notch: crate::notch::settings::notch_supported().then(|| {
                 let n = &self.settings.notch;
                 tray::NotchMenuState {
@@ -504,4 +505,28 @@ impl TokenMonitor {
 /// A cheap content hash for the tray image key.
 fn fnv(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3))
+}
+
+/// The local Codex accounts for the tray (`state.codexAccounts`): one per
+/// Codex limits row, labelled `email || name || Account N`; the live login
+/// (`isCodexLiveAccount`) is the active one.
+fn codex_menu_accounts(providers: &[tm_core::limits::model::LimitProvider]) -> Vec<(String, bool)> {
+    let rows: Vec<&tm_core::limits::model::LimitProvider> =
+        providers.iter().filter(|p| p.provider.trim().eq_ignore_ascii_case("codex")).collect();
+    let live = rows.iter().position(|p| {
+        p.status == tm_core::limits::model::LimitStatus::Ok && !p.source_detail.trim().eq_ignore_ascii_case("managed")
+    });
+    let mut seen = std::collections::HashSet::new();
+    rows.iter()
+        .enumerate()
+        .filter(|(_, p)| seen.insert(if p.account_key.is_empty() { p.account_email.clone() } else { p.account_key.clone() }))
+        .map(|(i, p)| {
+            let label = [&p.account_email, &p.account_name, &p.account_label]
+                .into_iter()
+                .map(|s| s.trim().to_string())
+                .find(|s| !s.is_empty())
+                .unwrap_or_else(|| t_with("trayMenu.codexAccountFallback", &[("number", &(i + 1).to_string())]).to_string());
+            (label, Some(i) == live)
+        })
+        .collect()
 }

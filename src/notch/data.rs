@@ -51,9 +51,16 @@ pub enum SummaryItem {
         available: bool,
         /// `measure`: the numeric fact behind the text, for rolls / counts.
         measure: Option<Measure>,
+        /// `fontStyle` (`normal` | `condensed` | `menubar` | `compactMono`).
+        font_style: &'static str,
     },
     /// Quota bars (`doubleBar`), with the mark of the provider they read.
     Bars { icon: Option<String>, rows: Vec<f64> },
+    /// A two-line reading (`stack`): `(text, available)` rows, aligned left
+    /// or right, beside an optional mark.
+    Stack { icon: Option<String>, font_style: &'static str, left: bool, rows: Vec<(String, bool)> },
+    /// A spacer or separator dot (`spacer`), `size` narrow | regular | wide.
+    Spacer { dot: bool, size: &'static str },
     /// Live session activity.
     Activity { running: usize, waiting: usize, provider: String },
 }
@@ -61,7 +68,7 @@ pub enum SummaryItem {
 impl SummaryItem {
     /// A reading (anything but a standalone mark or spacer).
     pub fn is_reading(&self) -> bool {
-        !matches!(self, SummaryItem::Icon { .. })
+        !matches!(self, SummaryItem::Icon { .. } | SummaryItem::Spacer { .. })
     }
 }
 
@@ -106,9 +113,20 @@ pub fn allocate_summary(items: &[SummaryItem], camera_gap: bool) -> Allocation {
     let readings: Vec<usize> = items.iter().enumerate().filter(|(_, i)| i.is_reading()).map(|(i, _)| i).collect();
     let distributed = camera_gap && readings.len() > 1;
     let split = readings.first().map_or(items.len(), |r| r + usize::from(distributed));
+    let mut left: Vec<usize> = (0..split.min(items.len())).collect();
+    let mut right: Vec<usize> = (split.min(items.len())..items.len()).collect();
+    if camera_gap {
+        // Spacers never sit against the camera.
+        while left.last().is_some_and(|i| matches!(items[*i], SummaryItem::Spacer { .. })) {
+            left.pop();
+        }
+        while right.first().is_some_and(|i| matches!(items[*i], SummaryItem::Spacer { .. })) {
+            right.remove(0);
+        }
+    }
     Allocation {
-        left: (0..split.min(items.len())).collect(),
-        right: (split.min(items.len())..items.len()).collect(),
+        left,
+        right,
         primary: if distributed { readings.first().copied() } else { None },
         optional_right: distributed,
     }
@@ -396,6 +414,8 @@ pub struct NotchInputs<'a> {
     pub limit_providers: Option<&'a [String]>,
     pub show_used: bool,
     pub tray_content: &'a str,
+    /// `trayCustomLayout`
+    pub tray_custom_layout: &'a serde_json::Value,
     pub history: Option<HistoryDays<'a>>,
     pub live_rate: Option<f64>,
     pub now_ms: i64,
@@ -670,6 +690,7 @@ fn alert_summary(input: &NotchInputs, columns: &[LimitColumn]) -> Option<Summary
                 alert: input.settings.warn_colors,
                 available: true,
                 measure: Some(Measure { value, kind: "percent" }),
+                font_style: "normal",
             },
         ],
         session_only: false,
@@ -688,6 +709,7 @@ fn idle_summary(usage: &UsageSummary) -> Summary {
                 alert: false,
                 available: true,
                 measure: Some(Measure { value: usage.period(PeriodKind::Today).totals.tokens as f64, kind: "tokens" }),
+                font_style: "normal",
             },
         ],
         session_only: false,
@@ -750,7 +772,14 @@ fn tray_summary(input: &NotchInputs) -> Summary {
             _ => None,
         };
         let measure = tokens.map(|v| Measure { value: v as f64, kind: "tray" });
-        items.push(SummaryItem::Text { text, unit: None, alert: false, available: true, measure });
+        items.push(SummaryItem::Text {
+            text,
+            unit: None,
+            alert: false,
+            available: true,
+            measure,
+            font_style: "normal",
+        });
     } else if mode != "icon" {
         items.push(SummaryItem::Text {
             text: tokens_text(input.usage.today.totals.tokens as f64),
@@ -758,9 +787,88 @@ fn tray_summary(input: &NotchInputs) -> Summary {
             alert: false,
             available: true,
             measure: Some(Measure { value: input.usage.today.totals.tokens as f64, kind: "tokens" }),
+            font_style: "normal",
         });
     }
     Summary { items, session_only: false, automatic: None }
+}
+
+fn static_font_style(style: &str) -> &'static str {
+    match style {
+        "condensed" => "condensed",
+        "menubar" => "menubar",
+        "compactMono" => "compactMono",
+        _ => "normal",
+    }
+}
+
+/// `resolveTrayLayout(layout, stats)` → summary items (custom layouts).
+fn custom_summary(input: &NotchInputs, layout: &serde_json::Value) -> Option<Summary> {
+    use crate::native::tray_layout::{self as tl, Resolved};
+    let stats = tl::LayoutStats {
+        today: &input.usage.today,
+        month: &input.usage.month,
+        all_time: &input.usage.all_time,
+        providers: &input.limits.providers,
+    };
+    let has_mark = |id: &str| crate::native::tray_image::has_mark(id);
+    let mut keys = std::collections::BTreeMap::new();
+    if let Some(key) = tl::active_codex_key(&input.limits.providers, &input.limits.providers) {
+        keys.insert("codex".to_string(), key);
+    }
+    let live = input.live_rate.map(|r| tl::RateSample { speed: Some(r), burn: None, idle: false });
+    let options = tl::ResolveOptions {
+        now_ms: input.now_ms,
+        active_account_keys: keys,
+        has_mark: &has_mark,
+        live_rates: tl::LiveRates { all: live, device: live },
+        recent_provider: tl::pick_recent_usage_provider(
+            &[&input.usage.today, &input.usage.month, &input.usage.all_time],
+            &crate::native::native_sessions::latest(),
+        ),
+    };
+    let has_limits = |p: &str| input.limits.providers.iter().any(|r| r.provider == p);
+    let items: Vec<SummaryItem> = tl::resolve_layout(Some(layout), &stats, &options)
+        .into_iter()
+        .map(|item| {
+            // `output.iconProvider` for bars / stacks (`?` without one).
+            let mark = item.provider().map(|p| if p.is_empty() { "?".to_string() } else { p });
+            match item {
+                Resolved::Icon { provider } => {
+                    let limit = provider != "app" && has_limits(&provider);
+                    SummaryItem::Icon { provider, limit }
+                }
+                Resolved::Bars { rows, .. } => {
+                    SummaryItem::Bars { icon: mark, rows: rows.iter().map(|r| r.percent.unwrap_or(0.0)).collect() }
+                }
+                Resolved::Stack { font_style, alignment, rows, .. } => SummaryItem::Stack {
+                    icon: mark,
+                    font_style: static_font_style(&font_style),
+                    left: alignment == "left",
+                    rows: rows.into_iter().map(|r| (r.text, r.available)).collect(),
+                },
+                Resolved::Spacer { variant, size } => SummaryItem::Spacer {
+                    dot: variant == "dot",
+                    size: match size.as_str() {
+                        "narrow" => "narrow",
+                        "wide" => "wide",
+                        _ => "regular",
+                    },
+                },
+                Resolved::Text { font_style, text, available, .. } => SummaryItem::Text {
+                    text,
+                    unit: None,
+                    alert: false,
+                    available,
+                    measure: None,
+                    font_style: static_font_style(&font_style),
+                },
+            }
+        })
+        .collect();
+    (!items.is_empty())
+        .then_some(Summary { items, session_only: false, automatic: None })
+        .or_else(|| Some(idle_summary(input.usage)))
 }
 
 /// `buildNotchData`
@@ -779,10 +887,11 @@ pub fn build_notch_data(input: &NotchInputs) -> NotchData {
             "auto" => activity_summary(&sessions, false)
                 .or_else(|| alert_summary(input, &columns))
                 .or_else(|| Some(idle_summary(input.usage))),
+            // `summaryLayout`: the tray's own custom layout in tray mode.
+            "tray" if input.tray_content == "custom" => custom_summary(input, input.tray_custom_layout),
             "tray" => Some(tray_summary(input)),
-            // Custom layouts need the tray layout composer (not ported):
-            // the automatic idle reading stands in.
-            _ => Some(idle_summary(input.usage)),
+            // An explicitly empty custom layout reuses the idle shell.
+            _ => custom_summary(input, &s.custom_layout),
         }
     };
     NotchData {
@@ -839,10 +948,69 @@ mod tests {
     use super::*;
 
     fn text(t: &str) -> SummaryItem {
-        SummaryItem::Text { text: t.into(), unit: None, alert: false, available: true, measure: None }
+        SummaryItem::Text {
+            text: t.into(),
+            unit: None,
+            alert: false,
+            available: true,
+            measure: None,
+            font_style: "normal",
+        }
     }
     fn icon(p: &str) -> SummaryItem {
         SummaryItem::Icon { provider: p.into(), limit: false }
+    }
+
+    // notch/data.js: a custom layout resolves into summary items; spacers
+    // never sit against the camera.
+    #[::core::prelude::v1::test]
+    fn custom_summary_resolves_the_layout() {
+        use crate::native::tray_layout::create_item;
+        let usage = UsageSummary::default();
+        let limits = tm_core::limits::demo::demo_limits_summary(1_700_000_000_000);
+        let mut settings = NotchSettings::default();
+        settings.summary_mode = "custom".into();
+        settings.custom_layout = serde_json::json!({ "version": 3, "items": [
+            create_item("appIcon", "a"), create_item("separatorDot", "d"), create_item("doublePercent", "p"),
+            create_item("singleBar", "b"), create_item("customText", "t"),
+        ]});
+        let live = LiveFactsMap::new();
+        let tray_layout = serde_json::Value::Null;
+        let input = NotchInputs {
+            settings: &settings,
+            usage: &usage,
+            limits: &limits,
+            limits_enabled: true,
+            limit_providers: None,
+            show_used: false,
+            tray_content: "tokens",
+            tray_custom_layout: &tray_layout,
+            history: None,
+            live_rate: None,
+            now_ms: 1_700_000_000_000,
+            utc_offset_secs: 0,
+            today_key: "2023-11-14".into(),
+            live: &live,
+        };
+        let summary = build_notch_data(&input).summary.expect("summary");
+        assert!(matches!(&summary.items[0], SummaryItem::Icon { provider, .. } if provider == "app"));
+        assert_eq!(summary.items[1], SummaryItem::Spacer { dot: true, size: "regular" });
+        let SummaryItem::Stack { icon, left, rows, .. } = &summary.items[2] else { panic!("stack") };
+        assert!(icon.is_some() && !left && rows.len() == 2 && rows[0].0.ends_with('%'));
+        assert!(matches!(&summary.items[3], SummaryItem::Bars { icon: Some(_), rows } if rows.len() == 1));
+        assert!(matches!(&summary.items[4], SummaryItem::Text { text, .. } if text == "Text"));
+        // Distributed after the first reading (the stack).
+        let alloc = allocate_summary(&summary.items, true);
+        assert_eq!((alloc.left.clone(), alloc.right.clone()), (vec![0, 1, 2], vec![3, 4]));
+        // A spacer that would sit against the camera is dropped.
+        let spaced = vec![
+            SummaryItem::Icon { provider: "app".into(), limit: false },
+            text("1"),
+            SummaryItem::Spacer { dot: false, size: "regular" },
+            text("2"),
+        ];
+        let alloc = allocate_summary(&spaced, true);
+        assert_eq!((alloc.left, alloc.right), (vec![0, 1], vec![3]));
     }
 
     #[::core::prelude::v1::test]
