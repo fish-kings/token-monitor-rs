@@ -205,3 +205,119 @@ mod tests {
         assert_eq!(merge_subset_order(&full, &order(&["c", "a"])), ["c", "b", "a", "d"]);
     }
 }
+
+/// Result of [`seed_split_clients`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SplitSeed {
+    /// The tracked clients after seeding (`clients`).
+    pub clients: Vec<String>,
+    /// Split ids this launch evaluated: record them in `seededClientSplits`.
+    pub evaluated: Vec<String>,
+    /// Split ids that were inserted.
+    pub seeded: Vec<String>,
+}
+
+/// `seedSplitClients` (`clientIdentitySplits.js`): once per install, a user
+/// tracking a merged client (`pi`) also tracks the client split out of it
+/// (`omp`), right after it. `applied` is the saved `seededClientSplits` CSV.
+pub fn seed_split_clients(clients: &[String], applied: &str) -> SplitSeed {
+    const SPLITS: &[(&str, &str)] = &[("pi", "omp")];
+    let applied: Vec<String> = csv_items(applied).filter(|s| !s.is_empty()).collect();
+    let tracked: Vec<String> = clients.iter().map(|c| normalize_id(c)).filter(|c| !c.is_empty()).collect();
+    let mut out = Vec::new();
+    let mut seeded = Vec::new();
+    for client in &tracked {
+        out.push(client.clone());
+        for (merged, split) in SPLITS {
+            if client != merged || applied.iter().any(|a| a == split) || tracked.iter().any(|t| t == split) {
+                continue;
+            }
+            out.push(split.to_string());
+            seeded.push(split.to_string());
+        }
+    }
+    let evaluated = SPLITS.iter().map(|(_, s)| s.to_string()).filter(|s| !applied.contains(s)).collect();
+    SplitSeed { clients: out, evaluated, seeded }
+}
+
+#[cfg(test)]
+mod split_tests {
+    use super::*;
+
+    #[test]
+    fn seeds_omp_after_pi_once() {
+        let s = seed_split_clients(&["claude".into(), "pi".into()], "");
+        assert_eq!(s.clients, vec!["claude", "pi", "omp"]);
+        assert_eq!((s.evaluated.clone(), s.seeded), (vec!["omp".to_string()], vec!["omp".to_string()]));
+        let again = seed_split_clients(&["pi".into()], "omp");
+        assert_eq!(again.clients, vec!["pi"]);
+        assert!(again.evaluated.is_empty());
+    }
+}
+
+/// Qoder and Qoder CN: one Tools row unless `separateQoderClients`
+/// (upstream `renderer/qoderDisplay.js`).
+pub const QODER_IDS: [&str; 2] = ["qoder", "qodercn"];
+
+/// `isQoder`.
+pub fn is_qoder(id: &str) -> bool {
+    QODER_IDS.contains(&id)
+}
+
+/// `displayPreference`: `qodercn` folds onto the `qoder` group in an order
+/// or pinned CSV.
+pub fn qoder_display_preference(value: &str, separate: bool) -> String {
+    if separate {
+        return value.to_string();
+    }
+    let mut out: Vec<&str> = Vec::new();
+    for id in value.split(',').filter(|s| !s.is_empty()) {
+        let id = if id == "qodercn" { "qoder" } else { id };
+        if !out.contains(&id) {
+            out.push(id);
+        }
+    }
+    out.join(",")
+}
+
+/// `expandOrder`: the group back to both editions.
+pub fn qoder_expand_order(order: &[String]) -> Vec<String> {
+    order
+        .iter()
+        .flat_map(|id| match id.as_str() {
+            "qoder" => QODER_IDS.iter().map(|s| s.to_string()).collect(),
+            "qodercn" => Vec::new(),
+            _ => vec![id.clone()],
+        })
+        .collect()
+}
+
+/// `trackingState`: `(checked, mixed)` for the grouped tracking checkbox.
+pub fn qoder_tracking_state(clients: &[String]) -> (bool, bool) {
+    let has = |id: &str| clients.iter().any(|c| c == id);
+    let all = QODER_IDS.iter().all(|id| has(id));
+    (all, QODER_IDS.iter().any(|id| has(id)) && !all)
+}
+
+/// `setTracked`: both editions on or off together.
+pub fn qoder_set_tracked(clients: &[String], checked: bool) -> Vec<String> {
+    let mut out: Vec<String> = clients.iter().filter(|c| !c.is_empty() && !is_qoder(c)).cloned().collect();
+    if checked {
+        out.extend(QODER_IDS.iter().map(|s| s.to_string()));
+    }
+    out
+}
+
+#[cfg(test)]
+mod qoder_tests {
+    use super::*;
+
+    #[test]
+    fn qoder_preferences_fold_and_expand() {
+        assert_eq!(qoder_display_preference("codex,qodercn,qoder", false), "codex,qoder");
+        assert_eq!(qoder_display_preference("qodercn", true), "qodercn");
+        assert_eq!(qoder_expand_order(&["qoder".into(), "qodercn".into(), "x".into()]), vec!["qoder", "qodercn", "x"]);
+        assert_eq!(qoder_tracking_state(&["qoder".into()]), (false, true));
+        assert_eq!(qoder_set_tracked(&["qoder".into(), "a".into()], true), vec!["a", "qoder", "qodercn"]);
+    }
+}

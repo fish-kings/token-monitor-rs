@@ -11,6 +11,7 @@ pub mod device;
 pub mod format;
 pub mod history;
 pub mod l10n;
+pub mod model_alias;
 pub mod model_vendor;
 pub mod projects;
 pub mod ranges;

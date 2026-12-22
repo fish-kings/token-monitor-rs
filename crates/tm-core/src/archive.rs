@@ -23,10 +23,17 @@
 //! - replay never adds a session the live period already lists, and never
 //!   creates a period the scan omitted.
 //!
-//! Not ported (provider-specific guards upstream): Reasonix synthetic
-//! sessions, Proma fork-era sessions, legacy Cursor CSV event linking, the
-//! Pi/Oh-My-Pi split-id deduplication, and retained `latestModel` /
-//! `reasoningEffort` settings (the Rust `Session` has no such fields).
+//! Provider guards (upstream `providers/*/sessionGuard.js`,
+//! `clientIdentitySplits.js`): Reasonix synthetic sessions are never kept or
+//! replayed; Proma fork-era sessions are retained but not replayed; legacy
+//! Cursor CSV rows and inherited Pi fork copies replay only while the
+//! session that supersedes them is absent; a pre-split `pi` row defers to
+//! the live `omp` copy of the same session id. The filesystem lookups the
+//! links need (Cursor usage events, OMP session headers) live in
+//! `tm-collector`'s store and are passed in.
+//!
+//! Not ported here: retained `latestModel` / `reasoningEffort` settings
+//! (WP2 adds those session fields).
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -41,6 +48,66 @@ pub const SESSION_DAY_RETENTION: i64 = 31;
 /// Upstream `CLIENT_IDENTITY_GENERATION`, written on new entries so the rows
 /// look like upstream's.
 pub const CLIENT_IDENTITY_GENERATION: i64 = 2;
+
+// ---------------------------------------------------------------------------
+// Identity splits and provider guards
+// ---------------------------------------------------------------------------
+
+/// `CLIENT_IDENTITY_SPLITS`: `(merged, split)`.
+pub const CLIENT_IDENTITY_SPLITS: &[(&str, &str)] = &[("pi", "omp")];
+
+/// `splitClientIdFor`: the split id of a merged client id.
+pub fn split_client_id_for(client: &str) -> Option<&'static str> {
+    let raw = client.trim().to_lowercase();
+    CLIENT_IDENTITY_SPLITS.iter().find(|(m, _)| *m == raw).map(|(_, s)| *s)
+}
+
+/// `isPreSplitEntry`.
+pub fn is_pre_split(generation: Option<i64>) -> bool {
+    generation.is_none_or(|g| g < CLIENT_IDENTITY_GENERATION)
+}
+
+/// `isReasonixSyntheticSession` (`providers/reasonix/sessionGuard.js`).
+pub fn is_reasonix_synthetic(client: &str, session_id: &str, key: &str) -> bool {
+    let client = client.trim().to_lowercase();
+    let id = session_id.trim().to_lowercase();
+    let key = key.trim().to_lowercase();
+    client == "reasonix"
+        || client == "reasonix-stats"
+        || id.starts_with("reasonix-stats:")
+        || id.starts_with("reasonix:")
+        || key.starts_with("reasonix:")
+        || key.contains("reasonix-stats:")
+}
+
+/// `isForkEraPromaSession`: `<id>@<12 hex>` Proma sessions are retained, not
+/// replayed.
+pub fn is_fork_era_proma(client: &str, session_id: &str) -> bool {
+    client == "proma"
+        && session_id.split_once('@').is_some_and(|(head, tail)| {
+            !head.is_empty()
+                && !head.contains('@')
+                && tail.len() == 12
+                && tail.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        })
+}
+
+/// `legacyCursorEventTime`: a legacy CSV row's event time (ms) from its id
+/// `cursor-<…>-<YYYY-MM-DDTHH:MM:SS[.fff]>[Z]`.
+pub fn legacy_cursor_event_time(client: &str, session_id: &str) -> Option<i64> {
+    if client.trim().to_lowercase() != "cursor" {
+        return None;
+    }
+    static RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)^cursor-.+?-(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?)Z?$").expect("regex")
+    });
+    let caps = RE.captures(session_id.trim())?;
+    iso_to_ms(&format!("{}Z", &caps[1]))
+}
+
+fn is_legacy_cursor_entry(entry: &Entry) -> bool {
+    legacy_cursor_event_time(&entry.client, &entry.session_id).is_some()
+}
 
 // ---------------------------------------------------------------------------
 // Clock and calendar keys
@@ -540,6 +607,9 @@ impl SessionArchive {
             }
             for observation in observations {
                 let has_usage = has_session_usage(&observation);
+                if is_reasonix_synthetic(&observation.client, &observation.session_id, "") {
+                    continue;
+                }
                 let Some(key) = session_key(&observation.client, &observation.session_id) else { continue };
                 if scan.source_archived_keys.contains(&key) {
                     continue;
@@ -557,6 +627,19 @@ impl SessionArchive {
                 // Keep the newest event when collectors finish out of order.
                 if window.as_ref().is_some_and(|w| w.captured_ms > now.ms) {
                     continue;
+                }
+                // A live All Time observation replaces the old merged
+                // identity's complete usage: the row is post-split from now.
+                if kind == PeriodKind::AllTime
+                    && let Some(entry) = self.sessions.get_mut(&key)
+                    && entry.client == "pi"
+                    && is_pre_split(entry.client_identity_generation)
+                {
+                    entry.client_identity_generation = Some(CLIENT_IDENTITY_GENERATION);
+                    if entry.superseded_by.as_deref().is_some_and(|b| b.starts_with("omp:")) {
+                        entry.superseded_by = None;
+                    }
+                    changes.changed.insert(key.clone());
                 }
                 let same_window = match kind {
                     PeriodKind::Today => window.as_ref().and_then(|w| w.day.as_deref()) == Some(now.day.as_str()),
@@ -621,7 +704,9 @@ impl SessionArchive {
         for day in &scanned {
             let seen_day = seen.entry(day).or_default();
             for observation in days[*day].sessions.values() {
-                if !has_session_usage(observation) {
+                if !has_session_usage(observation)
+                    || is_reasonix_synthetic(&observation.client, &observation.session_id, "")
+                {
                     continue;
                 }
                 let Some(key) = session_key(&observation.client, &observation.session_id) else { continue };
@@ -738,7 +823,7 @@ fn should_apply(kind: PeriodKind, entry: &Entry, now: &Stamp) -> bool {
 
 /// Add one archived session to a period (`addArchivedSession`).
 fn add_archived_session(period: &mut Period, key: &str, session: &Session) -> bool {
-    if period.sessions.contains_key(key) {
+    if period.sessions.contains_key(key) || is_reasonix_synthetic(&session.client, &session.session_id, "") {
         return false;
     }
     add_totals(&mut period.totals, &session.totals);
@@ -766,6 +851,10 @@ struct Retained {
     session: Session,
     superseded_by: Option<String>,
     observed_ms: i64,
+    /// Keyed under a merged id (`splitClientIdFor(session.client)`).
+    merged: bool,
+    /// The entry's session id (fork-parent lookup and split-id check).
+    session_id: String,
 }
 
 /// One whole latest observation per target and canonical key
@@ -782,14 +871,50 @@ fn select_retained(rows: &mut BTreeMap<(usize, String), Retained>, row: Retained
     rows.insert(slot, row);
 }
 
-/// `replayRetainedRows`: superseded legacy rows replay last, only when their
-/// replacement is absent. Returns the added (target, key) pairs.
-fn replay(rows: BTreeMap<(usize, String), Retained>, periods: &mut [&mut Period]) -> Vec<(usize, String)> {
+/// `isLiveUnderSplitId`: the merged row's session is live under the split id.
+fn is_live_under_split_id(period: &Period, row: &Retained) -> bool {
+    let Some(split) = split_client_id_for(&row.session.client) else { return false };
+    let id =
+        if row.session.session_id.trim().is_empty() { row.session_id.trim() } else { row.session.session_id.trim() };
+    !id.is_empty() && period.sessions.contains_key(&format!("{split}:{id}"))
+}
+
+/// `replayRetainedRows`: merged-id rows replay after every other row (and
+/// never on top of a live split-id copy); superseded legacy rows replay last,
+/// only when their replacement is absent. Returns the added (target, key)
+/// pairs.
+fn replay(
+    rows: BTreeMap<(usize, String), Retained>,
+    periods: &mut [&mut Period],
+    fork_parents: &BTreeMap<String, String>,
+) -> Vec<(usize, String)> {
     let mut added = Vec::new();
     let mut superseded = Vec::new();
+    let mut merged = Vec::new();
     for row in rows.into_values() {
         if !has_session_usage(&row.session) {
             continue;
+        }
+        if row.merged {
+            merged.push(row);
+            continue;
+        }
+        if row.superseded_by.is_some() {
+            superseded.push(row);
+            continue;
+        }
+        if add_archived_session(periods[row.target], &row.key, &row.session) {
+            added.push((row.target, row.key));
+        }
+    }
+    for mut row in merged {
+        if periods[row.target].sessions.contains_key(&row.archive_key)
+            || is_live_under_split_id(periods[row.target], &row)
+        {
+            continue;
+        }
+        if row.superseded_by.is_none() {
+            row.superseded_by = fork_parents.get(&row.session_id).cloned();
         }
         if row.superseded_by.is_some() {
             superseded.push(row);
@@ -880,13 +1005,32 @@ impl SessionArchive {
     /// its live row; Today/Month observations apply only in their recorded
     /// local window; omitted periods stay omitted.
     pub fn project(&self, target: ProjectTarget<'_>, now: &Stamp) -> Projection {
-        let ProjectTarget { today, month, all_time } = target;
+        self.project_with(target, now, &BTreeMap::new())
+    }
+
+    /// [`SessionArchive::project`] with the inherited Pi fork parents
+    /// (`legacyPiForkParents`: archived session id → live `omp:` key).
+    pub fn project_with(
+        &self,
+        target: ProjectTarget<'_>,
+        now: &Stamp,
+        fork_parents: &BTreeMap<String, String>,
+    ) -> Projection {
+        let ProjectTarget { mut today, mut month, mut all_time } = target;
+        // `filterReasonixSyntheticSessions` on the live periods.
+        for period in [today.as_deref_mut(), month.as_deref_mut(), all_time.as_deref_mut()].into_iter().flatten() {
+            period.sessions.retain(|key, s| !is_reasonix_synthetic(&s.client, &s.session_id, key));
+        }
         let slots: [Option<&mut Period>; 3] = [today, month, all_time];
         let present: Vec<PeriodKind> =
             PeriodKind::ALL.into_iter().filter(|k| slots[period_index(*k)].is_some()).collect();
         let mut periods: Vec<&mut Period> = slots.into_iter().flatten().collect();
         let mut rows = BTreeMap::new();
         for (archive_key, entry) in &self.sessions {
+            // Retained, not replayed (`providers/proma/sessionGuard.js`).
+            if is_fork_era_proma(&entry.client, &entry.session_id) {
+                continue;
+            }
             for (target, kind) in present.iter().enumerate() {
                 let Some(session) = entry.period(*kind) else { continue };
                 if !should_apply(*kind, entry, now) {
@@ -907,12 +1051,19 @@ impl SessionArchive {
                         session: session.clone(),
                         superseded_by: entry.superseded_by.clone(),
                         observed_ms: entry.period_captured_ms(*kind),
+                        merged: split_client_id_for(if session.client.is_empty() {
+                            &entry.client
+                        } else {
+                            &session.client
+                        })
+                        .is_some(),
+                        session_id: entry.session_id.clone(),
                     },
                 );
             }
         }
         let mut projection = Projection::default();
-        for (target, key) in replay(rows, &mut periods) {
+        for (target, key) in replay(rows, &mut periods, fork_parents) {
             projection.get_mut(present[target]).insert(key);
         }
         projection
@@ -933,6 +1084,7 @@ impl SessionArchive {
             .sessions
             .iter()
             .filter(|(_, e)| !e.days.is_empty() || e.period(PeriodKind::Today).is_some())
+            .filter(|(_, e)| !is_fork_era_proma(&e.client, &e.session_id))
             .filter(|(_, e)| {
                 tracked
                     .as_ref()
@@ -961,15 +1113,89 @@ impl SessionArchive {
                         session,
                         superseded_by: entry.superseded_by.clone(),
                         observed_ms,
+                        merged: split_client_id_for(&entry.client).is_some(),
+                        session_id: entry.session_id.clone(),
                     },
                 );
             }
         }
         let mut periods: Vec<&mut Period> = ranges.iter_mut().map(|r| &mut *r.period).collect();
-        let added = replay(rows, &mut periods);
+        let added = replay(rows, &mut periods, &BTreeMap::new());
         for (target, key) in added {
             ranges[target].archived.insert(key);
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Legacy links (Cursor CSV events, inherited Pi forks)
+// ---------------------------------------------------------------------------
+
+impl SessionArchive {
+    /// `linkLegacyCursorEvents`: link every unlinked legacy Cursor CSV row to
+    /// the one conversation whose event has the same time and total tokens.
+    /// `sessions_at(time_ms, total_tokens)` answers from the Cursor cache.
+    pub fn link_legacy_cursor(&mut self, sessions_at: &dyn Fn(i64, u64) -> Vec<String>) -> Changes {
+        let mut changes = Changes::default();
+        for (key, entry) in &mut self.sessions {
+            if entry.superseded_by.is_some() || !is_legacy_cursor_entry(entry) {
+                continue;
+            }
+            // `legacyCursorLookup`.
+            let first = entry.periods.iter().flatten().next();
+            let Some(time) = first.and_then(|s| legacy_cursor_event_time(&s.client, &s.session_id)) else { continue };
+            let total = entry.periods.iter().flatten().map(|s| s.totals.tokens).max().unwrap_or(0);
+            if total == 0 {
+                continue;
+            }
+            let ids = sessions_at(time, total);
+            if let [id] = ids.as_slice()
+                && let Some(by) = session_key("cursor", id)
+            {
+                entry.superseded_by = Some(by);
+                changes.changed.insert(key.clone());
+            }
+        }
+        changes
+    }
+
+    /// Whether any row still waits for a Cursor link (skip the cache read).
+    pub fn has_unlinked_legacy_cursor(&self) -> bool {
+        self.sessions.values().any(|e| e.superseded_by.is_none() && is_legacy_cursor_entry(e))
+    }
+
+    /// `legacyPiForkParents` candidates: pre-split `pi` rows of a full scan
+    /// that the scan no longer reports under either id (and not captured
+    /// after it). Empty when the scan has no `omp` session.
+    pub fn legacy_pi_fork_candidates(&self, all_time: &Period, scan_ms: i64) -> Vec<String> {
+        if !all_time.sessions.values().any(|s| s.client == "omp") {
+            return Vec::new();
+        }
+        self.sessions
+            .values()
+            .filter(|e| {
+                e.client == "pi"
+                    && is_pre_split(e.client_identity_generation)
+                    && e.superseded_by.is_none()
+                    && e.period_captured_ms(PeriodKind::AllTime) <= scan_ms
+                    && !all_time.sessions.contains_key(&format!("pi:{}", e.session_id))
+                    && !all_time.sessions.contains_key(&format!("omp:{}", e.session_id))
+            })
+            .map(|e| e.session_id.clone())
+            .collect()
+    }
+
+    /// Record resolved fork parents (`archive.sessions[pi:id].supersededBy`).
+    pub fn set_pi_fork_parents(&mut self, parents: &BTreeMap<String, String>) -> Changes {
+        let mut changes = Changes::default();
+        for (id, parent) in parents {
+            let Some(key) = session_key("pi", id) else { continue };
+            if let Some(entry) = self.sessions.get_mut(&key) {
+                entry.superseded_by = Some(parent.clone());
+                changes.changed.insert(key);
+            }
+        }
+        changes
     }
 }
 
@@ -1205,6 +1431,9 @@ pub fn entry_to_json(entry: &Entry) -> Value {
 /// `None` when nothing usable remains (a tombstone).
 pub fn entry_from_json(raw_key: &str, value: &Value) -> Option<Entry> {
     let raw = value.as_object()?;
+    if is_reasonix_synthetic(&text(raw.get("client")), &text(raw.get("sessionId").or(raw.get("session_id"))), raw_key) {
+        return None;
+    }
     let captured_ms = raw.get("capturedAt").and_then(Value::as_str).and_then(iso_to_ms).unwrap_or(0);
     let day = text(raw.get("day"));
     let month = text(raw.get("month"));
@@ -1226,7 +1455,7 @@ pub fn entry_from_json(raw_key: &str, value: &Value) -> Option<Entry> {
                 continue;
             }
             let Some(session) = obs.get("session").and_then(|s| session_from_json(s, Some(raw_key))) else { continue };
-            if !has_session_usage(&session) {
+            if !has_session_usage(&session) || is_reasonix_synthetic(&session.client, &session.session_id, raw_key) {
                 continue;
             }
             let at = obs.get("capturedAt").and_then(Value::as_str).and_then(iso_to_ms).unwrap_or(captured_ms);
@@ -1241,6 +1470,9 @@ pub fn entry_from_json(raw_key: &str, value: &Value) -> Option<Entry> {
         let name = period_name(kind);
         let Some(source) = periods.get(name) else { continue };
         let Some(session) = session_from_json(source, Some(raw_key)) else { continue };
+        if is_reasonix_synthetic(&session.client, &session.session_id, raw_key) {
+            continue;
+        }
         let explicit_zero = source.get("totalTokens").and_then(Value::as_f64) == Some(0.0);
         if !has_session_usage(&session) && !explicit_zero {
             continue;
@@ -1267,8 +1499,18 @@ pub fn entry_from_json(raw_key: &str, value: &Value) -> Option<Entry> {
     if entry.client.is_empty() || entry.session_id.is_empty() || entry.is_empty() {
         return None;
     }
+    // Only the two legacy links survive normalization.
     if let Some(by) = raw.get("supersededBy").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-        entry.superseded_by = Some(by.to_string());
+        if is_legacy_cursor_entry(&entry) {
+            entry.superseded_by = session_key("cursor", by.strip_prefix("cursor:").unwrap_or(by));
+        }
+        if entry.client == "pi"
+            && is_pre_split(entry.client_identity_generation)
+            && let Some(id) = by.strip_prefix("omp:")
+            && let Some(parent) = session_key("omp", id)
+        {
+            entry.superseded_by = Some(parent);
+        }
     }
     Some(entry)
 }

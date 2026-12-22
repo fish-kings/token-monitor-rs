@@ -6,12 +6,21 @@
 //! (`src/shared/projectKey.js`) and `projectRowsForPeriod` / `clientGradient`
 //! (`src/electron/renderer/projectRows.js`).
 //!
-//! Not ported: NFC normalization of labels (no Unicode tables in tm-core; the
-//! scanner already emits composed paths on macOS), native project telemetry
-//! (`nativeProjects`) and paged All Time project recovery for synced devices.
+//! Labels are trimmed and NFC-normalized (`.trim().normalize('NFC')`), so a
+//! decomposed macOS path and a composed one roll up into one project.
+//!
+//! Not ported: native project telemetry (`nativeProjects`) and paged All
+//! Time project recovery for synced devices.
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
+
+use unicode_normalization::UnicodeNormalization;
+
+/// `String(label).trim().normalize('NFC')`.
+pub fn nfc_label(label: &str) -> String {
+    label.trim().nfc().collect()
+}
 
 use crate::catalog;
 use crate::usage::{Session, normalize_client_name};
@@ -36,19 +45,19 @@ pub struct ProjectRollup {
 
 /// `canonicalProjectKey`: trimmed, lower-cased label.
 pub fn canonical_project_key(value: &str) -> String {
-    value.trim().to_lowercase()
+    nfc_label(value).to_lowercase().nfc().collect()
 }
 
 /// `deterministicProjectLabel`: the smaller of two non-empty labels.
 pub fn deterministic_project_label(left: &str, right: &str) -> String {
-    let (a, b) = (left.trim(), right.trim());
+    let (a, b) = (nfc_label(left), nfc_label(right));
     if a.is_empty() {
-        return b.to_string();
+        return b;
     }
     if b.is_empty() {
-        return a.to_string();
+        return a;
     }
-    if a < b { a } else { b }.to_string()
+    if a < b { a } else { b }
 }
 
 /// An approximation of `String.prototype.localeCompare` for ids and labels:
@@ -98,7 +107,8 @@ pub fn project_rollup_from_sessions<'a>(
         if is_reasonix_synthetic(session_key, session) {
             continue;
         }
-        let label = session.project_label.trim();
+        let label = nfc_label(&session.project_label);
+        let label = label.as_str();
         let key = canonical_project_key(label);
         if key.is_empty() {
             continue;
@@ -168,7 +178,8 @@ pub fn project_rows(projects: &BTreeMap<String, ProjectRollup>, share_by: ShareB
     // Keyed by canonical key, in first-seen order.
     let mut acc: Vec<Acc> = Vec::new();
     for (raw_key, entry) in projects {
-        let name = if entry.label.trim().is_empty() { raw_key.trim() } else { entry.label.trim() };
+        let label = nfc_label(if entry.label.trim().is_empty() { raw_key } else { &entry.label });
+        let name = label.as_str();
         let key = canonical_project_key(if name.is_empty() { raw_key } else { name });
         if key.is_empty() || name.is_empty() {
             continue;
@@ -374,6 +385,7 @@ mod tests {
     fn labels_are_deterministic() {
         assert_eq!(deterministic_project_label("web", "Web"), "Web");
         assert_eq!(deterministic_project_label("", "x"), "x");
+        assert_eq!(nfc_label(" Cafe\u{301} "), "Caf\u{e9}");
         assert_eq!(canonical_project_key("  My App "), "my app");
     }
 }

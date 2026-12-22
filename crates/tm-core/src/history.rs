@@ -8,9 +8,11 @@
 //! the scanner's bucket time zone; all calendar arithmetic here works on those
 //! keys and never reads the wall clock, so callers pass `today_key`.
 //!
-//! Left out for now: `tokenComponentSummary` reconciliation and unclassified
-//! token provenance (only the Dashboard's token breakdown uses them), and the
-//! multi-device `mergeHistories` (Hub, M6).
+//! A row's `tokenComponentSummary` (written by the daily history archive)
+//! replaces the per-row cache/output split (`applyComponentSummary`), so
+//! History-derived ranges keep an exact breakdown.
+//!
+//! Left out for now: the multi-device `mergeHistories` (Hub, M6).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -254,15 +256,15 @@ fn has_disjoint_reasoning(client: &str) -> bool {
     normalize_tokscale_client_name(client).is_some_and(|c| DISJOINT_REASONING_CLIENTS.contains(&c.as_str()))
 }
 
-/// `sumTokens`
-fn sum_tokens(breakdown: Option<&Map<String, Value>>, client: &str) -> f64 {
+/// `sumTokens` (public for the daily history archive).
+pub fn sum_tokens(breakdown: Option<&Map<String, Value>>, client: &str) -> f64 {
     let Some(b) = breakdown else { return 0.0 };
     let reasoning = if has_disjoint_reasoning(client) { num(b.get("reasoning")) } else { 0.0 };
     num(b.get("input")) + num(b.get("output")) + num(b.get("cacheRead")) + num(b.get("cacheWrite")) + reasoning
 }
 
 /// `sumOutputTokens`
-fn sum_output(breakdown: Option<&Map<String, Value>>, client: &str) -> f64 {
+pub fn sum_output(breakdown: Option<&Map<String, Value>>, client: &str) -> f64 {
     let Some(b) = breakdown else { return 0.0 };
     let reasoning = if has_disjoint_reasoning(client) { num(b.get("reasoning")) } else { 0.0 };
     num(b.get("output")) + reasoning
@@ -343,11 +345,140 @@ pub fn parse_graph(raw: &Value) -> Graph {
             let model_bucket = Bucket { messages: 0, ..bucket };
             day.per_model.entry(model).or_default().add(&model_bucket);
         }
+        let summary = normalize_model_component_summary(row.get("tokenComponentSummary"), clients);
+        if let Some(applied) = apply_component_summary(summary.as_ref(), &day) {
+            applied.apply(&mut day);
+        }
         day.active_time_ms = count(first_num(row, &["activeTimeMs", "active_time_ms"]));
         contributions.push(day);
     }
     let metrics = time_metrics(raw.get("timeMetrics").or_else(|| raw.get("time_metrics")));
     Graph { contributions, time_metrics: metrics }
+}
+
+// ------------------------------------------------------------------ component summary
+
+/// One resolved component split (`componentValues`).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+struct Components {
+    cache_read: u64,
+    cache_write: u64,
+    output: u64,
+    unclassified: u64,
+}
+
+fn component_values(value: Option<&Value>, total: u64, exact: bool) -> Option<Components> {
+    let obj = value.and_then(Value::as_object);
+    let get = |k: &str| obj.map(|o| num(o.get(k))).unwrap_or(0.0).max(0.0);
+    let (cache_read, cache_write, output) = (get("cacheReadTokens"), get("cacheWriteTokens"), get("outputTokens"));
+    let total = total as f64;
+    if cache_read + cache_write + output > total {
+        return None;
+    }
+    let remainder = total - cache_read - cache_write - output;
+    let explicit = obj.and_then(|o| o.get("unclassifiedTokens")).filter(|v| !v.is_null());
+    let unclassified = remainder.min(match explicit {
+        Some(v) => num(Some(v)).max(0.0),
+        None if exact => 0.0,
+        None => remainder.max(0.0),
+    });
+    Some(Components {
+        cache_read: count(cache_read),
+        cache_write: count(cache_write),
+        output: count(output),
+        unclassified: count(unclassified),
+    })
+}
+
+struct AppliedSummary {
+    totals: Components,
+    clients: BTreeMap<String, Components>,
+    models: BTreeMap<String, Components>,
+}
+
+impl AppliedSummary {
+    fn apply(self, day: &mut Day) {
+        let set = |b: &mut Bucket, c: &Components| {
+            b.cache_read = c.cache_read;
+            b.cache_write = c.cache_write;
+            b.output = c.output;
+            b.unclassified = c.unclassified;
+        };
+        day.cache_read = self.totals.cache_read;
+        day.cache_write = self.totals.cache_write;
+        day.output = self.totals.output;
+        day.unclassified = self.totals.unclassified;
+        for (k, b) in day.per_client.iter_mut() {
+            set(b, &self.clients[k]);
+        }
+        for (k, b) in day.per_model.iter_mut() {
+            set(b, &self.models[k]);
+        }
+    }
+}
+
+/// `applyComponentSummary`: `None` when the summary does not fit the day.
+fn apply_component_summary(summary: Option<&Value>, day: &Day) -> Option<AppliedSummary> {
+    let summary = summary?.as_object()?;
+    let exact = summary.get("tokenComponentsAvailable") == Some(&Value::Bool(true));
+    let totals = component_values(Some(&Value::Object(summary.clone())), day.tokens, exact)?;
+    let map = |key: &str, buckets: &BTreeMap<String, Bucket>| -> Option<BTreeMap<String, Components>> {
+        let source = summary.get(key).and_then(Value::as_object);
+        buckets
+            .iter()
+            .map(|(k, b)| Some((k.clone(), component_values(source.and_then(|s| s.get(k)), b.tokens, exact)?)))
+            .collect()
+    };
+    Some(AppliedSummary {
+        totals,
+        clients: map("perClient", &day.per_client)?,
+        models: map("perModel", &day.per_model)?,
+    })
+}
+
+/// `normalizeTokscaleModelComponentSummary`: rename `perModel` keys the
+/// way rows' models are canonicalised; ambiguous renames drop the summary.
+pub fn normalize_model_component_summary(summary: Option<&Value>, rows: &[Value]) -> Option<Value> {
+    let summary = summary?;
+    let Some(per_model) = summary.get("perModel").and_then(Value::as_object) else {
+        return Some(summary.clone());
+    };
+    let mut renames: BTreeMap<String, String> = BTreeMap::new();
+    for row in rows {
+        let raw = ["modelId", "model", "model_id"]
+            .iter()
+            .map(|k| js_string(row.get(*k)))
+            .find(|s| !s.is_empty())
+            .unwrap_or_else(|| "unknown".into());
+        let canonical = normalize_model_for_client(&raw, &js_string(row.get("client")));
+        if renames.get(&raw).is_some_and(|c| *c != canonical) {
+            return None;
+        }
+        renames.insert(raw, canonical);
+    }
+    if renames.iter().all(|(a, b)| a == b) {
+        return Some(summary.clone());
+    }
+    let mut out: Map<String, Value> = Map::new();
+    for (model, components) in per_model {
+        let key = renames.get(model).cloned().unwrap_or_else(|| model.clone());
+        let merged = match out.get(&key) {
+            Some(prev) => {
+                let f = |k: &str| num(prev.get(k)) + num(components.get(k));
+                serde_json::json!({
+                    "cacheReadTokens": f("cacheReadTokens"),
+                    "cacheWriteTokens": f("cacheWriteTokens"),
+                    "outputTokens": f("outputTokens"),
+                    "unclassifiedTokens": f("unclassifiedTokens"),
+                })
+            }
+            None => components.clone(),
+        };
+        out.insert(key, merged);
+    }
+    let mut next = summary.as_object().cloned().unwrap_or_default();
+    next.insert("perModel".into(), Value::Object(out));
+    Some(Value::Object(next))
 }
 
 // ------------------------------------------------------------------ calendar keys
@@ -823,6 +954,27 @@ mod tests {
         assert_eq!(d.messages, 2);
         assert_eq!(g.time_metrics.unwrap().total_active_time_ms, 6135355);
         assert_eq!(g.time_metrics.unwrap().session_count, 26);
+    }
+
+    #[test]
+    fn component_summary_replaces_row_split() {
+        let raw = serde_json::json!({ "contributions": [{
+            "date": "2026-12-01",
+            "clients": [{ "client": "claude", "modelId": "m", "tokens": { "input": 100 }, "tokenComponentsAvailable": false }],
+            "tokenComponentSummary": {
+                "tokenComponentsAvailable": true, "cacheReadTokens": 60, "outputTokens": 10,
+                "perClient": { "claude": { "cacheReadTokens": 60, "outputTokens": 10 } },
+                "perModel": { "m": { "cacheReadTokens": 60, "outputTokens": 10 } }
+            }
+        }]});
+        let day = &parse_graph(&raw).contributions[0];
+        assert_eq!((day.cache_read, day.output, day.unclassified), (60, 10, 0));
+        assert_eq!(day.per_model["m"].cache_read, 60);
+        assert_eq!(day.per_client["claude"].unclassified, 0);
+        // A summary that does not fit the day is ignored.
+        let mut bad = raw.clone();
+        bad["contributions"][0]["tokenComponentSummary"]["cacheReadTokens"] = serde_json::json!(500);
+        assert_eq!(parse_graph(&bad).contributions[0].unclassified, 100);
     }
 
     #[test]

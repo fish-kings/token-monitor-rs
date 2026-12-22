@@ -74,14 +74,92 @@ impl std::fmt::Display for RunError {
 
 impl std::error::Error for RunError {}
 
+/// `RESTORE_PRIORITY_AFTER_MS`: a scan runs below normal priority for its
+/// first ten seconds only (the long-scan part), then gets its class back.
+pub const RESTORE_PRIORITY_AFTER: Duration = Duration::from_secs(10);
+
+/// `lowerSubprocessPriority` (`subprocessPriority.js`): Windows only. A child
+/// not already at or below `BELOW_NORMAL` drops to it and is restored after
+/// [`RESTORE_PRIORITY_AFTER`]. Returns whether the priority was lowered.
+/// Elsewhere a no-op, as upstream.
+pub fn lower_subprocess_priority(pid: u32) -> bool {
+    #[cfg(windows)]
+    {
+        windows_priority::lower(pid, RESTORE_PRIORITY_AFTER)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
+#[cfg(windows)]
+mod windows_priority {
+    use std::time::Duration;
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        BELOW_NORMAL_PRIORITY_CLASS, GetPriorityClass, IDLE_PRIORITY_CLASS, OpenProcess,
+        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION, SetPriorityClass,
+    };
+
+    fn with_process<R>(pid: u32, f: impl FnOnce(windows_sys::Win32::Foundation::HANDLE) -> R) -> Option<R> {
+        // SAFETY: plain Win32 calls on a handle we open and close here.
+        unsafe {
+            let handle = OpenProcess(PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle.is_null() {
+                return None;
+            }
+            let out = f(handle);
+            CloseHandle(handle);
+            Some(out)
+        }
+    }
+
+    pub fn lower(pid: u32, restore_after: Duration) -> bool {
+        // SAFETY: see `with_process`.
+        let initial = with_process(pid, |h| unsafe { GetPriorityClass(h) }).unwrap_or(0);
+        if initial == 0 || initial == IDLE_PRIORITY_CLASS || initial == BELOW_NORMAL_PRIORITY_CLASS {
+            return false;
+        }
+        let lowered =
+            with_process(pid, |h| unsafe { SetPriorityClass(h, BELOW_NORMAL_PRIORITY_CLASS) != 0 }) == Some(true);
+        if lowered {
+            let _ = std::thread::Builder::new().name("tm-priority-restore".into()).spawn(move || {
+                std::thread::sleep(restore_after);
+                // A process that already exited fails to open: nothing to do.
+                let _ = with_process(pid, |h| unsafe { SetPriorityClass(h, initial) });
+            });
+        }
+        lowered
+    }
+}
+
+/// `child_process.spawn` + wait for the report scans (`tokscaleProcess.js`):
+/// like [`Command::output`], with the child's priority lowered.
+pub fn output_lowered(cmd: &mut Command) -> std::io::Result<std::process::Output> {
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let child = cmd.spawn()?;
+    lower_subprocess_priority(child.id());
+    child.wait_with_output()
+}
+
 /// Run `cmd` to completion with stdin closed, a deadline and cancellation.
 /// `kill_tree` starts the child in its own process group (Unix) / kills the
 /// whole tree (Windows) so helpers such as `amp` die with it.
-pub fn run(
+pub fn run(cmd: Command, timeout: Duration, cancel: &CancelToken, kill_tree: bool) -> Result<ProcessOutput, RunError> {
+    run_observed(cmd, timeout, cancel, kill_tree, &mut |_| {})
+}
+
+/// [`run`], reporting the child's pid once it started (the Antigravity sync
+/// needs it to recognise its own orphaned lock). The child runs below normal
+/// priority for its first seconds ([`lower_subprocess_priority`]).
+pub fn run_observed(
     mut cmd: Command,
     timeout: Duration,
     cancel: &CancelToken,
     kill_tree: bool,
+    on_spawn: &mut dyn FnMut(u32),
 ) -> Result<ProcessOutput, RunError> {
     if cancel.is_cancelled() {
         return Err(RunError::Cancelled);
@@ -99,6 +177,8 @@ pub fn run(
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
     let mut child = cmd.spawn().map_err(RunError::Spawn)?;
+    lower_subprocess_priority(child.id());
+    on_spawn(child.id());
     let stdout = child.stdout.take().map(|mut s| {
         std::thread::spawn(move || {
             let mut buf = Vec::new();

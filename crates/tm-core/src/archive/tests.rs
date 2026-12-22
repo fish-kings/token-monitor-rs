@@ -421,13 +421,61 @@ fn multi_model_sessions_replay_their_observed_model_components() {
 
 #[test]
 fn superseded_rows_replay_only_without_their_replacement() {
+    // A legacy CSV row (`cursor-<account>-<event time>`).
+    let legacy = "cursor-acct-2026-11-01T10:00:00";
+    let key = format!("cursor:{legacy}");
     let mut archive = SessionArchive::default();
-    capture_summary(&mut archive, ScanKind::Full, &summary(Some(100), "cursor"), &at());
-    archive.sessions.get_mut("cursor:one").unwrap().superseded_by = Some("cursor:conv".into());
+    let s = UsageSummary { all_time: period(&[session("cursor", legacy, 100)]), ..Default::default() };
+    capture_summary(&mut archive, ScanKind::Partial, &s, &at());
+    let changes = archive.link_legacy_cursor(&|time, tokens| {
+        assert_eq!((time, tokens), (iso_to_ms("2026-11-01T10:00:00Z").unwrap(), 100));
+        vec!["conv".into()]
+    });
+    assert!(changes.changed.contains(&key));
     let with_replacement = UsageSummary { all_time: period(&[session("cursor", "conv", 40)]), ..Default::default() };
     assert_eq!(visible(&archive, with_replacement, &later()).all_time.totals.tokens, 40);
     assert_eq!(visible(&archive, UsageSummary::default(), &later()).all_time.totals.tokens, 100);
-    assert_eq!(reload(&archive).sessions["cursor:one"].superseded_by.as_deref(), Some("cursor:conv"));
+    assert_eq!(reload(&archive).sessions[&key].superseded_by.as_deref(), Some("cursor:conv"));
+    // A link on a non-legacy row does not survive normalization.
+    capture_summary(&mut archive, ScanKind::Partial, &summary(Some(5), "cursor"), &at());
+    archive.sessions.get_mut("cursor:one").unwrap().superseded_by = Some("cursor:conv".into());
+    assert_eq!(reload(&archive).sessions["cursor:one"].superseded_by, None);
+}
+
+#[test]
+fn provider_guards_and_pi_split() {
+    let mut archive = SessionArchive::default();
+    let s = UsageSummary {
+        all_time: period(&[
+            session("reasonix", "r1", 10),
+            session("proma", "abc@0123456789ab", 20),
+            session("pi", "shared", 30),
+            session("pi", "gone", 7),
+        ]),
+        ..Default::default()
+    };
+    capture_summary(&mut archive, ScanKind::Partial, &s, &at());
+    assert!(!archive.sessions.keys().any(|k| k.starts_with("reasonix:")));
+    for e in archive.sessions.values_mut() {
+        e.client_identity_generation = None; // pre-split rows
+    }
+    // Live omp copy of the same session id: the merged pi row is skipped;
+    // proma fork-era rows are retained but never replayed.
+    let live = UsageSummary { all_time: period(&[session("omp", "shared", 31)]), ..Default::default() };
+    let out = visible(&archive, live, &later());
+    assert_eq!(out.all_time.totals.tokens, 31 + 7);
+    assert!(archive.sessions.contains_key("proma:abc@0123456789ab"));
+    // Fork candidates: the pre-split row the scan reports under neither id.
+    let all_time = period(&[session("omp", "shared", 31)]);
+    assert_eq!(archive.legacy_pi_fork_candidates(&all_time, i64::MAX), vec!["gone".to_string()]);
+    archive.set_pi_fork_parents(&BTreeMap::from([("gone".into(), "omp:shared".into())]));
+    let reloaded = reload(&archive);
+    assert_eq!(reloaded.sessions["pi:gone"].superseded_by.as_deref(), Some("omp:shared"));
+    // A live All Time observation relabels the pre-split row.
+    let pi_live = UsageSummary { all_time: period(&[session("pi", "gone", 8)]), ..Default::default() };
+    capture_summary(&mut archive, ScanKind::Partial, &pi_live, &later());
+    assert_eq!(archive.sessions["pi:gone"].client_identity_generation, Some(CLIENT_IDENTITY_GENERATION));
+    assert_eq!(archive.sessions["pi:gone"].superseded_by, None);
 }
 
 // --- Native ranges (sessionDayArchive.test.js) ------------------------------

@@ -14,10 +14,11 @@
 //! collection; an Amp import that wrote threads requests a full usage and
 //! History scan.
 //!
+//! The Antigravity sync run (`providers/antigravity/selfSync.js`) with its
+//! owned-orphan lock cleanup and the user-confirmed lock repair.
+//!
 //! Not ported here: Cursor desktop account discovery/Keychain import (it runs
-//! `tokscale cursor login`; accounts are a later milestone) and the
-//! Antigravity sync run (its kind is tracked by the throttle so the engine can
-//! add it).
+//! `tokscale cursor login`; accounts are a later milestone).
 
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, OnceLock};
@@ -574,9 +575,15 @@ pub enum SelfSyncOutcome<T> {
 /// Every Cursor subprocess started by this process shares one FIFO lane
 /// (`withCursorLifecycle`); the engine's offline Cursor cache reads should take
 /// it too.
+static CURSOR_LANE: Mutex<()> = Mutex::new(());
+
 pub fn cursor_lifecycle_lane() -> MutexGuard<'static, ()> {
-    static LANE: Mutex<()> = Mutex::new(());
-    LANE.lock().unwrap_or_else(|e| e.into_inner())
+    CURSOR_LANE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// `cursorLifecycleBusy`: a sync/logout may be rewriting the cache.
+pub fn cursor_lifecycle_busy() -> bool {
+    matches!(CURSOR_LANE.try_lock(), Err(std::sync::TryLockError::WouldBlock))
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -784,6 +791,227 @@ pub fn sync_cursor(
             SelfSyncOutcome::Failed(failure, message)
         }
     })
+}
+
+// ---------------------------------------------------------------------------
+// Antigravity (`providers/antigravity/selfSync.js`)
+
+/// `options.timeoutMs ?? 30000`.
+pub const ANTIGRAVITY_SYNC_TIMEOUT: Duration = Duration::from_millis(30_000);
+/// `ANTIGRAVITY_SYNC_LOCK_MAX_BYTES`.
+const ANTIGRAVITY_SYNC_LOCK_MAX_BYTES: u64 = 128;
+
+/// `antigravityDataPresent`: one of the IDE data roots exists.
+pub fn antigravity_data_present(home: &Path) -> bool {
+    ["antigravity", "antigravity-ide", "antigravity-backup"].iter().any(|n| home.join(".gemini").join(n).is_dir())
+}
+
+/// `antigravitySyncLockPath`: `<tokscale config>/antigravity-cache/sync.lock`.
+pub fn antigravity_sync_lock_path() -> PathBuf {
+    crate::tokscale_config::tokscale_config_dir().join("antigravity-cache").join("sync.lock")
+}
+
+/// The exact legacy record `<pid> <unix seconds>`.
+fn parse_lock_record(record: &str) -> Option<(i64, i64)> {
+    let mut parts = record.split_whitespace();
+    let pid = parts.next()?;
+    let at = parts.next()?;
+    if parts.next().is_some() || !record.starts_with(|c: char| c.is_ascii_digit()) {
+        return None;
+    }
+    if !pid.bytes().all(|b| b.is_ascii_digit()) || !at.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some((pid.parse().ok()?, at.parse().ok()?))
+}
+
+#[cfg(unix)]
+fn file_identity(meta: &std::fs::Metadata) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt;
+    (meta.dev(), meta.ino())
+}
+
+#[cfg(not(unix))]
+fn file_identity(meta: &std::fs::Metadata) -> (u64, u64) {
+    (
+        meta.len(),
+        meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_nanos() as u64).unwrap_or(0),
+    )
+}
+
+/// Read the lock when it is a small regular file (never a symlink).
+fn read_lock(path: &Path) -> std::io::Result<Option<(std::fs::Metadata, String)>> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if !meta.is_file() || meta.file_type().is_symlink() || meta.len() > ANTIGRAVITY_SYNC_LOCK_MAX_BYTES {
+        return Ok(None);
+    }
+    Ok(Some((meta, std::fs::read_to_string(path)?)))
+}
+
+/// Re-check inode and contents right before unlinking.
+fn unlink_if_unchanged(path: &Path, first: &std::fs::Metadata, record: &str) -> std::io::Result<bool> {
+    let last = std::fs::symlink_metadata(path)?;
+    if file_identity(first) != file_identity(&last) || std::fs::read_to_string(path)? != record {
+        return Ok(false);
+    }
+    std::fs::remove_file(path)?;
+    Ok(true)
+}
+
+/// `removeOwnedAntigravitySyncLock`: after a child we terminated closed, a
+/// lock naming exactly that child and written during this spawn is our
+/// orphan.
+pub fn remove_owned_antigravity_sync_lock(path: &Path, child_pid: u32, child_started_ms: i64, now_ms: i64) -> bool {
+    let Ok(Some((meta, record))) = read_lock(path) else { return false };
+    let Some((pid, recorded)) = parse_lock_record(&record) else { return false };
+    if pid != i64::from(child_pid) {
+        return false;
+    }
+    let earliest = child_started_ms.div_euclid(1000) - 1;
+    let latest = now_ms.div_euclid(1000) + 1;
+    if recorded < earliest || recorded > latest {
+        return false;
+    }
+    unlink_if_unchanged(path, &meta, &record).unwrap_or(false)
+}
+
+/// `processIdIsAlive`.
+pub fn process_id_is_alive(pid: i64) -> bool {
+    #[cfg(unix)]
+    {
+        let Ok(pid) = i32::try_from(pid) else { return false };
+        // SAFETY: signal 0 only checks existence/permission.
+        if unsafe { libc::kill(pid, 0) } == 0 {
+            return true;
+        }
+        let err = std::io::Error::last_os_error().raw_os_error();
+        err == Some(libc::EPERM) || err == Some(libc::EACCES)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        true
+    }
+}
+
+/// `repairAntigravitySyncLock` result codes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LockRepair {
+    Repaired,
+    NotFound,
+    UnsafeLock,
+    OwnerActive,
+    RepairFailed,
+}
+
+impl LockRepair {
+    pub fn id(self) -> &'static str {
+        match self {
+            LockRepair::Repaired => "repaired",
+            LockRepair::NotFound => "not-found",
+            LockRepair::UnsafeLock => "unsafe-lock",
+            LockRepair::OwnerActive => "owner-active",
+            LockRepair::RepairFailed => "repair-failed",
+        }
+    }
+
+    pub fn ok(self) -> bool {
+        matches!(self, LockRepair::Repaired | LockRepair::NotFound)
+    }
+}
+
+/// `repairAntigravitySyncLock`: user-confirmed removal of a stale legacy
+/// lock whose owner is gone.
+pub fn repair_antigravity_sync_lock(path: &Path) -> LockRepair {
+    let read = match read_lock(path) {
+        Ok(Some(r)) => r,
+        Ok(None) => return LockRepair::UnsafeLock,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return LockRepair::NotFound,
+        Err(_) => return LockRepair::RepairFailed,
+    };
+    let (meta, record) = read;
+    let Some((pid, at)) = parse_lock_record(&record).filter(|(p, a)| *p > 0 && *a > 0) else {
+        return LockRepair::UnsafeLock;
+    };
+    let _ = at;
+    if process_id_is_alive(pid) {
+        return LockRepair::OwnerActive;
+    }
+    match unlink_if_unchanged(path, &meta, &record) {
+        Ok(true) => LockRepair::Repaired,
+        Ok(false) => LockRepair::UnsafeLock,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => LockRepair::NotFound,
+        Err(_) => LockRepair::RepairFailed,
+    }
+}
+
+/// `maybeSyncAntigravity`: with Antigravity data present, claim the
+/// throttle and run `tokscale antigravity sync` (30 s). A child we had to
+/// terminate leaves its own lock behind; that exact record is removed.
+/// `Ok(None)` when skipped, `Ok(Some(true))` on success. The caller checks
+/// that Antigravity is tracked.
+pub fn sync_antigravity(
+    tokscale: &Tokscale,
+    throttle: &SelfSyncThrottle,
+    min_interval_ms: u64,
+    home: &Path,
+    cancel: &CancelToken,
+) -> Result<Option<bool>, Cancelled> {
+    let kind = SelfSyncKind::Antigravity;
+    if cancel.is_cancelled() {
+        return Err(Cancelled);
+    }
+    if !antigravity_data_present(home) || !throttle.claim(kind, min_interval_ms) {
+        return Ok(None);
+    }
+    let attempt = throttle.begin_attempt(kind);
+    let lock = antigravity_sync_lock_path();
+    let started_ms = now_ms();
+    let mut pid = 0u32;
+    let mut cmd = tokscale.command();
+    cmd.args(["antigravity", "sync"]);
+    let run = crate::subprocess::run_observed(cmd, ANTIGRAVITY_SYNC_TIMEOUT, cancel, false, &mut |p| pid = p);
+    let terminated = matches!(run, Err(RunError::Timeout(_) | RunError::Cancelled));
+    if terminated && pid != 0 {
+        remove_owned_antigravity_sync_lock(&lock, pid, started_ms, now_ms());
+    }
+    let failure = match run {
+        Err(RunError::Cancelled) => {
+            throttle.cancel_attempt(kind, attempt);
+            return Err(Cancelled);
+        }
+        Err(RunError::Timeout(_)) => Some(SyncFailure {
+            code: "sync-timeout".into(),
+            stage: Some(FailureStage::Timeout),
+            detail_code: None,
+            exit_code: None,
+        }),
+        Err(RunError::Spawn(e)) => Some(SyncFailure {
+            code: "sync-spawn-failed".into(),
+            stage: Some(FailureStage::Spawn),
+            detail_code: classify_sync_detail_code("antigravity", &e.to_string()),
+            exit_code: None,
+        }),
+        Ok(out) if !out.success() => {
+            if std::env::var_os("TOKEN_MONITOR_COLLECTOR_LOG").is_some() {
+                let head: String = out.stderr.trim().chars().take(200).collect();
+                eprintln!("[collector] antigravity sync exited {:?}: {head}", out.code);
+            }
+            Some(SyncFailure {
+                code: "sync-exit-error".into(),
+                stage: Some(FailureStage::ProcessExit),
+                detail_code: classify_sync_detail_code("antigravity", &out.stderr),
+                exit_code: out.code.map(i64::from),
+            })
+        }
+        Ok(_) => None,
+    };
+    throttle.complete_attempt(kind, attempt, failure.as_ref());
+    Ok(Some(failure.is_none()))
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
 }
 
 // ---------------------------------------------------------------------------

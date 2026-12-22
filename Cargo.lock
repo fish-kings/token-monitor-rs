@@ -7471,6 +7471,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "tm-core",
+ "windows-sys 0.60.2",
  "zstd",
 ]
 

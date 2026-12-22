@@ -82,6 +82,14 @@ pub struct SessionArchiveHook {
     upstream: Option<PathBuf>,
     store: Mutex<Option<SessionUsageArchive>>,
     tracked: BTreeSet<String>,
+    cursor_events: crate::archive::CursorUsageEvents,
+    omp_root: PathBuf,
+}
+
+fn omp_root() -> PathBuf {
+    let home =
+        std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from).unwrap_or_default();
+    home.join(".omp").join("agent").join("sessions")
 }
 
 impl SessionArchiveHook {
@@ -93,12 +101,21 @@ impl SessionArchiveHook {
             upstream: Some(data_dir.join(UPSTREAM_FILE_NAME)),
             store: Mutex::new(None),
             tracked: tracked.iter().cloned().collect(),
+            cursor_events: crate::archive::CursorUsageEvents::new(crate::archive::CursorUsageEvents::default_dir()),
+            omp_root: omp_root(),
         }
     }
 
     /// An explicit store and optional read-only seed.
     pub fn with_paths(path: PathBuf, upstream: Option<PathBuf>, tracked: &[String]) -> Self {
-        Self { path, upstream, store: Mutex::new(None), tracked: tracked.iter().cloned().collect() }
+        Self {
+            path,
+            upstream,
+            store: Mutex::new(None),
+            tracked: tracked.iter().cloned().collect(),
+            cursor_events: crate::archive::CursorUsageEvents::new(crate::archive::CursorUsageEvents::default_dir()),
+            omp_root: omp_root(),
+        }
     }
 
     pub fn path(&self) -> &Path {
@@ -140,8 +157,14 @@ impl SessionArchiveHook {
 
     /// Replay retained sessions into the periods and the native ranges and
     /// mark what replay added `archived`.
-    fn project(&self, store: &SessionUsageArchive, summary: &mut UsageSummary, now: &tm_core::archive::Stamp) {
-        let projection = store.project(ProjectTarget::summary(summary), now);
+    fn project(
+        &self,
+        store: &SessionUsageArchive,
+        summary: &mut UsageSummary,
+        now: &tm_core::archive::Stamp,
+        fork_parents: &std::collections::BTreeMap<String, String>,
+    ) {
+        let projection = store.project_with(ProjectTarget::summary(summary), now, fork_parents);
         for kind in PeriodKind::ALL {
             let keys = projection.get(kind);
             if let Some(period) = summary.period_mut(kind) {
@@ -186,7 +209,15 @@ impl CollectorHook for SessionArchiveHook {
                 log(&format!("session archive write failed: {error:#}"));
                 return;
             }
-            self.project(store, summary, &now);
+            let full = (kind == ScanKind::Full).then_some(&summary.all_time);
+            let forks = match store.link_legacy_rows(full, now.ms, &self.cursor_events, &self.omp_root) {
+                Ok(forks) => forks,
+                Err(error) => {
+                    log(&format!("session archive link failed: {error:#}"));
+                    return;
+                }
+            };
+            self.project(store, summary, &now, &forks);
         });
     }
 
@@ -194,7 +225,7 @@ impl CollectorHook for SessionArchiveHook {
         let now = stamp_now();
         self.with_store(|store| {
             let _ = store.refresh();
-            self.project(store, summary, &now);
+            self.project(store, summary, &now, &Default::default());
         });
     }
 }
@@ -218,6 +249,10 @@ impl ScanPathsHook {
 }
 
 impl CollectorHook for ScanPathsHook {
+    fn custom_scan_paths(&self) -> Option<Vec<(String, Vec<String>)>> {
+        Some(self.roots.clone())
+    }
+
     fn watch_roots(&self, roots: &mut WatchRoots) {
         for (client, dirs) in &self.roots {
             for dir in dirs {
@@ -235,12 +270,14 @@ pub struct WslHook {
     tokscale: Arc<Tokscale>,
     options: CollectOptions,
     frozen: Mutex<Option<UsageSummary>>,
+    /// `wslStatus.detected` / `withData` of the last WSL scan.
+    observation: Mutex<Option<crate::client_health::WslObservation>>,
     cancel: CancelToken,
 }
 
 impl WslHook {
     pub fn new(tokscale: Arc<Tokscale>, options: CollectOptions) -> Self {
-        Self { tokscale, options, frozen: Mutex::new(None), cancel: CancelToken::new() }
+        Self { tokscale, options, frozen: Mutex::new(None), observation: Mutex::new(None), cancel: CancelToken::new() }
     }
 }
 
@@ -251,6 +288,10 @@ impl Drop for WslHook {
 }
 
 impl CollectorHook for WslHook {
+    fn wsl_observation(&self) -> Option<crate::client_health::WslObservation> {
+        lock(&self.observation).clone()
+    }
+
     fn after_scan(&self, tick: &TickInfo, summary: &mut UsageSummary) {
         if tick.kind == TickKind::Full || lock(&self.frozen).is_none() {
             let host = crate::wsl::RealHost;
@@ -265,6 +306,16 @@ impl CollectorHook for WslHook {
                     for (home, error) in &usage.failures {
                         log(&format!("WSL scan of {home} failed: {error}"));
                     }
+                    let with_data = usage
+                        .summary
+                        .all_time
+                        .clients
+                        .iter()
+                        .filter(|(_, t)| t.tokens > 0)
+                        .map(|(c, _)| c.clone())
+                        .collect();
+                    *lock(&self.observation) =
+                        Some(crate::client_health::WslObservation { detected: usage.detected.clone(), with_data });
                     *lock(&self.frozen) = Some(usage.summary);
                 }
                 Err(error) => log(&format!("WSL scan failed: {error}")),

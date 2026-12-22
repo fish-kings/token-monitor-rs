@@ -33,8 +33,8 @@ use crate::anchor::{ANCHOR_FILE, Anchor, AnchorWriter, Trust, anchor_trust, read
 use crate::delta::{CalendarChanged, Partitions, TickCalendar, can_target, delta_scan, full_scan};
 use crate::pricing::{PricingCatalogRefresher, pricing_revision};
 use crate::selfsync::{
-    AmpFollowUp, AmpImporter, AmpSyncResult, CursorSyncOptions, SelfSyncKind, SelfSyncThrottle, SyncSelection,
-    sync_cursor,
+    AmpFollowUp, AmpImporter, AmpSyncResult, CATCH_UP_BUSY_RETRY, CursorSyncOptions, SelfSyncKind, SelfSyncOutcome,
+    SelfSyncThrottle, SourceSyncQueue, SyncSelection, sync_antigravity, sync_cursor,
 };
 use crate::sources::{SourceEnv, WatchRoots, self_sync_roots};
 use crate::subprocess::CancelToken;
@@ -100,6 +100,12 @@ pub struct RuntimeConfig {
     pub self_sync: bool,
     /// Keep the pricing catalogs fresh in the background.
     pub pricing_refresh: bool,
+    /// Where the client-health probes resolve; `None` skips them.
+    pub health_env: Option<crate::client_health::HealthEnv>,
+    /// `dailyHistoryArchiveEnabled` (upstream: `sessionUsageArchiveEnabled
+    /// !== false`): `rs-daily-history-calendars.json`. Set by
+    /// [`RuntimeConfig::with_anchor_dir`]; `None` disables it.
+    pub daily_archive: Option<crate::daily_archive::DailyHistoryArchive>,
 }
 
 impl RuntimeConfig {
@@ -126,10 +132,13 @@ impl RuntimeConfig {
             history_interval: Duration::from_millis(crate::graph::DEFAULT_HISTORY_INTERVAL_MS),
             self_sync: false,
             pricing_refresh: false,
+            health_env: crate::client_health::HealthEnv::current(),
+            daily_archive: None,
         }
     }
 
     pub fn with_anchor_dir(mut self, dir: Option<PathBuf>) -> Self {
+        self.daily_archive = dir.as_deref().map(crate::daily_archive::DailyHistoryArchive::in_data_dir);
         self.anchor_path = dir.map(|d| d.join(ANCHOR_FILE));
         self
     }
@@ -188,6 +197,14 @@ pub trait CollectorHook: Send + Sync {
     fn preview(&self, _summary: &mut UsageSummary) {}
     /// Extra watch roots (custom scan paths).
     fn watch_roots(&self, _roots: &mut WatchRoots) {}
+    /// The normalized custom scan paths (`custom-scan-path` health checks).
+    fn custom_scan_paths(&self) -> Option<Vec<(String, Vec<String>)>> {
+        None
+    }
+    /// The last WSL observation (`wslStatus` for the health record).
+    fn wsl_observation(&self) -> Option<crate::client_health::WslObservation> {
+        None
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -200,6 +217,10 @@ pub struct TickReport {
     pub duration: Duration,
     /// Clients scanned (empty: all).
     pub scanned: Vec<String>,
+    /// `clientStatus`: `active` / `waiting` / `missing` per tracked client.
+    pub client_status: BTreeMap<String, &'static str>,
+    /// `clientHealth` (upstream wire shape; uploaded with the device record).
+    pub client_health: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -255,6 +276,10 @@ struct TickOutcome {
     /// A History run follows on the same worker (the tick stays in flight).
     history_follows: bool,
     amp_snapshot: Option<crate::selfsync::AmpCacheState>,
+    /// The source events this tick consumed and the self-syncs that failed
+    /// (`onSelfSyncFailed` → `sourceSyncQueue.restore`).
+    consumed_sync: SyncSelection,
+    failed_syncs: Vec<SelfSyncKind>,
     result: anyhow::Result<TickSuccess>,
 }
 
@@ -479,6 +504,15 @@ struct Control {
 
     amp: Option<Arc<AmpImporter>>,
     amp_in_flight: bool,
+    /// `lastActivityDays`: newest usage day per client, merged forward from
+    /// History runs and Today's period.
+    activity_days: Arc<std::sync::Mutex<BTreeMap<String, String>>>,
+    /// `sourceSyncQueue`: self-synced clients with a source event not yet
+    /// paid for by a sync, and its single catch-up timer.
+    source_queue: SourceSyncQueue<'static>,
+    catch_up_at: Option<Instant>,
+    /// `liveDailyHistoryDays`: the in-memory live-day maximum.
+    live_days: Arc<std::sync::Mutex<serde_json::Map<String, serde_json::Value>>>,
 }
 
 impl Control {
@@ -529,6 +563,10 @@ impl Control {
             force_history: false,
             amp,
             amp_in_flight: false,
+            activity_days: Arc::default(),
+            live_days: Arc::default(),
+            source_queue: SourceSyncQueue::new(SelfSyncThrottle::global()),
+            catch_up_at: None,
             config,
             tokscale,
         }
@@ -567,7 +605,7 @@ impl Control {
         }
         self.interval_loop();
         loop {
-            let wake = [self.debounce.due(), self.next_interval].into_iter().flatten().min();
+            let wake = [self.debounce.due(), self.next_interval, self.catch_up_at].into_iter().flatten().min();
             let command = match wake {
                 Some(at) => match rx.recv_timeout(at.saturating_duration_since(Instant::now())) {
                     Ok(command) => Some(command),
@@ -613,6 +651,8 @@ impl Control {
     /// its side subprocesses are cancelled.
     fn stop(&mut self) {
         self.generation += 1;
+        self.source_queue.stop();
+        self.catch_up_at = None;
         self.cancel.cancel();
         self.watcher = None;
         if let Some(mut refresher) = self.pricing_refresher.take() {
@@ -661,6 +701,13 @@ impl Control {
                     hook.preview(&mut summary);
                 }
                 self.emit(CollectorEvent::Preview { summary, full_scan_at });
+                // `archivedHistory`: the archive alone until the first graph.
+                if self.config.history_enabled
+                    && let Some(archive) = &self.config.daily_archive
+                    && let Some(history) = archive.archived_history(self.tokscale.bucket_time_zone(), &cal.day_key)
+                {
+                    self.emit(CollectorEvent::History { history, full: false });
+                }
                 // Partitions are rebuilt by the first all-client Today tick.
                 self.anchor = Some(Arc::new(saved));
                 self.partitions = None;
@@ -772,6 +819,13 @@ impl Control {
                     }
                     relevant = true;
                     for client in matched {
+                        // A raw source event: that client's synced cache is
+                        // stale (`sourceSyncQueue.record`).
+                        if let Some(kind) = SelfSyncKind::from_id(&client)
+                            && kind != SelfSyncKind::Amp
+                        {
+                            self.source_queue.record(kind);
+                        }
                         if !clients.contains(&client) {
                             clients.push(client);
                         }
@@ -798,9 +852,49 @@ impl Control {
     // ---- scheduling ----
 
     /// Self-synced clients among a watch batch's targets (`sourceSelfSync`).
+    #[cfg(test)]
     fn source_sync_for(targets: &[String]) -> SyncSelection {
         let kinds: Vec<SelfSyncKind> = targets.iter().filter_map(|c| SelfSyncKind::from_id(c)).collect();
         if kinds.is_empty() { SyncSelection::None } else { SyncSelection::Kinds(kinds) }
+    }
+
+    /// `sourceSyncQueue.takeDue(targetClients)`: the pending source events
+    /// whose floor elapsed; the rest arm the catch-up.
+    fn take_due_sources(&mut self, targets: &[String]) -> SyncSelection {
+        let kinds: Vec<SelfSyncKind> = targets.iter().filter_map(|c| SelfSyncKind::from_id(c)).collect();
+        if !targets.is_empty() && kinds.is_empty() {
+            self.rearm_catch_up();
+            return SyncSelection::None;
+        }
+        let due = self.source_queue.take_due(&kinds);
+        self.rearm_catch_up();
+        match due {
+            Some(kinds) => SyncSelection::Kinds(kinds),
+            None => SyncSelection::None,
+        }
+    }
+
+    /// `rearm()`: the catch-up fires at the earliest pending deadline.
+    fn rearm_catch_up(&mut self) {
+        self.catch_up_at = self.source_queue.catch_up_delay().map(|d| Instant::now() + d);
+    }
+
+    /// The catch-up timer: busy → retry shortly; otherwise a targeted Today
+    /// tick that syncs the due clients and rescans them (`source-sync`).
+    fn fire_catch_up(&mut self) {
+        self.catch_up_at = None;
+        if self.in_flight.is_some() {
+            self.catch_up_at = Some(Instant::now() + CATCH_UP_BUSY_RETRY);
+            return;
+        }
+        let due = self.source_queue.take_due(&[]);
+        self.rearm_catch_up();
+        if let Some(kinds) = due {
+            let targets: Vec<String> = kinds.iter().map(|k| k.id().to_string()).collect();
+            let mut request = TickRequest::new("source-sync", true, Some(targets));
+            request.source_sync = SyncSelection::Kinds(kinds);
+            self.request(request);
+        }
     }
 
     fn fire_timers(&mut self) {
@@ -809,8 +903,11 @@ impl Control {
             let targets = self.live_batch.targets(&[]);
             self.live_batch.claim(&[]);
             let mut request = TickRequest::new("watch", true, Some(targets.clone()));
-            request.source_sync = Self::source_sync_for(&targets);
+            request.source_sync = self.take_due_sources(&targets);
             self.request(request);
+        }
+        if self.catch_up_at.is_some_and(|at| at <= now) {
+            self.fire_catch_up();
         }
         if self.next_interval.is_some_and(|at| at <= now) {
             self.next_interval = None;
@@ -1010,17 +1107,42 @@ impl Control {
         let amp_snapshot =
             (kind == TickKind::Full && !self.amp_in_flight).then(|| self.amp.as_ref().map(|a| a.snapshot())).flatten();
         let force_sync = if request.explicit_full { SyncSelection::All } else { SyncSelection::None };
+        // A forced sync satisfies the source events already waiting on it.
+        let acknowledged = self.source_queue.acknowledge(&force_sync);
+        if !acknowledged.is_empty() {
+            self.rearm_catch_up();
+        }
         let source_sync = request.source_sync.clone();
+        let consumed_sync = source_sync.merge(&if acknowledged.is_empty() {
+            SyncSelection::None
+        } else {
+            SyncSelection::Kinds(acknowledged)
+        });
         let native_ranges = options.native_ranges;
         let week_starts_on = options.week_starts_on;
         let all_time_since = options.all_time_since.clone();
+        let health_env = self.config.health_env.clone();
+        let daily_archive = self.config.daily_archive.clone().filter(|_| self.config.history_enabled);
+        let live_days = self.live_days.clone();
+        let history_planned = history.is_some();
+        let anchored_today = anchored;
+        let pricing = self.pricing_revision.clone();
+        let reconcile_qoder = options.clients.iter().any(|c| c == "qoder")
+            && self
+                .config
+                .source_env
+                .as_ref()
+                .is_some_and(|e| crate::daily_archive::qoder_migration_ledger_present(&e.home));
+        let activity_days = self.activity_days.clone();
         self.in_flight = Some(request);
         let spawned = std::thread::Builder::new().name("tm-collector-tick".into()).spawn(move || {
             let started = Instant::now();
             let collected_at = info.collected_at;
-            if self_sync {
-                run_self_syncs(&tokscale, &options, &info, &force_sync, &source_sync, amp.as_deref(), &cancel);
-            }
+            let failed_syncs = if self_sync {
+                run_self_syncs(&tokscale, &options, &info, &force_sync, &source_sync, amp.as_deref(), &cancel)
+            } else {
+                Vec::new()
+            };
             for hook in hooks.iter() {
                 hook.before_scan(&info);
             }
@@ -1058,6 +1180,29 @@ impl Control {
                 for hook in hooks.iter() {
                     hook.after_scan(&info, &mut summary);
                 }
+                if let Some(archive) = &daily_archive {
+                    // Watch ticks update the in-memory maximum; full,
+                    // History and rollover ticks write it.
+                    let write = info.kind == TickKind::Full || history_planned || !anchored_today;
+                    let opts = crate::daily_archive::ArchiveOptions {
+                        time_zone: Some(tokscale.bucket_time_zone().to_string()),
+                        today_key: info.day_key.clone(),
+                        pricing_revision: Some(pricing.clone()),
+                        ..Default::default()
+                    };
+                    let known = live_days.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    match archive.retain_live(&summary.today, &known, &opts, write) {
+                        Ok(days) => *live_days.lock().unwrap_or_else(|e| e.into_inner()) = days,
+                        Err(error) if log_enabled() => {
+                            eprintln!("[collector] daily live history archive failed: {error:#}")
+                        }
+                        Err(_) => {}
+                    }
+                }
+                let (client_status, client_health) = health_env
+                    .as_ref()
+                    .map(|env| tick_health(env, &options, &hooks, &summary, &activity_days, &info))
+                    .unwrap_or_default();
                 Ok(TickSuccess {
                     report: TickReport {
                         kind: info.kind,
@@ -1066,6 +1211,8 @@ impl Control {
                         collected_at,
                         duration: started.elapsed(),
                         scanned,
+                        client_status,
+                        client_health,
                     },
                     anchor: new_anchor,
                     partitions,
@@ -1079,11 +1226,19 @@ impl Control {
                 watch_tick,
                 history_follows: history.is_some(),
                 amp_snapshot,
+                consumed_sync,
+                failed_syncs,
                 result,
             };
             let _ = tx.send(Command::TickDone(generation, Box::new(outcome)));
             if let Some(plan) = history {
-                let outcome = run_history(&tokscale, &options.clients, &cal.day_key, plan);
+                let archive = daily_archive.as_ref().map(|a| HistoryArchive {
+                    store: a,
+                    live_days: &live_days,
+                    pricing_revision: &pricing,
+                    reconcile_qoder,
+                });
+                let outcome = run_history(&tokscale, &options.clients, &cal.day_key, plan, archive);
                 let _ = tx.send(Command::HistoryDone(generation, Box::new(outcome)));
             }
         });
@@ -1095,6 +1250,14 @@ impl Control {
 
     fn finish_tick(&mut self, outcome: TickOutcome) {
         let mut retry_full = false;
+        // A failed sync did not refresh the cache: put back the source event
+        // the tick consumed for it, and let the catch-up retry.
+        for kind in &outcome.failed_syncs {
+            self.source_queue.restore(&outcome.consumed_sync, *kind);
+        }
+        if !outcome.failed_syncs.is_empty() {
+            self.rearm_catch_up();
+        }
         match outcome.result {
             Ok(success) => {
                 let anchor_changed = success.anchor.is_some();
@@ -1182,6 +1345,11 @@ impl Control {
                         history.summary.total_tokens
                     );
                 }
+                {
+                    let mut days = self.activity_days.lock().unwrap_or_else(|e| e.into_inner());
+                    *days =
+                        crate::client_health::merge_client_activity_days(&days, Some(&history), &Period::default(), "");
+                }
                 self.emit(CollectorEvent::History { history, full: outcome.full });
             }
             Err(error) => {
@@ -1216,7 +1384,8 @@ fn run_self_syncs(
     source: &SyncSelection,
     amp: Option<&AmpImporter>,
     cancel: &CancelToken,
-) {
+) -> Vec<SelfSyncKind> {
+    let mut failed = Vec::new();
     let throttle = SelfSyncThrottle::global();
     let tracked = |id: &str| options.clients.iter().any(|c| c == id);
     let scoped = |id: &str| info.targets.is_empty() || info.targets.iter().any(|c| c == id);
@@ -1240,17 +1409,104 @@ fn run_self_syncs(
         if log_enabled() {
             eprintln!("[collector] cursor sync: {outcome:?}");
         }
+        if matches!(outcome, Ok(SelfSyncOutcome::Failed(..))) {
+            failed.push(kind);
+        }
     }
+    // `maybeSyncAntigravity`.
+    if tracked("antigravity") && scoped("antigravity") {
+        let kind = SelfSyncKind::Antigravity;
+        let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from);
+        if let Some(home) = home {
+            let min = throttle.min_interval_for_tick(force, source, kind);
+            let outcome = sync_antigravity(tokscale, throttle, min, &home, cancel);
+            if log_enabled() {
+                eprintln!("[collector] antigravity sync: {outcome:?}");
+            }
+            if matches!(outcome, Ok(Some(false))) {
+                failed.push(kind);
+            }
+        }
+    }
+    failed
+}
+
+/// `deriveClientStatus` + `deriveClientHealth` for a finished scan: one
+/// source probe shared by both, after the transform (WSL merged).
+fn tick_health(
+    env: &crate::client_health::HealthEnv,
+    options: &CollectOptions,
+    hooks: &[Arc<dyn CollectorHook>],
+    summary: &UsageSummary,
+    activity_days: &std::sync::Mutex<BTreeMap<String, String>>,
+    info: &TickInfo,
+) -> (BTreeMap<String, &'static str>, Option<serde_json::Value>) {
+    use crate::client_health as health;
+    let custom = hooks.iter().find_map(|h| h.custom_scan_paths()).unwrap_or_default();
+    let wsl = hooks.iter().find_map(|h| h.wsl_observation());
+    let wsl_detected = wsl.as_ref().map(|w| w.detected.clone()).unwrap_or_default();
+    let checks = health::client_source_checks(&options.clients, env, &custom, &wsl_detected);
+    let status = health::derive_client_status(&options.clients, &summary.all_time, &checks);
+    let days = {
+        let mut days = activity_days.lock().unwrap_or_else(|e| e.into_inner());
+        *days = health::merge_client_activity_days(&days, None, &summary.today, &info.day_key);
+        days.clone()
+    };
+    let inputs = health::HealthInputs {
+        checks: &checks,
+        wsl: wsl.as_ref(),
+        observed_at_ms: Some(info.collected_at.timestamp_millis()),
+        activity_days: &days,
+        throttle: SelfSyncThrottle::global(),
+    };
+    (status, health::derive_client_health(&options.clients, &summary.all_time, &inputs))
 }
 
 /// One History graph: the whole history, or Today's bucket over the
 /// baseline (`collectHistoryOnce`).
-fn run_history(tokscale: &Tokscale, clients: &[String], day_key: &str, plan: HistoryPlan) -> HistoryOutcome {
+/// The daily archive a History run retains its graph in.
+struct HistoryArchive<'a> {
+    store: &'a crate::daily_archive::DailyHistoryArchive,
+    live_days: &'a std::sync::Mutex<serde_json::Map<String, serde_json::Value>>,
+    pricing_revision: &'a str,
+    reconcile_qoder: bool,
+}
+
+fn run_history(
+    tokscale: &Tokscale,
+    clients: &[String],
+    day_key: &str,
+    plan: HistoryPlan,
+    archive: Option<HistoryArchive<'_>>,
+) -> HistoryOutcome {
     let full = matches!(plan, HistoryPlan::Full);
     let result = (|| {
-        let raw = crate::graph::run_graph(tokscale, clients, (!full).then_some(day_key))?;
+        let mut raw = crate::graph::run_graph(tokscale, clients, (!full).then_some(day_key))?;
         if !full && !raw.get("contributions").is_some_and(serde_json::Value::is_array) {
             anyhow::bail!("Tokscale graph is missing contributions");
+        }
+        // `retainDailyHistory`: a full graph is captured and overlaid with
+        // every archived / live day (the baseline keeps the overlay, so
+        // Today-only runs inherit it).
+        if full && let Some(a) = &archive {
+            let options = crate::daily_archive::ArchiveOptions {
+                time_zone: Some(tokscale.bucket_time_zone().to_string()),
+                today_key: day_key.to_string(),
+                pricing_revision: Some(a.pricing_revision.to_string()),
+                reprice: false,
+                reconcile_qoder_history: a.reconcile_qoder,
+            };
+            let known = a.live_days.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            match a.store.retain(std::slice::from_ref(&raw), &known, &options, true) {
+                Ok((graph, live)) => {
+                    raw = graph;
+                    if a.reconcile_qoder {
+                        *a.live_days.lock().unwrap_or_else(|e| e.into_inner()) = live;
+                    }
+                }
+                Err(error) if log_enabled() => eprintln!("[collector] daily history archive failed: {error:#}"),
+                Err(_) => {}
+            }
         }
         let fresh = history::parse_graph(&raw);
         let graph = match &plan {
