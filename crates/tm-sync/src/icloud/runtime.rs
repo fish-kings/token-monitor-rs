@@ -36,10 +36,11 @@ pub const DEFAULT_WATCH_POLL_MS: u64 = 2_000;
 type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
 /// An observer callback.
 pub type Callback<T> = Arc<dyn Fn(&T) + Send + Sync>;
-/// Extra stats fields from the device records (upstream's `historyPreview`,
-/// `historyRevision`, `deviceHistoryRevision`). History aggregation lives in
-/// the Hub crate, so the host injects it. Called with no records when
-/// History is disabled.
+/// An override for the History stats fields (`historyPreview`,
+/// `historyRevision`, `deviceHistoryRevision`). By default (`None`) the
+/// runtime adds [`crate::history::history_stats`], as upstream's
+/// `buildStats` does. An override is called with no records when History is
+/// disabled.
 pub type HistoryStats = Arc<dyn Fn(&[Value]) -> Map<String, Value> + Send + Sync>;
 
 /// A change detector over the sync directories (`fs.watch` stand-in).
@@ -410,12 +411,15 @@ impl IcloudSyncRuntime {
 
     fn build_stats(&self, records: &[Value]) -> Value {
         let o = &self.inner.options;
-        let mut stats = aggregate_devices(records, o.stale_after_ms, self.now());
-        if let Some(history) = &o.history_stats {
-            let source: &[Value] = if (o.history_enabled)() { records } else { &[] };
-            if let Some(map) = stats.as_object_mut() {
-                map.extend(history(source));
-            }
+        let now = self.now();
+        let mut stats = aggregate_devices(records, o.stale_after_ms, now);
+        let enabled = (o.history_enabled)();
+        let history = match &o.history_stats {
+            Some(history) => history(if enabled { records } else { &[] }),
+            None => crate::history::history_stats(records, enabled, now),
+        };
+        if let Some(map) = stats.as_object_mut() {
+            map.extend(history);
         }
         stats["fixedRangeRevisions"] = Value::Object(self.store().fixed_range_revisions());
         stats
@@ -1010,6 +1014,14 @@ impl IcloudSyncRuntime {
     /// `getDevices()`.
     pub fn devices(&self) -> Vec<Value> {
         self.lock().records.clone()
+    }
+
+    /// `getHistory()`: the merged History of every record (none when History
+    /// is disabled).
+    pub fn history(&self) -> Value {
+        let records = self.devices();
+        let enabled = (self.inner.options.history_enabled)();
+        crate::history::aggregate_history(if enabled { records.as_slice() } else { &[] }, None, self.now())
     }
 
     /// `getStats()`.

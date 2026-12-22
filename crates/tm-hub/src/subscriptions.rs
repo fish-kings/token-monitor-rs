@@ -7,7 +7,8 @@ use std::collections::HashSet;
 
 use serde_json::{Map, Value, json};
 
-use crate::wire::json::{iso_from_ms, js_string_nullish, now_iso, now_ms, parse_ms_text, round};
+use crate::json::{iso_from_ms, js_string_nullish, now_iso, now_ms, parse_ms_text};
+use tm_sync::normalize::js_round as round;
 
 pub const SUBSCRIPTION_DOCUMENT_VERSION: i64 = 2;
 const MAX_CUSTOM_ICON_LENGTH: usize = 24 * 1024;

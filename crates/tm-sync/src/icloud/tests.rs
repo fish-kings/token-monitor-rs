@@ -922,6 +922,32 @@ fn runtime_watches_debounces_aggregates_and_keeps_state_visible() {
 }
 
 #[test]
+fn runtime_stats_carry_the_built_in_history_fields() {
+    let root = Root::new();
+    let store = Arc::new(store_for(&root, "mac-a"));
+    store_for(&root, "mac-b").write_device(&live_record("mac-b", 7), &[]).unwrap();
+    let enabled = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let flag = enabled.clone();
+    let runtime = IcloudSyncRuntime::new(RuntimeOptions {
+        history_enabled: Arc::new(move || flag.load(std::sync::atomic::Ordering::SeqCst)),
+        ..runtime_options(store)
+    });
+    runtime.start();
+    let stats = runtime.stats().unwrap();
+    assert_eq!(stats["historyPreview"]["daily"][0]["tokens"], 7);
+    assert_eq!(stats["historyRevision"].as_str().map(str::len), Some(16));
+    assert_eq!(runtime.history()["summary"]["totalTokens"], 0, "no monthly rows");
+    assert_eq!(runtime.history()["daily"][0]["tokens"], 7);
+    let device_revision = stats["deviceHistoryRevision"].clone();
+    enabled.store(false, std::sync::atomic::Ordering::SeqCst);
+    runtime.reconcile();
+    let stats = runtime.stats().unwrap();
+    assert_eq!(stats["historyPreview"]["daily"], json!([]));
+    assert_eq!(stats["deviceHistoryRevision"], device_revision, "the device revision covers every record");
+    runtime.stop();
+}
+
+#[test]
 fn runtime_publishes_the_latest_queued_snapshot_while_local_stats_stay_live() {
     let root = Root::new();
     let store = Arc::new(store_for(&root, "mac-a"));

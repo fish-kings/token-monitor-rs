@@ -10,10 +10,16 @@
 //! - [`payload`]: the upload payload and its byte-budget ladder
 //!   (`syncPayload.js`).
 //! - [`record`]: the local device record from tm-core's usage snapshot.
-//! - [`normalize`]: `normalizePeriod`/`normalizeSession`/`mergeSession`,
+//! - [`normalize`] — `normalizePeriod`/`normalizeSession`/`mergeSession`,
 //!   Tokscale row extraction, live activity, `addPeriodInto` (`usage.js`).
 //! - [`aggregate`]: `normalizeDeviceRecord`, `aggregateDevices`, period
 //!   expiry, session device sources.
+//! - [`merge`]: `mergeDeviceRecord`/`mergeSyncDeviceRecord` (untracked-client
+//!   preservation, limits-only updates), `restoreDeviceHistory`.
+//! - [`history`]: `aggregateHistory`, `mergeHistories`, `historyPreview` and
+//!   the History revisions (`history.js`).
+//! - [`limits`]: `aggregateLimits`, `mergeDeviceLimits`,
+//!   `projectLimitPlanLabels` over tm-core's limits model.
 //! - [`fixed_range`], [`fixed_range_pages`], [`fixed_range_uploads`]:
 //!   fixed-range encoding, client pages and Hub staging.
 //! - [`project_pages`]: all-time project pages (client + Hub staging).
@@ -33,8 +39,11 @@ pub mod delta;
 pub mod fixed_range;
 pub mod fixed_range_pages;
 pub mod fixed_range_uploads;
+pub mod history;
 pub mod icloud;
 pub mod interval;
+pub mod limits;
+pub mod merge;
 pub mod normalize;
 pub mod payload;
 pub mod project_pages;

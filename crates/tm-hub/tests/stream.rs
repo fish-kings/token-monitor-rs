@@ -6,8 +6,8 @@ mod common;
 
 use common::{Fixture, config, iso_ago, temp_dir, utc_today_at};
 use serde_json::{Value, json};
-use tm_hub::wire::patch::apply_stats_patch;
 use tm_hub::{Hub, HubConfig, HubError};
+use tm_sync::delta::apply_stats_patch;
 
 fn base_payload(activity_at: &str) -> Value {
     let at = utc_today_at("10:00:00.000");

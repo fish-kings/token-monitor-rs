@@ -16,6 +16,7 @@ use indexmap::IndexMap;
 use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
 
+use crate::json::{now_iso, now_ms, truthy};
 use crate::project_pages::{ProjectSnapshot, ProjectUploads, expand_project_page, project_snapshot_matches};
 use crate::store::{DocName, Loaded, Store};
 use crate::subscriptions::{
@@ -26,22 +27,22 @@ use crate::sync_content::{
     next_shared_sync_document, next_title_policy, normalize_title_policy, suspend_title_policy,
     sync_content_capability, update_title_policy,
 };
-use crate::wire::history::{aggregate_history, device_history_revision, history_preview, history_revision};
-use crate::wire::json::{now_iso, now_ms, truthy};
-use crate::wire::limits::project_limit_plan_labels;
-use crate::wire::protocol::{
-    ClientKinds, FanoutInput, SSE_BACKLOG_LIMIT_BYTES, encode_sse_event, hub_stats_content_key, prepare_sse_fanout,
-    sse_frame_for_client,
-};
-use crate::wire::upload::{UploadBaselines, UploadError};
-use crate::wire::usage::{
-    DEFAULT_STALE_AFTER_MS, DeviceRecord, aggregate_devices, merge_sync_device_record, normalize_device_record,
-    restore_device_history,
+use tm_sync::aggregate::{aggregate_device_records, normalize_device_record};
+use tm_sync::delta::{UploadBaselines, UploadError};
+use tm_sync::history::{aggregate_history, device_history_revision, history_preview, history_revision};
+use tm_sync::limits::project_limit_plan_labels;
+use tm_sync::merge::{has_session_titles, merge_sync_device_record, restore_device_history, strip_record_titles};
+use tm_sync::payload::strip_session_text_from_device_record;
+use tm_sync::protocol::{
+    FanoutInput, SSE_BACKLOG_LIMIT_BYTES, SseClientKinds, SseFrames, encode_sse_event, hub_stats_content_key,
+    prepare_sse_fanout, sse_frame_for_client,
 };
 
 /// Default file name inside the app's data directory.
 pub const DEFAULT_DATA_FILE: &str = "rs-hub.sqlite";
 pub const DEFAULT_PORT: u16 = 17321;
+/// `DEFAULT_STALE_AFTER_MS`: ten minutes.
+pub const DEFAULT_STALE_AFTER_MS: i64 = 10 * 60 * 1000;
 /// Node `res.write()` reports backpressure past its high-water mark.
 const SSE_HIGH_WATER_BYTES: usize = 64 * 1024;
 const HEARTBEAT: Duration = Duration::from_secs(30);
@@ -167,7 +168,7 @@ struct SseState {
 }
 
 pub(crate) struct State {
-    devices: IndexMap<String, DeviceRecord>,
+    devices: IndexMap<String, Value>,
     subscriptions: Value,
     sync_settings: IndexMap<String, Value>,
     title_policies: IndexMap<String, Value>,
@@ -281,19 +282,19 @@ impl Hub {
     }
 
     fn stats_locked(&self, state: &State) -> Value {
-        let records: Vec<&DeviceRecord> = state.devices.values().collect();
         let stale = self.inner.config.stale_after_ms;
-        let mut stats = aggregate_devices(&records, stale, now_ms());
-        let history = aggregate_history(&records);
+        let now = now_ms();
+        let mut stats = aggregate_device_records(state.devices.values(), stale.max(0) as u64, now);
+        let history = aggregate_history(state.devices.values(), None, now);
         stats["staleAfterMs"] = json!(stale);
         stats["historyPreview"] = history_preview(&history);
         stats["historyRevision"] = json!(history_revision(&history));
-        stats["deviceHistoryRevision"] = json!(device_history_revision(&records));
+        stats["deviceHistoryRevision"] = json!(device_history_revision(state.devices.values()));
         let revisions: Map<String, Value> = state
             .project_pages
             .iter()
             .filter(|(id, snapshot)| {
-                project_snapshot_matches(state.devices.get(*id).map(|d| &d.meta), Some(&snapshot.revision))
+                project_snapshot_matches(state.devices.get(*id).and_then(Value::as_object), Some(&snapshot.revision))
             })
             .map(|(id, snapshot)| (id.clone(), json!(snapshot.revision)))
             .collect();
@@ -313,13 +314,13 @@ impl Hub {
     /// `getHistory()`
     pub fn get_history(&self) -> Value {
         let state = self.lock();
-        aggregate_history(&state.devices.values().collect::<Vec<_>>())
+        aggregate_history(state.devices.values(), None, now_ms())
     }
 
     /// `getDevices()` with shared plan labels projected (`GET /api/devices`).
     pub fn get_devices(&self) -> Value {
         let state = self.lock();
-        let mut out = json!({"devices": state.devices.values().map(DeviceRecord::to_value).collect::<Vec<_>>()});
+        let mut out = json!({"devices": state.devices.values().collect::<Vec<_>>()});
         project_limit_plan_labels(&mut out, settings_doc(&state, "limitAccountPresentation").get("value"));
         out
     }
@@ -383,14 +384,14 @@ impl Hub {
     /// `ingest(payload)`: the direct in-process ingest for the local device.
     pub fn ingest(&self, payload: &Value) -> Result<Value, HubError> {
         let mut payload = payload.clone();
-        crate::wire::json::js_normalize(&mut payload);
+        crate::json::js_normalize(&mut payload);
         let mut state = self.lock();
         if state.stopping {
             return Err(HubError::Stopping);
         }
         let record = self.ingest_record(&mut state, &payload, false)?;
         self.after_ingest(state);
-        Ok(record.to_value())
+        Ok(record)
     }
 
     /// `restoreHistory(payload)`
@@ -398,7 +399,7 @@ impl Hub {
         let mut state = self.lock();
         let record = self.ingest_record(&mut state, payload, true)?;
         self.after_ingest(state);
-        Ok(record.to_value())
+        Ok(record)
     }
 
     pub(crate) fn after_ingest(&self, state: MutexGuard<'_, State>) {
@@ -412,13 +413,13 @@ impl Hub {
         state: &mut State,
         payload: &Value,
         history_only: bool,
-    ) -> Result<DeviceRecord, HubError> {
+    ) -> Result<Value, HubError> {
         let id = payload
             .get("deviceId")
             .filter(|v| truthy(Some(v)))
             .or_else(|| payload.get("id").filter(|v| truthy(Some(v))));
         let Some(id) = id else { return Err(HubError::DeviceIdRequired) };
-        let device_id = crate::wire::json::js_string(Some(id));
+        let device_id = tm_sync::delta::js_string(id);
         if !history_only {
             state.uploads.forget(&device_id);
         }
@@ -437,8 +438,8 @@ impl Hub {
             merge_sync_device_record(previous.as_ref(), &Value::Object(incoming), preserve, now_ms())
         };
         let previous_pages = state.project_pages.get(&device_id).cloned();
-        let key = record.device_id().to_string();
-        let mut docs = vec![(device_docs(&key), Some(record.to_value()))];
+        let key = record.get("deviceId").and_then(Value::as_str).unwrap_or("unknown").to_string();
+        let mut docs = vec![(device_docs(&key), Some(record.clone()))];
         if record.get("projectsEnabled") == Some(&Value::Bool(false))
             && state.project_pages.shift_remove(&device_id).is_some()
         {
@@ -542,8 +543,8 @@ impl Hub {
         let scrub = !request.enabled || (request.claim && previous_owner != request.owner.as_deref());
         let mut docs = vec![(DocName::Section("syncTitlePolicies", device_id.into()), Some(next.clone()))];
         if scrub && let Some(device) = state.devices.get_mut(device_id) {
-            device.strip_titles();
-            docs.push((device_docs(device_id), Some(device.to_value())));
+            strip_record_titles(device);
+            docs.push((device_docs(device_id), Some(device.clone())));
         }
         if let Err(error) = self.persist_now(&mut state, docs) {
             match previous {
@@ -596,7 +597,7 @@ impl Hub {
         else {
             return Ok((409, false));
         };
-        let device = state.devices.get(device_id).map(|d| d.meta.clone());
+        let device = state.devices.get(device_id).and_then(Value::as_object).cloned();
         let result = state.project_uploads.accept(device_id, &expanded, device.as_ref(), published.as_ref());
         let Some(snapshot) = result.snapshot else { return Ok((result.status, result.complete)) };
         let flat: Vec<Value> = snapshot.pages.iter().flatten().cloned().collect();
@@ -629,7 +630,7 @@ impl Hub {
             state.title_policies.get(device_id),
             payload.get("sessionTitleSyncGeneration"),
         );
-        let stripped = crate::wire::usage::strip_session_text(payload, preserve);
+        let stripped = strip_session_text_from_device_record(payload, preserve);
         state.uploads.commit(device_id, &stripped)
     }
 
@@ -717,8 +718,8 @@ impl Hub {
 
     // -- streaming ----------------------------------------------------------
 
-    fn client_kinds(state: &State) -> ClientKinds {
-        let mut kinds = ClientKinds::default();
+    fn client_kinds(state: &State) -> SseClientKinds {
+        let mut kinds = SseClientKinds::default();
         for client in &state.sse.clients {
             if client.delta {
                 kinds.has_delta_clients = true;
@@ -754,12 +755,16 @@ impl Hub {
         true
     }
 
-    fn fanout(state: &mut State, frames: &crate::wire::protocol::Frames) {
+    fn fanout(state: &mut State, frames: &SseFrames) {
         for client in &mut state.sse.clients {
-            let frame =
-                sse_frame_for_client(frames, client.delta, client.freshness, client.stream_revision).to_string();
+            let kind = tm_sync::protocol::SseClient {
+                freshness_events: client.freshness,
+                delta_events: client.delta,
+                stream_revision: client.stream_revision,
+            };
+            let frame = sse_frame_for_client(frames, &kind).to_string();
             if Self::write_frame(client, &frame) && client.delta {
-                client.stream_revision = Some(frames.revision);
+                client.stream_revision = frames.revision;
             }
         }
     }
@@ -767,7 +772,7 @@ impl Hub {
     fn run_fanout(&self, state: &mut State, reason: &str, stats: &Value, allow_freshness: bool) {
         state.sse.stream_revision += 1;
         let at = now_iso();
-        let frames = prepare_sse_fanout(FanoutInput {
+        let frames = prepare_sse_fanout(&FanoutInput {
             reason,
             stats,
             at: &at,
@@ -943,7 +948,7 @@ fn settings_doc(state: &State, kind: &str) -> Value {
 
 fn project_pages_for<'a>(state: &'a State, device_id: &str) -> Option<&'a ProjectSnapshot> {
     let snapshot = state.project_pages.get(device_id)?;
-    project_snapshot_matches(state.devices.get(device_id).map(|d| &d.meta), Some(&snapshot.revision))
+    project_snapshot_matches(state.devices.get(device_id).and_then(Value::as_object), Some(&snapshot.revision))
         .then_some(snapshot)
 }
 
@@ -952,7 +957,7 @@ fn doc_value(state: &State, name: &DocName) -> Option<Value> {
         DocName::Root => Some(root_doc()),
         DocName::Subscriptions => Some(state.subscriptions.clone()),
         DocName::Section(section, id) => match *section {
-            "devices" => state.devices.get(id).map(DeviceRecord::to_value),
+            "devices" => state.devices.get(id).cloned(),
             "projectPages" => state.project_pages.get(id).map(ProjectSnapshot::to_value),
             "syncSettings" => state.sync_settings.get(id).cloned(),
             "syncTitlePolicies" => state.title_policies.get(id).cloned(),
@@ -983,8 +988,8 @@ fn prepare_store(state: &mut State, loaded: Loaded, server_titles: bool) -> Vec<
     for (id, value) in sections.remove("devices").unwrap_or_default() {
         let mut record = normalize_device_record(&value, now);
         let keep_titles = server_titles && normalize_title_policy(state.title_policies.get(&id)).0;
-        if !keep_titles && record.has_session_titles() {
-            record.strip_titles();
+        if !keep_titles && has_session_titles(&record) {
+            strip_record_titles(&mut record);
             changed.push(device_docs(&id));
         }
         state.devices.insert(id, record);

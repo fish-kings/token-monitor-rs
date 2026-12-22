@@ -4,7 +4,7 @@
 
 use serde_json::{Map, Value, json};
 
-use crate::wire::json::{now_iso, safe_integer};
+use crate::json::{now_iso, safe_integer};
 
 pub const SHARED_SYNC_KINDS: [&str; 3] = ["modelAliases", "customPricing", "limitAccountPresentation"];
 const RATE_KEYS: [&str; 5] = ["inputPerM", "outputPerM", "cacheReadPerM", "cacheWritePerM", "cacheWrite1hPerM"];
@@ -59,7 +59,7 @@ fn alias_key(value: &str) -> String {
 }
 
 fn by_key(a: &str, b: &str) -> std::cmp::Ordering {
-    crate::wire::json::js_cmp(a, b)
+    crate::json::js_cmp(a, b)
 }
 
 /// `normalizeAccountDisplayName`

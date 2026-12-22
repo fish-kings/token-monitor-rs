@@ -482,7 +482,7 @@ fn entries(v: Option<&Value>) -> Vec<(String, Value)> {
 // ---------------------------------------------------------------- unpriced
 
 /// `addUnpricedTokens(target, source, maximum)`.
-fn add_unpriced_tokens(target: &mut Value, source: &Value, maximum: f64) {
+pub(crate) fn add_unpriced_tokens(target: &mut Value, source: &Value, maximum: f64) {
     let c = count(source.get("unpricedTokens")).min(maximum);
     if c > 0.0 {
         add(target, "unpricedTokens", c);
@@ -494,7 +494,7 @@ fn unpriced_map_total(map: Option<&Value>) -> f64 {
 }
 
 /// `mergeUnpricedMaps(target, source)`.
-fn merge_unpriced_maps(target: &mut Value, source: &Value) {
+pub(crate) fn merge_unpriced_maps(target: &mut Value, source: &Value) {
     for field in ["clientUnpricedTokens", "modelUnpricedTokens"] {
         let mut remaining = (num(target, "unpricedTokens") - unpriced_map_total(target.get(field))).max(0.0);
         for (raw, value) in entries(source.get(field)) {

@@ -20,13 +20,16 @@ use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::hub::{Hub, HubConfig, HubError, current_hub_build, normalize_hub_host_https_url, resolve_bind_host};
+use crate::json::{js_normalize, now_iso, truthy};
 use crate::sync_content::parse_title_policy_request;
-use crate::wire::json::{js_normalize, now_iso};
-use crate::wire::protocol::{
-    HUB_RESPONSE_HEADER, HUB_STREAM_HEADER, JSON_COMPRESSION_MIN_BYTES, MAX_JSON_BODY_BYTES, UPLOAD_HEADER,
-    UPLOAD_VERSION, accepts_encoding, wants_delta_events, wants_freshness_events, wants_minimal_response,
+use tm_sync::delta::{MAX_JSON_BODY_BYTES, UPLOAD_HEADER, UPLOAD_VERSION};
+use tm_sync::protocol::{
+    HUB_RESPONSE_HEADER, HUB_STREAM_HEADER, accepts_encoding, wants_delta_events, wants_freshness_events,
+    wants_minimal_response,
 };
 
+/// `JSON_COMPRESSION_MIN_BYTES`: responses below 1 KiB are sent uncompressed.
+const JSON_COMPRESSION_MIN_BYTES: usize = 1024;
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 const ALLOW_HEADERS: &str = "authorization,content-type,x-token-monitor-secret,x-token-monitor-response,x-token-monitor-stream,x-token-monitor-upload,x-token-monitor-fixed-ranges";
 
@@ -388,12 +391,12 @@ async fn ingest_response(hub: &Hub, headers: &HeaderMap, path: &str, body: Body)
         Ok(record) => record,
         Err(error) => return error_response(headers, error),
     };
-    let device_id = record.device_id().to_string();
+    let device_id = record.get("deviceId").and_then(Value::as_str).unwrap_or("unknown").to_string();
     let upload = (delta || header_str(headers, UPLOAD_HEADER) == UPLOAD_VERSION)
         .then(|| hub.commit_upload(&mut state, &device_id, &payload))
         .flatten();
     let mut response = json!({"ok": true, "deviceId": device_id});
-    if record.get("allTimeProjectsRevision").is_some_and(|v| crate::wire::json::truthy(Some(v))) {
+    if record.get("allTimeProjectsRevision").is_some_and(|v| truthy(Some(v))) {
         response["allTimeProjectPages"] = json!(1);
         response["allTimeProjectsRevision"] = hub.project_revision_for(&state, &device_id);
     }
@@ -402,7 +405,7 @@ async fn ingest_response(hub: &Hub, headers: &HeaderMap, path: &str, body: Body)
     }
     let history = payload.get("history");
     if history.and_then(|h| h.get("dailyTotalsOmitted")).and_then(Value::as_f64).is_some_and(|n| n > 0.0)
-        && history.and_then(|h| h.get("dailyTotalsRevision")).is_some_and(|v| crate::wire::json::truthy(Some(v)))
+        && history.and_then(|h| h.get("dailyTotalsRevision")).is_some_and(|v| truthy(Some(v)))
         && history.and_then(|h| h.get("dailyTotalsRevision"))
             == record.get("history").and_then(|h| h.get("dailyTotalsRevision"))
         && record.get("history").and_then(|h| h.pointer("/summary/activeDaysComplete")) == Some(&Value::Bool(true))

@@ -4,7 +4,8 @@ use std::collections::HashMap;
 
 use serde_json::{Value, json};
 
-use crate::wire::json::{json_len, now_ms};
+use crate::json::now_ms;
+use tm_sync::delta::json_bytes as json_len;
 
 pub const MAX_PROJECT_PAGES: usize = 32;
 /// `FIXED_RANGE_PAGE_BYTES` (512 KiB of rows per page).
@@ -50,7 +51,7 @@ pub fn expand_project_page(
     base_revision: Option<&str>,
     base_rows: Option<&Vec<Value>>,
 ) -> Option<Value> {
-    if !crate::wire::json::truthy(payload.get("baseRevision")) {
+    if !crate::json::truthy(payload.get("baseRevision")) {
         return Some(payload.clone());
     }
     let changes = payload.get("changes")?.as_array()?;
@@ -179,7 +180,7 @@ impl ProjectUploads {
         let mut last_key = staged.last_key.clone();
         for row in rows {
             let key = row[0].as_str().unwrap_or("");
-            if crate::wire::json::js_cmp(key, &last_key) != std::cmp::Ordering::Greater {
+            if crate::json::js_cmp(key, &last_key) != std::cmp::Ordering::Greater {
                 return status(400);
             }
             last_key = key.to_string();

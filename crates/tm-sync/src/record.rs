@@ -31,6 +31,28 @@ pub fn js_number(value: f64) -> Value {
     }
 }
 
+/// Rewrites integral floats as integers throughout `value`, so typed values
+/// (tm-core's `f64` fields) serialize the way `JSON.stringify` writes them.
+pub fn js_normalize_numbers(value: &mut Value) {
+    match value {
+        Value::Number(n) if n.is_f64() => {
+            if let Some(f) = n.as_f64() {
+                *value = js_number(f);
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(js_normalize_numbers),
+        Value::Object(map) => map.values_mut().for_each(js_normalize_numbers),
+        _ => {}
+    }
+}
+
+/// A limits summary as wire JSON (integral numbers without `.0`).
+pub fn limits_json(summary: &tm_core::limits::model::LimitsSummary) -> Value {
+    let mut value = summary.to_value();
+    js_normalize_numbers(&mut value);
+    value
+}
+
 /// `Number(cost.toFixed(6))`.
 pub fn round6(value: f64) -> f64 {
     (value * 1e6).round() / 1e6

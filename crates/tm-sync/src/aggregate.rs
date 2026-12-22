@@ -4,14 +4,15 @@
 //! `normalizePeriodWindows` (IANA zones validated with `chrono-tz`, like
 //! `Intl.DateTimeFormat`) and `aggregateDevices`, on top of
 //! [`crate::normalize`] (`normalizePeriod`, `addPeriodInto`) and
-//! `tm_core::limits::model::aggregate_limits`. Also `sessionDeviceSources.js`.
+//! [`crate::limits::aggregate_limits`]. Also `sessionDeviceSources.js`.
 //!
-//! `clientHealth` is carried through when it is an object (upstream's
-//! `clientHealth.js` validator is not ported yet); `history` follows
-//! `coerceHistory`. Pure: no HTTP, shared with the Hub server.
+//! `clientHealth` keeps the record shape and drops unusable client entries
+//! (upstream's full `clientHealth.js` validator is not ported yet); `history`
+//! follows [`crate::history::coerce_history`]. Pure: no HTTP, shared with the
+//! Hub server.
 
 use serde_json::{Map, Value, json};
-use tm_core::limits::model::{DeviceLimits, aggregate_limits, normalize_limits_summary};
+use tm_core::limits::model::{DeviceLimits, normalize_limits_summary};
 
 use crate::delta::{js_string, truthy};
 use crate::interval::{normalize_interval_value, stale_after_ms_for_sync_upload};
@@ -21,6 +22,7 @@ use crate::normalize::{
 };
 use crate::payload::PERIODS;
 
+pub use crate::history::coerce_history;
 pub use crate::normalize::{merge_periods, normalize_period};
 
 fn timestamp_ms(value: Option<&Value>) -> Option<i64> {
@@ -97,26 +99,6 @@ pub fn normalize_period_windows(value: &Value) -> Option<Value> {
     Some(Value::Object(out))
 }
 
-/// `coerceHistory`.
-pub fn coerce_history(raw: &Value) -> Value {
-    let arr = |k: &str| raw.get(k).filter(|v| v.is_array()).cloned().unwrap_or_else(|| json!([]));
-    let mut h = json!({ "daily": arr("daily"), "monthly": arr("monthly"),
-        "summary": raw.get("summary").filter(|v| v.is_object()).cloned().unwrap_or_else(|| json!({})) });
-    if let Some(t) = raw.get("dailyTotals").filter(|v| v.is_array()) {
-        h["dailyTotals"] = t.clone();
-    }
-    if let Some(o) = raw.get("dailyTotalsOmitted").filter(|v| v.as_f64().is_some_and(f64::is_finite)) {
-        h["dailyTotalsOmitted"] = o.clone();
-    }
-    if let Some(r) = raw.get("dailyTotalsRevision").and_then(Value::as_str)
-        && r.len() == 64
-        && r.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    {
-        h["dailyTotalsRevision"] = json!(r);
-    }
-    h
-}
-
 fn client_list(value: Option<&Value>) -> Vec<Value> {
     value
         .and_then(Value::as_array)
@@ -140,6 +122,30 @@ pub fn normalize_tracked_clients(value: Option<&Value>) -> Value {
     Value::Array(out)
 }
 
+/// `normalizeClientHealth` (shape only): a plain object whose `clients` is a
+/// plain object of per-client objects, keyed by canonical client id; `None`
+/// when no usable client entry remains.
+fn normalize_client_health(value: &Value) -> Option<Value> {
+    let clients = value.as_object()?.get("clients")?.as_object()?;
+    let mut filtered = Map::new();
+    for (raw, entry) in clients {
+        if raw.chars().count() > 64 || raw == "__proto__" || !entry.is_object() {
+            continue;
+        }
+        if let Some(id) = normalize_client_name(Some(&json!(raw)))
+            && !filtered.contains_key(&id)
+        {
+            filtered.insert(id, entry.clone());
+        }
+    }
+    if filtered.is_empty() {
+        return None;
+    }
+    let mut out = value.clone();
+    out["clients"] = Value::Object(filtered);
+    Some(out)
+}
+
 /// `normalizeDeviceRecord(record)`.
 pub fn normalize_device_record(record: &Value, now_ms: i64) -> Value {
     let get = |k: &str| record.get(k);
@@ -155,14 +161,17 @@ pub fn normalize_device_record(record: &Value, now_ms: i64) -> Value {
     n.insert("agentVersion".into(), get("agentVersion").filter(|v| truthy(v)).cloned().unwrap_or_else(|| json!("")));
     n.insert("agentRuntime".into(), json!(string("agentRuntime")));
     n.insert("periods".into(), json!({}));
-    n.insert("limits".into(), normalize_limits_summary(get("limits").unwrap_or(&Value::Null)).to_value());
+    n.insert(
+        "limits".into(),
+        crate::record::limits_json(&normalize_limits_summary(get("limits").unwrap_or(&Value::Null))),
+    );
     if get("osName").is_some() {
         n.insert("osName".into(), json!(string("osName").trim().chars().take(64).collect::<String>()));
     }
-    if get("deviceKind").is_some() {
-        let id = string("deviceKind");
-        let known = tm_core::device::DeviceKind::ALL.iter().any(|k| k.id() == id);
-        n.insert("deviceKind".into(), json!(if known { id } else { "computer".into() }));
+    if let Some(kind) = get("deviceKind") {
+        // `normalizeDeviceKind`: an exact known id, else "computer".
+        let known = kind.as_str().filter(|id| tm_core::device::DeviceKind::ALL.iter().any(|k| k.id() == *id));
+        n.insert("deviceKind".into(), json!(known.unwrap_or("computer")));
     }
     if get("osVersion").is_some() {
         n.insert("osVersion".into(), json!(string("osVersion").trim().chars().take(128).collect::<String>()));
@@ -182,8 +191,8 @@ pub fn normalize_device_record(record: &Value, now_ms: i64) -> Value {
             .collect();
         n.insert("clientStatus".into(), Value::Object(status));
     }
-    if let Some(h) = get("clientHealth").filter(|h| h.is_object()) {
-        n.insert("clientHealth".into(), h.clone());
+    if let Some(h) = get("clientHealth").and_then(normalize_client_health) {
+        n.insert("clientHealth".into(), h);
     }
     if let Some(v) = get("wslStatus") {
         let state = v
@@ -269,6 +278,16 @@ const ROW_FIELDS: [&str; 11] = [
 
 /// `aggregateDevices(devices, staleAfterMs, nowMs)`.
 pub fn aggregate_devices(devices: &[Value], stale_after_ms: u64, now_ms: i64) -> Value {
+    aggregate_device_records(devices, stale_after_ms, now_ms)
+}
+
+/// [`aggregate_devices`] over any sequence of records (the Hub keeps its
+/// records in a map).
+pub fn aggregate_device_records<'a>(
+    devices: impl IntoIterator<Item = &'a Value>,
+    stale_after_ms: u64,
+    now_ms: i64,
+) -> Value {
     let mut periods: Vec<(Value, PeriodState)> =
         PERIODS.iter().map(|_| (empty_period(), PeriodState::default())).collect();
     let mut rows: Vec<Value> = Vec::new();
@@ -336,7 +355,7 @@ pub fn aggregate_devices(devices: &[Value], stale_after_ms: u64, now_ms: i64) ->
         });
         rows.push(Value::Object(row));
     }
-    rows.sort_by(|a, b| js_string(&a["deviceId"]).cmp(&js_string(&b["deviceId"])));
+    rows.sort_by(|a, b| tm_core::projects::locale_cmp(&js_string(&a["deviceId"]), &js_string(&b["deviceId"])));
     let mut out = Map::new();
     out.insert("updatedAt".into(), json!(iso(now_ms)));
     let mut period_map = Map::new();
@@ -347,14 +366,7 @@ pub fn aggregate_devices(devices: &[Value], stale_after_ms: u64, now_ms: i64) ->
     out.insert("periods".into(), Value::Object(period_map));
     out.insert("devices".into(), Value::Array(rows));
     out.insert("projectsIncomplete".into(), json!(projects_incomplete));
-    // Aggregated rows always carry `stale` (tm-core omits `false`).
-    let mut limits = aggregate_limits(&limit_rows, stale_after_ms, now_ms).to_value();
-    for row in limits.get_mut("providers").and_then(Value::as_array_mut).into_iter().flatten() {
-        if row.get("stale").is_none() {
-            row["stale"] = json!(false);
-        }
-    }
-    out.insert("limits".into(), limits);
+    out.insert("limits".into(), crate::limits::aggregate_limits_value(&limit_rows, stale_after_ms, now_ms));
     if !session_omitted.is_empty() {
         out.insert("sessionDetailsOmitted".into(), Value::Object(session_omitted));
     }

@@ -7537,6 +7537,7 @@ dependencies = [
  "anyhow",
  "chrono",
  "chrono-tz",
+ "indexmap",
  "reqwest",
  "serde",
  "serde_json",
@@ -7553,14 +7554,20 @@ name = "token-monitor"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-channel",
  "chrono",
+ "getrandom 0.3.4",
  "gpui-kit",
+ "iana-time-zone",
+ "libc",
  "rust-embed",
  "serde_json",
  "sys-locale",
  "tm-collector",
  "tm-core",
+ "tm-hub",
  "tm-limits",
+ "tm-sync",
 ]
 
 [[package]]

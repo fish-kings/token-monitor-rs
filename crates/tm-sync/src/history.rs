@@ -1,15 +1,59 @@
-//! Retained History on the Hub — upstream `src/shared/history.js`
+//! Retained History across devices — upstream `src/shared/history.js`
 //! (`coerceHistory`, `mergeHistories`, `historyPreview`, `historyRevision`,
-//! `deviceHistoryRevision`) and `aggregateHistory` from `usage.js`.
+//! `deviceHistoryRevision`) and `usage.js` (`historyWithAvailability`,
+//! `normalizeRecordHistoryFields`, `aggregateHistory`).
+//!
+//! Shared by the Hub server (`GET /api/history`, the `/api/stats` History
+//! fields) and the iCloud runtime. Pure: no HTTP. Records may be raw wire
+//! payloads or normalized device records.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Map, Value, json};
 
-use super::json::{as_number, js_cmp, local_day_key, now_ms, num, truthy, utc_day_key};
-use super::usage::{DeviceRecord, is_period_expired};
+use crate::aggregate::{is_period_expired, normalize_period_windows};
+use crate::delta::{js_string, truthy};
+use crate::normalize::{as_number, as_number_or, iso, js_round};
+use crate::record::js_number as num;
 
 const DEFAULT_CAP_DAYS: i64 = 370;
+
+fn count(value: Option<&Value>) -> f64 {
+    js_round(as_number(value)).max(0.0)
+}
+
+fn js_str(value: Option<&Value>) -> String {
+    value.map(js_string).unwrap_or_default()
+}
+
+/// `String(value ?? '')`.
+fn js_string_nullish(value: Option<&Value>) -> String {
+    match value {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::Bool(b)) => b.to_string(),
+        Some(Value::Number(n)) => n.to_string(),
+        Some(other) => js_string(other),
+    }
+}
+
+/// JS string comparison (`<`) is by UTF-16 code units.
+fn js_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    a.encode_utf16().cmp(b.encode_utf16())
+}
+
+fn utc_day_key(ms: i64) -> String {
+    iso(ms).get(..10).unwrap_or_default().to_string()
+}
+
+/// `localDayKey()` on this machine.
+fn local_day_key() -> String {
+    chrono::Local::now().format("%Y-%m-%d").to_string()
+}
+
+/// `calendarDayKey`: a real calendar day or nothing.
+fn calendar_day_key(value: &str) -> bool {
+    value.len() == 10 && chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d").is_ok()
+}
 
 fn n(value: Option<&Value>) -> f64 {
     // history.js `num`: Number(value) when finite, else 0.
@@ -22,7 +66,7 @@ fn n(value: Option<&Value>) -> f64 {
 }
 
 fn unpriced(value: &Value) -> f64 {
-    super::json::count(value.get("unpricedTokens"))
+    count(value.get("unpricedTokens"))
 }
 
 fn add_unpriced(target: &mut Map<String, Value>, source: &Value) {
@@ -119,7 +163,7 @@ fn add_breakdown(target: &mut Map<String, Value>, source: Option<&Value>, client
 fn compact_daily_totals(days: impl IntoIterator<Item = Value>) -> Vec<Value> {
     let mut by_date: BTreeMap<String, (f64, f64, f64)> = BTreeMap::new();
     for day in days {
-        let date: String = super::json::js_string(day.get("date")).chars().take(10).collect();
+        let date: String = js_str(day.get("date")).chars().take(10).collect();
         if date.is_empty() {
             continue;
         }
@@ -156,7 +200,7 @@ fn streaks(days: &[Value], today: &str) -> (i64, i64) {
     let active: BTreeSet<String> = days
         .iter()
         .filter(|d| n(d.get("tokens")) > 0.0)
-        .map(|d| super::json::js_string(d.get("date")).chars().take(10).collect())
+        .map(|d| js_str(d.get("date")).chars().take(10).collect())
         .collect();
     let mut current = 0;
     let mut cursor: String = today.chars().take(10).collect();
@@ -180,7 +224,7 @@ pub fn merge_histories(list: &[Value], today: &str) -> Value {
     let mut by_date: BTreeMap<String, Map<String, Value>> = BTreeMap::new();
     for h in list {
         for d in h.get("daily").and_then(Value::as_array).into_iter().flatten() {
-            let date = super::json::js_string_nullish(d.get("date"));
+            let date = js_string_nullish(d.get("date"));
             let cur = by_date.entry(date.clone()).or_insert_with(|| {
                 json!({"date": d.get("date").cloned().unwrap_or(Value::Null), "tokens": 0, "cost": 0, "messages": 0, "activeTimeMs": 0,
                     "cacheReadTokens": 0, "cacheWriteTokens": 0, "outputTokens": 0, "unclassifiedTokens": 0,
@@ -216,7 +260,7 @@ pub fn merge_histories(list: &[Value], today: &str) -> Value {
         })
         .map(|(_, v)| Value::Object(v))
         .collect();
-    daily.sort_by(|a, b| js_cmp(&super::json::js_string(a.get("date")), &super::json::js_string(b.get("date"))));
+    daily.sort_by(|a, b| js_cmp(&js_str(a.get("date")), &js_str(b.get("date"))));
     let max_tokens = daily.iter().map(|d| n(d.get("tokens"))).fold(0.0, f64::max);
     let max_cost = daily.iter().map(|d| n(d.get("cost"))).fold(0.0, f64::max);
     for d in &mut daily {
@@ -230,7 +274,7 @@ pub fn merge_histories(list: &[Value], today: &str) -> Value {
     let mut by_month: BTreeMap<String, Map<String, Value>> = BTreeMap::new();
     for h in list {
         for m in h.get("monthly").and_then(Value::as_array).into_iter().flatten() {
-            let month = super::json::js_string_nullish(m.get("month"));
+            let month = js_string_nullish(m.get("month"));
             let cur = by_month.entry(month).or_insert_with(|| {
                 json!({"month": m.get("month").cloned().unwrap_or(Value::Null), "tokens": 0, "cost": 0, "activeTimeMs": 0, "perClient": {}, "perModel": {}})
                     .as_object()
@@ -318,23 +362,62 @@ fn plausible_producer_day(key: &str, now: i64) -> bool {
     key >= utc_day_key(now - 12 * 3_600_000).as_str() && key <= utc_day_key(now + 14 * 3_600_000).as_str()
 }
 
-/// `aggregateHistory`
-pub fn aggregate_history(devices: &[&DeviceRecord]) -> Value {
-    let now = now_ms();
+/// `period?.totalTokens ?? period?.total_tokens`.
+fn period_tokens(period: Option<&Value>) -> Option<&Value> {
+    period.and_then(|a| a.get("totalTokens").filter(|v| !v.is_null()).or_else(|| a.get("total_tokens")))
+}
+
+/// `normalizeRecordHistoryFields`: the fields History aggregation reads from
+/// a device record, normalized exactly as `normalizeDeviceRecord` does.
+pub fn normalize_record_history_fields(record: &Value, now_ms: i64) -> Value {
+    let now_iso = iso(now_ms);
+    let pick = |k: &str| record.get(k).filter(|v| truthy(v)).cloned().unwrap_or_else(|| json!(now_iso));
+    let mut fields = Map::new();
+    fields.insert("updatedAt".into(), pick("updatedAt"));
+    fields.insert("receivedAt".into(), pick("receivedAt"));
+    let available = record.get("historyAvailable");
+    if let Some(v) = available {
+        fields.insert("historyAvailable".into(), json!(v == &Value::Bool(true)));
+    }
+    if let Some(h) = record.get("history") {
+        let history = if h.is_null() { Value::Null } else { coerce_history(h) };
+        // Only an explicit `false` marks the History incomplete.
+        let flag = available.map(|v| v != &Value::Bool(false));
+        fields.insert("history".into(), history_with_availability(history, flag));
+    }
+    if let Some(w) = record.get("periodWindows").and_then(normalize_period_windows) {
+        fields.insert("periodWindows".into(), w);
+    }
+    Value::Object(fields)
+}
+
+/// `aggregateHistory(devices, {todayKey})`: the merged History of every
+/// stored device (offline devices included; deletion is the boundary).
+pub fn aggregate_history<'a>(
+    devices: impl IntoIterator<Item = &'a Value>,
+    today_key: Option<&str>,
+    now_ms: i64,
+) -> Value {
+    let explicit = today_key.filter(|k| calendar_day_key(k));
     let mut histories: Vec<Value> = Vec::new();
     let mut reported_today = String::new();
     for record in devices {
+        let normalized = normalize_record_history_fields(record, now_ms);
+        let period = |name: &str| {
+            record.get(name).filter(|p| truthy(p)).or_else(|| record.get("periods").and_then(|p| p.get(name)))
+        };
         let mut total = if record.get("allTimeTokensUnavailable") == Some(&Value::Bool(true)) {
             f64::NAN
         } else {
-            record.period("allTime").total_tokens
+            as_number_or(period_tokens(period("allTime")), f64::NAN)
         };
-        if total == 0.0 && (record.period("today").total_tokens > 0.0 || record.period("month").total_tokens > 0.0) {
+        // Older stored records may have defaulted a missing lifetime counter to zero.
+        if total == 0.0 && ["today", "month"].iter().any(|name| as_number(period_tokens(period(name))) > 0.0) {
             total = f64::NAN;
         }
-        let history = match record.get("history") {
+        let history = match normalized.get("history") {
             None | Some(Value::Null) => {
-                if !total.is_finite() || total.round() > 0.0 {
+                if !total.is_finite() || js_round(total) > 0.0 {
                     histories.push(json!({"daily": [], "monthly": [], "summary": {"activeDaysComplete": false}}));
                 }
                 continue;
@@ -347,7 +430,7 @@ pub fn aggregate_history(devices: &[&DeviceRecord]) -> Value {
             && empty("daily")
             && empty("monthly")
             && empty("dailyTotals")
-            && !truthy(history.get("dailyTotalsOmitted"))
+            && !history.get("dailyTotalsOmitted").is_some_and(truthy)
             && as_number(history.pointer("/summary/activeDays")) == 0.0
             && as_number(history.pointer("/summary/totalTokens")) == 0.0
         {
@@ -357,17 +440,21 @@ pub fn aggregate_history(devices: &[&DeviceRecord]) -> Value {
         if empty("daily") {
             continue;
         }
-        let reported = super::json::js_string(record.get("periodWindows").and_then(|w| w.pointer("/today/key")));
-        if reported.len() != 10 || chrono::NaiveDate::parse_from_str(&reported, "%Y-%m-%d").is_err() {
+        let reported = js_str(normalized.pointer("/periodWindows/today/key"));
+        if !calendar_day_key(&reported) {
             continue;
         }
         let floor =
-            if is_period_expired(&record.meta, "today", now) { day_key_add_days(&reported, 1) } else { reported };
-        if floor > reported_today && plausible_producer_day(&floor, now) {
+            if is_period_expired(&normalized, "today", now_ms) { day_key_add_days(&reported, 1) } else { reported };
+        if floor > reported_today && plausible_producer_day(&floor, now_ms) {
             reported_today = floor;
         }
     }
-    let today = if reported_today.is_empty() { local_day_key() } else { reported_today };
+    let today = match explicit {
+        Some(k) => k.to_string(),
+        None if !reported_today.is_empty() => reported_today,
+        None => local_day_key(),
+    };
     merge_histories(&histories, &today)
 }
 
@@ -458,12 +545,14 @@ pub fn history_revision(history: &Value) -> String {
     stable_revision(&coerce_history(history))
 }
 
-/// `deviceHistoryRevision`
-pub fn device_history_revision(devices: &[&DeviceRecord]) -> String {
+/// `deviceHistoryRevision`: changes when any device's History presence,
+/// availability or content changes.
+pub fn device_history_revision<'a>(devices: impl IntoIterator<Item = &'a Value>) -> String {
     let mut entries: Vec<(String, Value)> = devices
-        .iter()
+        .into_iter()
         .filter_map(|record| {
-            let id = record.device_id().trim().to_string();
+            let raw = record.get("deviceId").filter(|v| truthy(v)).or_else(|| record.get("id"));
+            let id = js_str(raw).trim().to_string();
             if id.is_empty() {
                 return None;
             }
@@ -478,6 +567,19 @@ pub fn device_history_revision(devices: &[&DeviceRecord]) -> String {
         .collect();
     entries.sort_by(|a, b| tm_core::projects::locale_cmp(&a.0, &b.0));
     stable_revision(&Value::Array(entries.into_iter().map(|(_, v)| v).collect()))
+}
+
+/// The History fields of a stats snapshot (`historyPreview`,
+/// `historyRevision`, `deviceHistoryRevision`), as the iCloud runtime's
+/// `buildStats` adds them. With History disabled the merge runs over no
+/// devices; the device revision always covers every record.
+pub fn history_stats(records: &[Value], history_enabled: bool, now_ms: i64) -> Map<String, Value> {
+    let history = aggregate_history(if history_enabled { records } else { &[] }, None, now_ms);
+    let mut out = Map::new();
+    out.insert("historyPreview".into(), history_preview(&history));
+    out.insert("historyRevision".into(), json!(history_revision(&history)));
+    out.insert("deviceHistoryRevision".into(), json!(device_history_revision(records)));
+    out
 }
 
 #[cfg(test)]
