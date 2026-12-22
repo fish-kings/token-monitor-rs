@@ -106,10 +106,32 @@ pub struct Settings {
     /// Provider-owned limits settings (non-secret keys the registered
     /// providers declare, by upstream name). Credentials never live here.
     pub limits_provider_settings: Map<String, Value>,
+    /// `showLimitUsed`: limit readings and bars show the used share instead
+    /// of the remaining one (default off).
+    pub show_limit_used: bool,
+    /// `homeLimitDisplayMode`: `default` (the recommended `rows`), `rows`,
+    /// `text` or `bars` (see [`resolve_home_limit_display_mode`]).
+    pub home_limit_display_mode: String,
     /// The upstream `settings.json`, when one was read.
     pub source: Option<PathBuf>,
     /// Where `save` writes (`<data dir>/rs-settings.json`).
     pub rs_path: Option<PathBuf>,
+}
+
+/// `HOME_LIMIT_DISPLAY_MODES` (`homeModulePreferences.js`).
+const HOME_LIMIT_DISPLAY_MODES: [&str; 3] = ["rows", "text", "bars"];
+
+/// `normalizeHomeLimitDisplayMode`: a known layout, else `default`.
+pub fn normalize_home_limit_display_mode(value: &str) -> &'static str {
+    HOME_LIMIT_DISPLAY_MODES.into_iter().find(|m| *m == value).unwrap_or("default")
+}
+
+/// `resolveHomeLimitDisplayMode`: `default` follows the recommended `rows`.
+pub fn resolve_home_limit_display_mode(value: &str) -> &'static str {
+    match normalize_home_limit_display_mode(value) {
+        "default" => "rows",
+        mode => mode,
+    }
 }
 
 /// `sharedDataDir()` in upstream `src/shared/config.js`.
@@ -166,6 +188,8 @@ impl Default for Settings {
             limits_refresh_ms: tm_core::limits::model::DEFAULT_LIMITS_REFRESH_MS,
             limits_refresh_mode: "fixed".into(),
             limits_provider_settings: Map::new(),
+            show_limit_used: false,
+            home_limit_display_mode: "default".into(),
             source: None,
             rs_path: None,
         }
@@ -295,6 +319,18 @@ impl Settings {
                 "fixed"
             }
             .into();
+        settings.show_limit_used = match saved.get("showLimitUsed") {
+            Some(Value::Bool(b)) => *b,
+            Some(Value::String(s)) => ["1", "true", "yes", "on"].contains(&s.trim().to_lowercase().as_str()),
+            _ => false,
+        };
+        // `migrateHomeLimitDisplayMode`: a mode saved before the default
+        // flag existed goes back to `default`.
+        settings.home_limit_display_mode = if bool_of("homeLimitDisplayModeDefaulted") == Some(true) {
+            normalize_home_limit_display_mode(str_of("homeLimitDisplayMode").unwrap_or("")).into()
+        } else {
+            "default".into()
+        };
         let registry = tm_limits::Registry::builtin();
         for provider in registry.iter() {
             let decl = provider.declaration();
@@ -377,6 +413,9 @@ impl Settings {
         }
         out.insert("limitsRefreshMs".into(), json!(self.limits_refresh_ms));
         out.insert("limitsRefreshMode".into(), json!(self.limits_refresh_mode));
+        out.insert("showLimitUsed".into(), json!(self.show_limit_used));
+        out.insert("homeLimitDisplayMode".into(), json!(self.home_limit_display_mode));
+        out.insert("homeLimitDisplayModeDefaulted".into(), json!(true));
     }
 
     /// Write `rs-settings.json` (never the upstream `settings.json`).

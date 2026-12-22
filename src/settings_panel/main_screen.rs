@@ -500,6 +500,7 @@ impl TokenMonitor {
         let settings: Option<Div> = match view {
             View::Models => Some(self.render_model_view_settings(cx)),
             View::Projects => Some(self.render_project_view_settings(cx)),
+            View::Home => Some(self.render_home_limit_settings(cx)),
             _ => None,
         };
         div()

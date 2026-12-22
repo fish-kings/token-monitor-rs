@@ -1,0 +1,966 @@
+//! Settings → AI Tool Limits (upstream `#limitsSettingsDetails` in
+//! `renderer/index.html`, `renderLimitProviderCheckboxesNow` and the
+//! `.limit-provider-*` rules in `styles.css`): the provider list (enabled
+//! group in display order, drag or move to reorder; disabled group
+//! collapsed), per-provider credential entry for the fields a provider
+//! declares, then the Updates (refresh interval, refresh now) and Display
+//! (bars show remaining / used) cards.
+//!
+//! Credentials are written only to the rewrite's own store
+//! (`crate::views::limits::credential_store`: keychain service
+//! `Token Monitor RS`, else `rs-credentials.json`), off the UI thread, and
+//! never shown back: a stored field reads "Configured".
+//!
+//! Left out on purpose: Show Source / Mask account emails (the Limits view
+//! has no source tags and shows titles unmasked yet), per-provider usage
+//! items, account slots and connection-source pickers (tm-limits has no
+//! settings metadata for them yet).
+
+use std::collections::HashMap;
+
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::prelude::*;
+use gpui_kit::*;
+use tm_core::limits::catalog::{provider_ids, provider_settings_label};
+use tm_core::limits::schedule::LIMIT_REFRESH_VALUES;
+use tm_core::limits::{LimitProvider, LimitStatus};
+
+use super::collection::list_text_matches;
+use super::controls::{SelectOption, group_header, inline_options, item_title, note, page_card, settings_item, switch};
+use crate::app::TokenMonitor;
+use crate::assets::{brand_icon, ui_icon};
+use crate::i18n::{t, t_with};
+use crate::theme::{self, alpha};
+use crate::views::limits::{credential_fields, credential_path, credential_store, provider_icon, status_label};
+
+/// Per-visit state of the Limits section.
+#[derive(Default)]
+pub struct LimitsPanelState {
+    /// `#limitProviderSearchInput`
+    pub search: Option<Entity<InputState>>,
+    pub query: String,
+    /// `state.limitProviderSettingsExpanded`
+    pub expanded: Option<&'static str>,
+    /// `limitProviderDisabledExpanded`
+    pub disabled_expanded: bool,
+    /// One masked input per credential field (by settings key).
+    inputs: HashMap<&'static str, Entity<InputState>>,
+    /// Whether a credential is stored, by settings key (never the value).
+    presence: HashMap<&'static str, bool>,
+    /// The last save/clear outcome per field: text and whether it failed.
+    messages: HashMap<&'static str, (SharedString, bool)>,
+    busy: Option<&'static str>,
+    _subscriptions: Vec<Subscription>,
+}
+
+/// The provider a drag carries.
+#[derive(Clone)]
+pub(crate) struct DraggedProvider {
+    id: &'static str,
+}
+
+impl Render for DraggedProvider {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        // `.limit-provider-row.dragging`
+        div()
+            .h(px(30.))
+            .w(px(200.))
+            .px(px(8.))
+            .flex()
+            .items_center()
+            .gap(px(7.))
+            .rounded(px(6.))
+            .bg(alpha(theme::panel_rgb(), 0.96))
+            .border_1()
+            .border_color(alpha(theme::accent_rgb(), 0.62))
+            .text_size(theme::ts(11.))
+            .text_color(theme::text())
+            .child(provider_list_icon(self.id, theme::text()))
+            .child(provider_settings_label(self.id))
+    }
+}
+
+/// `t(primary)`, or `t(fallback)` when the primary key has no string.
+fn t_or(primary: &str, fallback: &str) -> SharedString {
+    let text = t(primary);
+    if text.as_ref() == primary { t(fallback) } else { text }
+}
+
+/// The leaf of a credential key (`deepseekApiKey` → `apiKey`).
+fn field_leaf(provider: &str, key: &str) -> String {
+    credential_path(provider, key).and_then(|p| p.segments().last().cloned()).unwrap_or_else(|| key.to_string())
+}
+
+/// Upper-cases the first letter (`apiKey` → `ApiKey`) for upstream's
+/// `save<Field>` / `clear<Field>` keys.
+fn capitalized(value: &str) -> String {
+    let mut chars = value.chars();
+    chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default()
+}
+
+/// The label a credential field reads under (`settings.<id>.<leaf>Label`,
+/// else what kind of credential it is).
+fn field_label(provider: &str, key: &str) -> SharedString {
+    let leaf = field_leaf(provider, key);
+    let lower = leaf.to_lowercase();
+    let fallback = if lower.contains("apikey") {
+        "settings.limits.capability.apiKey"
+    } else if lower.contains("cookie") {
+        "settings.limits.sources.manualWeb"
+    } else {
+        "settings.common.credentialKind"
+    };
+    t_or(&format!("settings.{provider}.{leaf}Label"), fallback)
+}
+
+/// `.settings-list-icon` for a limits provider: its brand mark, else a dot.
+fn provider_list_icon(id: &str, color: Rgba) -> AnyElement {
+    let icon = provider_icon(id);
+    if icon != "token-monitor" {
+        svg().path(brand_icon(icon)).size(px(14.)).flex_none().text_color(color).into_any_element()
+    } else {
+        div()
+            .size(px(14.))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(div().size(px(6.)).rounded_full().bg(color))
+            .into_any_element()
+    }
+}
+
+/// `limitProviderStatusLabel` tone → colour (setup orange, warn yellow).
+fn status_tone(status: LimitStatus) -> Rgba {
+    match status {
+        LimitStatus::NotConfigured | LimitStatus::Unauthorized => theme::orange(),
+        LimitStatus::Disabled => theme::muted(),
+        _ => theme::yellow(),
+    }
+}
+
+impl TokenMonitor {
+    /// The providers this build can read, in catalog order (a provider the
+    /// runtime cannot probe would be a switch that does nothing).
+    fn limit_settings_ids(&self) -> Vec<&'static str> {
+        let registry = tm_limits::Registry::builtin();
+        provider_ids().filter(|id| registry.contains(id)).collect()
+    }
+
+    /// The enabled providers in display order (`limitProviders`; unset
+    /// means every provider).
+    fn enabled_limit_ids(&self) -> Vec<&'static str> {
+        let all = self.limit_settings_ids();
+        match &self.settings.limit_providers {
+            None => all,
+            Some(_) => tm_core::limits::catalog::parse_limit_providers(self.settings.limit_providers.as_deref())
+                .into_iter()
+                .filter(|id| all.contains(id))
+                .collect(),
+        }
+    }
+
+    /// Called when the panel opens: the search field and stored-credential
+    /// presence (read off the UI thread).
+    pub(crate) fn open_limits_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let state = &mut self.settings_panel.limits;
+        state.query.clear();
+        state.expanded = None;
+        state.disabled_expanded = false;
+        state.messages.clear();
+        if let Some(input) = state.search.clone() {
+            input.update(cx, |s, cx| s.set_value("", window, cx));
+        } else {
+            let input = cx.new(|cx| InputState::new(window, cx).placeholder(t("settings.limits.search")));
+            let sub = cx.subscribe(&input, |this, input, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.settings_panel.limits.query = input.read(cx).value().to_string();
+                    cx.notify();
+                }
+            });
+            self.settings_panel.limits._subscriptions.push(sub);
+            self.settings_panel.limits.search = Some(input);
+        }
+        self.load_credential_presence(cx);
+    }
+
+    /// Which credential fields have a stored value (presence only).
+    fn load_credential_presence(&mut self, cx: &mut Context<Self>) {
+        let registry = tm_limits::Registry::builtin();
+        let fields: Vec<(&'static str, &'static str)> =
+            registry.iter().flat_map(|p| credential_fields(p).into_iter().map(move |k| (p.id(), k))).collect();
+        cx.spawn(async move |this, cx| {
+            let presence = cx
+                .background_executor()
+                .spawn(async move {
+                    let store = credential_store();
+                    fields
+                        .into_iter()
+                        .map(|(provider, key)| {
+                            let stored = store
+                                .zip(credential_path(provider, key))
+                                .is_some_and(|(store, path)| store.is_present(&path));
+                            (key, stored)
+                        })
+                        .collect::<HashMap<_, _>>()
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.settings_panel.limits.presence = presence;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// `settingsSectionSummary('limits')`: "{enabled} enabled · {refresh}".
+    pub(crate) fn limits_settings_summary(&self) -> SharedString {
+        let refresh = if self.settings.limits_refresh_mode == "adaptive" {
+            t("settings.limits.refreshAdaptive")
+        } else {
+            let minutes = (self.settings.limits_refresh_ms as f64 / 60_000.0).round().max(1.0) as u64;
+            t_with("settings.summary.minutes", &[("minutes", &minutes.to_string())])
+        };
+        let enabled = if self.settings.limits_enabled { self.enabled_limit_ids().len() } else { 0 };
+        t_with("settings.summary.limits", &[("enabled", &enabled.to_string()), ("refresh", &refresh)])
+    }
+
+    pub(crate) fn render_limits_section(&mut self, cx: &mut Context<Self>) -> Div {
+        div()
+            .flex()
+            .flex_col()
+            .min_w_0()
+            .pt(px(2.))
+            .child(note(t("settings.limits.reorderNote")))
+            .child(self.render_limit_provider_search())
+            .child(self.render_limit_provider_list(cx))
+            .child(self.render_limits_updates(cx).mt(px(10.)))
+            .child(self.render_limits_display(cx).mt(px(10.)))
+    }
+
+    /// `.settings-list-search`
+    fn render_limit_provider_search(&self) -> Div {
+        div()
+            .mt(px(8.))
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .pl(px(8.))
+            .pr(px(9.))
+            .py(px(5.))
+            .border_1()
+            .border_color(theme::line())
+            .rounded(px(6.))
+            .bg(alpha(theme::sunken_rgb(), 0.48))
+            .child(svg().path(ui_icon("actions", "search")).size(px(10.)).flex_none().text_color(theme::muted()))
+            .child(div().flex_1().min_w_0().text_size(theme::ts(11.)).text_color(theme::text()).children(
+                self.settings_panel.limits.search.as_ref().map(|input| {
+                    Input::new(input)
+                        .appearance(false)
+                        .bordered(false)
+                        .text_size(theme::ts(11.))
+                        .h(px(16.))
+                        .px_0()
+                        .py_0()
+                }),
+            ))
+    }
+
+    /// `#limitProviderCheckboxes`: enabled group (ordered), then the
+    /// collapsed disabled group (`renderSettingsListGroups`).
+    fn render_limit_provider_list(&mut self, cx: &mut Context<Self>) -> Div {
+        let query = self.settings_panel.limits.query.clone();
+        let filtering = !query.trim().is_empty();
+        let matches = |id: &str| {
+            list_text_matches(
+                &format!("{} {} {id}", provider_settings_label(id), tm_core::limits::catalog::provider_label(id)),
+                &query,
+            )
+        };
+        let enabled = self.enabled_limit_ids();
+        let disabled: Vec<&'static str> =
+            self.limit_settings_ids().into_iter().filter(|id| !enabled.contains(id)).collect();
+        let orderable = !filtering && enabled.len() > 1;
+        let any_match = enabled.iter().chain(disabled.iter()).any(|id| matches(id));
+        let enabled_rows: Vec<AnyElement> = enabled
+            .iter()
+            .enumerate()
+            .filter(|(_, id)| matches(id))
+            .map(|(i, id)| self.render_limit_provider_row(id, true, orderable.then_some(i), enabled.len(), cx))
+            .collect();
+        let disabled_rows: Vec<AnyElement> = disabled
+            .iter()
+            .filter(|id| matches(id))
+            .map(|id| self.render_limit_provider_row(id, false, None, 0, cx))
+            .collect();
+        let mut list: Vec<AnyElement> = Vec::new();
+        if filtering || enabled.is_empty() || disabled.is_empty() {
+            list.extend(enabled_rows);
+            list.extend(disabled_rows);
+        } else {
+            list.push(
+                div()
+                    .pt(px(2.))
+                    .text_size(theme::ts(9.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::readable_muted())
+                    .child(t_with("settings.limits.group.enabled", &[("count", &enabled.len().to_string())]))
+                    .into_any_element(),
+            );
+            list.extend(enabled_rows);
+            list.push(self.render_disabled_toggle(&disabled, cx));
+            if self.settings_panel.limits.disabled_expanded {
+                list.extend(disabled_rows);
+            }
+        }
+        if !any_match {
+            list.push(note(t("settings.search.noMatches")).px(px(2.)).py(px(4.)).into_any_element());
+        }
+        div().mt(px(8.)).flex().flex_col().gap(px(6.)).children(list)
+    }
+
+    /// `.settings-list-group-toggle` for the Disabled group.
+    fn render_disabled_toggle(&self, disabled: &[&'static str], cx: &mut Context<Self>) -> AnyElement {
+        let expanded = self.settings_panel.limits.disabled_expanded;
+        div()
+            .id("limit-provider-disabled-toggle")
+            .test_support()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .min_h(px(28.))
+            .mx(px(-2.))
+            .px(px(2.))
+            .rounded(px(6.))
+            .cursor_pointer()
+            .hover(|s| s.bg(alpha(theme::overlay_rgb(), theme::control_alpha())))
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.settings_panel.limits.disabled_expanded = !this.settings_panel.limits.disabled_expanded;
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(theme::ts(9.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::readable_muted())
+                    .child(t_with("settings.limits.group.disabled", &[("count", &disabled.len().to_string())])),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .pl(px(4.))
+                    .when(expanded, |el| el.invisible())
+                    .children(disabled.iter().take(5).map(|id| {
+                        div()
+                            .size(px(18.))
+                            .flex_none()
+                            .ml(px(-4.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_full()
+                            .bg(rgb(theme::panel_rgb()))
+                            .border_1()
+                            .border_color(alpha(theme::line_rgb(), 0.16))
+                            .child(div().size(px(10.)).child(provider_list_icon(id, theme::muted())))
+                    })),
+            )
+            .child(div().flex_none().text_size(theme::ts(9.5)).text_color(theme::muted()).child(t(if expanded {
+                "settings.list.group.collapse"
+            } else {
+                "settings.list.group.showAll"
+            })))
+            .child(
+                svg()
+                    .path(ui_icon("actions", "chevron-down"))
+                    .size(px(12.))
+                    .flex_none()
+                    .text_color(theme::muted())
+                    .when(expanded, |s| s.with_transformation(Transformation::rotate(percentage(0.5)))),
+            )
+            .into_any_element()
+    }
+
+    /// `.limit-provider-row`: chevron slot, icon and name, the status (a
+    /// green dot when live, else the status phrase), the enabled switch;
+    /// expandable credential options underneath.
+    fn render_limit_provider_row(
+        &self,
+        id: &'static str,
+        enabled: bool,
+        index: Option<usize>,
+        count: usize,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let registry = tm_limits::Registry::builtin();
+        let fields = registry.get(id).map(credential_fields).unwrap_or_default();
+        let has_options = enabled && !fields.is_empty();
+        let expanded = has_options && self.settings_panel.limits.expanded == Some(id);
+        let record: Option<&LimitProvider> = self.limits.summary.providers.iter().find(|p| p.provider == id);
+        let ink = if enabled { theme::text() } else { theme::muted() };
+        let status: Option<AnyElement> = enabled.then_some(record).flatten().map(|provider| {
+            if provider.status == LimitStatus::Ok && !provider.stale {
+                // `.limit-provider-status-dot`
+                div().size(px(6.)).flex_none().rounded_full().bg(theme::success()).into_any_element()
+            } else {
+                let (label, tone) = if provider.stale {
+                    (t("settings.limits.status.stale").to_string(), theme::yellow())
+                } else {
+                    (status_label(provider.status), status_tone(provider.status))
+                };
+                // `.limit-provider-tag-status`: a dot in its tone, then the words.
+                div()
+                    .flex()
+                    .flex_none()
+                    .max_w(px(120.))
+                    .items_center()
+                    .gap(px(5.))
+                    .text_size(theme::ts(9.5))
+                    .text_color(tone)
+                    .child(div().size(px(6.)).flex_none().rounded_full().bg(tone))
+                    .child(div().min_w_0().truncate().child(label))
+                    .into_any_element()
+            }
+        });
+        // Keyboard reorder upstream; here explicit up/down on hover.
+        let group = SharedString::from(format!("limit-provider-{id}"));
+        let mover = |dir: &'static str, target: usize, show: bool| {
+            div()
+                .id(SharedString::from(format!("limit-provider-move-{dir}-{id}")))
+                .test_support()
+                .size(px(18.))
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .rounded(px(4.))
+                .cursor_pointer()
+                .opacity(0.)
+                .when(show, |el| el.group_hover(group.clone(), |s| s.opacity(1.)))
+                .when(!show, |el| el.invisible())
+                .hover(|s| s.bg(alpha(theme::overlay_rgb(), theme::control_alpha())))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.reorder_limit_provider(id, target, cx)))
+                .child(
+                    svg()
+                        .path(ui_icon("actions", "chevron-down"))
+                        .size(px(10.))
+                        .text_color(theme::muted())
+                        .when(dir == "up", |s| s.with_transformation(Transformation::rotate(percentage(0.5)))),
+                )
+        };
+        let movers = index.map(|i| {
+            div().flex().flex_none().child(mover("up", i.saturating_sub(1), i > 0)).child(mover(
+                "down",
+                i + 1,
+                i + 1 < count,
+            ))
+        });
+        let row = div()
+            .id(SharedString::from(format!("limit-provider-{id}")))
+            .test_support()
+            .group(group.clone())
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .mx(px(-2.))
+            .px(px(2.))
+            .py(px(1.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(transparent_black())
+            .min_w_0()
+            .text_size(theme::ts(11.))
+            .child(
+                // `.limit-provider-main`
+                div()
+                    .id(SharedString::from(format!("limit-provider-disclosure-{id}")))
+                    .test_support()
+                    .flex()
+                    .flex_1()
+                    .items_center()
+                    .gap(px(7.))
+                    .min_w_0()
+                    .min_h(px(28.))
+                    .when(has_options, |el| {
+                        el.cursor_pointer().on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            this.toggle_limit_provider_options(id, window, cx)
+                        }))
+                    })
+                    .child(div().w(px(12.)).flex_none().when(has_options, |el| {
+                        el.child(
+                            svg()
+                                .path(ui_icon("actions", "chevron-down"))
+                                .size(px(10.))
+                                .text_color(theme::muted())
+                                .when(!expanded, |s| s.with_transformation(Transformation::rotate(percentage(0.75)))),
+                        )
+                    }))
+                    .child(provider_list_icon(id, ink))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(ink)
+                            .child(provider_settings_label(id)),
+                    )
+                    .child(div().flex_1())
+                    .children(status),
+            )
+            .children(movers)
+            .child(div().ml(px(2.)).h(px(22.)).flex().items_center().child(
+                switch(SharedString::from(format!("limit-provider-enabled-{id}")), enabled, false).on_click(
+                    cx.listener(move |this, _: &ClickEvent, _, cx| this.set_limit_provider_enabled(id, !enabled, cx)),
+                ),
+            ));
+        let row = match index {
+            Some(index) => row
+                .cursor_grab()
+                .on_drag(DraggedProvider { id }, |dragged, _, _, cx| cx.new(|_| dragged.clone()))
+                .drag_over::<DraggedProvider>(|s, _, _, _| s.border_color(alpha(theme::accent_rgb(), 0.62)))
+                .on_drop(cx.listener(move |this, dragged: &DraggedProvider, _, cx| {
+                    this.reorder_limit_provider(dragged.id, index, cx);
+                }))
+                .into_any_element(),
+            None => row.into_any_element(),
+        };
+        if !expanded {
+            return row;
+        }
+        div()
+            .flex()
+            .flex_col()
+            .min_w_0()
+            .child(row)
+            .child(self.render_limit_provider_options(id, &fields, cx))
+            .into_any_element()
+    }
+
+    /// `.limit-provider-options-inner`: the connection note, then one
+    /// credential form per declared field.
+    fn render_limit_provider_options(
+        &self,
+        id: &'static str,
+        fields: &[&'static str],
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let intro = t_or(&format!("settings.{id}.note"), &format!("settings.limits.connection.{id}"));
+        let intro = (!intro.starts_with("settings.")).then_some(intro);
+        div()
+            .id(SharedString::from(format!("limit-provider-options-{id}")))
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .ml(px(19.))
+            .mt(px(2.))
+            .mb(px(6.))
+            .px(px(10.))
+            .py(px(8.))
+            .border_1()
+            .border_color(alpha(theme::line_rgb(), 0.13))
+            .rounded(px(8.))
+            .bg(alpha(theme::overlay_rgb(), 0.035))
+            .children(intro.map(note))
+            .children(fields.iter().map(|key| self.render_credential_field(id, key, cx)))
+            .into_any_element()
+    }
+
+    /// One credential field: label and status, a masked input, Save / Clear.
+    fn render_credential_field(&self, provider: &'static str, key: &'static str, cx: &mut Context<Self>) -> AnyElement {
+        let state = &self.settings_panel.limits;
+        let stored = state.presence.get(key).copied().unwrap_or(false);
+        let busy = state.busy == Some(key);
+        let leaf = capitalized(&field_leaf(provider, key));
+        let status = if stored {
+            t_or(&format!("settings.{provider}.statusSet"), "plugins.credentials.status.configured")
+        } else {
+            t_or(&format!("settings.{provider}.statusNotSet"), "plugins.credentials.status.notConfigured")
+        };
+        let button = |id: String, label: SharedString, primary: bool| {
+            div()
+                .id(SharedString::from(id))
+                .test_support()
+                .flex_none()
+                .px(px(9.))
+                .py(px(4.))
+                .border_1()
+                .rounded(px(6.))
+                .text_size(theme::ts(10.))
+                .cursor_pointer()
+                .map(|el| {
+                    if primary {
+                        el.border_color(alpha(theme::accent_rgb(), 0.4))
+                            .bg(alpha(theme::accent_rgb(), 0.14))
+                            .text_color(theme::accent())
+                    } else {
+                        el.border_color(theme::line()).text_color(theme::muted())
+                    }
+                })
+                .hover(|s| s.border_color(theme::line_strong()).text_color(theme::text()))
+                .when(busy, |el| el.opacity(0.5))
+                .child(label)
+        };
+        let save_label = t_or(&format!("settings.{provider}.save{leaf}"), "settings.common.save");
+        let clear_label = t_or(&format!("settings.{provider}.clear{leaf}"), "devices.remove");
+        let message = state.messages.get(key).cloned();
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(5.))
+            .min_w_0()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .text_size(theme::ts(10.5))
+                    .text_color(theme::text())
+                    .child(div().min_w_0().truncate().child(field_label(provider, key)))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(theme::ts(9.5))
+                            .text_color(if stored { theme::success() } else { theme::muted() })
+                            .child(status),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .px(px(8.))
+                            .py(px(4.))
+                            .border_1()
+                            .border_color(theme::line())
+                            .rounded(px(6.))
+                            .bg(alpha(theme::sunken_rgb(), 0.48))
+                            .text_size(theme::ts(11.))
+                            .children(state.inputs.get(key).map(|input| {
+                                Input::new(input)
+                                    .appearance(false)
+                                    .bordered(false)
+                                    .text_size(theme::ts(11.))
+                                    .h(px(16.))
+                                    .px_0()
+                                    .py_0()
+                            })),
+                    )
+                    .child(button(format!("limit-credential-save-{key}"), save_label, true).when(!busy, |el| {
+                        el.on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            this.save_limit_credential(provider, key, window, cx)
+                        }))
+                    }))
+                    .when(stored, |el| {
+                        el.child(button(format!("limit-credential-clear-{key}"), clear_label, false).when(
+                            !busy,
+                            |el| {
+                                el.on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                    this.write_limit_credential(provider, key, None, window, cx)
+                                }))
+                            },
+                        ))
+                    }),
+            )
+            .children(message.map(|(text, failed)| {
+                div()
+                    .text_size(theme::ts(9.5))
+                    .line_height(relative(1.4))
+                    .text_color(if failed { theme::red() } else { theme::muted() })
+                    .child(text)
+            }))
+            .into_any_element()
+    }
+
+    /// Open / close a provider's options; creates its credential inputs.
+    fn toggle_limit_provider_options(&mut self, id: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+        let opening = self.settings_panel.limits.expanded != Some(id);
+        self.settings_panel.limits.expanded = opening.then_some(id);
+        if opening {
+            let registry = tm_limits::Registry::builtin();
+            for key in registry.get(id).map(credential_fields).unwrap_or_default() {
+                if self.settings_panel.limits.inputs.contains_key(key) {
+                    continue;
+                }
+                let placeholder = t_or(&format!("settings.{id}.{}Placeholder", field_leaf(id, key)), "");
+                let input = cx.new(|cx| {
+                    let state = InputState::new(window, cx).masked(true);
+                    if placeholder.is_empty() { state } else { state.placeholder(placeholder) }
+                });
+                let sub = cx.subscribe(&input, move |this, _, event: &InputEvent, cx| {
+                    if matches!(event, InputEvent::PressEnter { .. }) {
+                        this.settings_panel.limits.messages.remove(key);
+                        cx.notify();
+                    }
+                });
+                self.settings_panel.limits._subscriptions.push(sub);
+                self.settings_panel.limits.inputs.insert(key, input);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Save the pasted value (trimmed; empty asks for a value first).
+    fn save_limit_credential(
+        &mut self,
+        provider: &'static str,
+        key: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(input) = self.settings_panel.limits.inputs.get(key) else { return };
+        let value = input.read(cx).value().trim().to_string();
+        if value.is_empty() {
+            self.settings_panel.limits.messages.insert(key, (t("settings.common.credentialRequired"), true));
+            cx.notify();
+            return;
+        }
+        self.write_limit_credential(provider, key, Some(value), window, cx);
+    }
+
+    /// Write (or remove, with `None`) one credential in the rewrite's own
+    /// store on a background thread, then refresh that provider.
+    fn write_limit_credential(
+        &mut self,
+        provider: &'static str,
+        key: &'static str,
+        value: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(path) = credential_path(provider, key) else { return };
+        if let Some(input) = self.settings_panel.limits.inputs.get(key).cloned() {
+            input.update(cx, |s, cx| s.set_value("", window, cx));
+        }
+        self.settings_panel.limits.busy = Some(key);
+        self.settings_panel.limits.messages.remove(key);
+        let saving = value.is_some();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let store = credential_store().ok_or_else(|| anyhow::anyhow!("no credential store"))?;
+                    match value {
+                        Some(value) => store.write(&path, &tm_limits::credentials::Secret::new(value)).map(|_| true),
+                        None => store.remove(&path).map(|_| false),
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                let state = &mut this.settings_panel.limits;
+                state.busy = None;
+                match result {
+                    Ok(stored) => {
+                        state.presence.insert(key, stored);
+                        this.refresh_limit_provider(
+                            provider,
+                            if saving { "credential-save" } else { "credential-edit" },
+                        );
+                    }
+                    Err(error) => {
+                        // The error names the store, never the value.
+                        let message = t_or(&format!("settings.{provider}.saveFailed"), "settings.claude.saveFailed");
+                        let text = message.replace("{message}", &error.to_string());
+                        state.messages.insert(key, (text.into(), true));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// `onLimitProviderToggle`: enabling appends to the order, disabling
+    /// drops the provider from it.
+    fn set_limit_provider_enabled(&mut self, id: &'static str, on: bool, cx: &mut Context<Self>) {
+        let mut list: Vec<String> = self.enabled_limit_ids().into_iter().map(String::from).collect();
+        list.retain(|p| p != id);
+        if on {
+            list.push(id.into());
+        }
+        if self.settings_panel.limits.expanded == Some(id) && !on {
+            self.settings_panel.limits.expanded = None;
+        }
+        self.settings.limit_providers = Some(list);
+        self.save_settings();
+        self.reconfigure_limits();
+        cx.notify();
+    }
+
+    /// Move an enabled provider to `target` within the enabled order.
+    fn reorder_limit_provider(&mut self, id: &str, target: usize, cx: &mut Context<Self>) {
+        let mut list: Vec<String> = self.enabled_limit_ids().into_iter().map(String::from).collect();
+        let Some(from) = list.iter().position(|p| p == id) else { return };
+        let target = target.min(list.len().saturating_sub(1));
+        if from == target {
+            return;
+        }
+        let item = list.remove(from);
+        list.insert(target, item);
+        self.settings.limit_providers = Some(list);
+        self.save_settings();
+        self.reconfigure_limits();
+        cx.notify();
+    }
+
+    /// Updates card: `#limitsRefreshInput` and Refresh now.
+    fn render_limits_updates(&mut self, cx: &mut Context<Self>) -> Div {
+        let value = if self.settings.limits_refresh_mode == "adaptive" {
+            "adaptive".to_string()
+        } else {
+            self.settings.limits_refresh_ms.to_string()
+        };
+        let default = tm_core::limits::model::DEFAULT_LIMITS_REFRESH_MS;
+        let changed = value != default.to_string();
+        let reset: Option<(&'static str, super::controls::OnAct)> = changed.then_some((
+            "reset-limits-refresh",
+            (|this: &mut TokenMonitor, window: &mut Window, cx: &mut Context<TokenMonitor>| {
+                this.set_limits_refresh(&tm_core::limits::model::DEFAULT_LIMITS_REFRESH_MS.to_string(), window, cx)
+            }) as super::controls::OnAct,
+        ));
+        let mut options = vec![
+            SelectOption::new("adaptive", t("settings.limits.refreshAdaptive"))
+                .described(t("settings.limits.refreshAdaptiveNote")),
+        ];
+        options.extend(
+            LIMIT_REFRESH_VALUES.iter().map(|ms| SelectOption::new(ms.to_string(), format!("{} min", ms / 60_000))),
+        );
+        let select = self.render_select(
+            "limits-refresh",
+            &value,
+            options,
+            |this, v, w, cx| this.set_limits_refresh(v, w, cx),
+            cx,
+        );
+        let busy = self.limits.probing > 0;
+        let refresh_now = div()
+            .id("limits-refresh-now")
+            .test_support()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(5.))
+            .px(px(9.))
+            .py(px(4.))
+            .border_1()
+            .border_color(theme::line())
+            .rounded(px(7.))
+            .text_size(theme::ts(10.5))
+            .text_color(theme::text())
+            .cursor_pointer()
+            .bg(alpha(theme::overlay_rgb(), theme::control_alpha()))
+            .hover(|s| s.border_color(theme::line_strong()))
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.refresh_limits();
+                cx.notify();
+            }))
+            .child(
+                svg()
+                    .path(ui_icon("actions", if busy { "spinner" } else { "refresh" }))
+                    .size(px(11.))
+                    .text_color(theme::muted()),
+            )
+            .child(t("settings.common.refresh"));
+        page_card()
+            .child(group_header(t("settings.limits.refreshGroup")))
+            .child(settings_item(item_title(t("settings.limits.refresh"), reset, cx), select, false).mt(px(4.)))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .pt(px(4.))
+                    .border_t_1()
+                    .border_color(theme::row_divider())
+                    .child(refresh_now),
+            )
+    }
+
+    fn set_limits_refresh(&mut self, value: &str, _: &mut Window, cx: &mut Context<Self>) {
+        if value == "adaptive" {
+            self.settings.limits_refresh_mode = "adaptive".into();
+        } else {
+            self.settings.limits_refresh_mode = "fixed".into();
+            self.settings.limits_refresh_ms =
+                tm_core::limits::schedule::normalize_limits_refresh_ms(value.parse().ok());
+        }
+        self.save_settings();
+        self.reconfigure_limits();
+        cx.notify();
+    }
+
+    /// Display card: Bars show (`showLimitUsed`).
+    fn render_limits_display(&mut self, cx: &mut Context<Self>) -> Div {
+        let used = self.settings.show_limit_used;
+        let reset: Option<(&'static str, super::controls::OnAct)> = used.then_some((
+            "reset-show-limit-used",
+            (|this: &mut TokenMonitor, _: &mut Window, cx: &mut Context<TokenMonitor>| {
+                this.set_show_limit_used(false, cx)
+            }) as super::controls::OnAct,
+        ));
+        let options = vec![
+            SelectOption::new("remaining", t("settings.limits.barsRemaining")),
+            SelectOption::new("used", t("settings.limits.barsUsed")),
+        ];
+        let control = inline_options(
+            "show-limit-used",
+            if used { "used" } else { "remaining" },
+            options,
+            |this, value, _, cx| this.set_show_limit_used(value == "used", cx),
+            cx,
+        );
+        page_card()
+            .child(group_header(t("settings.limits.displayGroup")))
+            .child(settings_item(item_title(t("settings.limits.barsShow"), reset, cx), control, false).mt(px(4.)))
+    }
+
+    fn set_show_limit_used(&mut self, used: bool, cx: &mut Context<Self>) {
+        self.settings.show_limit_used = used;
+        self.save_settings();
+        cx.notify();
+    }
+
+    /// `renderHomeLimitSettings`'s Limit display select (Home inspector).
+    pub(crate) fn render_home_limit_settings(&mut self, cx: &mut Context<Self>) -> Div {
+        let stored = crate::settings::normalize_home_limit_display_mode(&self.settings.home_limit_display_mode);
+        // `rows` is not offered while it is the recommendation.
+        let value = if stored == "rows" { "default" } else { stored };
+        let reset: Option<(&'static str, super::controls::OnAct)> = (value != "default").then_some((
+            "reset-home-limit-display",
+            (|this: &mut TokenMonitor, w: &mut Window, cx: &mut Context<TokenMonitor>| {
+                this.set_home_limit_display_mode("default", w, cx)
+            }) as super::controls::OnAct,
+        ));
+        let options = ["default", "text", "bars"]
+            .into_iter()
+            .map(|mode| SelectOption::new(mode, t(&format!("settings.home.limitDisplayMode.{mode}"))))
+            .collect();
+        let select = self.render_select(
+            "home-limit-display",
+            value,
+            options,
+            |this, v, w, cx| this.set_home_limit_display_mode(v, w, cx),
+            cx,
+        );
+        div().flex().flex_col().child(settings_item(
+            item_title(t("settings.home.limitDisplayMode"), reset, cx),
+            select,
+            false,
+        ))
+    }
+
+    fn set_home_limit_display_mode(&mut self, value: &str, _: &mut Window, cx: &mut Context<Self>) {
+        self.settings.home_limit_display_mode = crate::settings::normalize_home_limit_display_mode(value).into();
+        self.save_settings();
+        cx.notify();
+    }
+}

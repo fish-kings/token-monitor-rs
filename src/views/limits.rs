@@ -91,7 +91,9 @@ pub(crate) fn reset_remaining_ms(window: &LimitWindow, now: i64) -> Option<i64> 
     }
 }
 
-/// `limitBoundaryText`: when the window turns over (or expires).
+/// `limitBoundaryText`: when the window turns over (or expires). Upstream
+/// hardcodes English here; the rewrite uses its closest i18n keys
+/// (`home.reset`, `settings.thirdparty.expires`) so other locales read.
 pub(crate) fn boundary_text(window: &LimitWindow, now: i64) -> String {
     if window.resets_at.is_none() {
         return window.reset_description.clone();
@@ -99,16 +101,14 @@ pub(crate) fn boundary_text(window: &LimitWindow, now: i64) -> String {
     let Some(diff) = reset_remaining_ms(window, now) else {
         return window.reset_description.clone();
     };
-    let mixed = window.boundary_kind.as_deref() == Some("mixed");
-    let prefix = match window.boundary_kind.as_deref() {
-        Some("expiry") => "Expires",
-        Some("mixed") => "Changes in",
-        _ => "Reset",
-    };
-    if diff == 0 {
-        return if mixed { "Changes now".into() } else { format!("{prefix} now") };
+    let value = if diff == 0 { t("settings.age.justNow").to_string() } else { duration_text(diff) };
+    match window.boundary_kind.as_deref() {
+        Some("expiry") => format!("{} {value}", t("settings.thirdparty.expires")),
+        Some("mixed") if diff == 0 => "Changes now".into(),
+        Some("mixed") => format!("Changes in {value}"),
+        _ if diff == 0 => t_with("home.reset", &[("value", "now")]).to_string(),
+        _ => t_with("home.reset", &[("value", &value)]).to_string(),
     }
-    format!("{prefix} {}", duration_text(diff))
 }
 
 /// Home's `remainingPercent`: the share left, 0–100, for a metered window.
@@ -119,9 +119,18 @@ pub(crate) fn remaining_percent(window: &LimitWindow) -> Option<f64> {
     window.remaining_percent.or_else(|| window.used_percent.map(|u| 100.0 - u)).map(|p| p.clamp(0.0, 100.0))
 }
 
-/// `limitFillPercent` with `showLimitUsed` off: the remaining share.
-fn fill_percent(window: &LimitWindow) -> f64 {
+/// `limitFillPercent`: the remaining share, or the used one with
+/// `showLimitUsed`.
+pub(crate) fn fill_percent(window: &LimitWindow, show_used: bool) -> f64 {
+    if show_used {
+        return window.remaining_percent.map(|r| 100.0 - r).or(window.used_percent).unwrap_or(0.0);
+    }
     window.remaining_percent.or_else(|| window.used_percent.map(|u| 100.0 - u)).unwrap_or(0.0)
+}
+
+/// `limitModeSuffix`: "left" / "used" (upstream's `notch.*` words).
+pub(crate) fn mode_suffix(show_used: bool) -> SharedString {
+    t(if show_used { "notch.used" } else { "notch.left" })
 }
 
 /// `formatPercent`.
@@ -135,15 +144,19 @@ fn format_amount(value: f64) -> String {
 }
 
 /// `formatLimitWindowValue` (remaining mode).
-fn window_value(window: &LimitWindow, has_percent: bool) -> String {
+fn window_value(window: &LimitWindow, has_percent: bool, show_used: bool) -> String {
     if has_percent {
-        return format!("{} left", format_percent(fill_percent(window)));
+        return format!("{} {}", format_percent(fill_percent(window, show_used)), mode_suffix(show_used));
     }
     if window.detail.eq_ignore_ascii_case("unlimited") {
         return t("settings.thirdparty.unlimited").to_string();
     }
     if let Some(remaining) = window.remaining {
-        return if window.show_meter { format!("{} left", format_amount(remaining)) } else { format_amount(remaining) };
+        return if window.show_meter {
+            format!("{} {}", format_amount(remaining), t("notch.left"))
+        } else {
+            format_amount(remaining)
+        };
     }
     if let Some(limit) = window.limit {
         return format!("{} cap", format_amount(limit));
@@ -151,38 +164,52 @@ fn window_value(window: &LimitWindow, has_percent: bool) -> String {
     window.detail.clone()
 }
 
-/// `limitStatusLabel`.
-pub(crate) fn status_label(status: LimitStatus) -> &'static str {
-    match status {
-        LimitStatus::Ok => "Live",
-        LimitStatus::Disabled => "Disabled",
-        LimitStatus::Unauthorized => "Sign in again",
-        LimitStatus::RateLimited => "Limited",
-        LimitStatus::SourceRateLimited => "Usage API limited",
-        LimitStatus::Unavailable => "Unavailable",
-        LimitStatus::NotConfigured => "Not signed in",
-        LimitStatus::Error => "Error",
-    }
+/// `limitStatusLabel`, through upstream's `settings.limits.status.*` keys.
+pub(crate) fn status_label(status: LimitStatus) -> String {
+    t(match status {
+        LimitStatus::Ok => "settings.limits.status.live",
+        LimitStatus::Disabled => "settings.limits.status.disabled",
+        LimitStatus::Unauthorized => "settings.limits.status.signInAgain",
+        LimitStatus::RateLimited => "settings.limits.status.limited",
+        LimitStatus::SourceRateLimited => "settings.limits.status.usageApiLimited",
+        LimitStatus::Unavailable => "settings.limits.status.unavailable",
+        LimitStatus::NotConfigured => "settings.limits.status.signIn",
+        LimitStatus::Error => "settings.limits.status.error",
+    })
+    .to_string()
 }
 
 /// `limitProviderFreshness(…).text`.
 fn freshness_text(provider: &LimitProvider, now: i64) -> String {
+    let stale = t("settings.limits.status.stale");
     let Some(at) = provider.updated_at_ms() else {
-        return if provider.stale { "Stale".into() } else { "Update unknown".into() };
+        return if provider.stale {
+            stale.to_string()
+        } else {
+            t_with("settings.slots.deviceUpdated", &[("time", &t("serviceStatus.unknown"))]).to_string()
+        };
     };
     let diff = (now - at).max(0);
     let age = if diff < 45_000 {
-        "just now".to_string()
+        t("settings.age.justNow")
     } else {
         let minutes = (diff as f64 / 60_000.0).round() as i64;
         if minutes < 60 {
-            format!("{minutes}m ago")
+            t_with("settings.age.minutesAgo", &[("minutes", &minutes.to_string())])
         } else {
             let hours = (minutes as f64 / 60.0).round() as i64;
-            if hours < 24 { format!("{hours}h ago") } else { format!("{}d ago", (hours as f64 / 24.0).round() as i64) }
+            if hours < 24 {
+                t_with("settings.age.hoursAgo", &[("hours", &hours.to_string())])
+            } else {
+                t_with("settings.age.daysAgo", &[("days", &((hours as f64 / 24.0).round() as i64).to_string())])
+            }
         }
     };
-    if provider.stale { format!("Stale · {age}") } else { format!("Updated {age}") }
+    if provider.stale {
+        format!("{stale} · {age}")
+    } else {
+        t_with("settings.slots.deviceUpdated", &[("time", &age)]).to_string()
+    }
 }
 
 /// `limitProviderMeta`: the line under the name (only for live/stale rows).
@@ -193,13 +220,13 @@ fn provider_meta(provider: &LimitProvider, now: i64) -> Option<String> {
 /// `limitProviderPlan`: the plan, or the failure in its place.
 pub(crate) fn provider_plan(provider: &LimitProvider) -> String {
     if provider.status != LimitStatus::Ok && !provider.stale {
-        return status_label(provider.status).into();
+        return status_label(provider.status);
     }
     let plan = provider.plan_label.trim();
     if !plan.is_empty() {
         return plan.to_string();
     }
-    if provider.status != LimitStatus::Ok { status_label(provider.status).into() } else { String::new() }
+    if provider.status != LimitStatus::Ok { status_label(provider.status) } else { String::new() }
 }
 
 /// `accountTitleLabel` (unmasked): email, then name, then label.
@@ -237,7 +264,86 @@ pub(crate) fn ordered_limit_providers<'a>(
         })
         .collect()
 }
+/// The rewrite's own credential store (keychain service `Token Monitor RS`,
+/// else `rs-credentials.json`), opened once on first use. Opening may ask
+/// the keychain, so call it from a background thread.
+pub(crate) fn credential_store() -> Option<&'static tm_limits::credentials::CredentialStore> {
+    static STORE: std::sync::OnceLock<Option<tm_limits::credentials::CredentialStore>> = std::sync::OnceLock::new();
+    STORE
+        .get_or_init(|| crate::settings::shared_data_dir().map(|d| tm_limits::credentials::CredentialStore::open(&d)))
+        .as_ref()
+}
+
+/// Where a provider's credential field lives in the store (upstream
+/// `field.storePath`, e.g. `deepseekApiKey` → `providers.deepseek.apiKey`).
+/// tm-limits does not declare store paths yet, so the leaf is the settings
+/// key without its provider prefix, which is upstream's naming for every
+/// provider.
+pub(crate) fn credential_path(provider: &str, key: &str) -> Option<tm_limits::credentials::CredentialPath> {
+    let segment = if provider == "zaiteam" { "zaiTeam" } else { provider };
+    let rest = if key.len() > segment.len() && key[..segment.len()].eq_ignore_ascii_case(segment) {
+        &key[segment.len()..]
+    } else {
+        key
+    };
+    let mut chars = rest.chars();
+    let leaf: String = chars.next().map(|c| c.to_lowercase().chain(chars).collect()).unwrap_or_default();
+    tm_limits::credentials::CredentialPath::provider_field(segment, &leaf)
+}
+
+/// The string credential fields a provider declares (secrets the user can
+/// paste; profile lists and managed accounts are not single fields).
+pub(crate) fn credential_fields(provider: &std::sync::Arc<dyn tm_limits::LimitsProvider>) -> Vec<&'static str> {
+    provider
+        .declaration()
+        .fields
+        .iter()
+        .filter(|f| f.kind == tm_limits::accounts::FieldKind::Credential && f.config)
+        .map(|f| f.key)
+        .collect()
+}
+
+/// `resolveConfigSnapshot`'s credential merge: each dispatch reads the
+/// provider's stored credentials (never kept in settings).
+#[allow(clippy::result_large_err)] // `ConfigResolver`'s error type is tm-limits' `ProbeError`.
+fn credential_resolver(registry: std::sync::Arc<Registry>) -> tm_limits::service::ConfigResolver {
+    std::sync::Arc::new(move |scope, mut settings| {
+        let Some(store) = credential_store() else { return Ok(settings) };
+        for provider in registry.iter() {
+            if !scope.provider.is_empty() && scope.provider != provider.id() {
+                continue;
+            }
+            for key in credential_fields(provider) {
+                let present = settings.get(key).and_then(serde_json::Value::as_str).is_some_and(|v| !v.is_empty());
+                if present {
+                    continue;
+                }
+                if let Some(path) = credential_path(provider.id(), key)
+                    && let Ok(Some(secret)) = store.read(&path)
+                {
+                    settings.insert(key.into(), serde_json::Value::String(secret.expose().to_string()));
+                }
+            }
+        }
+        Ok(settings)
+    })
+}
+
 impl TokenMonitor {
+    /// Push changed limits settings (providers, refresh) to the runtime.
+    pub(crate) fn reconfigure_limits(&mut self) {
+        if let Some(service) = &self.limits.service {
+            service.reconfigure(self.settings.limits_config());
+        }
+    }
+
+    /// Refresh one provider now (after a credential change).
+    pub(crate) fn refresh_limit_provider(&mut self, provider: &str, reason: &str) {
+        if let Some(service) = &self.limits.service {
+            service.refresh(RefreshScope::provider(provider), reason);
+        }
+    }
+
     /// Start the limits runtime on its background thread (not in demo
     /// mode). Snapshots arrive on `self.limits.summary`; probing only runs
     /// while a limits surface is visible (see [`Self::sync_limits_demand`]).
@@ -251,10 +357,10 @@ impl TokenMonitor {
         }
         let registry = std::sync::Arc::new(Registry::builtin());
         let service = LimitsService::start(ServiceOptions {
-            registry,
+            registry: registry.clone(),
             config: self.settings.limits_config(),
             env: tm_limits::process_env(),
-            resolver: None,
+            resolver: Some(credential_resolver(registry.clone())),
             on_slot_resolved: None,
             snapshot_path: crate::settings::shared_data_dir().map(|d| d.join(SNAPSHOT_FILE)),
             initial_demand: Vec::new(),
@@ -321,18 +427,18 @@ impl TokenMonitor {
             return empty_message(t("settings.views.limitsUnavailable"));
         }
         let now = now_ms();
-        let icons = self.settings.show_tool_icons;
+        let rc = RowCtx { icons: self.settings.show_tool_icons, now, used: self.settings.show_limit_used };
         let ordered = ordered_limit_providers(&self.limits.summary, self.settings.limit_providers.as_deref());
         if ordered.is_empty() {
             return empty_message(t(if self.limits.received { "home.noLimits" } else { "home.limitsInitializing" }));
         }
         let rows = ordered.iter().map(|(id, entries)| {
             if entries.len() > 1 {
-                limit_group(id, entries, icons, now)
+                limit_group(id, entries, rc)
             } else {
                 let head =
                     RowHead { title: provider_label(id).to_string(), plan: provider_plan(&entries[0]), meta: true };
-                limit_row(SharedString::from(format!("limit-row-{id}")), id, &entries[0], head, false, icons, now)
+                limit_row(SharedString::from(format!("limit-row-{id}")), id, &entries[0], head, false, rc)
             }
         });
         div()
@@ -382,6 +488,15 @@ impl TokenMonitor {
                 .into_any_element(),
         )
     }
+}
+
+/// Per-render inputs every row needs.
+#[derive(Clone, Copy)]
+struct RowCtx {
+    icons: bool,
+    now: i64,
+    /// `showLimitUsed`.
+    used: bool,
 }
 
 /// What a row's head shows.
@@ -480,11 +595,10 @@ fn limit_row(
     provider: &LimitProvider,
     head: RowHead,
     account_row: bool,
-    icons: bool,
-    now: i64,
+    rc: RowCtx,
 ) -> AnyElement {
-    let head = limit_head(provider_id, provider, &head, account_row, icons, now);
-    let windows = limit_windows(provider_id, provider, account_row, now);
+    let head = limit_head(provider_id, provider, &head, account_row, rc.icons, rc.now);
+    let windows = limit_windows(provider_id, provider, account_row, rc);
     if account_row {
         return div().id(id).flex().flex_col().gap(px(10.)).child(head).children(windows).into_any_element();
     }
@@ -493,7 +607,7 @@ fn limit_row(
 
 /// `renderLimitProviderGroup`: a header ("2 accounts") over account rows
 /// separated by hairlines.
-fn limit_group(id: &str, entries: &[std::borrow::Cow<LimitProvider>], icons: bool, now: i64) -> AnyElement {
+fn limit_group(id: &str, entries: &[std::borrow::Cow<LimitProvider>], rc: RowCtx) -> AnyElement {
     let count = entries.len().to_string();
     let key = format!("settings.{id}.nAccounts");
     let text = t_with(&key, &[("count", &count)]);
@@ -504,8 +618,7 @@ fn limit_group(id: &str, entries: &[std::borrow::Cow<LimitProvider>], icons: boo
     let stale = entries.iter().any(|p| p.stale);
     let accounts = entries.iter().enumerate().map(|(i, provider)| {
         let head = RowHead { title: account_title(provider, i), plan: provider_plan(provider), meta: true };
-        let row =
-            limit_row(SharedString::from(format!("limit-account-{id}-{i}")), id, provider, head, true, icons, now);
+        let row = limit_row(SharedString::from(format!("limit-account-{id}-{i}")), id, provider, head, true, rc);
         // `.limit-account-row + .limit-account-row`: a feathered rule above.
         div()
             .flex()
@@ -515,7 +628,7 @@ fn limit_group(id: &str, entries: &[std::borrow::Cow<LimitProvider>], icons: boo
             .child(row)
     });
     row_frame(SharedString::from(format!("limit-row-{id}")), stale)
-        .child(limit_head(id, &header, &head, false, icons, now))
+        .child(limit_head(id, &header, &head, false, rc.icons, rc.now))
         .child(div().flex().flex_col().children(accounts))
         .into_any_element()
 }
@@ -546,9 +659,9 @@ fn feathered_rule() -> AnyElement {
 }
 
 /// `.limit-windows`: a two-column grid; a lone last window spans the row.
-fn limit_windows(provider_id: &str, provider: &LimitProvider, account_row: bool, now: i64) -> Vec<AnyElement> {
+fn limit_windows(provider_id: &str, provider: &LimitProvider, account_row: bool, rc: RowCtx) -> Vec<AnyElement> {
     let fill = vendor_fill(provider_fill_id(provider_id));
-    let options = WindowTextOptions::default();
+    let options = WindowTextOptions { show_used: rc.used, ..Default::default() };
     let mut windows: Vec<&LimitWindow> = provider.windows.iter().collect();
     // Shortest cycle first, extras after (`renderGenericWindows`).
     windows.sort_by_key(|w| (w.additional, w.kind.order()));
@@ -560,7 +673,7 @@ fn limit_windows(provider_id: &str, provider: &LimitProvider, account_row: bool,
                 tm_core::limits::WindowKind::Weekly => 0.68,
                 _ => 1.0,
             };
-            limit_window(provider, window, fill, tone, &options, now)
+            limit_window(provider, window, fill, tone, &options, rc.now)
         })
         .collect();
     let gap = if account_row { 8. } else { 10. };
@@ -591,8 +704,11 @@ fn limit_window(
 ) -> AnyElement {
     let text = window_text(provider, window, options);
     let has_percent = window.show_meter && (window.remaining_percent.is_some() || window.used_percent.is_some());
-    let value = text.value.clone().unwrap_or_else(|| window_value(window, has_percent));
-    let percent = fill_percent(window).clamp(0.0, 100.0);
+    // A fixed (money/amount) reading keeps its meter on "remaining"; only
+    // percent readings follow the used-mode flip.
+    let used = options.show_used && text.value.is_none();
+    let value = text.value.clone().unwrap_or_else(|| window_value(window, has_percent, used));
+    let percent = fill_percent(window, used).clamp(0.0, 100.0);
     let label = window_label(&provider.provider, window, "");
     let reset = boundary_text(window, now);
     let stale = provider.stale;
@@ -666,15 +782,18 @@ mod tests {
         let mut w = LimitWindow::new(tm_core::limits::WindowKind::Session);
         w.resets_at = Some("2026-01-01T05:00:00.000Z".into());
         let now = parse_iso_ms("2026-01-01T00:30:00.000Z").unwrap();
-        assert_eq!(boundary_text(&w, now), "Reset 4h 30m");
+        // Words are translated (and the i18n tests switch locale in parallel),
+        // so only the locale-independent parts are pinned.
+        assert!(boundary_text(&w, now).ends_with(" 4h 30m"));
         w.boundary_kind = Some("expiry".into());
-        assert_eq!(boundary_text(&w, now), "Expires 4h 30m");
+        assert!(boundary_text(&w, now).ends_with(" 4h 30m"));
         let late = parse_iso_ms("2026-01-01T05:00:30.000Z").unwrap();
         w.boundary_kind = Some("mixed".into());
         assert_eq!(boundary_text(&w, late), "Changes now");
         w.used_percent = Some(75.0);
         assert_eq!(remaining_percent(&w), Some(25.0));
-        assert_eq!(window_value(&w, true), "25% left");
+        assert!(window_value(&w, true, false).starts_with("25% "));
+        assert!(window_value(&w, true, true).starts_with("75% "));
     }
 
     #[test]
