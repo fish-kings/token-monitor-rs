@@ -336,6 +336,8 @@ impl TokenMonitor {
         if cfg!(windows) && settings.wsl_scan_enabled {
             hooks.push(Arc::new(WslHook::new(tokscale.clone(), options.clone())));
         }
+        // Session metadata (WP2) before the archive captures latestModel / effort.
+        hooks.push(Arc::new(tm_collector::session_metadata::SessionMetadataHook::default()));
         let mut archive = None;
         let mut dots_hook = None;
         // `dailyHistoryArchiveEnabled: sessionUsageArchiveEnabled !== false`.

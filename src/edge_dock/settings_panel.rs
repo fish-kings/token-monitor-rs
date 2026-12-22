@@ -393,14 +393,23 @@ impl TokenMonitor {
                 item_title(t("settings.edgeDock.macBackdrop"), None, cx),
                 self.render_select(
                     "edge-dock-mac-backdrop-select",
-                    &d.mac_backdrop,
+                    crate::native::glass::visible_style_choice(
+                        &d.mac_backdrop,
+                        crate::native::glass::liquid_glass_supported(),
+                    ),
                     options(&[
                         ("inherit", "settings.edgeDock.macBackdropInherit"),
                         ("vibrancy", "settings.appearance.macBackdropVibrancy"),
                         ("liquid-glass", "settings.appearance.macBackdropLiquidGlass"),
                         ("liquid-glass-clear", "settings.appearance.macBackdropLiquidGlassClear"),
                         ("transparent", "settings.appearance.glassEffectTransparent"),
-                    ]),
+                    ])
+                    .into_iter()
+                    .filter(|o| {
+                        crate::native::glass::liquid_glass_supported()
+                            || !crate::native::glass::is_liquid_glass_backdrop(&o.value)
+                    })
+                    .collect(),
                     |this, value, _, cx| {
                         this.settings.edge_dock.mac_backdrop =
                             super::settings::normalize_mac_backdrop(Some(value)).into();

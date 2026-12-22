@@ -32,15 +32,19 @@ impl TokenMonitor {
             cx,
         );
         // `.settings-subgroup.settings-page-card.settings-general-preferences`
-        div().flex().flex_col().pt(px(2.)).child(
-            page_card()
-                .mt(px(6.))
-                .child(group_header(t("settings.general.preferences")))
-                .child(settings_item(title, select, false).mt(px(4.)))
-                .child(self.render_start_at_login(cx)),
-        )
-        // `.app-update-settings` (`src/updater/settings_panel.rs`).
-        .child(self.render_app_update_card(cx))
+        div()
+            .flex()
+            .flex_col()
+            .pt(px(2.))
+            .child(
+                page_card()
+                    .mt(px(6.))
+                    .child(group_header(t("settings.general.preferences")))
+                    .child(settings_item(title, select, false).mt(px(4.)))
+                    .child(self.render_start_at_login(cx)),
+            )
+            // `.app-update-settings` (`src/updater/settings_panel.rs`).
+            .child(self.render_app_update_card(cx))
     }
 
     /// `#startupGroup`: disabled (with its "packaged builds" note) where no

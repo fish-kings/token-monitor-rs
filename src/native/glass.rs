@@ -100,7 +100,11 @@ pub struct MacAppearanceState {
     pub backdrop_mode: &'static str,
 }
 
-pub fn mac_appearance_state(system_glass: bool, mac_backdrop: &str, liquid_glass_supported: bool) -> MacAppearanceState {
+pub fn mac_appearance_state(
+    system_glass: bool,
+    mac_backdrop: &str,
+    liquid_glass_supported: bool,
+) -> MacAppearanceState {
     MacAppearanceState {
         show_backdrop_control: liquid_glass_supported && system_glass,
         backdrop_mode: normalize_mac_backdrop_mode(Some(mac_backdrop)),
@@ -378,7 +382,7 @@ pub fn rasterize_mask(polygons: &[Vec<(f64, f64)>], width: f64, height: f64, sca
 }
 
 fn add_span(coverage: &mut [f32], start: f64, end: f64, pw: usize) {
-    if !(end > start) {
+    if end.partial_cmp(&start) != Some(std::cmp::Ordering::Greater) {
         return;
     }
     let first = start.floor().max(0.0) as usize;
@@ -429,16 +433,10 @@ pub fn liquid_glass_supported() -> bool {
 }
 
 #[cfg(target_os = "macos")]
-pub use mac::{
-    LiquidGlass, NativeMaterial, ShapedMaterial, high_contrast, native_material_state, reduce_transparency,
-    sync_window_material,
-};
+pub use mac::{ShapedMaterial, high_contrast, reduce_transparency, set_window_shape, sync_window_material};
 
 #[cfg(not(target_os = "macos"))]
-pub use inert::{
-    LiquidGlass, NativeMaterial, ShapedMaterial, high_contrast, native_material_state, reduce_transparency,
-    sync_window_material,
-};
+pub use inert::{ShapedMaterial, high_contrast, reduce_transparency, set_window_shape, sync_window_material};
 
 #[cfg(windows)]
 pub use win::{WindowsBackdrop, sync_windows_backdrop, windows_applied_backdrop, windows_backdrop_fallback};
@@ -696,11 +694,6 @@ mod mac {
     }
 
     impl LiquidGlass {
-        pub fn create(window: &gpui_kit::Window, shaped: bool) -> Result<LiquidGlass, String> {
-            let (win, content) = window_parts(window).ok_or("Window content view unavailable")?;
-            Self::create_in(win, content, shaped)
-        }
-
         fn create_in(win: Retained<AnyObject>, original: Retained<AnyObject>, shaped: bool) -> Result<Self, String> {
             let api = api().ok_or("NSGlassEffectView unavailable")?;
             if shaped && !api.supports_path {
@@ -815,7 +808,13 @@ mod mac {
             Ok(())
         }
 
-        fn commit_shape(&mut self, shape: &GlassShape, u: &GlassUpdate, key: &str, shade_key: &str) -> Result<(), String> {
+        fn commit_shape(
+            &mut self,
+            shape: &GlassShape,
+            u: &GlassUpdate,
+            key: &str,
+            shade_key: &str,
+        ) -> Result<(), String> {
             let glass = ptr(&self.glass);
             unsafe {
                 if u.hardware_shade.is_some() && self.shade.is_none() {
@@ -932,7 +931,8 @@ mod mac {
             let _: () = msg_send![&*view, setAutoresizingMask: 2usize | 16];
             let _: () = msg_send![&*view, setBlendingMode: 0isize]; // behind window
             let _: () = msg_send![&*view, setState: 1isize]; // active
-            let _: () = msg_send![content, addSubview: &*view, positioned: -1isize, relativeTo: std::ptr::null::<AnyObject>()];
+            let _: () =
+                msg_send![content, addSubview: &*view, positioned: -1isize, relativeTo: std::ptr::null::<AnyObject>()];
             update_vibrancy_radii(window, ptr(&view));
             let _: () = msg_send![&*view, setMaterial: 13isize]; // NSVisualEffectMaterialHUDWindow
             Some(view)
@@ -1092,12 +1092,32 @@ mod mac {
         vibrancy: Option<Retained<AnyObject>>,
         state: Option<NativeMaterialState>,
         shaped: bool,
+        /// A retained card's painted silhouette (`paintedShape`) and the
+        /// display scale its mask is rasterized at.
+        painted: Option<(GlassShape, f64)>,
+        /// `rectangularFallback`: the mask failed, the card stays rectangular.
+        rectangular: bool,
+        /// The mask last committed (shape key + effect view).
+        masked: Option<(String, usize)>,
+        last_options: Option<MaterialOptions>,
     }
 
     impl NativeMaterial {
         pub fn of(window: &gpui_kit::Window) -> Option<NativeMaterial> {
             let (window, content) = window_parts(window)?;
-            Some(NativeMaterial { window, content, glass: None, failed: None, vibrancy: None, state: None, shaped: false })
+            Some(NativeMaterial {
+                window,
+                content,
+                glass: None,
+                failed: None,
+                vibrancy: None,
+                state: None,
+                shaped: false,
+                painted: None,
+                rectangular: false,
+                masked: None,
+                last_options: None,
+            })
         }
 
         fn set_vibrancy(&mut self, on: bool) {
@@ -1127,7 +1147,46 @@ mod mac {
         }
 
         /// `syncNativeMaterialVisibility(win, options)` (darwin).
-        pub fn sync(&mut self, o: &MaterialOptions) -> NativeMaterialState {
+        pub fn sync(&mut self, options: &MaterialOptions) -> NativeMaterialState {
+            self.last_options = Some(options.clone());
+            let mut o = options.clone();
+            if o.shape.is_none() && !self.rectangular {
+                o.shape = self.painted.as_ref().map(|p| p.0.clone());
+            }
+            let state = self.sync_shape(&o);
+            // `syncMaterial`: a shaped card masks its vibrancy; a failed mask
+            // keeps the small rectangular fallback.
+            if let (Some(shape), Some(view)) = (o.shape.as_ref(), self.vibrancy.as_ref())
+                && state.kind == MaterialType::Vibrancy
+            {
+                let scale = self.painted.as_ref().map_or(2.0, |p| p.1);
+                let key =
+                    (format!("{:?}|{}|{}|{scale}", shape.commands, shape.width, shape.height), ptr(view) as usize);
+                if self.masked.as_ref() != Some(&key) {
+                    if self.mask(shape, scale) {
+                        self.masked = Some(key);
+                    } else {
+                        self.rectangular = true;
+                        self.masked = None;
+                        let mut plain = o.clone();
+                        plain.shape = None;
+                        return self.sync_shape(&plain);
+                    }
+                }
+            }
+            state
+        }
+
+        /// A retained card's silhouette changed (`paintFrame`).
+        pub fn set_painted_shape(&mut self, shape: Option<GlassShape>, scale: f64) -> NativeMaterialState {
+            self.painted = shape.map(|s| (s, scale));
+            match self.last_options.clone() {
+                Some(o) => self.sync(&o),
+                None => self.state(),
+            }
+        }
+
+        fn sync_shape(&mut self, o: &MaterialOptions) -> NativeMaterialState {
             // Reduce Transparency replaces only the system material.
             let reduced = o.enabled && o.reduced_transparency;
             let visible = self.visible();
@@ -1214,25 +1273,37 @@ mod mac {
 
     /// `syncNativeMaterialVisibility` keyed by window (upstream's WeakMap).
     pub fn sync_window_material(window: &gpui_kit::Window, options: &MaterialOptions) -> NativeMaterialState {
-        let id = window.window_handle().window_id();
+        let id = gpui_kit::Window::window_handle(window).window_id();
         WINDOWS.with(|w| {
             let mut map = w.borrow_mut();
-            if !map.contains_key(&id) {
-                match NativeMaterial::of(window) {
-                    Some(m) => {
-                        map.insert(id, m);
-                    }
+            let entry = match map.entry(id) {
+                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::hash_map::Entry::Vacant(e) => match NativeMaterial::of(window) {
+                    Some(m) => e.insert(m),
                     None => return NativeMaterialState::default(),
-                }
-            }
-            map.get_mut(&id).map(|m| m.sync(options)).unwrap_or_default()
+                },
+            };
+            let m = entry;
+            m.sync(options)
         })
     }
 
-    /// `getNativeMaterialState(win)`
-    pub fn native_material_state(window: &gpui_kit::Window) -> NativeMaterialState {
-        let id = window.window_handle().window_id();
-        WINDOWS.with(|w| w.borrow().get(&id).map(NativeMaterial::state).unwrap_or_default())
+    /// A retained card's painted silhouette (`paintedShape`), applied with
+    /// the window's last material options.
+    pub fn set_window_shape(window: &gpui_kit::Window, shape: Option<GlassShape>, scale: f64) -> NativeMaterialState {
+        let id = gpui_kit::Window::window_handle(window).window_id();
+        WINDOWS.with(|w| {
+            let mut map = w.borrow_mut();
+            let entry = match map.entry(id) {
+                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::hash_map::Entry::Vacant(e) => match NativeMaterial::of(window) {
+                    Some(m) => e.insert(m),
+                    None => return NativeMaterialState::default(),
+                },
+            };
+            let m = entry;
+            m.set_painted_shape(shape, scale)
+        })
     }
 
     // ------------------------------------------------------------ shaped
@@ -1265,10 +1336,6 @@ mod mac {
                 }
                 _ => {}
             }
-        }
-
-        pub fn has_vibrancy(&self) -> bool {
-            self.vibrancy.is_some()
         }
 
         /// `createGlass(win)` → `createMacLiquidGlass(win, { shaped: true })`.
@@ -1333,9 +1400,6 @@ mod inert {
         pub hardware_shade: bool,
     }
     impl LiquidGlass {
-        pub fn create(_: &gpui_kit::Window, _: bool) -> Result<LiquidGlass, String> {
-            Err("NSGlassEffectView unavailable".into())
-        }
         pub fn update(&mut self, _: &GlassUpdate) -> Result<(), String> {
             Ok(())
         }
@@ -1363,7 +1427,7 @@ mod inert {
     pub fn sync_window_material(_: &gpui_kit::Window, o: &MaterialOptions) -> NativeMaterialState {
         NativeMaterialState { dark_scheme: o.dark_scheme, ..Default::default() }
     }
-    pub fn native_material_state(_: &gpui_kit::Window) -> NativeMaterialState {
+    pub fn set_window_shape(_: &gpui_kit::Window, _: Option<GlassShape>, _: f64) -> NativeMaterialState {
         NativeMaterialState::default()
     }
 
@@ -1373,9 +1437,6 @@ mod inert {
             None
         }
         pub fn set_vibrancy(&mut self, _: bool) {}
-        pub fn has_vibrancy(&self) -> bool {
-            false
-        }
         pub fn create_glass(&mut self) -> Result<(), String> {
             Err("NSGlassEffectView unavailable".into())
         }
@@ -1535,7 +1596,12 @@ mod win {
             let policy = set_policy(hwnd, 0, 0);
             let blur = DwmEnableBlurBehindWindow(
                 hwnd,
-                &BlurBehind { flags: DWM_BB_ENABLE, enable: 0, region: std::ptr::null_mut(), transition_on_maximized: 0 },
+                &BlurBehind {
+                    flags: DWM_BB_ENABLE,
+                    enable: 0,
+                    region: std::ptr::null_mut(),
+                    transition_on_maximized: 0,
+                },
             );
             let frame = DwmExtendFrameIntoClientArea(hwnd, &Margins { left: 0, right: 0, top: 0, bottom: 0 });
             policy && blur >= 0 && frame >= 0
@@ -1575,10 +1641,11 @@ mod win {
     /// already be transparent (`setBackgroundColor('#00000000')`).
     pub fn sync_windows_backdrop(window: &mut gpui_kit::Window, enabled: bool, mode: &str) -> Option<WindowsBackdrop> {
         let hwnd = hwnd_of(window)?;
-        let id = window.window_handle().window_id();
+        let id = gpui_kit::Window::window_handle(window).window_id();
         let mut wanted = if enabled { normalize_windows_backdrop_mode(Some(mode)) } else { "transparent" };
         // Keep the saved preference; builds without Mica use Acrylic.
-        if (wanted == WINDOWS_BACKDROP_MICA || wanted == WINDOWS_BACKDROP_MICA_ALT) && !supports_windows_mica(&release())
+        if (wanted == WINDOWS_BACKDROP_MICA || wanted == WINDOWS_BACKDROP_MICA_ALT)
+            && !supports_windows_mica(&release())
         {
             wanted = WINDOWS_BACKDROP_ACRYLIC;
         }
@@ -1622,15 +1689,18 @@ mod win {
 
     /// `windowsAppliedBackdrop(win)`
     pub fn windows_applied_backdrop(window: &gpui_kit::Window) -> &'static str {
-        let id = window.window_handle().window_id();
+        let id = gpui_kit::Window::window_handle(window).window_id();
         STATES.with(|s| {
-            s.borrow().get(&id).map(|p| if p.fallback { WINDOWS_BACKDROP_ACRYLIC } else { p.mode }).unwrap_or("transparent")
+            s.borrow()
+                .get(&id)
+                .map(|p| if p.fallback { WINDOWS_BACKDROP_ACRYLIC } else { p.mode })
+                .unwrap_or("transparent")
         })
     }
 
     /// `windowsBackdropFallback(win)`
     pub fn windows_backdrop_fallback(window: &gpui_kit::Window) -> bool {
-        let id = window.window_handle().window_id();
+        let id = gpui_kit::Window::window_handle(window).window_id();
         STATES.with(|s| s.borrow().get(&id).is_some_and(|p| p.fallback))
     }
 

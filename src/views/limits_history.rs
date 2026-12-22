@@ -377,7 +377,7 @@ impl TokenMonitor {
             is_resizable: false,
             is_minimizable: false,
             display_id: placement.display_id,
-            window_background: WindowBackgroundAppearance::Blurred,
+            window_background: WindowBackgroundAppearance::Transparent,
             ..Default::default()
         };
         let appearance = self.settings.appearance.clone();
@@ -712,6 +712,8 @@ pub(crate) struct HistoryCard {
     selected: String,
     hovered_bucket: Option<String>,
     remembered: Rc<RefCell<HashMap<String, String>>>,
+    /// The size the material's silhouette was last painted at.
+    painted: Option<(f64, f64, f64)>,
     _owner_observer: Option<Subscription>,
 }
 
@@ -738,7 +740,15 @@ impl HistoryCard {
             })
         });
         let selected = initial_selection(&payload, remembered.borrow().get(&payload.provider));
-        HistoryCard { owner, payload, selected, hovered_bucket: None, remembered, _owner_observer: observer }
+        HistoryCard {
+            owner,
+            payload,
+            selected,
+            hovered_bucket: None,
+            remembered,
+            painted: None,
+            _owner_observer: observer,
+        }
     }
 
     /// `update(next, { opening })`.
@@ -1036,7 +1046,21 @@ impl HistoryCard {
 }
 
 impl Render for HistoryCard {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // `paintFrame` → `syncMaterial`: the native material takes the
+        // card's rounded silhouette (radius 14).
+        let size = window.viewport_size();
+        let (w, h) = (f64::from(f32::from(size.width)), f64::from(f32::from(size.height)));
+        let scale = f64::from(window.scale_factor());
+        if self.painted != Some((w, h, scale)) {
+            self.painted = Some((w, h, scale));
+            let shape = crate::native::glass::GlassShape {
+                commands: crate::edge_dock::shapes::card_commands(w, h, 0.0, 14.0),
+                width: w,
+                height: h,
+            };
+            crate::native::glass::set_window_shape(window, Some(shape), scale);
+        }
         let now = now_ms();
         let owner = self.owner.clone();
         let card = div()

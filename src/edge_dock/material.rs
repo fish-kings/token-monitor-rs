@@ -138,7 +138,15 @@ impl SurfaceMaterial {
 
     /// The silhouette changed (`positionSurface`): shaped glass takes it,
     /// else the vibrancy is masked; a failed mask drops the material.
-    pub fn shape(&mut self, surface: Surface, commands: &[Cmd], width: f64, height: f64, scale: f64, liquid: Option<&DockGlass>) {
+    pub fn shape(
+        &mut self,
+        surface: Surface,
+        commands: &[Cmd],
+        width: f64,
+        height: f64,
+        scale: f64,
+        liquid: Option<&DockGlass>,
+    ) {
         let key = format!("{commands:?}|{width}|{height}|{scale}");
         if self.shape_key == key {
             return;

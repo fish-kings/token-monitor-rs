@@ -48,6 +48,23 @@ fn mirror_x(commands: Vec<Cmd>, width: f64) -> Vec<Cmd> {
     commands.into_iter().map(|c| c.map(|x, y| (width - x, y))).collect()
 }
 
+/// `cardCommands({ width, height, y, radius })`: a rounded card outline.
+pub fn card_commands(width: f64, height: f64, y: f64, radius: f64) -> Vec<Cmd> {
+    let r = radius.min(width / 2.0).min(height / 2.0).max(0.0);
+    vec![
+        Cmd::M(r, y),
+        Cmd::L(width - r, y),
+        Cmd::C(width - r * ARC, y, width, y + r * ARC, width, y + r),
+        Cmd::L(width, y + height - r),
+        Cmd::C(width, y + height - r * ARC, width - r * ARC, y + height, width - r, y + height),
+        Cmd::L(r, y + height),
+        Cmd::C(r * ARC, y + height, 0.0, y + height - r * ARC, 0.0, y + height - r),
+        Cmd::L(0.0, y + r),
+        Cmd::C(0.0, y + r * ARC, r * ARC, y, r, y),
+        Cmd::Z,
+    ]
+}
+
 /// Shift every y by `dy` (controller `offsetY`).
 pub fn offset_y(commands: &[Cmd], dy: f64) -> Vec<Cmd> {
     commands.iter().map(|c| c.map(|x, y| (x, y + dy))).collect()

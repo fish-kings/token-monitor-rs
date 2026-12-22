@@ -21,6 +21,7 @@ use crate::app::TokenMonitor;
 use crate::assets::ui_icon;
 use crate::i18n::t;
 use crate::settings::appearance::{AppearanceSettings, applied_scheme};
+use crate::settings_panel::controls::SelectOption;
 use crate::theme::{self, alpha, ts};
 use crate::ui::tabular_nums;
 
@@ -636,8 +637,11 @@ impl TokenMonitor {
 
     // -------------------------------------------------------------- glass
 
-    /// `.settings-appearance-material`
+    /// `.settings-appearance-material` (`applyAppearanceSettings`: the
+    /// Windows / macOS glass style rows, the per-style native tint and the
+    /// glass / depth controls the system takes over).
     fn render_appearance_material(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        use crate::native::glass::{self, MaterialType};
         let a = &self.settings.appearance;
         let d = appearance_defaults();
         let system_glass = a.system_glass;
@@ -645,6 +649,99 @@ impl TokenMonitor {
             ("system", "settings.appearance.glassEffectSystem"),
             ("off", "settings.appearance.glassEffectTransparent"),
         ];
+        let material = crate::settings::appearance::native_material();
+        let native_managed = material.uses_native_material();
+        let native_tint = material.kind == MaterialType::LiquidGlass;
+        let mac = glass::mac_appearance_state(system_glass, &a.mac_backdrop, material.liquid_glass_supported);
+        let windows_release = if cfg!(windows) { glass::os_release() } else { String::new() };
+        let (applied, fallback) = crate::settings::appearance::windows_backdrop_state();
+        let win = glass::windows_appearance_state(
+            system_glass,
+            &a.windows_backdrop,
+            cfg!(windows),
+            &windows_release,
+            applied,
+        );
+        let mica = glass::supports_windows_mica(&windows_release);
+        let mut windows_options = vec![
+            SelectOption::new("acrylic", t("settings.appearance.windowsBackdropAcrylic")),
+            SelectOption::new("accent", t("settings.appearance.windowsBackdropAccent"))
+                .described(t("settings.appearance.windowsBackdropNote")),
+        ];
+        if mica {
+            windows_options.push(
+                SelectOption::new("mica", t("settings.appearance.windowsBackdropMica"))
+                    .described(t("settings.appearance.windowsBackdropMicaNote")),
+            );
+            windows_options.push(
+                SelectOption::new("mica-alt", t("settings.appearance.windowsBackdropMicaAlt"))
+                    .described(t("settings.appearance.windowsBackdropMicaNote")),
+            );
+        }
+        let accent_fallback = win.show_accent_note && fallback;
+        let mac_options = vec![
+            SelectOption::new("vibrancy", t("settings.appearance.macBackdropVibrancy")),
+            SelectOption::new("liquid-glass", t("settings.appearance.macBackdropLiquidGlass")),
+            SelectOption::new("liquid-glass-clear", t("settings.appearance.macBackdropLiquidGlassClear")),
+        ];
+        let windows_row = win.show_backdrop_control.then(|| {
+            settings_row()
+                .border_t_1()
+                .child(row_title(t("settings.appearance.windowsBackdrop")))
+                .child(self.render_select(
+                    "windows-backdrop-select",
+                    win.backdrop_mode,
+                    windows_options,
+                    |this, value, window, cx| {
+                        this.settings.appearance.windows_backdrop =
+                            glass::normalize_windows_backdrop_mode(Some(value)).into();
+                        this.appearance_changed(window, cx);
+                    },
+                    cx,
+                ))
+                .when(accent_fallback, |el| {
+                    el.child(row_desc(t("settings.appearance.windowsBackdropFallback")).text_color(theme::red()))
+                })
+        });
+        let mac_row = mac.show_backdrop_control.then(|| {
+            settings_row().border_t_1().child(row_title(t("settings.appearance.macBackdrop"))).child(
+                self.render_select(
+                    "mac-backdrop-select",
+                    mac.backdrop_mode,
+                    mac_options,
+                    |this, value, window, cx| {
+                        this.settings.appearance.mac_backdrop = glass::normalize_mac_backdrop_mode(Some(value)).into();
+                        this.appearance_changed(window, cx);
+                    },
+                    cx,
+                ),
+            )
+        });
+        // `nativeGlassTintSettings`: only the active Liquid Glass style's tint shows.
+        let tint_row =
+            |this: &Self, id: &'static str, mode: &str, value: f64, cx: &mut Context<Self>| -> Option<AnyElement> {
+                (native_tint && mac.backdrop_mode == mode).then(|| {
+                    let default = glass::normalize_liquid_glass_tint(None, mode);
+                    this.appearance_slider_row(
+                        id,
+                        t("settings.appearance.nativeTint"),
+                        value,
+                        value != default,
+                        if id == "mac-glass-tint" {
+                            |a: &mut AppearanceSettings, v| a.mac_glass_tint = v
+                        } else {
+                            |a: &mut AppearanceSettings, v| a.mac_clear_glass_tint = v
+                        },
+                        false,
+                        Some(t("settings.appearance.nativeTintNote")),
+                        cx,
+                    )
+                    .into_any_element()
+                })
+            };
+        let regular_tint = tint_row(self, "mac-glass-tint", glass::MAC_BACKDROP_LIQUID_GLASS, a.mac_glass_tint, cx);
+        let clear_tint =
+            tint_row(self, "mac-clear-glass-tint", glass::MAC_BACKDROP_LIQUID_GLASS_CLEAR, a.mac_clear_glass_tint, cx);
         card().child(group_header(t("settings.appearance.group.material"))).child(
             div()
                 .mt(px(4.))
@@ -676,26 +773,38 @@ impl TokenMonitor {
                             }))
                     })),
                 ))
-                .child(self.appearance_slider_row(
-                    "glass",
-                    t("settings.appearance.glass"),
-                    a.glass_opacity,
-                    a.glass_opacity != d.glass_opacity,
-                    |a, v| a.glass_opacity = v,
-                    cx,
-                ))
+                .children(windows_row)
+                .children(mac_row)
+                // `#glassOpacityRow` hides while Liquid Glass supplies the tint.
+                .when(!native_tint, |el| {
+                    el.child(self.appearance_slider_row(
+                        "glass",
+                        t("settings.appearance.glass"),
+                        a.glass_opacity,
+                        a.glass_opacity != d.glass_opacity,
+                        |a, v| a.glass_opacity = v,
+                        native_managed,
+                        native_managed.then(|| t("settings.appearance.nativeManaged")),
+                        cx,
+                    ))
+                })
+                .children(regular_tint)
+                .children(clear_tint)
                 .child(self.appearance_slider_row(
                     "depth",
                     t("settings.appearance.depth"),
                     a.glass_blur,
                     a.glass_blur != d.glass_blur,
                     |a, v| a.glass_blur = v,
+                    native_managed,
+                    native_managed.then(|| t("settings.appearance.nativeBlurManaged")),
                     cx,
                 )),
         )
     }
 
     /// `.settings-slider-item`: title (+ reset), range (0–100), readout.
+    #[allow(clippy::too_many_arguments)]
     fn appearance_slider_row(
         &self,
         id: &'static str,
@@ -703,13 +812,19 @@ impl TokenMonitor {
         value: f64,
         changed: bool,
         set: fn(&mut AppearanceSettings, f64),
+        disabled: bool,
+        desc: Option<SharedString>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let fraction = (value / 100.0).clamp(0.0, 1.0) as f32;
         let track = drag_area(id, cx, move |this, x, _, window, cx| {
+            if disabled {
+                return;
+            }
             set(&mut this.settings.appearance, (x * 100.0).round() as f64);
             this.appearance_preview(window, cx);
         })
+        .when(disabled, |el| el.opacity(0.5))
         .relative()
         .flex_none()
         .w(relative(0.42))
@@ -742,12 +857,14 @@ impl TokenMonitor {
         );
         let default = match id {
             "glass" => appearance_defaults().glass_opacity,
+            "mac-glass-tint" => appearance_defaults().mac_glass_tint,
+            "mac-clear-glass-tint" => appearance_defaults().mac_clear_glass_tint,
             _ => appearance_defaults().glass_blur,
         };
         settings_row()
             .border_t_1()
             .child(div().flex_1().min_w_0().flex().items_center().gap(px(6.)).child(row_title(title).flex_none()).when(
-                changed,
+                changed && !disabled,
                 |el| {
                     el.child(reset_button(SharedString::from(format!("{id}-reset"))).on_click(cx.listener(
                         move |this, _: &ClickEvent, window, cx| {
@@ -768,6 +885,7 @@ impl TokenMonitor {
                     .font_features(tabular_nums())
                     .child(format!("{}", value.round() as i64)),
             )
+            .children(desc.map(row_desc))
     }
 
     // -------------------------------------------------------------- text

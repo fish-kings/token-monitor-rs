@@ -72,7 +72,14 @@ pub struct NotchView {
 impl NotchView {
     pub fn new(state: Entity<NotchState>, cx: &mut Context<Self>) -> Self {
         let observe = cx.observe(&state, |_, _, cx| cx.notify());
-        NotchView { state, material: Default::default(), reported: None, rolls: Default::default(), wave_bars: Vec::new(), _observe: observe }
+        NotchView {
+            state,
+            material: Default::default(),
+            reported: None,
+            rolls: Default::default(),
+            wave_bars: Vec::new(),
+            _observe: observe,
+        }
     }
 }
 
@@ -145,7 +152,7 @@ fn paint_vertical_gradient(
         Cmd::Z => None,
     });
     let (top, bottom) = ys.fold((f64::INFINITY, f64::NEG_INFINITY), |(t, b), y| (t.min(y), b.max(y)));
-    if !(bottom > top) || stops.is_empty() {
+    if bottom.partial_cmp(&top) != Some(std::cmp::Ordering::Greater) || stops.is_empty() {
         return;
     }
     let span = bottom - top;
@@ -188,7 +195,9 @@ fn paint_hardware_shade(window: &mut Window, bounds: Bounds<Pixels>, cmds: &[Cmd
     let (cap_end, fade_end, rim_top, rim_bottom, progress) = h;
     let shade: Vec<(f64, Rgba)> = crate::native::glass::hardware_shade_stops(progress)
         .iter()
-        .map(|&(offset, alpha)| (cap_end + (fade_end - cap_end) * offset, Rgba { r: 0., g: 0., b: 0., a: alpha as f32 }))
+        .map(|&(offset, alpha)| {
+            (cap_end + (fade_end - cap_end) * offset, Rgba { r: 0., g: 0., b: 0., a: alpha as f32 })
+        })
         .collect();
     paint_vertical_gradient(window, bounds, cmds, None, &shade);
     if progress > 0.0 {
@@ -429,7 +438,16 @@ impl Render for NotchView {
         let paint = viewport
             .map(|v| {
                 let scale = f64::from(window.scale_factor());
-                self.material.shape(&appearance, &settings.style, &layout, &frame, v.width, v.height, scale, shell_hidden)
+                self.material.shape(
+                    &appearance,
+                    &settings.style,
+                    &layout,
+                    &frame,
+                    v.width,
+                    v.height,
+                    scale,
+                    shell_hidden,
+                )
             })
             .unwrap_or_default();
         // `.edge-dock-shape-fill`: pure black for `notch-black`; clear over
@@ -437,11 +455,8 @@ impl Render for NotchView {
         // without a material. An attached light palette uses the dark
         // surface (`notch-hardware-light`).
         let glass = theme::glass();
-        let glass = if notched && !style_black && theme::tokens().light {
-            Rgba { a: glass.a, ..rgb(0x303438) }
-        } else {
-            glass
-        };
+        let glass =
+            if notched && !style_black && theme::tokens().light { Rgba { a: glass.a, ..rgb(0x303438) } } else { glass };
         let fill = if style_black {
             rgba(0x000000ff)
         } else if paint.liquid {

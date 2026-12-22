@@ -354,7 +354,10 @@ impl AppearanceSettings {
     fn sync_native_material(&self, scheme: Scheme, window: &mut Window) -> NativeMaterialState {
         let state = glass::sync_window_material(window, &self.material_options(scheme));
         #[cfg(windows)]
-        glass::sync_windows_backdrop(window, self.system_glass, &self.windows_backdrop);
+        if let Some(applied) = glass::sync_windows_backdrop(window, self.system_glass, &self.windows_backdrop) {
+            *windows_backdrop_cell().write().unwrap() =
+                (if applied.fallback { glass::WINDOWS_BACKDROP_ACRYLIC } else { applied.mode }, applied.fallback);
+        }
         state
     }
 
@@ -399,6 +402,16 @@ impl AppearanceSettings {
             })
             .detach();
     }
+}
+
+fn windows_backdrop_cell() -> &'static RwLock<(&'static str, bool)> {
+    static STATE: OnceLock<RwLock<(&'static str, bool)>> = OnceLock::new();
+    STATE.get_or_init(|| RwLock::new(("transparent", false)))
+}
+
+/// The main window's `windowsAppliedBackdrop` and `windowsBackdropFallback`.
+pub fn windows_backdrop_state() -> (&'static str, bool) {
+    *windows_backdrop_cell().read().unwrap()
 }
 
 fn material_cell() -> &'static RwLock<NativeMaterialState> {

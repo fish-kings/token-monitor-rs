@@ -3,11 +3,11 @@
 //! window through [`NativeState`] and the `impl TokenMonitor` block below.
 
 pub mod autostart;
-pub mod glass;
 mod controls;
+pub mod glass;
+pub mod native_sessions;
 pub mod shortcuts;
 pub mod tray;
-pub mod native_sessions;
 pub mod tray_compose;
 pub mod tray_image;
 pub mod tray_layout;
@@ -406,7 +406,8 @@ impl TokenMonitor {
                     self.native.live_rate.samples(now),
                     now,
                 );
-                let key = format!("{mode}|{}", image.as_ref().map_or(String::new(), |p| format!("{:x}", fnv(p.data()))));
+                let key =
+                    format!("{mode}|{}", image.as_ref().map_or(String::new(), |p| format!("{:x}", fnv(p.data()))));
                 (key, Box::new(move || image.clone()))
             } else if tray_text::is_bars_mode(&mode) && text.is_empty() {
                 let selection = match mode.as_str() {
@@ -520,13 +521,17 @@ fn codex_menu_accounts(providers: &[tm_core::limits::model::LimitProvider]) -> V
     let mut seen = std::collections::HashSet::new();
     rows.iter()
         .enumerate()
-        .filter(|(_, p)| seen.insert(if p.account_key.is_empty() { p.account_email.clone() } else { p.account_key.clone() }))
+        .filter(|(_, p)| {
+            seen.insert(if p.account_key.is_empty() { p.account_email.clone() } else { p.account_key.clone() })
+        })
         .map(|(i, p)| {
             let label = [&p.account_email, &p.account_name, &p.account_label]
                 .into_iter()
                 .map(|s| s.trim().to_string())
                 .find(|s| !s.is_empty())
-                .unwrap_or_else(|| t_with("trayMenu.codexAccountFallback", &[("number", &(i + 1).to_string())]).to_string());
+                .unwrap_or_else(|| {
+                    t_with("trayMenu.codexAccountFallback", &[("number", &(i + 1).to_string())]).to_string()
+                });
             (label, Some(i) == live)
         })
         .collect()

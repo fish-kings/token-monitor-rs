@@ -410,14 +410,20 @@ impl TokenMonitor {
             item_title(t("settings.edgeDock.macBackdrop"), None, cx),
             self.render_select(
                 "notch-style-select",
-                &n.style,
+                crate::native::glass::visible_style_choice(&n.style, crate::native::glass::liquid_glass_supported()),
                 options(&[
                     ("inherit", "settings.edgeDock.macBackdropInherit"),
                     ("black", "settings.notch.black"),
                     ("vibrancy", "settings.appearance.macBackdropVibrancy"),
                     ("liquid-glass", "settings.appearance.macBackdropLiquidGlass"),
                     ("liquid-glass-clear", "settings.appearance.macBackdropLiquidGlassClear"),
-                ]),
+                ])
+                .into_iter()
+                .filter(|o| {
+                    crate::native::glass::liquid_glass_supported()
+                        || !crate::native::glass::is_liquid_glass_backdrop(&o.value)
+                })
+                .collect(),
                 |this, value, _, cx| {
                     this.settings.notch.style = ns::normalize_style(Some(value)).into();
                     this.notch_changed(cx);

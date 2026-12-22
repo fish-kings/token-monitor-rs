@@ -370,12 +370,9 @@ impl SurfaceView {
                 .justify_center()
                 .cursor_pointer()
                 .child(
-                    canvas(
-                        |_, _, _| {},
-                        move |b, _, window, _| paint_commands(window, b.origin, &cmds, fill, line),
-                    )
-                    .absolute()
-                    .size_full(),
+                    canvas(|_, _, _| {}, move |b, _, window, _| paint_commands(window, b.origin, &cmds, fill, line))
+                        .absolute()
+                        .size_full(),
                 )
                 .child(
                     svg()
@@ -394,11 +391,8 @@ impl SurfaceView {
             .id("edge-dock-handle")
             .size_full()
             .child(
-                canvas(
-                    |_, _, _| {},
-                    move |b, _, window, _| paint_commands(window, b.origin, &cmds, fill, line),
-                )
-                .size_full(),
+                canvas(|_, _, _| {}, move |b, _, window, _| paint_commands(window, b.origin, &cmds, fill, line))
+                    .size_full(),
             )
             .on_click(move |_, _, cx| entity.update(cx, |d, cx| d.click_peek(cx)))
             .into_any_element()
@@ -427,8 +421,8 @@ impl SurfaceView {
         );
         let (fill, line) = surface_paint(self.shape(&cmds, w, bubble.rect.height, cx));
         let shape = canvas(|_, _, _| {}, move |b, _, window, _| paint_commands(window, b.origin, &cmds, fill, line))
-        .absolute()
-        .size_full();
+            .absolute()
+            .size_full();
         let mut card = div()
             .relative()
             .w_full()
