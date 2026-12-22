@@ -1291,6 +1291,7 @@ impl TokenMonitor {
                     .px(px(8.))
                     .py(px(4.))
                     .rounded(px(5.))
+                    .map(crate::native::glass_chrome::menu_item)
                     .cursor_pointer()
                     .text_size(ts(11.))
                     .map(|el| {
@@ -1310,6 +1311,7 @@ impl TokenMonitor {
             deferred(
                 div().absolute().top_full().right_0().child(
                     popup_surface()
+                        .map(crate::native::glass_chrome::menu_padding)
                         .id(SharedString::from(format!("{id}-popup")))
                         .occlude()
                         .mt(px(4.))
@@ -1584,4 +1586,5 @@ fn popup_surface() -> Div {
             spread_radius: px(0.),
             inset: false,
         }])
+        .map(crate::native::glass_chrome::popup)
 }

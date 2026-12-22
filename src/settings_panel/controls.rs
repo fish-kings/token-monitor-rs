@@ -257,6 +257,8 @@ impl TokenMonitor {
                         .rounded(px(7.))
                         .bg(alpha(theme::glass_rgb(), 0.96))
                         .shadow_lg()
+                        .map(crate::native::glass_chrome::popup)
+                        .map(crate::native::glass_chrome::menu_padding)
                         .text_size(theme::ts(11.))
                         .line_height(relative(1.4))
                         .text_color(theme::text())
@@ -278,6 +280,7 @@ impl TokenMonitor {
                                 .px(px(8.))
                                 .py(px(if option.description.is_some() { 6. } else { 4. }))
                                 .rounded(px(5.))
+                                .map(crate::native::glass_chrome::menu_item)
                                 .cursor_pointer()
                                 .map(|el| {
                                     if selected {

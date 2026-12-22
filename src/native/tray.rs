@@ -522,7 +522,8 @@ mod tests {
     // notchTrayMenu.test.js: the Notch submenu's rows and patches.
     #[::core::prelude::v1::test]
     fn notch_submenu() {
-        let notch = NotchMenuState { enabled: false, hover_action: "open".into(), summary_enabled: true, ..Default::default() };
+        let notch =
+            NotchMenuState { enabled: false, hover_action: "open".into(), summary_enabled: true, ..Default::default() };
         let state = MenuState { notch: Some(notch), ..Default::default() };
         let menu = build_menu(&state, &|k| k.to_string(), &|v| v.to_string());
         if !cfg!(target_os = "macos") {
@@ -531,11 +532,23 @@ mod tests {
         let MenuEntry::Submenu { label, items } = &menu[6] else { panic!() };
         assert_eq!(label, "settings.notch.title");
         assert_eq!(items.len(), 9);
-        assert!(matches!(&items[0], MenuEntry::Item { checked: Some(false),
-            event: Some(TrayEvent::SetNotch("notchEnabled", serde_json::Value::Bool(true))), .. }));
+        assert!(matches!(
+            &items[0],
+            MenuEntry::Item {
+                checked: Some(false),
+                event: Some(TrayEvent::SetNotch("notchEnabled", serde_json::Value::Bool(true))),
+                ..
+            }
+        ));
         assert!(matches!(&items[3], MenuEntry::Item { checked: Some(true), .. }));
-        assert!(matches!(&items[6], MenuEntry::Item { checked: Some(false),
-            event: Some(TrayEvent::SetNotch("notchHideSummaryInFullScreen", serde_json::Value::Bool(true))), .. }));
+        assert!(matches!(
+            &items[6],
+            MenuEntry::Item {
+                checked: Some(false),
+                event: Some(TrayEvent::SetNotch("notchHideSummaryInFullScreen", serde_json::Value::Bool(true))),
+                ..
+            }
+        ));
         assert!(matches!(&items[8], MenuEntry::Item { event: Some(TrayEvent::OpenSettings), .. }));
     }
 }

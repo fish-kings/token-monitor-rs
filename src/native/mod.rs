@@ -5,6 +5,7 @@
 pub mod autostart;
 mod controls;
 pub mod glass;
+pub mod glass_chrome;
 pub mod native_sessions;
 pub mod shortcuts;
 pub mod tray;

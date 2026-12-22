@@ -88,6 +88,8 @@ impl TokenMonitor {
             .justify_center()
             .border_1()
             .rounded(px(7.))
+            // `button:not(.is-refreshing, …)`: the state glow keeps its own edge.
+            .map(|el| crate::native::glass_chrome::capsule(el, busy))
             .cursor_pointer()
             .border_color(theme::line())
             .bg(alpha(theme::overlay_rgb(), theme::control_alpha()))
@@ -115,6 +117,7 @@ impl TokenMonitor {
             .justify_center()
             .border_1()
             .rounded(px(7.))
+            .map(|el| crate::native::glass_chrome::capsule(el, false))
             .cursor_pointer()
             .map(|el| {
                 if self.settings_open {

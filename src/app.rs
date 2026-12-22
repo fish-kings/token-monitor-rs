@@ -666,6 +666,7 @@ impl TokenMonitor {
             .border_color(alpha(theme::line_rgb(), 0.09))
             .rounded(px(10.))
             .bg(alpha(theme::overlay_rgb(), 0.026))
+            .map(|el| crate::native::glass_chrome::capsule(el, false))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .children(PeriodKind::ALL.iter().enumerate().map(|(i, period)| {
                 // The MONTH slot shows the selected (or default) range.
@@ -684,9 +685,11 @@ impl TokenMonitor {
                     .text_color(if active { theme::accent() } else { theme::muted() })
                     .when(active, |el| {
                         // `.tab-indicator`
-                        el.border_1().border_color(alpha(theme::line_rgb(), 0.13)).bg(alpha(theme::overlay_rgb(), 0.06))
+                        let el = el.border_1().border_color(alpha(theme::line_rgb(), 0.13));
+                        let el = el.bg(crate::native::glass_chrome::tab_indicator_bg().unwrap_or(alpha(theme::overlay_rgb(), 0.06)));
+                        crate::native::glass_chrome::capsule(el, false)
                     })
-                    .when(!active, |el| el.border_1().border_color(transparent_black()))
+                    .when(!active, |el| crate::native::glass_chrome::capsule(el.border_1().border_color(transparent_black()), true))
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         if i == 1 && this.period.slot() == PeriodKind::Month {
@@ -754,6 +757,7 @@ impl TokenMonitor {
                             .flex()
                             .items_center()
                             .rounded(px(5.))
+                            .map(crate::native::glass_chrome::menu_item)
                             .text_size(ts(11.))
                             .line_height(px(14.))
                             .text_color(if is_current { theme::accent() } else { theme::muted() })
@@ -979,6 +983,7 @@ impl TokenMonitor {
             .gap(px(6.))
             .px(px(8.))
             .rounded_l(px(7.))
+            .map(|el| crate::native::glass_chrome::switcher_half(el, true))
             .border_r_0()
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 // The main button advances to the next ported view; with only
@@ -1005,6 +1010,7 @@ impl TokenMonitor {
             .flex_none()
             .justify_center()
             .rounded_r(px(7.))
+            .map(|el| crate::native::glass_chrome::switcher_half(el, false))
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.view_menu_open = !this.view_menu_open;
                 cx.notify();
@@ -1047,6 +1053,8 @@ impl TokenMonitor {
                     .border_color(alpha(theme::line_rgb(), 0.18))
                     .bg(alpha(theme::glass_rgb(), 0.96))
                     .shadow_lg()
+                    .map(crate::native::glass_chrome::popup)
+                    .map(crate::native::glass_chrome::menu_padding)
                     .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                         this.view_menu_open = false;
                         cx.notify();
@@ -1063,6 +1071,7 @@ impl TokenMonitor {
                             .items_center()
                             .gap(px(8.))
                             .rounded(px(7.))
+                            .map(crate::native::glass_chrome::menu_item)
                             .text_size(ts(11.))
                             .text_color(if current {
                                 theme::accent()
