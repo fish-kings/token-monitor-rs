@@ -6,6 +6,7 @@ pub mod autostart;
 mod controls;
 pub mod shortcuts;
 pub mod tray;
+pub mod native_sessions;
 pub mod tray_compose;
 pub mod tray_image;
 pub mod tray_layout;
@@ -48,11 +49,18 @@ pub struct NativeState {
     utility_hovered: bool,
     /// The settings the window was last configured from.
     applied: Option<crate::settings::window::WindowSettings>,
+    /// M7d: the display live rate the `liveTokenRate` / custom tray reads.
+    live_rate: crate::floating_bubble::content::DisplayLiveRate,
     _tasks: Vec<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl TokenMonitor {
+    /// The display live rates (`displayLiveTokenRateSamples()`).
+    pub(crate) fn display_live_rates(&self, now_ms: i64) -> crate::native::tray_layout::LiveRates {
+        self.native.live_rate.samples(now_ms)
+    }
+
     pub(crate) fn native_utility_hovered(&self) -> bool {
         self.native.utility_hovered
     }
@@ -383,8 +391,23 @@ impl TokenMonitor {
             show_limit_used: self.settings.show_limit_used,
         };
         let text = tray_text::format_tray_text(&stats, &mode, &options);
+        let now = chrono::Utc::now().timestamp_millis();
+        self.native.live_rate.observe(&self.summary, now);
         let (key, compose): (String, Box<dyn Fn() -> Option<tiny_skia::Pixmap>>) =
-            if tray_text::is_bars_mode(&mode) && text.is_empty() {
+            if matches!(mode.as_str(), "liveTokenRate" | "custom" | "limitsAllSessions") {
+                // M7d: `trayDataUrlForMode(mode, 44, colors, { trayInk: true })`.
+                let image = crate::floating_bubble::content::tray_generated_image(
+                    &mode,
+                    &w.tray_custom_layout,
+                    w.show_tray_provider_badge,
+                    &stats,
+                    &options,
+                    self.native.live_rate.samples(now),
+                    now,
+                );
+                let key = format!("{mode}|{}", image.as_ref().map_or(String::new(), |p| format!("{:x}", fnv(p.data()))));
+                (key, Box::new(move || image.clone()))
+            } else if tray_text::is_bars_mode(&mode) && text.is_empty() {
                 let selection = match mode.as_str() {
                     "barsSession" => tray_text::pick_by_kind_priority(
                         stats.providers,
@@ -476,4 +499,9 @@ impl TokenMonitor {
             tray.set_menu(menu);
         }
     }
+}
+
+/// A cheap content hash for the tray image key.
+fn fnv(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3))
 }

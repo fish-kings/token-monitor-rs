@@ -291,6 +291,8 @@ impl TokenMonitor {
             .border_l_1()
             .border_color(alpha(theme::line_rgb(), 0.14))
             .child(content)
+            // M7d: `#trayComposer`
+            .child(self.render_tray_composer(super::tray_composer::Surface::Tray, cx))
             .child(toggle_row(
                 "tray-provider-badge-switch",
                 t("settings.display.trayProviderBadge"),

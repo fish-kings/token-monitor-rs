@@ -69,6 +69,8 @@ pub fn install(monitor: &Entity<TokenMonitor>, window: &mut Window, cx: &mut App
     let bubble = cx.new(|cx| FloatingBubble::new(monitor, window, cx));
     let view = cx.new(|cx| view::BubbleView::new(bubble.clone(), cx));
     cx.set_global(FloatingBubbleGlobal { bubble, view });
+    // "Most recently active tool" also reads the local native sessions.
+    crate::native::native_sessions::install(monitor, cx);
 }
 
 /// The main window's root content while it is the pill (hook at the top of

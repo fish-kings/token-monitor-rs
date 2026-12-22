@@ -55,6 +55,8 @@ pub struct WindowSettings {
     pub tray_content: String,
     /// `showTrayProviderBadge`
     pub show_tray_provider_badge: bool,
+    /// `trayCustomLayout` (normalized; drawn by the `custom` content).
+    pub tray_custom_layout: Value,
     /// `windowToggleShortcut`: a normalized accelerator, or empty (off).
     pub window_toggle_shortcut: String,
     /// `startAtLogin`
@@ -77,6 +79,7 @@ impl Default for WindowSettings {
             hide_app_icon: false,
             tray_content: "tokens".into(),
             show_tray_provider_badge: false,
+            tray_custom_layout: crate::native::tray_layout::default_layout(),
             window_toggle_shortcut: String::new(),
             start_at_login: false,
             window_bounds: None,
@@ -261,6 +264,7 @@ impl WindowSettings {
         s.hide_app_icon = s.show_tray_icon && parse_boolean(get("hideAppIcon"), false);
         s.tray_content = normalize_tray_content(get("trayContent").and_then(Value::as_str).unwrap_or("")).into();
         s.show_tray_provider_badge = parse_boolean(get("showTrayProviderBadge"), false);
+        s.tray_custom_layout = crate::native::tray_layout::normalize_layout(get("trayCustomLayout"));
         s.window_toggle_shortcut =
             normalize_window_toggle_shortcut(get("windowToggleShortcut").and_then(Value::as_str).unwrap_or(""));
         s.start_at_login = parse_boolean(get("startAtLogin"), false);
@@ -289,6 +293,7 @@ impl WindowSettings {
         out.insert("hideAppIcon".into(), json!(self.hide_app_icon));
         out.insert("trayContent".into(), json!(self.tray_content));
         out.insert("showTrayProviderBadge".into(), json!(self.show_tray_provider_badge));
+        out.insert("trayCustomLayout".into(), self.tray_custom_layout.clone());
         out.insert("windowToggleShortcut".into(), json!(self.window_toggle_shortcut));
         out.insert("startAtLogin".into(), json!(self.start_at_login));
         out.insert("settingsInTitlebar".into(), json!(self.settings_in_titlebar));

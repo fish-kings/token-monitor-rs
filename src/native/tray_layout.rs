@@ -5,8 +5,9 @@
 //! floating bubble's `custom` / `liveTokenRate` content today, the tray and
 //! the notch summary once their composers use it.
 //!
-//! The composer's editing helpers (`appendTrayLayoutItem`, `accountOptions`,
-//! `windowOptions`, …) belong to the composer UI (`renderer/trayComposer.js`).
+//! Also the composer's editing helpers (`appendTrayLayoutItem`,
+//! `replaceTrayLayoutItem`, `accountOptions`, `sourceWindowOptions`, … and
+//! `trayComposer.js`'s `duplicateTrayLayoutItem` / `moveTrayLayoutItemByKey`).
 
 use std::collections::BTreeMap;
 
@@ -623,6 +624,248 @@ pub fn needs_clock(layout: Option<&Value>) -> bool {
 }
 
 // ---------------------------------------------------------------------------
+// Editing (the composer)
+// ---------------------------------------------------------------------------
+
+fn items_mut(layout: &mut Value) -> &mut Vec<Value> {
+    if !layout["items"].is_array() {
+        layout["items"] = json!([]);
+    }
+    layout["items"].as_array_mut().expect("items")
+}
+
+fn index_of(layout: &Value, id: &str) -> Option<usize> {
+    layout["items"].as_array()?.iter().position(|i| str_of(i, "id") == id)
+}
+
+/// A fresh item id (`nextItemId`).
+fn next_item_id() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("item-{}-{}", radix36(ms), radix36(n.wrapping_mul(2_654_435_761) % 2_176_782_336))
+}
+
+fn radix36(mut v: u64) -> String {
+    const DIGITS: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+    if v == 0 {
+        return "0".into();
+    }
+    let mut out = Vec::new();
+    while v > 0 {
+        out.push(DIGITS[(v % 36) as usize]);
+        v /= 36;
+    }
+    out.reverse();
+    String::from_utf8(out).unwrap_or_default()
+}
+
+/// `replaceTrayLayoutItem(layout, itemId, patch)`: shallow-merge `patch`
+/// into the item and renormalize it.
+pub fn replace_item(layout: &Value, id: &str, patch: &Value) -> Value {
+    let mut normalized = normalize_layout(Some(layout));
+    let Some(index) = index_of(&normalized, id) else { return normalized };
+    let mut merged = normalized["items"][index].as_object().cloned().unwrap_or_default();
+    if let Some(p) = patch.as_object() {
+        for (k, v) in p {
+            merged.insert(k.clone(), v.clone());
+        }
+    }
+    merged.insert("id".into(), json!(id));
+    if let Some(next) = normalize_item(&Value::Object(merged), index, CostDefaults::default()) {
+        items_mut(&mut normalized)[index] = next;
+    }
+    normalized
+}
+
+/// `removeTrayLayoutItem(layout, itemId)`
+pub fn remove_item(layout: &Value, id: &str) -> Value {
+    let mut normalized = normalize_layout(Some(layout));
+    items_mut(&mut normalized).retain(|i| str_of(i, "id") != id);
+    normalized
+}
+
+/// `appendTrayLayoutItem(layout, style)` (a plugin `ref` is not offered:
+/// the rewrite has no plugin views).
+pub fn append_item(layout: &Value, style: &str) -> Value {
+    let mut normalized = normalize_layout(Some(layout));
+    if normalized["items"].as_array().map_or(0, Vec::len) >= MAX_ITEMS {
+        return normalized;
+    }
+    let item = create_item(style, &next_item_id());
+    items_mut(&mut normalized).push(item);
+    // Ids stay unique (`normalizeTrayLayout` on the next read).
+    normalize_layout(Some(&normalized))
+}
+
+/// `moveTrayLayoutItem(layout, itemId, targetIndex)`
+pub fn move_item(layout: &Value, id: &str, target: usize) -> Value {
+    let mut normalized = normalize_layout(Some(layout));
+    let Some(from) = index_of(&normalized, id) else { return normalized };
+    let items = items_mut(&mut normalized);
+    let item = items.remove(from);
+    let to = target.min(items.len());
+    items.insert(to, item);
+    normalized
+}
+
+/// `duplicateTrayLayoutItem(layoutApi, layout, itemId)`
+pub fn duplicate_item(layout: &Value, id: &str) -> Value {
+    let current = normalize_layout(Some(layout));
+    let Some(index) = index_of(&current, id) else { return current };
+    let count = current["items"].as_array().map_or(0, Vec::len);
+    if count >= MAX_ITEMS {
+        return current;
+    }
+    let item = current["items"][index].clone();
+    let appended = append_item(&current, str_of(&item, "style"));
+    let Some(new_id) = appended["items"].get(count).map(|i| str_of(i, "id").to_string()) else { return current };
+    let mut patch = item;
+    patch["id"] = json!(new_id);
+    replace_item(&appended, &new_id, &patch)
+}
+
+/// `moveTrayLayoutItemByKey`: ArrowLeft / ArrowRight by one slot.
+pub fn move_item_by_key(layout: &Value, id: &str, left: bool) -> Option<Value> {
+    let current = normalize_layout(Some(layout));
+    let index = index_of(&current, id)?;
+    let len = current["items"].as_array().map_or(0, Vec::len);
+    let next = if left { index.checked_sub(1)? } else { (index + 1 < len).then_some(index + 1)? };
+    Some(move_item(&current, id, next))
+}
+
+/// `providerOptions(stats)`: the usable providers, once each.
+pub fn provider_options(stats: &LayoutStats) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for p in stats.providers.iter().filter(|p| usable(p)) {
+        let id = provider_id(p);
+        if !id.is_empty() && !out.contains(&id) {
+            out.push(id);
+        }
+    }
+    out
+}
+
+/// `selectionKey(provider)`
+fn selection_key(p: &LimitProvider) -> String {
+    account_selection_key(&provider_id(p), &p.account_key, &p.region)
+}
+
+/// One `accountOptions` entry.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AccountOption {
+    pub value: String,
+    pub label: String,
+    pub provider: String,
+}
+
+/// `accountOptions(stats, provider)`
+pub fn account_options(stats: &LayoutStats, provider: &str) -> Vec<AccountOption> {
+    let id = clean_str(provider, 80).to_lowercase();
+    let rows: Vec<&LimitProvider> = stats.providers.iter().filter(|p| usable(p) && provider_id(p) == id).collect();
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for p in &rows {
+        let label = account_label(p, &rows);
+        let key = selection_key(p);
+        let key = if key.is_empty() { format!("{id}:{label}") } else { key };
+        if !seen.insert(key.clone()) {
+            continue;
+        }
+        out.push(AccountOption { value: key, label, provider: id.clone() });
+    }
+    out
+}
+
+/// One `sourceWindowOptions` entry.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WindowOption {
+    pub value: String,
+    pub kind: String,
+    pub label: String,
+    pub credits: bool,
+}
+
+/// `windowOptions(stats, provider, accountKey)`
+fn window_options(stats: &LayoutStats, provider: &str, account_key: &str) -> Vec<WindowOption> {
+    let id = clean_str(provider, 80).to_lowercase();
+    let key = clean_str(account_key, 160);
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for p in stats.providers.iter().filter(|p| usable(p)) {
+        if !id.is_empty() && id != "auto" && provider_id(p) != id {
+            continue;
+        }
+        if !key.is_empty() && selection_key(p) != key && clean_str(&p.account_key, 160) != key {
+            continue;
+        }
+        for w in &p.windows {
+            if !w.show_meter || window_percent(p, w).is_none() {
+                continue;
+            }
+            let value = window_key(w);
+            if !seen.insert(value.clone()) {
+                continue;
+            }
+            out.push(WindowOption {
+                value,
+                kind: clean_str(w.kind.as_str(), 24),
+                label: clean_str(&w.label, 120),
+                credits: is_credits_window(w),
+            });
+        }
+    }
+    out
+}
+
+/// `sourceWindowOptions(stats, source)`
+pub fn source_window_options(stats: &LayoutStats, source: &Value, options: &ResolveOptions) -> Vec<WindowOption> {
+    let normalized = normalize_source(Some(source), "primary");
+    let with_window = |w: &str| {
+        let mut s = normalized.clone();
+        s["window"] = json!(w);
+        s
+    };
+    let window_of = |sel: &Selection| &stats.providers[sel.provider_index].windows[sel.window_index];
+    if str_of(&normalized, "provider") != "auto" {
+        let account =
+            if str_of(&normalized, "accountMode") == "specific" { str_of(&normalized, "accountKey") } else { "" };
+        let selected_key = select_source(stats, &normalized, options).map(|s| window_key(window_of(&s)));
+        let mut out: Vec<WindowOption> = window_options(stats, str_of(&normalized, "provider"), account)
+            .into_iter()
+            .filter(|e| select_source(stats, &with_window(&e.value), options).is_some())
+            .collect();
+        out.sort_by_key(|e| Some(&e.value) != selected_key.as_ref());
+        return out;
+    }
+    let mut selectors = vec![str_of(&normalized, "window").to_string()];
+    for s in ["primary", "secondary", "session", "weekly", "billing"] {
+        if !selectors.iter().any(|x| x == s) {
+            selectors.push(s.into());
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for selector in selectors {
+        let Some(sel) = select_source(stats, &with_window(&selector), options) else { continue };
+        let record = &stats.providers[sel.provider_index];
+        let window = window_of(&sel);
+        let identity = format!("{}|{}|{}", sel.provider, selection_key(record), window_key(window));
+        if !seen.insert(identity) {
+            continue;
+        }
+        out.push(WindowOption {
+            value: selector,
+            kind: clean_str(window.kind.as_str(), 24),
+            label: clean_str(&window.label, 120),
+            credits: is_credits_window(window),
+        });
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
 // Resolution
 // ---------------------------------------------------------------------------
 
@@ -679,6 +922,7 @@ pub struct ResolveOptions<'a> {
 pub struct Selection {
     pub provider: String,
     pub provider_index: usize,
+    pub window_index: usize,
     pub remaining: Option<f64>,
     pub percent: Option<f64>,
     pub money_text: String,
@@ -895,6 +1139,7 @@ pub fn select_source(stats: &LayoutStats, source: &Value, options: &ResolveOptio
             selected = Some(Selection {
                 provider: provider_id(provider),
                 provider_index: index,
+                window_index: wi,
                 remaining,
                 percent: if credits {
                     if value_mode == "used" { remaining.map(|r| 100.0 - r) } else { remaining }
@@ -1115,29 +1360,49 @@ fn mimo_suffix(name: &str) -> Option<&str> {
 }
 
 /// `pickRecentUsageActivity(stats).provider` over the local periods'
-/// sessions (`lastUsedAt || startedAt`; ties go to the alphabetically first).
-pub fn pick_recent_usage_provider(periods: &[&Period]) -> Option<String> {
+/// sessions (`lastUsedAt || startedAt`) and the native sessions
+/// (`lastMessageAt || createdAt || startedAt`, given as `(client, ms)`);
+/// ties go to the alphabetically first client.
+pub fn pick_recent_usage_provider(periods: &[&Period], native: &[(String, i64)]) -> Option<String> {
     let mut latest: Option<(String, i64)> = None;
+    let mut consider = |client: &str, at: i64| {
+        let client = client.trim().to_lowercase();
+        if client.is_empty() || at <= 0 {
+            return;
+        }
+        let newer = match &latest {
+            None => true,
+            Some((c, t)) => at > *t || (at == *t && client < *c),
+        };
+        if newer {
+            latest = Some((client, at));
+        }
+    };
     for period in periods {
         for session in period.sessions.values() {
-            let client = session.client.trim().to_lowercase();
-            if client.is_empty() {
-                continue;
-            }
-            let at = session.last_active_ms.or(session.first_active_ms).unwrap_or(0);
-            if at <= 0 {
-                continue;
-            }
-            let newer = match &latest {
-                None => true,
-                Some((c, t)) => at > *t || (at == *t && client < *c),
-            };
-            if newer {
-                latest = Some((client, at));
-            }
+            consider(&session.client, session.last_active_ms.or(session.first_active_ms).unwrap_or(0));
         }
     }
+    for (client, at) in native {
+        consider(client, *at);
+    }
     latest.map(|(c, _)| c)
+}
+
+/// The active Codex account key for `activeAccountKeys`
+/// (`renderCustomTrayLayout`): the selected account (`codexActiveAccount`,
+/// which follows the local live login) or the detected one
+/// (`localLiveCodexProvider`), when the stats hold a Codex row for it.
+/// `local` is this device's limits; a live login is a Codex row that is ok
+/// and not a managed account (`isCodexLiveAccount`).
+pub fn active_codex_key(local: &[LimitProvider], providers: &[LimitProvider]) -> Option<String> {
+    let live = local.iter().find(|p| {
+        p.provider.trim().eq_ignore_ascii_case("codex")
+            && p.status == LimitStatus::Ok
+            && !p.source_detail.trim().eq_ignore_ascii_case("managed")
+    })?;
+    let key = live.account_key.trim().to_string();
+    (!key.is_empty() && providers.iter().any(|p| provider_id(p) == "codex" && p.account_key == key)).then_some(key)
 }
 
 /// `pickUsageProviderId(stats, metric, period, availableIconIds)`
@@ -1494,5 +1759,62 @@ mod tests {
         assert!(!rows[0].provider.is_empty());
         let Resolved::Text { text, available, .. } = &bars[1] else { panic!("text") };
         assert!(*available && text.ends_with('%'), "{text}");
+    }
+}
+
+#[cfg(test)]
+mod editing_tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn edits_follow_upstream() {
+        let base = json!({ "version": 3, "items": [create_item("appIcon", "a"), create_item("percent", "b")] });
+        let appended = append_item(&base, "separatorDot");
+        let items = appended["items"].as_array().unwrap();
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[2]["variant"], "dot");
+        let moved = move_item(&appended, "a", 2);
+        assert_eq!(moved["items"][2]["id"], "a");
+        assert!(move_item_by_key(&moved, "a", false).is_none());
+        let left = move_item_by_key(&moved, "a", true).unwrap();
+        assert_eq!(left["items"][1]["id"], "a");
+        let replaced = replace_item(&left, "b", &json!({ "fontStyle": "condensed", "metric": "reset" }));
+        let b = replaced["items"].as_array().unwrap().iter().find(|i| i["id"] == "b").unwrap().clone();
+        assert_eq!((b["fontStyle"].as_str(), b["metric"].as_str()), (Some("condensed"), Some("reset")));
+        let dup = duplicate_item(&replaced, "b");
+        let copies: Vec<&Value> = dup["items"].as_array().unwrap().iter().filter(|i| i["metric"] == "reset").collect();
+        assert_eq!(copies.len(), 2);
+        assert_ne!(copies[0]["id"], copies[1]["id"]);
+        assert_eq!(remove_item(&dup, "b")["items"].as_array().unwrap().len(), 3);
+        let mut full = base.clone();
+        for _ in 0..20 {
+            full = append_item(&full, "spacer");
+        }
+        assert_eq!(full["items"].as_array().unwrap().len(), MAX_ITEMS);
+    }
+
+    #[::core::prelude::v1::test]
+    fn options_and_recent() {
+        let summary = tm_core::limits::demo::demo_limits_summary(1_700_000_000_000);
+        let period = Period::default();
+        let stats = LayoutStats { today: &period, month: &period, all_time: &period, providers: &summary.providers };
+        let ids = provider_options(&stats);
+        assert!(!ids.is_empty());
+        let accounts = account_options(&stats, &ids[0]);
+        assert!(!accounts.is_empty() && !accounts[0].label.is_empty());
+        let has_mark = |_: &str| true;
+        let options = ResolveOptions {
+            now_ms: 1_700_000_000_000,
+            active_account_keys: BTreeMap::new(),
+            has_mark: &has_mark,
+            live_rates: LiveRates::default(),
+            recent_provider: None,
+        };
+        let windows = source_window_options(&stats, &json!({ "provider": ids[0] }), &options);
+        assert!(!windows.is_empty());
+        let auto = source_window_options(&stats, &json!({ "provider": "auto" }), &options);
+        assert_eq!(auto[0].value, "primary");
+        // Native sessions count by their message time.
+        assert_eq!(pick_recent_usage_provider(&[&period], &[("codex".into(), 5)]), Some("codex".into()));
     }
 }

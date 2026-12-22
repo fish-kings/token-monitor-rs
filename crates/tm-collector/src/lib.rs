@@ -8,6 +8,7 @@
 //! the anchor's restart file.
 
 pub mod anchor;
+pub mod codex_native;
 pub mod delta;
 pub mod graph;
 pub mod hooks;

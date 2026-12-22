@@ -138,63 +138,130 @@ fn image(pixmap: Option<tiny_skia::Pixmap>, height: u32) -> Option<BubbleContent
     Some(BubbleContent::Image { png: Arc::new(png), width })
 }
 
-/// `trayDataUrlForMode(mode, bitmapHeight, colors, { contentOnly,
-/// providerContrastHalo: true, showProviderBadge: false, layout })`
+/// `trayDataUrlForMode(mode, height, colors, options)` for the generated
+/// modes, shared by the bubble and the menu-bar tray.
+#[allow(clippy::too_many_arguments)]
+pub fn generated_pixmap(
+    mode: &str,
+    layout: &serde_json::Value,
+    stats: &tray_text::TrayStats,
+    text_options: &tray_text::TrayTextOptions,
+    live: LiveRates,
+    now_ms: i64,
+    height: u32,
+    colors: &TrayColors,
+    compose: ComposeOptions,
+    local_providers: &[tm_core::limits::model::LimitProvider],
+) -> Option<tiny_skia::Pixmap> {
+    let providers = stats.providers;
+    let show_used = text_options.show_limit_used;
+    let mark = compose.mark;
+    match mode {
+        "liveTokenRate" | "custom" => {
+            let layout = if mode == "custom" { layout.clone() } else { tray_layout::live_token_rate_layout() };
+            let layout_stats =
+                LayoutStats { today: stats.today, month: stats.month, all_time: stats.all_time, providers };
+            let has_mark = |id: &str| tray_image::has_mark(id);
+            let mut active_account_keys = std::collections::BTreeMap::new();
+            if let Some(key) = tray_layout::active_codex_key(local_providers, providers) {
+                active_account_keys.insert("codex".to_string(), key);
+            }
+            let options = ResolveOptions {
+                now_ms,
+                active_account_keys,
+                has_mark: &has_mark,
+                live_rates: live,
+                recent_provider: tray_layout::pick_recent_usage_provider(
+                    &[stats.today, stats.month, stats.all_time],
+                    &recent_native_sessions(),
+                ),
+            };
+            let items = tray_layout::resolve_layout(Some(&layout), &layout_stats, &options);
+            tray_compose::render_custom_layout(&items, height, colors, &compose)
+        }
+        "limitsAllSessions" => {
+            let picks = tray_text::pick_configured_limit_providers(providers, text_options);
+            tray_compose::render_limit_sessions(&picks, height, colors, &compose)
+        }
+        "barsAllSessions" => tray_image::all_sessions_icon_with(
+            &tray_text::pick_configured_limit_providers(providers, text_options),
+            show_used,
+            height,
+            colors,
+            mark,
+        ),
+        "barsSession" => tray_text::pick_by_kind_priority(providers, &[WindowKind::Session, WindowKind::Weekly])
+            .and_then(|s| tray_image::bars_icon_with(&s, show_used, height, colors, mark)),
+        "barsWeekly" => tray_text::pick_worst_limit_provider(providers, Some(WindowKind::Weekly))
+            .and_then(|(s, _)| tray_image::bars_icon_with(&s, show_used, height, colors, mark)),
+        _ => tray_text::pick_worst_limit_provider(providers, None)
+            .and_then(|(s, _)| tray_image::bars_icon_with(&s, show_used, height, colors, mark)),
+    }
+}
+
+/// The menu-bar image (`trayDataUrlForMode(mode, 44, undefined, { trayInk:
+/// true })`): template ink, the custom layout's provider badge setting.
+pub fn tray_generated_image(
+    mode: &str,
+    layout: &serde_json::Value,
+    badge: bool,
+    stats: &tray_text::TrayStats,
+    text_options: &tray_text::TrayTextOptions,
+    live: LiveRates,
+    now_ms: i64,
+) -> Option<tiny_skia::Pixmap> {
+    let colors = TrayColors::default();
+    let compose = ComposeOptions {
+        mark: MarkStyle { ink: Some(colors.fill), halo: None },
+        show_provider_badge: mode == "custom" && badge,
+        spacer_guide: false,
+    };
+    generated_pixmap(
+        mode,
+        layout,
+        stats,
+        text_options,
+        live,
+        now_ms,
+        tray_image::SOURCE_HEIGHT,
+        &colors,
+        compose,
+        stats.providers,
+    )
+}
+
+/// The latest native (not yet accounted) sessions, for "most recently
+/// active tool" (`stats.nativeSessions`).
+fn recent_native_sessions() -> Vec<(String, i64)> {
+    crate::native::native_sessions::latest()
+}
+
+/// The bubble's generated image (`renderFloatingBubbleContent`).
 fn generated_image(m: &TokenMonitor, mode: &str, height: u32, live: LiveRates, now_ms: i64) -> Option<BubbleContent> {
-    let colors = generated_colors();
-    let mark = bubble_mark();
     let limits = Some(m.displayed_limits()).filter(|l| !l.providers.is_empty()).unwrap_or(&m.limits.summary);
-    let providers = &limits.providers;
+    let stats = tray_text::TrayStats {
+        today: &m.summary.today,
+        month: &m.summary.month,
+        all_time: &m.summary.all_time,
+        providers: &limits.providers,
+    };
     let text_options = tray_text::TrayTextOptions {
         limit_providers: m.settings.limit_providers.clone(),
         show_limit_used: m.settings.show_limit_used,
     };
-    let show_used = text_options.show_limit_used;
-    let pixmap = match mode {
-        "liveTokenRate" | "custom" => {
-            let layout = if mode == "custom" {
-                m.settings.floating_bubble.custom_layout.clone()
-            } else {
-                tray_layout::live_token_rate_layout()
-            };
-            let summary = &m.summary;
-            let stats =
-                LayoutStats { today: &summary.today, month: &summary.month, all_time: &summary.all_time, providers };
-            let has_mark = |id: &str| tray_image::has_mark(id);
-            let options = ResolveOptions {
-                now_ms,
-                active_account_keys: Default::default(),
-                has_mark: &has_mark,
-                live_rates: live,
-                recent_provider: tray_layout::pick_recent_usage_provider(&[
-                    &summary.today,
-                    &summary.month,
-                    &summary.all_time,
-                ]),
-            };
-            let items = tray_layout::resolve_layout(Some(&layout), &stats, &options);
-            let compose = ComposeOptions { mark, show_provider_badge: false };
-            tray_compose::render_custom_layout(&items, height, &colors, &compose)
-        }
-        "limitsAllSessions" => {
-            let picks = tray_text::pick_configured_limit_providers(providers, &text_options);
-            let compose = ComposeOptions { mark, show_provider_badge: false };
-            tray_compose::render_limit_sessions(&picks, height, &colors, &compose)
-        }
-        "barsAllSessions" => tray_image::all_sessions_icon_with(
-            &tray_text::pick_configured_limit_providers(providers, &text_options),
-            show_used,
-            height,
-            &colors,
-            mark,
-        ),
-        "barsSession" => tray_text::pick_by_kind_priority(providers, &[WindowKind::Session, WindowKind::Weekly])
-            .and_then(|s| tray_image::bars_icon_with(&s, show_used, height, &colors, mark)),
-        "barsWeekly" => tray_text::pick_worst_limit_provider(providers, Some(WindowKind::Weekly))
-            .and_then(|(s, _)| tray_image::bars_icon_with(&s, show_used, height, &colors, mark)),
-        _ => tray_text::pick_worst_limit_provider(providers, None)
-            .and_then(|(s, _)| tray_image::bars_icon_with(&s, show_used, height, &colors, mark)),
-    };
+    let compose = ComposeOptions { mark: bubble_mark(), show_provider_badge: false, spacer_guide: false };
+    let pixmap = generated_pixmap(
+        mode,
+        &m.settings.floating_bubble.custom_layout,
+        &stats,
+        &text_options,
+        live,
+        now_ms,
+        height,
+        &generated_colors(),
+        compose,
+        &m.limits.summary.providers,
+    );
     image(pixmap, height)
 }
 
@@ -237,5 +304,25 @@ mod tests {
         assert_eq!(image.fixed_width(), Some(49.0));
         assert_eq!(bitmap_height(2.0), 48);
         assert_eq!(bitmap_height(1.25), 30);
+    }
+
+    #[::core::prelude::v1::test]
+    fn tray_draws_custom_and_live_rate_templates() {
+        let summary = tm_core::limits::demo::demo_limits_summary(1_700_000_000_000);
+        let period = tm_core::usage::Period::default();
+        let stats =
+            tray_text::TrayStats { today: &period, month: &period, all_time: &period, providers: &summary.providers };
+        let options = tray_text::TrayTextOptions::default();
+        let layout = serde_json::json!({ "version": 3, "items": [
+            tray_layout::create_item("providerIcon", "i"), tray_layout::create_item("doublePercent", "p"),
+        ]});
+        for mode in ["custom", "liveTokenRate", "limitsAllSessions"] {
+            let image =
+                tray_generated_image(mode, &layout, true, &stats, &options, LiveRates::default(), 1_700_000_000_000)
+                    .unwrap_or_else(|| panic!("{mode}"));
+            assert_eq!(image.height(), tray_image::SOURCE_HEIGHT);
+            // Template ink: every drawn pixel is black.
+            assert!(image.pixels().iter().filter(|p| p.alpha() > 0).all(|p| p.red() == 0 && p.green() == 0));
+        }
     }
 }

@@ -1,7 +1,7 @@
 //! Settings → Window → presence group: the floating-bubble
 //! `.presence-feature` (upstream `index.html` `#floatingBubbleInput` /
-//! `#floatingBubbleOptions`). The custom-layout composer
-//! (`#floatingBubbleComposer`) belongs to the unported tray composer.
+//! `#floatingBubbleOptions`), with the custom-layout composer
+//! (`#floatingBubbleComposer`).
 
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -111,7 +111,9 @@ impl TokenMonitor {
             .border_color(alpha(theme::line_rgb(), 0.14))
             .child(note(t("settings.display.floatingBubbleNote")))
             .child(trigger)
-            .child(content);
+            .child(content)
+            // `#floatingBubbleComposer`
+            .child(self.render_tray_composer(crate::settings_panel::tray_composer::Surface::FloatingBubble, cx));
         feature.child(body.mt(px(2.)))
     }
 }

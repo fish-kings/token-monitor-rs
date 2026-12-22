@@ -13,6 +13,7 @@ mod general;
 mod limits;
 pub(crate) mod main_screen;
 mod sync;
+pub(crate) mod tray_composer;
 pub(crate) mod window;
 
 use gpui_kit::component::input::InputState;

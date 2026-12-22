@@ -194,6 +194,8 @@ pub struct ComposeOptions {
     pub mark: MarkStyle,
     /// `showProviderBadge` (custom layouts).
     pub show_provider_badge: bool,
+    /// `spacerGuide`: dotted edges on an empty spacer (the composer gallery).
+    pub spacer_guide: bool,
 }
 
 /// `drawCustomTrayProviderImage`: the mark, inset under a badge when asked.
@@ -271,6 +273,22 @@ fn item_canvas(item: &Resolved, height: u32, colors: &TrayColors, options: &Comp
                         Transform::identity(),
                         None,
                     );
+                }
+            } else if options.spacer_guide {
+                // `setLineDash([1, 2])` at both edges, 20%–80% of the height.
+                let w = canvas.width() as f32;
+                let mut pb = tiny_skia::PathBuilder::new();
+                pb.move_to(0.5, hf * 0.2);
+                pb.line_to(0.5, hf * 0.8);
+                pb.move_to(w - 0.5, hf * 0.2);
+                pb.line_to(w - 0.5, hf * 0.8);
+                if let Some(path) = pb.finish() {
+                    let stroke = tiny_skia::Stroke {
+                        width: 1.0,
+                        dash: tiny_skia::StrokeDash::new(vec![1.0, 2.0], 0.0),
+                        ..Default::default()
+                    };
+                    canvas.stroke_path(&path, &tray_image::paint(colors.track), &stroke, Transform::identity(), None);
                 }
             }
             Some(canvas)
