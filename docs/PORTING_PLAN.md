@@ -53,6 +53,7 @@ token-monitor-rs/
 | M7 | 原生界面 | 托盘/菜单栏（文本 + 进度条模板）、悬浮球、边缘停靠、MacBook 刘海面板、置顶/穿透等窗口行为、全局快捷键、macOS 小组件（保留 Swift WidgetKit，由 Rust 写快照）、自动更新 | `tray*.js`、`floatingBubble.mts`、`edgeDock/`、`notch/`、`macWidget/` |
 | M8 | Dashboard + 周边功能 | **Dashboard 窗口**（总览、3D 活跃天际线（上游本身是 Canvas 2D + 自写 yaw/pitch 投影，用 GPUI canvas 路径按同样算法移植，不需要 wgpu）、趋势图表、订阅页/抽屉、拓扑连线动画；Trends 点击打开 Dashboard；Home 的 Trends 热力图模块）、订阅支出（Subscriptions 视图与 Home 模块）、服务状态（Status 视图）、导出、Discord RPC、诊断面板、live token rate | `renderer/dashboard/`、`dashboardUsage.js`、`settings/dashboard.mts`、`subscriptions/`、`exporter.js`、`discordRpc.js`、`liveRate/` |
 | M9 | CLI / agent | `tm` 无头 agent、`tm hub`、TUI 面板 | `src/agent/` |
+| M11 | 设置补全（最后做，用户决定） | 设置面板逐项对齐上游：主画面两栏布局与各视图细项（Home 模块的额度显示模式/低额度提示/多账号提供商名称/账号数/主页额度提供者、各视图显示数量等）、Limits 各 provider 账号设置（多账号、来源、配置档、Cookie、显示来源、邮箱遮罩、用量项）、外观/工具/显示/同步剩余项、常规里尚未归属 M7/M8 的项。**验收：设置键覆盖率**——上游 renderer 用到的每个 `settings.*` 键，要么已实现，要么列入“顺延/不做”清单（2026-12-22 统计：上游约 1940 个，重写版 275 个） | `renderer/app.js` 设置部分、`index.html`、`styles.css` |
 | ~~M10~~ | ~~插件系统~~ | **不做（用户决定）。** 上游插件是在 Chromium 里运行的 JS + Node 后端，1:1 兼容需要嵌入 JS 引擎（deno_core）和一套 UI 桥；用户决定不移植插件系统。Home 里保存的 `plugin:*` 模块会被忽略 | `electron/plugins/` |
 
 ## 4. 进度
