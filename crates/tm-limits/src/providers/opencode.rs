@@ -343,7 +343,8 @@ fn go_status(status: &str) -> GoResult {
 }
 
 fn fetch_go_usage(ctx: &ProbeContext, headers: &[(&str, &str)]) -> Result<GoResult, ProbeError> {
-    let response = match ctx.http.send(Request::get(GO_USAGE_URL).headers(headers.iter().copied())) {
+    let response = match ctx.http.send(Request::get(GO_USAGE_URL).headers(headers.iter().copied()).error_on_redirect())
+    {
         Ok(r) => r,
         Err(e) if e.is_abort() || ctx.cancel.is_cancelled() => return Err(e),
         Err(_) => return Ok(go_status("unavailable")),

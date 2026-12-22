@@ -15,6 +15,12 @@
 //!   `Retry-After` and transport error codes reach the runtime's retry policy
 //!   and diagnostic report.
 //!
+//! - Redirects (`fetch`'s `redirect` option) are a per-request
+//!   [`Redirect`] policy: `Follow` (the default), `Manual` (the 3xx answer is
+//!   returned as-is with its `Location` and every `Set-Cookie`, the Node
+//!   `undici` behaviour upstream's main-process transports have) or `Error`
+//!   (any redirect status fails the request like `fetch`'s network error).
+//!
 //! Requests check the dispatch's cancel token before they start and are
 //! bounded by the dispatch deadline; a request already on the wire runs to
 //! its own timeout and its answer is then discarded by the runtime's fences.
@@ -118,10 +124,18 @@ enum Route {
     Direct,
 }
 
+type BuiltClient = Result<reqwest::blocking::Client, String>;
+
 /// A shared, connection-pooling HTTP client. Cheap to clone.
+///
+/// reqwest's redirect policy is per client, so a second client that never
+/// follows redirects (same route and TLS) is built on first use for
+/// `Manual`/`Error` requests.
 #[derive(Clone)]
 pub struct HttpClient {
-    client: Result<reqwest::blocking::Client, String>,
+    route: Route,
+    client: BuiltClient,
+    no_redirect: Arc<OnceLock<BuiltClient>>,
 }
 
 impl std::fmt::Debug for HttpClient {
@@ -130,8 +144,10 @@ impl std::fmt::Debug for HttpClient {
     }
 }
 
-fn build(route: &Route) -> Result<reqwest::blocking::Client, String> {
+fn build(route: &Route, follow: bool) -> BuiltClient {
+    let policy = if follow { reqwest::redirect::Policy::default() } else { reqwest::redirect::Policy::none() };
     let mut builder = reqwest::blocking::Client::builder()
+        .redirect(policy)
         .user_agent(token_monitor_user_agent())
         .connect_timeout(Duration::from_millis(DEFAULT_FETCH_TIMEOUT_MS))
         .timeout(None::<Duration>);
@@ -160,7 +176,13 @@ fn cached(route: Route) -> HttpClient {
     static CACHE: OnceLock<Mutex<HashMap<Route, HttpClient>>> = OnceLock::new();
     let cache = CACHE.get_or_init(Default::default);
     let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
-    map.entry(route.clone()).or_insert_with(|| HttpClient { client: build(&route) }).clone()
+    map.entry(route.clone())
+        .or_insert_with(|| HttpClient {
+            client: build(&route, true),
+            route: route.clone(),
+            no_redirect: Arc::new(OnceLock::new()),
+        })
+        .clone()
 }
 
 impl HttpClient {
@@ -175,6 +197,37 @@ impl HttpClient {
     pub fn direct() -> Self {
         cached(Route::Direct)
     }
+
+    fn client_for(&self, redirect: Redirect) -> &BuiltClient {
+        match redirect {
+            Redirect::Follow => &self.client,
+            Redirect::Manual | Redirect::Error => self.no_redirect.get_or_init(|| build(&self.route, false)),
+        }
+    }
+}
+
+/// `fetch`'s `redirect` option.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Redirect {
+    /// `'follow'`: walk redirects (a 3xx without `Location` is returned).
+    #[default]
+    Follow,
+    /// `'manual'`: return the 3xx answer itself, with its `Location` and all
+    /// `Set-Cookie` headers.
+    Manual,
+    /// `'error'`: a redirect status fails the request (`TypeError: fetch
+    /// failed`, cause "unexpected redirect").
+    Error,
+}
+
+/// `fetch`'s redirect statuses (`301 302 303 307 308`).
+pub fn is_redirect_status(status: u16) -> bool {
+    matches!(status, 301 | 302 | 303 | 307 | 308)
+}
+
+/// The network error `redirect: 'error'` raises (no platform code).
+fn unexpected_redirect() -> ProbeError {
+    ProbeError::unavailable("unexpected redirect")
 }
 
 /// An outgoing request.
@@ -185,6 +238,7 @@ pub struct Request {
     pub headers: Vec<(String, String)>,
     pub body: Option<Vec<u8>>,
     pub timeout_ms: u64,
+    pub redirect: Redirect,
 }
 
 impl Request {
@@ -195,6 +249,7 @@ impl Request {
             headers: Vec::new(),
             body: None,
             timeout_ms: DEFAULT_FETCH_TIMEOUT_MS,
+            redirect: Redirect::Follow,
         }
     }
 
@@ -230,6 +285,22 @@ impl Request {
     pub fn timeout_ms(mut self, ms: u64) -> Self {
         self.timeout_ms = ms;
         self
+    }
+
+    /// Set the redirect policy (`redirect:`).
+    pub fn redirect(mut self, redirect: Redirect) -> Self {
+        self.redirect = redirect;
+        self
+    }
+
+    /// `redirect: 'manual'`.
+    pub fn manual_redirect(self) -> Self {
+        self.redirect(Redirect::Manual)
+    }
+
+    /// `redirect: 'error'`.
+    pub fn error_on_redirect(self) -> Self {
+        self.redirect(Redirect::Error)
     }
 }
 
@@ -281,7 +352,7 @@ pub trait Transport: Send + Sync {
 impl Transport for HttpClient {
     fn execute(&self, request: &Request, timeout: Duration) -> Result<Response, ProbeError> {
         let client = self
-            .client
+            .client_for(request.redirect)
             .as_ref()
             .map_err(|_| ProbeError::unavailable("configured proxy is invalid").with_code("ERR_INVALID_PROXY"))?;
         let mut builder = client.request(request.method.clone(), &request.url).timeout(timeout);
@@ -293,6 +364,9 @@ impl Transport for HttpClient {
         }
         let response = builder.send().map_err(|e| transport_error(&e))?;
         let status = response.status().as_u16();
+        if request.redirect == Redirect::Error && is_redirect_status(status) {
+            return Err(unexpected_redirect());
+        }
         let headers = response
             .headers()
             .iter()
@@ -331,10 +405,16 @@ impl Transport for FixtureTransport {
     fn execute(&self, request: &Request, _timeout: Duration) -> Result<Response, ProbeError> {
         self.requests.lock().unwrap_or_else(|e| e.into_inner()).push(request.clone());
         let mut map = self.responses.lock().unwrap_or_else(|e| e.into_inner());
-        match map.get_mut(&request.url) {
+        let answer = match map.get_mut(&request.url) {
             Some(list) if list.len() > 1 => list.remove(0),
             Some(list) if list.len() == 1 => list[0].clone(),
             _ => Err(ProbeError::unavailable(format!("no fixture for {}", request.url)).with_code("ECONNREFUSED")),
+        };
+        // `redirect: 'error'` is honoured here too, so providers' redirect
+        // handling is exercised the way the real client behaves.
+        match answer {
+            Ok(r) if request.redirect == Redirect::Error && is_redirect_status(r.status) => Err(unexpected_redirect()),
+            other => other,
         }
     }
 }
@@ -576,5 +656,87 @@ mod tests {
         server.join().unwrap();
         assert_eq!((e.status.as_str(), e.http_status), ("unavailable", Some(503)));
         assert_eq!(observer.snapshot().retry_after_ms, Some(2000.0));
+    }
+    /// A loopback server answering each path from `routes` (one request per
+    /// connection); returns its base URL and the request lines it saw.
+    fn redirect_server(
+        routes: Vec<(&'static str, &'static str)>,
+        connections: usize,
+    ) -> (String, std::thread::JoinHandle<Vec<String>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let handle = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            for _ in 0..connections {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap();
+                let request = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let line = request.lines().next().unwrap_or("").to_string();
+                let path = line.split(' ').nth(1).unwrap_or("").to_string();
+                let answer = routes
+                    .iter()
+                    .find(|(p, _)| *p == path)
+                    .map(|(_, a)| *a)
+                    .unwrap_or("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                stream.write_all(answer.as_bytes()).unwrap();
+                seen.push(line);
+            }
+            seen
+        });
+        (base, handle)
+    }
+
+    const REDIRECT: &str = "HTTP/1.1 302 Found\r\nLocation: /final\r\nSet-Cookie: a=1; Path=/\r\nSet-Cookie: b=2; HttpOnly\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    const FINAL: &str = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+
+    #[test]
+    fn redirect_follow_walks_to_target() {
+        let (base, server) = redirect_server(vec![("/start", REDIRECT), ("/final", FINAL)], 2);
+        let client = HttpClient::direct();
+        let r = client.execute(&Request::get(format!("{base}/start")), Duration::from_secs(5)).unwrap();
+        assert_eq!((r.status, r.text().as_str()), (200, "ok"));
+        let seen = server.join().unwrap();
+        assert_eq!(seen, vec!["GET /start HTTP/1.1".to_string(), "GET /final HTTP/1.1".to_string()]);
+    }
+
+    #[test]
+    fn redirect_manual_returns_hop_with_location_and_cookies() {
+        let (base, server) = redirect_server(vec![("/start", REDIRECT)], 1);
+        let client = HttpClient::direct();
+        let request = Request::get(format!("{base}/start")).manual_redirect();
+        let r = client.execute(&request, Duration::from_secs(5)).unwrap();
+        assert_eq!(r.status, 302);
+        assert_eq!(r.header("location"), Some("/final"));
+        assert_eq!(r.header_values("set-cookie"), vec!["a=1; Path=/", "b=2; HttpOnly"]);
+        assert_eq!(server.join().unwrap().len(), 1);
+        // The follow client is still the default afterwards.
+        let (base, server) = redirect_server(vec![("/start", REDIRECT), ("/final", FINAL)], 2);
+        assert_eq!(client.execute(&Request::get(format!("{base}/start")), Duration::from_secs(5)).unwrap().status, 200);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn redirect_error_fails_and_non_redirects_pass() {
+        let (base, server) = redirect_server(vec![("/start", REDIRECT), ("/final", FINAL)], 2);
+        let observer = ProbeObserver::new();
+        let http = ProbeHttp::new(Arc::new(HttpClient::direct()), CancelToken::new(), observer.clone(), None);
+        let e = http.send(Request::get(format!("{base}/start")).error_on_redirect()).unwrap_err();
+        assert_eq!((e.status.as_str(), e.code.as_str()), ("unavailable", ""));
+        assert!(observer.snapshot().http_statuses.is_empty());
+        let r = http.send(Request::get(format!("{base}/final")).error_on_redirect()).unwrap();
+        assert_eq!(r.status, 200);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn fixture_transport_honours_redirect_error() {
+        let fixtures = FixtureTransport::new();
+        fixtures
+            .respond("https://a.test/r", Ok(Response::new(307, vec![("Location".into(), "/x".into())], Vec::new())));
+        let r = fixtures.execute(&Request::get("https://a.test/r").manual_redirect(), Duration::from_secs(1)).unwrap();
+        assert_eq!(r.status, 307);
+        let e = fixtures.execute(&Request::get("https://a.test/r").error_on_redirect(), Duration::from_secs(1));
+        assert_eq!(e.unwrap_err().message, "unexpected redirect");
     }
 }

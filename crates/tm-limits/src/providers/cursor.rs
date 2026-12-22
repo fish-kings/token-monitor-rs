@@ -13,8 +13,8 @@
 //! `runCursorDesktopImport`, `tokscale cursor` subprocesses) — those are
 //! login/sync flows and write tokscale's store; the Keychain consent record
 //! (an upstream Token Monitor file), so an encrypted desktop token reads as
-//! an unknown sign-in state (accounts stay listed). Redirects are followed
-//! by the shared transport (upstream: `redirect: 'manual'`).
+//! an unknown sign-in state (accounts stay listed). Requests go out with
+//! `redirect: 'manual'`, so a redirect is a non-OK (`network`) answer.
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -488,7 +488,7 @@ fn request_json(
     extra: &[(&str, &str)],
     timeout_ms: u64,
 ) -> Result<Result<Value, String>, ProbeError> {
-    let mut request = Request::get(url).timeout_ms(timeout_ms);
+    let mut request = Request::get(url).timeout_ms(timeout_ms).manual_redirect();
     if post {
         request.method = reqwest::Method::POST;
         request.body = Some(b"{}".to_vec());
@@ -1214,6 +1214,7 @@ mod tests {
         // The identity is cached: a second probe skips auth/me.
         probe("user_1%3A%3Atok", &ctx).unwrap().unwrap();
         assert_eq!(t.requests.lock().unwrap().iter().filter(|r| r.url == AUTH_ME_URL).count(), 1);
+        assert!(t.requests.lock().unwrap().iter().all(|r| r.redirect == crate::http::Redirect::Manual));
         let row = map_cursor_account(&acct("x", "user_1%3A%3Atok", None), &Ok((usage, user)), 0);
         assert_eq!(row["status"], "ok");
     }

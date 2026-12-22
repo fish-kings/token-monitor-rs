@@ -7,9 +7,8 @@
 //! scraped token rates), the Next.js server-action billing read, the hourly
 //! usage buckets and the balance/usage mapping.
 //!
-//! Difference: upstream sends `redirect: 'manual'`; the shared transport
-//! follows redirects (dropping the cookie across hosts), so a redirect to
-//! the sign-in page is recognised by its body instead.
+//! Requests go out with `redirect: 'manual'`: a redirect (to sign-in) reads
+//! as an expired session.
 
 use std::collections::VecDeque;
 use std::sync::{Mutex, OnceLock};
@@ -234,7 +233,7 @@ fn request(url: &str, cookie: &str) -> Result<Request, ProbeError> {
         return Err(ProbeError::unavailable("Unexpected TypeSafe origin"));
     }
     // The Console's Cloudflare challenge also checks the client hints.
-    Ok(Request::get(url).header("Cookie", cookie).browser())
+    Ok(Request::get(url).header("Cookie", cookie).browser().manual_redirect())
 }
 
 // ---------------------------------------------------------------------------
@@ -764,6 +763,17 @@ mod tests {
             "unavailable"
         );
         assert_eq!(status_for(Response::new(403, vec![], b"Forbidden".to_vec())), "unauthorized");
+    }
+
+    #[test]
+    fn sign_in_redirect_is_expired() {
+        let t = FixtureTransport::new();
+        let login = vec![("Location".to_string(), format!("{ORIGIN}/login"))];
+        t.respond(BILLING_URL, Ok(Response::new(307, login, Vec::new())));
+        let ctx = ProbeContext::for_test(Env::new(), t.clone());
+        let row = TypesafeLimits::new().fetch_at(&settings("session=secret"), &ctx, now()).unwrap();
+        assert_eq!(row["status"], "unauthorized");
+        assert!(t.requests.lock().unwrap().iter().all(|r| r.redirect == crate::http::Redirect::Manual));
     }
 
     #[test]

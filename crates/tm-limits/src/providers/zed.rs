@@ -207,7 +207,8 @@ fn fetch_json(ctx: &ProbeContext, url: &str, cookie: &str, timeout: Option<u64>)
         .header("Cookie", cookie)
         .header("Accept", "application/json, text/plain, */*")
         .header("Accept-Language", "en-US,en;q=0.9")
-        .header("User-Agent", BROWSER_USER_AGENT);
+        .header("User-Agent", BROWSER_USER_AGENT)
+        .error_on_redirect();
     if let Some(ms) = timeout {
         request = request.timeout_ms(ms);
     }

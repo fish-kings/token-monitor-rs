@@ -213,6 +213,7 @@ fn stepfun_request(url: &str, token: &str) -> Request {
         .header("oasis-webid", webid.as_str())
         .header("Cookie", format!("Oasis-Token={token}; Oasis-Webid={webid}"))
         .body(b"{}".to_vec())
+        .error_on_redirect()
 }
 
 /// `combineStepfunToken`.

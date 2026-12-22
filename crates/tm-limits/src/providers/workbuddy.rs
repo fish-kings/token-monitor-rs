@@ -734,8 +734,9 @@ fn request_headers(
 }
 
 /// `fetchJson`: HTTP and application-code failures keep their codes.
+/// Sent with `redirect: 'error'`: credentials never reach a redirect target.
 fn billing_json(ctx: &ProbeContext, request: Request) -> Result<Value, Failure> {
-    let response = ctx.http.send(request)?;
+    let response = ctx.http.send(request.error_on_redirect())?;
     let body: Value = serde_json::from_slice(&response.body).unwrap_or(Value::Null);
     if response.status >= 400 {
         return Err(Failure {

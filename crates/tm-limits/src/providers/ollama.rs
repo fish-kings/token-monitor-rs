@@ -1059,7 +1059,8 @@ pub fn parse_ollama_balance(json: &Value) -> Option<Vec<Value>> {
 // ---------------------------------------------------------------------------
 
 fn ollama_json(ctx: &ProbeContext, request: Request) -> Result<Value, ProbeError> {
-    ctx.http.json(request, &JsonOptions { forbidden_is_unauthorized: true, ..Default::default() })
+    // `requestOllamaJson`: `redirect: 'manual'`, so a 3xx is a non-OK answer.
+    ctx.http.json(request.manual_redirect(), &JsonOptions { forbidden_is_unauthorized: true, ..Default::default() })
 }
 
 fn first_text(data: &Value, keys: &[&str]) -> String {
@@ -1200,7 +1201,8 @@ fn request_settings(ctx: &ProbeContext, cookie_header: &str) -> Result<crate::ht
         let request = request
             .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
             .header("Accept-Language", "en-US,en;q=0.9")
-            .header("User-Agent", BROWSER_USER_AGENT);
+            .header("User-Agent", BROWSER_USER_AGENT)
+            .manual_redirect();
         let response = ctx.http.send(request)?;
         if response.status < 300 || response.status >= 400 {
             return Ok(response);
@@ -1556,6 +1558,7 @@ mod tests {
         let rows = run(&opts(&[("ollamaCookie", "wos-session=current")]), &fixtures, true);
         assert_eq!(rows[0]["status"], "ok");
         assert_eq!(fixtures.requests.lock().unwrap().len(), 2);
+        assert!(fixtures.requests.lock().unwrap().iter().all(|r| r.redirect == crate::http::Redirect::Manual));
 
         for (response, expected) in [
             (html(302, "", Some("https://signin.ollama.com/start")), "unauthorized"),
@@ -1607,6 +1610,7 @@ mod tests {
                 [OLLAMA_BALANCE_URL, OLLAMA_ME_URL]
             );
             assert_eq!(requests[1].method, reqwest::Method::POST);
+            assert!(requests.iter().all(|r| r.redirect == crate::http::Redirect::Manual));
         }
         // Cached: no second /api/me.
         run(&opts(&[("ollamaApiKey", key)]), &fixtures, false);

@@ -194,7 +194,8 @@ fn fetch_trae_web_credits(ctx: &ProbeContext, cookie: &str) -> Result<Value, Pro
             .header("Origin", "https://www.trae.cn")
             .header("Referer", "https://www.trae.cn/")
             .header("User-Agent", BROWSER_USER_AGENT)
-            .body(body.as_bytes().to_vec());
+            .body(body.as_bytes().to_vec())
+            .error_on_redirect();
         if let Some(a) = auth {
             request = request.header("Authorization", a);
         }
@@ -252,7 +253,8 @@ pub fn fetch_trae_limits(options: &ProbeOptions, ctx: &ProbeContext) -> Result<V
             .header("Authorization", format!("Cloud-IDE-JWT {access_token}"))
             .header("X-User-Region", "CN")
             .header("User-Agent", BROWSER_USER_AGENT)
-            .body(b"{}".to_vec());
+            .body(b"{}".to_vec())
+            .error_on_redirect();
         if !device.is_empty() {
             request = request.header("X-Device-Id", device.as_str());
         }

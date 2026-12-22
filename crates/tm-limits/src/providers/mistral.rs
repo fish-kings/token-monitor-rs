@@ -5,9 +5,8 @@
 //! page's Next.js Flight budgets, the credit wallet, and (with a CSRF
 //! cookie) the console's Vibe usage as a fallback.
 //!
-//! Upstream sends these requests with `redirect: 'manual'`; the shared HTTP
-//! client follows redirects, so a login redirect reads as an unparseable page
-//! (`unavailable`) rather than `unauthorized`.
+//! Requests go out with `redirect: 'manual'`, so a login redirect reads as
+//! `unauthorized`.
 
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
@@ -308,7 +307,8 @@ pub fn fetch_mistral_limits(options: &ProbeOptions, ctx: &ProbeContext) -> Resul
             .header("Accept-Language", "en-US,en;q=0.9")
             .header("User-Agent", BROWSER_USER_AGENT)
             .header("Cookie", if console { console_cookie.as_str() } else { cookie.as_str() })
-            .timeout_ms(REQUEST_TIMEOUT_MS);
+            .timeout_ms(REQUEST_TIMEOUT_MS)
+            .manual_redirect();
         if let Some(token) = csrf {
             req = req.header("X-CSRFTOKEN", token);
         }
@@ -550,6 +550,7 @@ mod tests {
             f.respond(&sub_url(), Ok(Response::new(code, h.clone(), b"{}".to_vec())));
             f.respond(&credits_url(), Ok(Response::new(code, h, b"{}".to_vec())));
             assert_eq!(run("ory_session_x=a", &f).status, expected, "{code}");
+            assert!(f.requests.lock().unwrap().iter().all(|r| r.redirect == crate::http::Redirect::Manual));
         }
         let f = FixtureTransport::new();
         let ctx = ProbeContext::for_test(Env::new(), f.clone());

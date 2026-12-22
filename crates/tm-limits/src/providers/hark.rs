@@ -435,7 +435,8 @@ pub fn fetch_hark_limits(
     let request = Request::get(HARK_SUMMARY_URL)
         .header("Accept", "application/json")
         .header("Cookie", format!("{HARK_COOKIE_NAME}={token}"))
-        .header("User-Agent", BROWSER_USER_AGENT);
+        .header("User-Agent", BROWSER_USER_AGENT)
+        .error_on_redirect();
     let result = ctx.http.send(request).and_then(|response| {
         if !response.ok() {
             return Err(ProbeError::new(

@@ -184,7 +184,8 @@ pub fn fetch_opendesign_limits(options: &ProbeOptions, ctx: &ProbeContext) -> Re
         let mut request = Request::get(format!("{OPENDESIGN_API}{path}"))
             .header("Accept", "application/json")
             .header("Cookie", cookie.as_str())
-            .timeout_ms(FETCH_TIMEOUT_MS);
+            .timeout_ms(FETCH_TIMEOUT_MS)
+            .error_on_redirect();
         if let Some(id) = workspace {
             request = request.header("X-Vela-Workspace-Id", id);
         }

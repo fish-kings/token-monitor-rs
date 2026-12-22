@@ -12,9 +12,9 @@
 //! Not ported: upstream's provider-owned `fetchAccountSlotSnapshot` (default
 //! web-slot key hand-over between the environment cookie and saved slots)
 //! and the Muse-specific source retention in `runtime.js`; saved slots are
-//! dispatched by the generic slot fetcher, web lane only. The shared HTTP
-//! client follows redirects, so an `auth.muse.ai` login redirect reads as an
-//! unparseable page (`unavailable`) instead of `unauthorized`.
+//! dispatched by the generic slot fetcher, web lane only. Web requests go
+//! out with `redirect: 'manual'`, so an `auth.muse.ai` login redirect reads
+//! as `unauthorized`.
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -467,7 +467,7 @@ struct WebResponse {
 }
 
 fn web_request(ctx: &ProbeContext, request: Request, with_cookie: bool) -> Result<WebResponse, ProbeError> {
-    let response = ctx.http.send(request.header("User-Agent", BROWSER_USER_AGENT))?;
+    let response = ctx.http.send(request.header("User-Agent", BROWSER_USER_AGENT).manual_redirect())?;
     let location = response.header("location").unwrap_or("");
     if with_cookie
         && (response.status == 401 || response.status == 403 || location.starts_with("https://auth.muse.ai/"))
@@ -715,6 +715,16 @@ mod tests {
         }
         let ctx = web_ctx(&FixtureTransport::new());
         assert_eq!(fetch_muse_web_limits(&ProbeOptions::default(), &ctx).unwrap()["status"], "notConfigured");
+    }
+
+    #[test]
+    fn login_redirect_is_unauthorized() {
+        let f = FixtureTransport::new();
+        let login = vec![("Location".to_string(), "https://auth.muse.ai/login?next=/".to_string())];
+        f.respond(&format!("{ORIGIN}/"), Ok(Response::new(307, login, Vec::new())));
+        let ctx = web_ctx(&f);
+        assert_eq!(fetch_muse_web_limits(&options(), &ctx).unwrap()["status"], "unauthorized");
+        assert!(f.requests.lock().unwrap().iter().all(|r| r.redirect == crate::http::Redirect::Manual));
     }
 
     #[test]

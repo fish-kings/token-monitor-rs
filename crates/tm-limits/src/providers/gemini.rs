@@ -5,9 +5,9 @@
 //! usage page sends, for a chosen `/u/N` account (`geminiAccountIndex`) or the
 //! default account then `/u/1..3`.
 //!
-//! The shared HTTP client follows redirects, so a sign-in redirect reads as
-//! the HTML sign-in shell (still `unauthorized`); a `google.com/sorry`
-//! verification redirect is only recognized when the transport surfaces it.
+//! Requests go out with `redirect: 'manual'`: a sign-in redirect reads as
+//! `unauthorized`, a `google.com/sorry` verification redirect as
+//! `unavailable`.
 
 use std::sync::OnceLock;
 
@@ -282,7 +282,8 @@ fn request_slot(ctx: &ProbeContext, prefix: &str, cookie: &str) -> Result<String
         .header("User-Agent", BROWSER_USER_AGENT)
         .header("Cookie", cookie)
         .header("Referer", format!("{ORIGIN}/usage"))
-        .timeout_ms(REQUEST_TIMEOUT_MS);
+        .timeout_ms(REQUEST_TIMEOUT_MS)
+        .manual_redirect();
     let response = ctx.http.send(request)?;
     let location = response.header("location").unwrap_or("").to_ascii_lowercase();
     let sorry = ["https://google.com/sorry", "https://www.google.com/sorry"]
@@ -531,6 +532,7 @@ mod tests {
             f.respond(&url(""), reply);
             assert_eq!(run(&options(OPTIONS, ""), &f)["status"], expected);
             assert_eq!(f.requests.lock().unwrap().len(), 1);
+            assert_eq!(f.requests.lock().unwrap()[0].redirect, crate::http::Redirect::Manual);
         }
         let f = FixtureTransport::new();
         for p in AUTOMATIC_ACCOUNT_PREFIXES {

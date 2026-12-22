@@ -352,6 +352,7 @@ pub fn fetch_notion_limits(options: &ProbeOptions, ctx: &ProbeContext, now: i64)
     let post = |url: &str, body: Value| -> Result<Value, ProbeError> {
         let request =
             Request::post(url).header("Cookie", cookie.as_str()).header("Accept", "application/json").json_body(&body);
+        let request = request.error_on_redirect();
         let response = ctx.http.send(request)?;
         if response.status != 200 {
             let challenge = response.status == 403

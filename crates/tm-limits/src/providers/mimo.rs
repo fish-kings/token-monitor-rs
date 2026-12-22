@@ -359,7 +359,7 @@ enum ConsoleError {
 
 /// `requestMimo`.
 fn request_mimo(ctx: &ProbeContext, path: &str, cookie_header: &str) -> Result<Value, ConsoleError> {
-    let request = console_headers(Request::get(format!("{MIMO_API_BASE_URL}{path}")), cookie_header);
+    let request = console_headers(Request::get(format!("{MIMO_API_BASE_URL}{path}")), cookie_header).manual_redirect();
     let response =
         ctx.http.send(request).map_err(|e| if e.is_abort() { ConsoleError::Abort } else { ConsoleError::Other })?;
     let status = response.status;
@@ -712,7 +712,8 @@ impl Exchange<'_> {
                     .header("Origin", format!("https://{MIMO_CONSOLE_HOST}"))
                     .header("Referer", MIMO_CONSOLE_URL);
             }
-            let response = self.ctx.http.send(request.header("User-Agent", BROWSER_USER_AGENT))?;
+            // `redirect: 'manual'`: every hop's Set-Cookie feeds the jar.
+            let response = self.ctx.http.send(request.header("User-Agent", BROWSER_USER_AGENT).manual_redirect())?;
             let lines = response.header_values("set-cookie");
             self.jar.absorb(&lines, &current, self.now);
             if (300..400).contains(&response.status) {
@@ -891,7 +892,8 @@ fn read_membership_for(ctx: &ProbeContext, cookie_header: &str) -> Result<Member
     let request = Request::get(format!("{MIMO_MEMBERSHIP_BASE_URL}{MIMO_SUBSCRIPTION_ENTRY}"))
         .header("Cookie", cookie_header)
         .header("Accept", "application/json")
-        .header("User-Agent", BROWSER_USER_AGENT);
+        .header("User-Agent", BROWSER_USER_AGENT)
+        .manual_redirect();
     let response = match ctx.http.send(request) {
         Ok(r) => r,
         Err(e) if e.is_abort() => return Err(e),
@@ -1779,7 +1781,11 @@ mod tests {
             "https://mimo-server-cn.xiaomimimo.com/api/sts?ticket=1",
             Ok(Response::new(
                 302,
-                vec![("Set-Cookie".into(), "serviceToken=svc; Path=/; Secure".into()), ("Location".into(), me.clone())],
+                vec![
+                    ("Set-Cookie".into(), "serviceToken=svc; Path=/; Secure".into()),
+                    ("Set-Cookie".into(), "mimo_ph=ph; Path=/api; Secure".into()),
+                    ("Location".into(), me.clone()),
+                ],
                 Vec::new(),
             )),
         );
@@ -1803,7 +1809,9 @@ mod tests {
         );
         let reqs = fixtures.requests.lock().unwrap();
         let sub = reqs.iter().find(|r| r.url.ends_with(MIMO_SUBSCRIPTION_ENTRY)).unwrap();
-        assert!(sub.headers.contains(&("Cookie".into(), "serviceToken=svc".into())));
+        let sub_cookie = sub.headers.iter().find(|(k, _)| k == "Cookie").map(|(_, v)| v.as_str()).unwrap_or("");
+        assert!(sub_cookie.contains("serviceToken=svc") && sub_cookie.contains("mimo_ph=ph"), "{sub_cookie}");
+        assert!(reqs.iter().all(|r| r.redirect == crate::http::Redirect::Manual));
         let login = reqs.iter().find(|r| r.url.contains("serviceLogin")).unwrap();
         assert!(login.headers.contains(&("Cookie".into(), "passToken=pt; userId=42".into())));
         assert!(!login.headers.iter().any(|(k, _)| k == "Origin"));

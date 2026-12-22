@@ -369,7 +369,8 @@ pub fn fetch_manus_limits(
         .header("Connect-Protocol-Version", "1")
         .header("Authorization", format!("Bearer {}", session.token))
         .header("User-Agent", BROWSER_USER_AGENT)
-        .body(b"{}".to_vec());
+        .body(b"{}".to_vec())
+        .error_on_redirect();
     let result = ctx.http.send(request).and_then(|response| {
         if !response.ok() {
             let status = match response.status {

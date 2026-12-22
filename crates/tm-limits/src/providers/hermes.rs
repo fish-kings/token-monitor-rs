@@ -468,7 +468,8 @@ pub fn fetch_hermes_limits(
         let request = Request::get(format!("{portal_url}/api/oauth/account"))
             .header("Authorization", format!("Bearer {token}"))
             .header("Accept", "application/json")
-            .timeout_ms(HERMES_FETCH_TIMEOUT_MS);
+            .timeout_ms(HERMES_FETCH_TIMEOUT_MS)
+            .manual_redirect();
         let response = ctx.http.send(request)?;
         if !response.ok() {
             return Err(ProbeError::new(
@@ -617,6 +618,7 @@ mod tests {
         let (row, t) = run("window", Some(store(json!({}))), window_account(), 200);
         assert_eq!(t.requests.lock().unwrap().len(), 1);
         assert_eq!(t.requests.lock().unwrap()[0].url, format!("{HERMES_PORTAL_URL}/api/oauth/account"));
+        assert_eq!(t.requests.lock().unwrap()[0].redirect, crate::http::Redirect::Manual);
         assert_eq!(bearer(&t), Some(token()));
         assert_eq!((row.status.as_str(), row.source.as_str(), row.plan_label.as_str()), ("ok", "oauth", "Ultra"));
         assert_eq!(row.account_email, "dev@example.com");
