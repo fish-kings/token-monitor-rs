@@ -16,8 +16,8 @@ use serde_json::{Map, Value, json};
 use tm_core::limits::util::{hash_key, iso_from_ms, normalize_iso, now_ms, text};
 
 use super::group_d_util::{
-    aes256_gcm_decrypt, base64url_decode, clamp_percent, clean_secret, env_get, jnum, num,
-    read_json_file, round2, setting_raw, sha256, shared_data_dir, start_of_local_month,
+    aes256_gcm_decrypt, base64url_decode, clamp_percent, clean_secret, env_get, jnum, num, read_json_file, round2,
+    setting_raw, sha256, shared_data_dir, start_of_local_month,
 };
 use super::helpers;
 use crate::Env;
@@ -227,7 +227,10 @@ pub fn display_plan_text(value: &str) -> String {
 }
 
 fn rows_of(body: Option<&Value>) -> Vec<&Value> {
-    body.and_then(|b| b.get("data")).and_then(Value::as_array).map(|a| a.iter().filter(|r| r.is_object()).collect()).unwrap_or_default()
+    body.and_then(|b| b.get("data"))
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter(|r| r.is_object()).collect())
+        .unwrap_or_default()
 }
 
 /// `firstSubscription`: ZCode's current-subscription order.
@@ -245,7 +248,12 @@ fn first_subscription(subscriptions: Option<&Value>) -> Option<&Value> {
 
 fn first_text_field(source: Option<&Value>, fields: &[&str]) -> String {
     let Some(source) = source.filter(|s| s.is_object()) else { return String::new() };
-    fields.iter().map(|f| text(source.get(*f))).find(|v| !v.is_empty()).map(|v| display_plan_text(&v)).unwrap_or_default()
+    fields
+        .iter()
+        .map(|f| text(source.get(*f)))
+        .find(|v| !v.is_empty())
+        .map(|v| display_plan_text(&v))
+        .unwrap_or_default()
 }
 
 fn plan_from_responses(quota: &Value, subscription: Option<&Value>) -> String {
@@ -289,7 +297,8 @@ fn zai_window(
     if include_minutes && let Some(m) = limit_minutes(limit) {
         window["windowMinutes"] = jnum(m);
     }
-    let resets = normalize_iso(either(limit, "nextResetTime", "next_reset_time")).or(fallback_reset.map(str::to_string));
+    let resets =
+        normalize_iso(either(limit, "nextResetTime", "next_reset_time")).or(fallback_reset.map(str::to_string));
     if let Some(r) = resets {
         window["resetsAt"] = json!(r);
     }
@@ -302,9 +311,13 @@ fn zai_window(
 /// `parseZaiUsage(quotaBody, subscriptionBody)`: `(plan, windows)`.
 pub fn parse_zai_usage(quota: &Value, subscription: Option<&Value>) -> (String, Vec<Value>) {
     let plan = plan_from_responses(quota, subscription);
-    let reset_at = first_subscription(subscription).and_then(|s| normalize_iso(either(s, "next_renew_time", "nextRenewTime")));
-    let limits: Vec<&Value> =
-        quota.pointer("/data/limits").and_then(Value::as_array).map(|a| a.iter().filter(|l| l.is_object()).collect()).unwrap_or_default();
+    let reset_at =
+        first_subscription(subscription).and_then(|s| normalize_iso(either(s, "next_renew_time", "nextRenewTime")));
+    let limits: Vec<&Value> = quota
+        .pointer("/data/limits")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter(|l| l.is_object()).collect())
+        .unwrap_or_default();
     let mut tokens: Vec<&Value> = Vec::new();
     let mut time_limit: Option<&Value> = None;
     for limit in limits {
@@ -362,7 +375,12 @@ fn balance_window(payload: &Value, region: &str) -> Option<Value> {
 
 /// `zcodeRecordCumulativeSpend`: spend deltas of the report's cumulative
 /// total, kept in this app's own store. Best effort.
-pub fn record_cumulative_spend(account_key: &str, total_spent: Option<f64>, now: i64, store_path: &Path) -> Option<Map<String, Value>> {
+pub fn record_cumulative_spend(
+    account_key: &str,
+    total_spent: Option<f64>,
+    now: i64,
+    store_path: &Path,
+) -> Option<Map<String, Value>> {
     let total = total_spent?.max(0.0);
     if account_key.is_empty() {
         return None;
@@ -398,7 +416,8 @@ pub fn record_cumulative_spend(account_key: &str, total_spent: Option<f64>, now:
     }
     let cutoff = super::group_d_util::local_day_key(now - SPEND_RETENTION_MS);
     let daily = e["dailySpend"].as_object().cloned().unwrap_or_default();
-    let pruned: Map<String, Value> = daily.iter().filter(|(k, _)| k.as_str() >= cutoff.as_str()).map(|(k, v)| (k.clone(), v.clone())).collect();
+    let pruned: Map<String, Value> =
+        daily.iter().filter(|(k, _)| k.as_str() >= cutoff.as_str()).map(|(k, v)| (k.clone(), v.clone())).collect();
     if pruned.len() != daily.len() {
         e["dailySpend"] = Value::Object(pruned.clone());
         changed = true;
@@ -409,7 +428,9 @@ pub fn record_cumulative_spend(account_key: &str, total_spent: Option<f64>, now:
     }
     let month_key = &day_key[..7.min(day_key.len())];
     let week_key = super::group_d_util::local_day_key(super::group_d_util::start_of_local_week(now));
-    let sum = |pred: &dyn Fn(&str) -> bool| pruned.iter().filter(|(k, _)| pred(k)).filter_map(|(_, v)| v.as_f64()).sum::<f64>();
+    let sum = |pred: &dyn Fn(&str) -> bool| {
+        pruned.iter().filter(|(k, _)| pred(k)).filter_map(|(_, v)| v.as_f64()).sum::<f64>()
+    };
     let tracking_since = num(e.get("trackingSince")).unwrap_or(now as f64);
     let mut out = Map::new();
     out.insert("todaySpend".into(), pruned.get(&day_key).cloned().unwrap_or(json!(0)));
@@ -452,7 +473,8 @@ type PeriodMap = BTreeMap<(String, String), String>;
 fn period_by_entitlement(payload: &Value) -> PeriodMap {
     let mut map = PeriodMap::new();
     for plan in payload.pointer("/data/plans").and_then(Value::as_array).into_iter().flatten() {
-        let keys: Vec<String> = [plan.get("user_plan_id"), plan.get("plan_id")].into_iter().map(s_of).filter(|k| !k.is_empty()).collect();
+        let keys: Vec<String> =
+            [plan.get("user_plan_id"), plan.get("plan_id")].into_iter().map(s_of).filter(|k| !k.is_empty()).collect();
         for entitlement in plan.get("entitlements").and_then(Value::as_array).into_iter().flatten() {
             let id = s_of(entitlement.get("entitlement_id"));
             let period = s_of(entitlement.get("period"));
@@ -562,7 +584,9 @@ fn str_field<'a>(w: &'a Value, key: &str) -> &'a str {
 pub fn parse_zcode_start_plan_balances(payload: &Value) -> (String, Vec<Value>) {
     let map = period_by_entitlement(payload);
     let mut groups: Vec<(String, Vec<(Value, String)>)> = Vec::new();
-    for (index, balance) in payload.pointer("/data/balances").and_then(Value::as_array).into_iter().flatten().enumerate() {
+    for (index, balance) in
+        payload.pointer("/data/balances").and_then(Value::as_array).into_iter().flatten().enumerate()
+    {
         let Some(window) = bucket_window(balance, &map) else { continue };
         let identity = text(balance.get("show_name")).to_lowercase();
         let period = {
@@ -581,7 +605,9 @@ pub fn parse_zcode_start_plan_balances(payload: &Value) -> (String, Vec<Value>) 
         .into_iter()
         .map(|(key, mut entries)| {
             entries.sort_by(|a, b| {
-                str_field(&a.0, "label").cmp(str_field(&b.0, "label")).then(str_field(&a.0, "limitId").cmp(str_field(&b.0, "limitId")))
+                str_field(&a.0, "label")
+                    .cmp(str_field(&b.0, "label"))
+                    .then(str_field(&a.0, "limitId").cmp(str_field(&b.0, "limitId")))
             });
             let mut window = entries[0].0.clone();
             if entries.len() > 1 {
@@ -636,7 +662,9 @@ pub fn parse_zcode_start_plan_balances(payload: &Value) -> (String, Vec<Value>) 
         str_field(a, "label").cmp(str_field(b, "label")).then(str_field(a, "limitId").cmp(str_field(b, "limitId")))
     });
     let has_daily = |p: &Value| {
-        p.get("entitlements").and_then(Value::as_array).is_some_and(|e| e.iter().any(|x| x.get("period").and_then(Value::as_str) == Some("daily")))
+        p.get("entitlements")
+            .and_then(Value::as_array)
+            .is_some_and(|e| e.iter().any(|x| x.get("period").and_then(Value::as_str) == Some("daily")))
     };
     let name_of = |p: &Value| {
         let id = text(p.get("plan_id"));
@@ -711,7 +739,8 @@ fn cred(token: String) -> Value {
 }
 
 fn stored_profile_identity(store: Option<&Value>, env: &Env, family: &str) -> Option<String> {
-    let profile: Value = serde_json::from_str(&decrypt_zcode_credential(store?.get(format!("oauth:{family}:user_info")), env)?).ok()?;
+    let profile: Value =
+        serde_json::from_str(&decrypt_zcode_credential(store?.get(format!("oauth:{family}:user_info")), env)?).ok()?;
     let normalized = ["id", "username", "displayName"].iter().all(|k| profile.get(*k).is_some_and(Value::is_string));
     let field = if normalized {
         profile.get("id")
@@ -733,7 +762,8 @@ fn mirror_credential(provider: Option<&Value>) -> Option<Value> {
 pub fn discover_zcode_connection(env: &Env) -> Value {
     let none = json!({ "kind": "none" });
     let Some(base) = zcode_dir(env) else { return none };
-    let (Some(settings), Some(registry)) = (read_json_file(&base.join("setting.json")), read_json_file(&base.join("config.json")))
+    let (Some(settings), Some(registry)) =
+        (read_json_file(&base.join("setting.json")), read_json_file(&base.join("config.json")))
     else {
         return none;
     };
@@ -788,14 +818,13 @@ pub fn discover_zcode_connection(env: &Env) -> Value {
             }
             Some(json!({ "credential": mirror }))
         };
-        let credential;
-        if kind == "start-billing" {
+        let credential = if kind == "start-billing" {
             let live = live_billing();
             if live.is_none() && stored_profile_identity(store(), env, &family).is_some() {
                 return json!({ "kind": kind, "family": family, "providerId": provider_id, "entitled": false,
                     "reason": "billing_jwt_unavailable" });
             }
-            credential = live.or_else(|| mirror_credential(Some(provider)));
+            live.or_else(|| mirror_credential(Some(provider)))
         } else {
             let mut account_key: Option<Value> = None;
             if !selection_kind.is_empty()
@@ -817,8 +846,8 @@ pub fn discover_zcode_connection(env: &Env) -> Value {
                     Some(v) => account_key = decrypt_zcode_credential(Some(v), env).map(cred),
                 }
             }
-            credential = account_key.or_else(|| mirror_credential(Some(provider)));
-        }
+            account_key.or_else(|| mirror_credential(Some(provider)))
+        };
         let Some(credential) = credential else {
             return json!({ "kind": kind, "family": family, "providerId": provider_id, "entitled": false,
                 "reason": "coding_plan_not_authenticated" });
@@ -862,7 +891,8 @@ pub fn discover_account_slots(env: &Env) -> Result<Vec<DiscoveredAccount>, Probe
     }
     let token = if credential.is_empty() { billing } else { credential };
     let region = if text(discovery.get("family")) == "bigmodel" { "bigmodel-cn" } else { "global" };
-    let values: Values = [("zaiApiKey".to_string(), token.clone()), ("zaiApiRegion".to_string(), region.to_string())].into();
+    let values: Values =
+        [("zaiApiKey".to_string(), token.clone()), ("zaiApiRegion".to_string(), region.to_string())].into();
     Ok(vec![DiscoveredAccount {
         values,
         source_name: "ZCode".into(),
@@ -970,7 +1000,14 @@ fn fetch_zcode_billing(ctx: &ProbeContext, token: &str) -> Result<Lane, ProbeErr
     let extra: Vec<(&str, String)> = zcode_device_mid(&ctx.env).map(|m| vec![("X-Device-Mid", m)]).unwrap_or_default();
     let payload = fetch_json(ctx, ZCODE_BILLING_URL, token, &extra)?;
     let (plan, windows) = parse_zcode_start_plan_balances(&payload);
-    Ok(Lane { has_anything: !windows.is_empty(), windows, plan, account_key: hash_key(&["zai", token]), attempted: true, ..Default::default() })
+    Ok(Lane {
+        has_anything: !windows.is_empty(),
+        windows,
+        plan,
+        account_key: hash_key(&["zai", token]),
+        attempted: true,
+        ..Default::default()
+    })
 }
 
 fn plan_lane(ctx: &ProbeContext, discovery: &Value, key: &str, region: &str) -> Result<Lane, ProbeError> {
@@ -984,14 +1021,17 @@ fn plan_lane(ctx: &ProbeContext, discovery: &Value, key: &str, region: &str) -> 
         }
         let mirror_region = if text(discovery.get("family")) == "bigmodel" { "bigmodel-cn" } else { "global" };
         let same = mirror == key && mirror_region == region;
-        let quota = if same { Ok(None) } else { fetch_json(ctx, &zai_quota_url(mirror_region), &mirror, &[]).map(Some) };
-        let billing = if discovery.get("billing").is_some() { fetch_zcode_billing(ctx, &billing_token).ok() } else { None };
+        let quota =
+            if same { Ok(None) } else { fetch_json(ctx, &zai_quota_url(mirror_region), &mirror, &[]).map(Some) };
+        let billing =
+            if discovery.get("billing").is_some() { fetch_zcode_billing(ctx, &billing_token).ok() } else { None };
         let usage = match &quota {
             Ok(Some(q)) => quota_with_subscription(ctx, q, mirror_region, &mirror),
             _ => (String::new(), Vec::new()),
         };
         let has_anything = !usage.1.is_empty() || billing.as_ref().is_some_and(|b| b.has_anything);
-        let plan = if usage.0.is_empty() { billing.as_ref().map(|b| b.plan.clone()).unwrap_or_default() } else { usage.0 };
+        let plan =
+            if usage.0.is_empty() { billing.as_ref().map(|b| b.plan.clone()).unwrap_or_default() } else { usage.0 };
         let mut windows = usage.1;
         if let Some(b) = billing {
             windows.extend(b.windows);
@@ -1007,7 +1047,11 @@ fn plan_lane(ctx: &ProbeContext, discovery: &Value, key: &str, region: &str) -> 
         });
     }
     if kind == "coding-quota" && reason == "coding_plan_key_missing" {
-        return if discovery.get("billing").is_some() { fetch_zcode_billing(ctx, &billing_token) } else { Ok(empty_lane(true)) };
+        return if discovery.get("billing").is_some() {
+            fetch_zcode_billing(ctx, &billing_token)
+        } else {
+            Ok(empty_lane(true))
+        };
     }
     if kind == "start-billing" && reason == "billing_jwt_unavailable" {
         return Ok(empty_lane(true));
@@ -1035,7 +1079,11 @@ pub fn fetch_zai_limits(options: &ProbeOptions, ctx: &ProbeContext) -> Result<Va
     let plan_result = if saved {
         Ok(empty_lane(false))
     } else {
-        let discovery = deps.get("accountSlotDiscovery").filter(|d| d.is_object()).cloned().unwrap_or_else(|| discover_zcode_connection(env));
+        let discovery = deps
+            .get("accountSlotDiscovery")
+            .filter(|d| d.is_object())
+            .cloned()
+            .unwrap_or_else(|| discover_zcode_connection(env));
         plan_lane(ctx, &discovery, &key, region)
     };
     ctx.cancel.check()?;
@@ -1098,7 +1146,11 @@ mod tests {
     }
 
     fn env_with(home: &Path) -> Env {
-        [("HOME".to_string(), home.to_string_lossy().into_owned()), ("TOKEN_MONITOR_SHARED_DIR".into(), home.to_string_lossy().into_owned())].into()
+        [
+            ("HOME".to_string(), home.to_string_lossy().into_owned()),
+            ("TOKEN_MONITOR_SHARED_DIR".into(), home.to_string_lossy().into_owned()),
+        ]
+        .into()
     }
 
     fn opts(pairs: &[(&str, &str)]) -> ProbeOptions {
@@ -1114,7 +1166,10 @@ mod tests {
         let env: Env = [("GLM_API_KEY".to_string(), " 'g' ".to_string())].into();
         assert_eq!(zai_token(&env, ""), "g");
         assert_eq!(zai_token(&env, "x"), "x");
-        assert_eq!(zai_region("", &[("Z_AI_API_HOST".to_string(), "https://open.bigmodel.cn".to_string())].into()), "bigmodel-cn");
+        assert_eq!(
+            zai_region("", &[("Z_AI_API_HOST".to_string(), "https://open.bigmodel.cn".to_string())].into()),
+            "bigmodel-cn"
+        );
         assert_eq!(zai_region("china", &Env::new()), "bigmodel-cn");
         assert_eq!(zai_region("", &Env::new()), "global");
     }
@@ -1130,14 +1185,23 @@ mod tests {
         let (plan, w) = parse_zai_usage(&quota, Some(&sub));
         assert_eq!(plan, "GLM Coding Pro");
         assert_eq!(w.len(), 3);
-        assert_eq!((w[0]["kind"].as_str(), w[0]["label"].as_str(), w[0]["usedPercent"].as_f64()), (Some("session"), Some("5-hour"), Some(15.0)));
+        assert_eq!(
+            (w[0]["kind"].as_str(), w[0]["label"].as_str(), w[0]["usedPercent"].as_f64()),
+            (Some("session"), Some("5-hour"), Some(15.0))
+        );
         assert_eq!(w[0]["windowMinutes"], 300);
-        assert_eq!((w[1]["kind"].as_str(), w[1]["usedPercent"].as_f64(), w[1]["windowMinutes"].as_i64()), (Some("weekly"), Some(25.0), Some(10080)));
+        assert_eq!(
+            (w[1]["kind"].as_str(), w[1]["usedPercent"].as_f64(), w[1]["windowMinutes"].as_i64()),
+            (Some("weekly"), Some(25.0), Some(10080))
+        );
         assert_eq!((w[2]["label"].as_str(), w[2]["remaining"].as_i64()), (Some("MCP"), Some(9)));
         assert_eq!(w[2]["resetsAt"], "2026-07-13T00:00:00.000Z");
         assert!(w[2].get("windowMinutes").is_none());
         // A single 5-hour limit is the session; CREDIT_LIMIT counts as tokens.
-        let (_, w) = parse_zai_usage(&json!({ "data": { "limits": [{ "type": "CREDIT_LIMIT", "unit": 3, "number": 5, "percentage": 40 }] } }), None);
+        let (_, w) = parse_zai_usage(
+            &json!({ "data": { "limits": [{ "type": "CREDIT_LIMIT", "unit": 3, "number": 5, "percentage": 40 }] } }),
+            None,
+        );
         assert_eq!((w.len(), w[0]["kind"].as_str()), (1, Some("session")));
         assert_eq!(display_plan_text("glm_coding-pro"), "GLM Coding Pro");
         assert_eq!(display_plan_text("zai lite"), "Z.ai Lite");
@@ -1170,8 +1234,16 @@ mod tests {
     fn key_lane_queries_quota_balance_then_subscription() {
         let home = scratch("key");
         let fx = FixtureTransport::new();
-        fx.respond_json(&zai_quota_url("global"), 200, &json!({ "data": { "limits": [{ "type": "TOKENS_LIMIT", "unit": 3, "number": 5, "percentage": 10 }] } }));
-        fx.respond_json(&zai_balance_url("global"), 200, &json!({ "data": { "availableBalance": "0E-9", "totalSpendAmount": 3 } }));
+        fx.respond_json(
+            &zai_quota_url("global"),
+            200,
+            &json!({ "data": { "limits": [{ "type": "TOKENS_LIMIT", "unit": 3, "number": 5, "percentage": 10 }] } }),
+        );
+        fx.respond_json(
+            &zai_balance_url("global"),
+            200,
+            &json!({ "data": { "availableBalance": "0E-9", "totalSpendAmount": 3 } }),
+        );
         fx.respond_json(&zai_subscription_url("global"), 200, &json!({ "data": [{ "product_name": "GLM Coding" }] }));
         let ctx = ProbeContext::for_test(env_with(&home), fx.clone());
         let row = fetch_zai_limits(&opts(&[("zaiApiKey", "zai-token")]), &ctx).unwrap();
@@ -1212,16 +1284,29 @@ mod tests {
     #[test]
     fn zcode_mirror_quota_and_weekend_buckets() {
         let home = scratch("zcode");
-        write_zcode(&home, &[
-            ("setting.json", json!({ "providerFamilyDomain": "zai", "modelProviderFamilySelectedKeys": { "zai": "coding-plan:builtin:zai-coding-plan" } })),
-            ("config.json", json!({ "provider": {
+        write_zcode(
+            &home,
+            &[
+                (
+                    "setting.json",
+                    json!({ "providerFamilyDomain": "zai", "modelProviderFamilySelectedKeys": { "zai": "coding-plan:builtin:zai-coding-plan" } }),
+                ),
+                (
+                    "config.json",
+                    json!({ "provider": {
                 "builtin:zai-coding-plan": { "enabled": true, "options": { "apiKey": "coding-mirror" } },
-                "builtin:zai-start-plan": { "enabled": false, "options": { "apiKey": "start-jwt" } } } })),
-            ("telemetry-state.json", json!({ "deviceMid": "dm" })),
-        ]);
+                "builtin:zai-start-plan": { "enabled": false, "options": { "apiKey": "start-jwt" } } } }),
+                ),
+                ("telemetry-state.json", json!({ "deviceMid": "dm" })),
+            ],
+        );
         let fx = FixtureTransport::new();
         fx.respond_json(&zai_quota_url("global"), 200, &json!({ "data": { "limits": [{ "type": "TOKENS_LIMIT", "unit": 3, "number": 5, "percentage": 40 }], "planName": "GLM Coding Pro" } }));
-        fx.respond_json(&zai_subscription_url("global"), 200, &json!({ "data": [{ "product_name": "GLM Coding Pro" }] }));
+        fx.respond_json(
+            &zai_subscription_url("global"),
+            200,
+            &json!({ "data": [{ "product_name": "GLM Coding Pro" }] }),
+        );
         fx.respond_json(ZCODE_BILLING_URL, 200, &json!({ "code": 0, "data": {
             "plans": [{ "plan_id": "p", "name": "ZCode Weekend Build", "status": "active", "entitlements": [{ "entitlement_id": "e1", "period": "one_time" }] }],
             "balances": [{ "entitlement_id": "e1", "plan_id": "p", "show_name": "GLM-5.3-Flash", "total_units": 305000000, "used_units": 1, "remaining_units": 304999999 }] } }));
@@ -1240,7 +1325,12 @@ mod tests {
         drop(reqs);
         // The same console key queries quota once (mirror dedupe).
         let fx2 = FixtureTransport::new();
-        for r in [zai_quota_url("global"), zai_subscription_url("global"), zai_balance_url("global"), ZCODE_BILLING_URL.to_string()] {
+        for r in [
+            zai_quota_url("global"),
+            zai_subscription_url("global"),
+            zai_balance_url("global"),
+            ZCODE_BILLING_URL.to_string(),
+        ] {
             fx2.respond_json(&r, 200, &json!({ "data": { "limits": [{ "type": "TOKENS_LIMIT", "unit": 3, "number": 5, "percentage": 40 }] } }));
         }
         let ctx = ProbeContext::for_test(env_with(&home), fx2.clone());
@@ -1267,20 +1357,41 @@ mod tests {
             format!("enc:v1:{}.{}.{}", enc(&iv), enc(&t), enc(&c))
         };
         assert_eq!(decrypt_zcode_credential(Some(&json!(seal("jwt"))), &env).as_deref(), Some("jwt"));
-        write_zcode(&home, &[
-            ("setting.json", json!({ "providerFamilyDomain": "zai", "providerFamilyConnectionSelections": { "zai": { "kind": "individual-coding-plan" } } })),
-            ("config.json", json!({ "provider": { "builtin:zai-coding-plan": { "enabled": true, "options": { "apiKey": "mirror" } } } })),
-            ("credentials.json", json!({ "zcodejwttoken": seal("live-jwt"), "oauth:zai:user_info": seal(r#"{"user_id":"u 1"}"#) })),
-        ]);
+        write_zcode(
+            &home,
+            &[
+                (
+                    "setting.json",
+                    json!({ "providerFamilyDomain": "zai", "providerFamilyConnectionSelections": { "zai": { "kind": "individual-coding-plan" } } }),
+                ),
+                (
+                    "config.json",
+                    json!({ "provider": { "builtin:zai-coding-plan": { "enabled": true, "options": { "apiKey": "mirror" } } } }),
+                ),
+                (
+                    "credentials.json",
+                    json!({ "zcodejwttoken": seal("live-jwt"), "oauth:zai:user_info": seal(r#"{"user_id":"u 1"}"#) }),
+                ),
+            ],
+        );
         let discovery = discover_zcode_connection(&env);
         assert_eq!(discovery["reason"], "coding_plan_key_missing");
         assert_eq!(discovery["billing"]["credential"]["token"], "live-jwt");
         // With the account's own key entry, it wins over the mirror.
-        write_zcode(&home, &[("credentials.json", json!({
+        write_zcode(
+            &home,
+            &[(
+                "credentials.json",
+                json!({
             "oauth:zai:user_info": seal(r#"{"user_id":"u 1"}"#),
-            "account-provider:coding-plan:account:zai-individual-coding-plan:account:u%201:api-key": seal("own-key") }))]);
+            "account-provider:coding-plan:account:zai-individual-coding-plan:account:u%201:api-key": seal("own-key") }),
+            )],
+        );
         let discovery = discover_zcode_connection(&env);
-        assert_eq!((discovery["entitled"].as_bool(), discovery["credential"]["token"].as_str()), (Some(true), Some("own-key")));
+        assert_eq!(
+            (discovery["entitled"].as_bool(), discovery["credential"]["token"].as_str()),
+            (Some(true), Some("own-key"))
+        );
         assert!(discovery.get("billing").is_none());
     }
 

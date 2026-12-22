@@ -20,6 +20,7 @@ pub mod factory;
 pub mod qoder;
 pub mod hermes;
 pub mod devin;
+pub mod minimax;
 pub mod commandcode;
 pub mod cline;
 pub mod kiro;
@@ -39,16 +40,19 @@ pub mod antigravity;
 pub mod notion;
 pub mod zed;
 pub mod trae;
+pub mod alibaba;
 pub mod openrouter;
 pub mod hark;
 pub mod manus;
 pub mod gemini;
 mod group_c_util;
 pub mod kimi;
+pub mod grok;
 pub mod ollama;
 pub mod volcengine;
 pub mod workbuddy;
 pub mod mimo;
+pub mod thirdparty;
 
 /// Every built-in provider.
 pub fn builtin() -> Vec<Arc<dyn LimitsProvider>> {
@@ -61,6 +65,7 @@ pub fn builtin() -> Vec<Arc<dyn LimitsProvider>> {
         Arc::new(qoder::QoderLimits::new()),
         Arc::new(hermes::HermesLimits::new()),
         Arc::new(devin::DevinLimits::new()),
+        Arc::new(minimax::MinimaxLimits::new()),
         Arc::new(commandcode::CommandcodeLimits::new()),
         Arc::new(cline::ClineLimits::new()),
         Arc::new(kiro::KiroLimits::new()),
@@ -78,14 +83,17 @@ pub fn builtin() -> Vec<Arc<dyn LimitsProvider>> {
         Arc::new(notion::NotionLimits::new()),
         Arc::new(zed::ZedLimits::new()),
         Arc::new(trae::TraeLimits::new()),
+        Arc::new(alibaba::AlibabaLimits::new()),
         Arc::new(openrouter::OpenRouterLimits::new()),
         Arc::new(hark::HarkLimits::new()),
         Arc::new(manus::ManusLimits::new()),
         Arc::new(gemini::GeminiLimits::new()),
         Arc::new(kimi::KimiLimits::new()),
+        Arc::new(grok::GrokLimits::new()),
         Arc::new(ollama::OllamaLimits::new()),
         Arc::new(volcengine::VolcengineLimits::new()),
         Arc::new(workbuddy::WorkbuddyLimits::new()),
         Arc::new(mimo::MimoLimits::new()),
+        Arc::new(thirdparty::ThirdPartyLimits::new()),
     ]
 }

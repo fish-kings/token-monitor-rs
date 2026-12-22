@@ -10,7 +10,6 @@ use std::time::{Duration, Instant};
 
 use chrono::{Datelike, Local, TimeZone};
 use serde_json::{Map, Value, json};
-use tm_core::limits::LimitStatus;
 
 use crate::Env;
 use crate::error::ProbeError;
@@ -59,20 +58,6 @@ pub fn status_error(status: &str, message: &str) -> ProbeError {
     error
 }
 
-/// `providerStatusFromError`/`mapMinimaxErrorStatus` as text.
-pub fn error_status(error: &ProbeError) -> &'static str {
-    error.provider_status().as_str()
-}
-
-/// A status-only row.
-pub fn status_row(provider: &str, status: &str, source: &str, updated_at: &str) -> Value {
-    let mut row = json!({ "provider": provider, "status": status, "updatedAt": updated_at, "windows": [] });
-    if !source.is_empty() {
-        row["source"] = json!(source);
-    }
-    row
-}
-
 /// `numberOrNull` (`Number(value)` for numbers and numeric strings).
 pub fn num(value: Option<&Value>) -> Option<f64> {
     tm_core::limits::util::number_or_null(value)
@@ -91,10 +76,6 @@ pub fn round2(v: f64) -> f64 {
 /// A JSON number (integral values without a fraction).
 pub fn jnum(v: f64) -> Value {
     if v.fract() == 0.0 && v.abs() < 9e15 { json!(v as i64) } else { json!(v) }
-}
-
-pub fn is_ok_status(status: LimitStatus) -> bool {
-    status == LimitStatus::Ok
 }
 
 /// `sharedDataDir({ env })`: the data directory where this app keeps its
@@ -121,6 +102,29 @@ pub fn shared_data_dir(env: &Env) -> Option<std::path::PathBuf> {
 /// `JSON.parse(readFileSync(path))`, `None` on any failure.
 pub fn read_json_file(path: &std::path::Path) -> Option<Value> {
     serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
+}
+
+/// `normalizeNamedProfileName(value, { reservedNames })`.
+pub fn normalize_named_profile_name(value: &str, reserved: &[&str]) -> String {
+    let raw = value.trim();
+    if raw.is_empty() || raw.len() > 256 || raw.contains('@') || {
+        let lower = raw.to_ascii_lowercase();
+        lower.starts_with("http://") || lower.starts_with("https://")
+    } {
+        return String::new();
+    }
+    let clean = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let lower = clean.to_lowercase();
+    let reserved_hit =
+        ["__proto__", "prototype", "constructor"].iter().chain(reserved).any(|r| r.trim().to_lowercase() == lower);
+    if clean.is_empty()
+        || clean.chars().count() > 64
+        || !clean.chars().all(|c| c.is_alphanumeric() || c == ' ' || c == '.' || c == '_' || c == '-')
+        || reserved_hit
+    {
+        return String::new();
+    }
+    clean
 }
 
 // ---------------------------------------------------------------------------
@@ -154,11 +158,6 @@ pub fn start_of_local_week(ms: i64) -> i64 {
 
 pub fn start_of_local_month(ms: i64) -> i64 {
     local_midnight(local(ms).date_naive().with_day(1).unwrap_or_else(|| local(ms).date_naive()))
-}
-
-/// `yyyy-MM-dd` of `start_of_local_*` days.
-pub fn local_day_key_of_start(ms: i64) -> String {
-    local_day_key(ms)
 }
 
 // ---------------------------------------------------------------------------
@@ -305,7 +304,7 @@ impl Aes256 {
     fn encrypt(&self, block: &[u8; 16]) -> [u8; 16] {
         let mut s = *block;
         xor_into(&mut s, &self.round_keys[0]);
-        for round in 1..15 {
+        for (round, round_key) in self.round_keys.iter().enumerate().skip(1) {
             s = s.map(|b| SBOX[b as usize]);
             // ShiftRows (column-major state).
             let t = s;
@@ -323,7 +322,7 @@ impl Aes256 {
                     }
                 }
             }
-            xor_into(&mut s, &self.round_keys[round]);
+            xor_into(&mut s, round_key);
         }
         s
     }
@@ -379,8 +378,7 @@ pub fn aes256_gcm_encrypt(key: &[u8; 32], iv: &[u8; 12], plain: &[u8]) -> (Vec<u
     (out, tag)
 }
 
-/// Base64url without padding (tests).
-#[cfg(test)]
+/// Base64url without padding (`digest('base64url')`).
 pub fn base64url_encode(bytes: &[u8]) -> String {
     const A: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     let mut out = String::new();
