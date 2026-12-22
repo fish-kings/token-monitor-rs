@@ -233,7 +233,12 @@ mod imp {
             unsafe { msg_send![super(this), init] }
         }
 
-        fn build(&self, mtm: MainThreadMarker, entries: &[MenuEntry], actions: &mut Vec<TrayEvent>) -> Retained<NSMenu> {
+        fn build(
+            &self,
+            mtm: MainThreadMarker,
+            entries: &[MenuEntry],
+            actions: &mut Vec<TrayEvent>,
+        ) -> Retained<NSMenu> {
             let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str(""));
             menu.setAutoenablesItems(false);
             for entry in entries {

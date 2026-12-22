@@ -86,9 +86,10 @@ mod imp {
 
     /// `desktopFilePath`
     pub fn desktop_file_path() -> PathBuf {
-        let config = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()).map(PathBuf::from).unwrap_or_else(
-            || PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config"),
-        );
+        let config = std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config"));
         config.join("autostart").join(DESKTOP_FILE_NAME)
     }
 
@@ -172,7 +173,11 @@ fn desktop_file_contents(app_image: &str) -> String {
     ["[Desktop Entry]", "Type=Application", "Name=Token Monitor"]
         .into_iter()
         .map(String::from)
-        .chain([format!("Exec={}", quote_exec_argument(app_image)), "X-GNOME-Autostart-enabled=true".into(), String::new()])
+        .chain([
+            format!("Exec={}", quote_exec_argument(app_image)),
+            "X-GNOME-Autostart-enabled=true".into(),
+            String::new(),
+        ])
         .collect::<Vec<_>>()
         .join("\n")
 }

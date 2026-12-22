@@ -60,11 +60,7 @@ pub fn format_compact_tray(value: f64) -> String {
 
 /// `limitFillPercent(remaining, used, showUsed)`
 fn limit_fill_percent(remaining: Option<f64>, used: Option<f64>, show_used: bool) -> Option<f64> {
-    if show_used {
-        remaining.map(|r| 100.0 - r).or(used)
-    } else {
-        remaining.or(used.map(|u| 100.0 - u))
-    }
+    if show_used { remaining.map(|r| 100.0 - r).or(used) } else { remaining.or(used.map(|u| 100.0 - u)) }
 }
 
 /// `formatPercent`
@@ -84,7 +80,7 @@ pub fn remaining_percent(window: &LimitWindow, provider: &LimitProvider) -> Opti
     }
 }
 
-fn metered_windows<'a>(provider: &'a LimitProvider, kind: Option<WindowKind>) -> Vec<&'a LimitWindow> {
+fn metered_windows(provider: &LimitProvider, kind: Option<WindowKind>) -> Vec<&LimitWindow> {
     let codex = provider.provider.trim().eq_ignore_ascii_case("codex");
     provider
         .windows
@@ -128,7 +124,10 @@ fn preferred_window(provider: &LimitProvider, kind: WindowKind) -> Option<&Limit
 
 /// `gatingWindow(provider, kind)`
 fn gating_window(provider: &LimitProvider, kind: WindowKind) -> Option<&LimitWindow> {
-    metered_windows(provider, Some(kind)).into_iter().filter(|w| !w.additional).find(|w| canonical_label(kind, &w.label))
+    metered_windows(provider, Some(kind))
+        .into_iter()
+        .filter(|w| !w.additional)
+        .find(|w| canonical_label(kind, &w.label))
 }
 
 /// `compactLimitSelection(provider)`

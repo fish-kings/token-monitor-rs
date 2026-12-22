@@ -90,7 +90,8 @@ fn mac_key_code(key: &str) -> Option<u32> {
     const LETTERS: [u32; 26] =
         [0, 11, 8, 2, 14, 3, 5, 4, 34, 38, 40, 37, 46, 45, 31, 35, 12, 15, 1, 17, 32, 9, 13, 7, 16, 6];
     const DIGITS: [u32; 10] = [29, 18, 19, 20, 21, 23, 22, 26, 28, 25];
-    const FKEYS: [u32; 20] = [122, 120, 99, 118, 96, 97, 98, 100, 101, 109, 103, 111, 105, 107, 113, 106, 64, 79, 80, 90];
+    const FKEYS: [u32; 20] =
+        [122, 120, 99, 118, 96, 97, 98, 100, 101, 109, 103, 111, 105, 107, 113, 106, 64, 79, 80, 90];
     let mut chars = key.chars();
     if let (Some(c), None) = (chars.next(), chars.next()) {
         if c.is_ascii_uppercase() {
@@ -104,7 +105,11 @@ fn mac_key_code(key: &str) -> Option<u32> {
         "Space" => Some(49),
         "Tab" => Some(48),
         "Enter" => Some(36),
-        _ => key.strip_prefix('F').and_then(|n| n.parse::<usize>().ok()).and_then(|n| FKEYS.get(n.wrapping_sub(1))).copied(),
+        _ => key
+            .strip_prefix('F')
+            .and_then(|n| n.parse::<usize>().ok())
+            .and_then(|n| FKEYS.get(n.wrapping_sub(1)))
+            .copied(),
     }
 }
 

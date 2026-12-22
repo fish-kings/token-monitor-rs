@@ -124,7 +124,9 @@ impl TokenMonitor {
                     .flex_col()
                     .mt(px(10.))
                     .child(group_header(t("settings.display.presenceTitle")))
-                    .child(self.render_tray_feature(cx).mt(px(8.))),
+                    .child(self.render_tray_feature(cx).mt(px(8.)))
+                    // M7b: the Edge Dock feature row (`src/edge_dock/settings_panel.rs`).
+                    .children(self.render_edge_dock_feature(cx)),
             )
     }
 
@@ -235,7 +237,8 @@ impl TokenMonitor {
         let toggle_row = |id: &'static str, title: SharedString, on: bool, act: OnAct, cx: &mut Context<Self>| {
             settings_item(
                 div().child(title),
-                switch(id, on, false).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| act(this, window, cx))),
+                switch(id, on, false)
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| act(this, window, cx))),
                 false,
             )
         };

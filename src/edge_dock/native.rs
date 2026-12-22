@@ -98,6 +98,102 @@ mod imp {
         unsafe { dispatch_async_f(&raw const _dispatch_main_q, context, run_boxed) };
     }
 
+    /// `NSHapticFeedbackManager.defaultPerformer`
+    /// `performFeedbackPattern:performanceTime:` (`macHaptics.js`).
+    pub fn perform_haptic(pattern: isize, time: usize) {
+        unsafe {
+            let Some(class) = objc2::runtime::AnyClass::get(c"NSHapticFeedbackManager") else { return };
+            let performer: *mut AnyObject = msg_send![class, defaultPerformer];
+            if !performer.is_null() {
+                let _: () = msg_send![performer, performFeedbackPattern: pattern, performanceTime: time];
+            }
+        }
+    }
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGSMainConnectionID() -> i32;
+        fn CGSCopyManagedDisplaySpaces(connection: i32) -> *mut AnyObject;
+        fn CGMainDisplayID() -> u32;
+    }
+
+    #[link(name = "ColorSync", kind = "framework")]
+    unsafe extern "C" {
+        fn CGDisplayCreateUUIDFromDisplayID(display: u32) -> *const std::ffi::c_void;
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFUUIDCreateString(alloc: *const std::ffi::c_void, uuid: *const std::ffi::c_void) -> *mut AnyObject;
+        fn CFRelease(value: *const std::ffi::c_void);
+    }
+
+    fn ns_string(value: *mut AnyObject) -> Option<String> {
+        if value.is_null() {
+            return None;
+        }
+        let utf8: *const std::ffi::c_char = unsafe { msg_send![value, UTF8String] };
+        (!utf8.is_null()).then(|| unsafe { std::ffi::CStr::from_ptr(utf8) }.to_string_lossy().into_owned())
+    }
+
+    fn display_uuid(id: u32) -> Option<String> {
+        unsafe {
+            let uuid = CGDisplayCreateUUIDFromDisplayID(id);
+            if uuid.is_null() {
+                return None;
+            }
+            let text = CFUUIDCreateString(std::ptr::null(), uuid);
+            let out = ns_string(text);
+            if !text.is_null() {
+                CFRelease(text as *const _);
+            }
+            CFRelease(uuid);
+            out
+        }
+    }
+
+    /// `fullScreenProbe.js` (macOS): whether the current Space on the display
+    /// is a full-screen Space (type 4), read from WindowServer's managed
+    /// display spaces. Best effort: anything missing reads as "not full screen".
+    pub fn is_full_screen(display_id: &str) -> bool {
+        let Ok(id) = display_id.parse::<u32>() else { return false };
+        let wanted = display_uuid(id);
+        unsafe {
+            let list = CGSCopyManagedDisplaySpaces(CGSMainConnectionID());
+            if list.is_null() {
+                return false;
+            }
+            let key = |k: &str| NSString::from_str(k);
+            let (display_key, current_key, type_key) = (key("Display Identifier"), key("Current Space"), key("type"));
+            let count: usize = msg_send![list, count];
+            let mut spaces: Vec<(Option<String>, i64)> = Vec::new();
+            for i in 0..count {
+                let entry: *mut AnyObject = msg_send![list, objectAtIndex: i];
+                if entry.is_null() {
+                    continue;
+                }
+                let display: *mut AnyObject = msg_send![entry, objectForKey: &*display_key];
+                let mut name = ns_string(display);
+                if name.as_deref() == Some("Main") {
+                    name = display_uuid(CGMainDisplayID());
+                }
+                let current: *mut AnyObject = msg_send![entry, objectForKey: &*current_key];
+                let kind: *mut AnyObject =
+                    if current.is_null() { std::ptr::null_mut() } else { msg_send![current, objectForKey: &*type_key] };
+                let kind: i64 = if kind.is_null() { -1 } else { msg_send![kind, longLongValue] };
+                spaces.push((name, kind));
+            }
+            CFRelease(list as *const _);
+            // `macCurrentSpaceIsFullScreen`: the display's entry, or the only
+            // one ("Displays have separate Spaces" off).
+            let entry = spaces
+                .iter()
+                .find(|(d, _)| d.is_some() && *d == wanted)
+                .or_else(|| if spaces.len() == 1 { spaces.first() } else { None });
+            entry.is_some_and(|(_, kind)| *kind == 4)
+        }
+    }
+
     /// The `NSWindow` behind a GPUI window.
     #[derive(Clone)]
     pub struct NativeWindow(Retained<AnyObject>);
@@ -170,6 +266,10 @@ mod imp {
     pub fn on_main_later(f: Box<dyn FnOnce()>) {
         f();
     }
+    pub fn perform_haptic(_: isize, _: usize) {}
+    pub fn is_full_screen(_: &str) -> bool {
+        false
+    }
     #[derive(Clone)]
     pub struct NativeWindow;
     impl NativeWindow {
@@ -183,4 +283,4 @@ mod imp {
     }
 }
 
-pub use imp::{NativeWindow, cursor, displays, on_main_later, primary_button_down};
+pub use imp::{NativeWindow, cursor, displays, is_full_screen, on_main_later, perform_haptic, primary_button_down};

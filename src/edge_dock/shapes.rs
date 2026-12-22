@@ -177,9 +177,7 @@ pub fn bubble_commands(
     ];
     if left { mirror_x(commands, width) } else { commands }
 }
-/// `refreshCommands`: a circle inset by half a pixel (the refresh button is
-/// not ported yet).
-#[allow(dead_code)]
+/// `refreshCommands`: a circle inset by half a pixel.
 pub fn refresh_commands(width: f64, height: f64) -> Vec<Cmd> {
     let (x, y) = (width / 2.0, height / 2.0);
     let r = x.min(y) - 0.5;

@@ -120,7 +120,8 @@ mod imp {
     /// Place the window under the tray item (`popoverBounds`).
     pub fn position_popover(window: &gpui_kit::Window, tray_frame: objc2_foundation::NSRect) {
         let Some(ns) = ns_window(window) else { return };
-        let Some(screen) = ns.screen().or_else(|| MainThreadMarker::new().and_then(objc2_app_kit::NSScreen::mainScreen))
+        let Some(screen) =
+            ns.screen().or_else(|| MainThreadMarker::new().and_then(objc2_app_kit::NSScreen::mainScreen))
         else {
             return;
         };

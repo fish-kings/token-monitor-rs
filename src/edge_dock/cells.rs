@@ -1,15 +1,26 @@
 //! The dock's cells (upstream `edgeDockCells` in `main.js` +
-//! `renderer/edgeDock/presentation.js`, reduced): one cell per configured item
-//! (`edgeDockItems`, or the first three limit providers when automatic), each
-//! carrying its rail headline and the rows its card lists.
+//! `renderer/edgeDock/presentation.js`): one cell per configured item
+//! (`edgeDockItems`, or the first three connected limit providers in the
+//! Limits order when automatic), each carrying its rail headline and the rows
+//! its card lists.
 
 use serde_json::Value;
 use tm_core::limits::model::{LimitProvider, LimitWindow, LimitsSummary, WindowKind};
+use tm_core::sessions::{Clock, SortOrder};
+use tm_core::usage::Period;
 use tm_core::{PeriodKind, UsageSummary};
 
 use super::geometry::CellKind;
 use super::settings::DEFAULT_LIMIT_COUNT;
-use crate::i18n::t;
+use crate::i18n::{t, t_with};
+
+/// `sessionLive.RUNNING_WINDOW_MS`
+pub const RUNNING_WINDOW_MS: i64 = 10 * 60 * 1000;
+/// `RECENT_SESSION_COUNT` / `SESSIONS_RECENT_COUNT`
+const RECENT_SESSION_COUNT: usize = 3;
+const SESSIONS_RECENT_COUNT: usize = 6;
+/// `CELL_MARK_LIMIT`
+pub const CELL_MARK_LIMIT: usize = 3;
 
 /// One quota row on a card.
 #[derive(Debug, Clone, PartialEq)]
@@ -27,45 +38,81 @@ pub struct CardAccount {
     pub windows: Vec<CardWindow>,
 }
 
+/// One session row on a card (`.edge-dock-session`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SessionLine {
+    pub client: String,
+    pub title: String,
+    /// `models · age`
+    pub meta: String,
+    pub tokens: String,
+    pub running: bool,
+}
+
+/// What a card shows below its head.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CardBody {
+    /// Accounts, then the provider's sessions and usage tiles.
+    Provider,
+    /// A usage period: total, cost and the per-tool rows.
+    Usage { total: String, cost: String, rows: Vec<(String, String)> },
+    /// The sessions timeline.
+    Sessions,
+    /// Live rate: the reading and its state.
+    LiveRate { reading: String, live: bool },
+    /// Cache hit: rate, hit and miss.
+    CacheHit { rate: String, detail: String },
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct DockCell {
-    /// `limit:<provider>` / `stat:<metric>` / `plugin:<ref>`.
+    /// `limit:<provider>` / `stat:<metric>`.
     pub id: String,
     pub kind: CellKind,
-    /// Provider id for limit cells.
+    /// Provider id for limit cells; the metric for stat cells.
     pub provider: String,
-    /// Stat caption (uppercase on the rail) or provider label.
+    /// Card title (provider label or `statLabel`).
     pub label: String,
+    /// Rail caption for stat cells (`statShortLabel`).
+    pub short: String,
     /// The rail figure: `61%`, `--`, `185.7M`.
     pub value: String,
-    /// Stat cost line.
+    /// Stat cost line, or the sessions cell's rate line.
     pub sub: String,
     /// Ring fill (remaining share, 0–100), limit cells only.
     pub remaining: Option<f64>,
     /// `remainingSeverity`: `ok`, `low`, `critical`, `unknown`.
     pub severity: &'static str,
+    /// Stale / error ring, or an idle stat readout.
     pub dim: bool,
     pub accounts: Vec<CardAccount>,
-    /// Card footer: (Today tokens, cost), (This month tokens, cost).
+    /// Usage tiles: (period label, tokens, cost).
     pub usage: Vec<(String, String, String)>,
+    pub sessions: Vec<SessionLine>,
+    /// Running sessions (the inner spinner / the sessions count).
+    pub running: usize,
+    /// Tools with work in flight, for the sessions cell's marks.
+    pub running_clients: Vec<String>,
+    pub body: CardBody,
 }
 
 impl DockCell {
     /// The card's natural height in page units (`edgeDock:bubbleSize`).
     pub fn card_height(&self) -> f64 {
-        let header = 52.0;
-        match self.kind {
-            CellKind::Stat => header + 64.0,
-            CellKind::Provider => {
-                let accounts: f64 = self
-                    .accounts
-                    .iter()
-                    .map(|a| 46.0 + a.windows.len() as f64 * 50.0 + 10.0)
-                    .sum::<f64>()
-                    .max(if self.accounts.is_empty() { 40.0 } else { 0.0 });
-                header + accounts + if self.usage.is_empty() { 0.0 } else { 84.0 } + 14.0
+        let head = 12.0 + 20.0 + 10.0;
+        let sessions = if self.sessions.is_empty() { 0.0 } else { 24.0 + self.sessions.len() as f64 * 40.0 + 10.0 };
+        let body = match &self.body {
+            CardBody::Provider => {
+                let accounts: f64 = self.accounts.iter().map(|a| 26.0 + a.windows.len() as f64 * 50.0 + 10.0).sum();
+                let usage = if self.usage.is_empty() { 0.0 } else { 82.0 };
+                accounts.max(if self.accounts.is_empty() { 30.0 } else { 0.0 }) + sessions + usage
             }
-        }
+            CardBody::Usage { rows, .. } => 56.0 + rows.len() as f64 * 22.0 + 10.0,
+            CardBody::Sessions => sessions.max(40.0),
+            CardBody::LiveRate { .. } => 64.0,
+            CardBody::CacheHit { .. } => 84.0,
+        };
+        head + body + 10.0
     }
 }
 
@@ -100,27 +147,142 @@ fn window_label(window: &LimitWindow) -> String {
     .to_string()
 }
 
-fn usage_rows(usage: &UsageSummary) -> Vec<(String, String, String)> {
-    let (units, locale) = tm_core::compact::active();
-    [(PeriodKind::Today, "edgeDock.period.today"), (PeriodKind::Month, "edgeDock.period.month")]
-        .into_iter()
-        .map(|(kind, key)| {
-            let p = usage.period(kind);
-            (
-                t(key).to_string(),
-                tm_core::compact::format_tokens(p.totals.tokens as f64, units, &locale),
-                tm_core::currency::format_active(p.totals.cost_usd),
-            )
-        })
-        .collect()
+/// Everything the cells are projected from.
+pub struct CellInputs<'a> {
+    pub items: Option<&'a [Value]>,
+    pub limits: &'a LimitsSummary,
+    pub usage: &'a UsageSummary,
+    /// `limitProviders` (enabled set, in order; `None` = every provider).
+    pub limit_providers: Option<&'a [String]>,
+    pub show_used: bool,
+    pub now_ms: i64,
+    pub utc_offset_secs: i32,
+    /// The live token rate (tok/s); `None` while idle.
+    pub live_rate: Option<f64>,
 }
 
-fn limit_cell(provider: &str, limits: &LimitsSummary, usage: &UsageSummary, show_used: bool, now: i64) -> DockCell {
-    let entries: Vec<&LimitProvider> = limits.providers.iter().filter(|p| p.provider == provider).collect();
-    // The headline is the tightest metered window across visible accounts.
-    let remaining =
-        entries.iter().flat_map(|p| p.windows.iter()).filter_map(window_remaining).min_by(|a, b| a.total_cmp(b));
-    let shown = remaining.map(|r| if show_used { 100.0 - r } else { r });
+impl CellInputs<'_> {
+    fn tokens(&self, value: f64) -> String {
+        let (units, locale) = tm_core::compact::active();
+        tm_core::compact::format_tokens(value, units, &locale)
+    }
+
+    fn money(&self, usd: f64) -> String {
+        tm_core::currency::format_active(usd)
+    }
+
+    fn period(&self, metric: &str) -> Option<&Period> {
+        let kind = match metric {
+            "today" => PeriodKind::Today,
+            "month" => PeriodKind::Month,
+            "allTime" => PeriodKind::AllTime,
+            "yesterday" => PeriodKind::Yesterday,
+            "week" => PeriodKind::Week,
+            "last7" => PeriodKind::Last7,
+            "last30" => PeriodKind::Last30,
+            _ => return None,
+        };
+        // Fixed ranges stay unknown until the collector (or History) has them.
+        match kind {
+            PeriodKind::Today | PeriodKind::Month | PeriodKind::AllTime => Some(self.usage.period(kind)),
+            k => self.usage.ranges.get(&k),
+        }
+    }
+
+    /// `formatRate`
+    fn rate(&self, value: f64) -> String {
+        let v = value.max(0.0);
+        if v > 0.0 && v < 0.1 {
+            "<0.1".into()
+        } else if v > 0.0 && v < 1.0 {
+            format!("{:.1}", v)
+        } else {
+            self.tokens(v.round())
+        }
+    }
+
+    /// Every session, newest first, with its running state (month detail).
+    fn session_rows(&self) -> Vec<(SessionLine, i64)> {
+        let period = self.usage.period(PeriodKind::Month);
+        let clock = Clock { now_ms: self.now_ms, utc_offset_secs: self.utc_offset_secs };
+        tm_core::sessions::rows_for_period(period, clock, SortOrder::Newest)
+            .into_iter()
+            .filter_map(|row| {
+                let session = period.sessions.get(&row.key)?;
+                let last = session.last_active_ms.unwrap_or(0);
+                let running = !session.archived && last > 0 && self.now_ms - last <= RUNNING_WINDOW_MS;
+                let age = if last > 0 { tm_core::sessions::age_short(last, self.now_ms) } else { String::new() };
+                let meta = [row.model_label.clone(), age].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>();
+                Some((
+                    SessionLine {
+                        client: row.client.clone(),
+                        title: row.name.clone(),
+                        meta: meta.join(" · "),
+                        tokens: self.tokens(row.value as f64),
+                        running,
+                    },
+                    last,
+                ))
+            })
+            .collect()
+    }
+}
+
+/// Running first, then the newest quiet rows up to `cap` (`recentSessionsFor`).
+fn recent(rows: Vec<SessionLine>, cap: usize, running_only: bool) -> Vec<SessionLine> {
+    let (running, quiet): (Vec<_>, Vec<_>) = rows.into_iter().partition(|r| r.running);
+    if running_only {
+        return running;
+    }
+    let room = cap.saturating_sub(running.len());
+    running.into_iter().chain(quiet.into_iter().take(room)).collect()
+}
+
+fn running_clients(rows: &[SessionLine]) -> Vec<String> {
+    let mut clients: Vec<String> = Vec::new();
+    for row in rows.iter().filter(|r| r.running) {
+        if !clients.contains(&row.client) {
+            clients.push(row.client.clone());
+        }
+    }
+    clients
+}
+
+/// `periodUsageFor`: a provider's own clients in one period.
+fn provider_usage(period: &Period, provider: &str) -> Option<(u64, f64)> {
+    let mut seen = false;
+    let (mut tokens, mut cost) = (0, 0.0);
+    for (client, totals) in &period.clients {
+        if tm_core::limits::catalog::provider_for_client(client) == Some(provider) {
+            seen = true;
+            tokens += totals.tokens;
+            cost += totals.cost_usd;
+        }
+    }
+    seen.then_some((tokens, cost))
+}
+
+fn limit_cell(item: &Value, input: &CellInputs, sessions: &[(SessionLine, i64)]) -> DockCell {
+    let provider = item.get("provider").and_then(Value::as_str).unwrap_or("");
+    let hidden: Vec<&str> =
+        item.get("hiddenAccounts").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
+    let entries: Vec<&LimitProvider> = input
+        .limits
+        .providers
+        .iter()
+        .filter(|p| p.provider == provider && !hidden.contains(&p.account_key.as_str()))
+        .collect();
+    // Codex follows the first (local) account unless asked for the lowest;
+    // every other provider headlines its tightest visible account.
+    let active_only = provider == "codex" && item.get("accountMode").and_then(Value::as_str) != Some("lowest");
+    let headline_entries: &[&LimitProvider] = if active_only { &entries[..entries.len().min(1)] } else { &entries };
+    let remaining = headline_entries
+        .iter()
+        .flat_map(|p| p.windows.iter())
+        .filter_map(window_remaining)
+        .min_by(|a, b| a.total_cmp(b));
+    let shown = remaining.map(|r| if input.show_used { 100.0 - r } else { r });
+    let now = input.now_ms;
     let accounts = entries
         .iter()
         .enumerate()
@@ -143,98 +305,270 @@ fn limit_cell(provider: &str, limits: &LimitsSummary, usage: &UsageSummary, show
                 .collect(),
         })
         .collect();
+    let own: Vec<SessionLine> = sessions
+        .iter()
+        .filter(|(s, _)| tm_core::limits::catalog::provider_for_client(&s.client) == Some(provider))
+        .map(|(s, _)| s.clone())
+        .collect();
+    let running = own.iter().filter(|s| s.running).count();
+    let show_sessions = item.get("showSessions") != Some(&Value::Bool(false));
+    let show_usage = item.get("showUsage") != Some(&Value::Bool(false));
+    let usage = if show_usage {
+        [(PeriodKind::Today, "edgeDock.period.today"), (PeriodKind::Month, "edgeDock.period.month")]
+            .into_iter()
+            .filter_map(|(kind, key)| {
+                let (tokens, cost) = provider_usage(input.usage.period(kind), provider)?;
+                Some((t(key).to_string(), input.tokens(tokens as f64), input.money(cost)))
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     DockCell {
         id: format!("limit:{provider}"),
         kind: CellKind::Provider,
         provider: provider.to_string(),
         label: tm_core::limits::catalog::provider_label(provider).to_string(),
+        short: String::new(),
         value: shown.map_or("--".into(), |s| format!("{}%", s.round() as i64)),
         sub: String::new(),
         remaining,
         severity: remaining_severity(remaining),
-        dim: entries.iter().all(|p| p.stale),
+        dim: !entries.is_empty() && entries.iter().all(|p| p.stale),
         accounts,
-        usage: usage_rows(usage),
+        usage,
+        sessions: if show_sessions { recent(own, RECENT_SESSION_COUNT, false) } else { Vec::new() },
+        running,
+        running_clients: Vec::new(),
+        body: CardBody::Provider,
     }
 }
 
-fn stat_cell(metric: &str, usage: &UsageSummary) -> DockCell {
-    let kind = match metric {
-        "today" => Some(PeriodKind::Today),
-        "month" => Some(PeriodKind::Month),
-        "allTime" => Some(PeriodKind::AllTime),
-        "yesterday" => Some(PeriodKind::Yesterday),
-        "week" => Some(PeriodKind::Week),
-        "last7" => Some(PeriodKind::Last7),
-        "last30" => Some(PeriodKind::Last30),
-        _ => None,
-    };
-    let short = match metric {
-        "liveRate" => t("edgeDock.statGlyph.liveRate").to_string(),
-        "sessions" => t("edgeDock.sessions").to_string(),
-        m => t(&format!("edgeDock.periodShort.{m}")).to_string(),
-    };
-    let (value, sub) = match kind.filter(|k| {
-        *k == PeriodKind::Today || *k == PeriodKind::Month || usage.ranges.contains_key(k) || *k == PeriodKind::AllTime
-    }) {
-        Some(k) => {
-            let (units, locale) = tm_core::compact::active();
-            let p = usage.period(k);
-            (
-                tm_core::compact::format_tokens(p.totals.tokens as f64, units, &locale),
-                tm_core::currency::format_active(p.totals.cost_usd),
-            )
-        }
-        None => ("—".to_string(), String::new()),
-    };
-    DockCell {
+fn stat_cell(item: &Value, input: &CellInputs, sessions: &[(SessionLine, i64)]) -> DockCell {
+    let metric = item.get("metric").and_then(Value::as_str).unwrap_or("");
+    let mut cell = DockCell {
         id: format!("stat:{metric}"),
         kind: CellKind::Stat,
-        provider: String::new(),
-        label: short,
-        value,
-        sub,
+        provider: metric.to_string(),
+        label: match metric {
+            "liveRate" => t("edgeDock.stat.liveRate").to_string(),
+            "sessions" => t("edgeDock.sessions").to_string(),
+            m => t(&format!("edgeDock.period.{m}")).to_string(),
+        },
+        short: match metric {
+            "liveRate" => t("edgeDock.rate.speedUnit").to_string(),
+            "sessions" => t("edgeDock.statGlyph.sessions").to_string(),
+            m => t(&format!("edgeDock.periodShort.{m}")).to_string(),
+        },
+        value: "—".into(),
+        sub: String::new(),
         remaining: None,
         severity: "ok",
         dim: false,
         accounts: Vec::new(),
-        usage: usage_rows(usage),
+        usage: Vec::new(),
+        sessions: Vec::new(),
+        running: 0,
+        running_clients: Vec::new(),
+        body: CardBody::Sessions,
+    };
+    match metric {
+        "liveRate" => {
+            cell.dim = input.live_rate.is_none();
+            cell.value = input.live_rate.map_or("—".into(), |r| input.rate(r));
+            cell.body = CardBody::LiveRate {
+                reading: format!("{} {}", cell.value, t("edgeDock.rate.speedUnit")),
+                live: input.live_rate.is_some(),
+            };
+        }
+        "sessions" => {
+            let running_only = item.get("runningOnly") == Some(&Value::Bool(true));
+            let rows: Vec<SessionLine> = sessions.iter().map(|(s, _)| s.clone()).collect();
+            cell.running = rows.iter().filter(|r| r.running).count();
+            cell.running_clients = running_clients(&rows);
+            cell.dim = cell.running == 0;
+            cell.value = cell.running.to_string();
+            if item.get("cellDetail").and_then(Value::as_str) == Some("rate") {
+                cell.sub = format!(
+                    "{} {}",
+                    input.live_rate.map_or("—".into(), |r| input.rate(r)),
+                    t("edgeDock.rate.speedUnit")
+                );
+            }
+            let mut list = recent(rows, SESSIONS_RECENT_COUNT, running_only);
+            // `groupBy: client`: the same rows, gathered by tool.
+            if item.get("groupBy").and_then(Value::as_str) == Some("client") {
+                let mut groups: Vec<(String, Vec<SessionLine>)> = Vec::new();
+                for row in list {
+                    match groups.iter_mut().find(|(c, _)| *c == row.client) {
+                        Some((_, g)) => g.push(row),
+                        None => groups.push((row.client.clone(), vec![row])),
+                    }
+                }
+                list = groups.into_iter().flat_map(|(_, g)| g).collect();
+            }
+            cell.sessions = list;
+        }
+        "cacheHit" => {
+            let p = input.usage.period(PeriodKind::Today);
+            let total = p.totals.tokens;
+            let hit = p.totals.cache_read.min(total);
+            let output = p.totals.output.min(total - hit);
+            let miss = total - hit - output;
+            let measured = hit + miss;
+            let rate = (measured > 0).then(|| hit as f64 / measured as f64 * 100.0);
+            cell.dim = rate.is_none();
+            cell.value = rate.map_or("—".into(), |r| {
+                if r > 0.0 && r < 0.1 { "<0.1%".into() } else { format!("{}%", (r * 10.0).round() / 10.0) }
+            });
+            cell.body = CardBody::CacheHit {
+                rate: cell.value.clone(),
+                detail: if rate.is_some() {
+                    t_with(
+                        "edgeDock.cacheHit.detail",
+                        &[("hit", &input.tokens(hit as f64)), ("miss", &input.tokens(miss as f64))],
+                    )
+                    .to_string()
+                } else {
+                    t("edgeDock.cacheHit.unavailable").to_string()
+                },
+            };
+        }
+        m => match input.period(m) {
+            Some(p) => {
+                cell.value = input.tokens(p.totals.tokens as f64);
+                cell.sub = input.money(p.totals.cost_usd);
+                let mut rows: Vec<(&String, u64)> = p.clients.iter().map(|(c, v)| (c, v.tokens)).collect();
+                rows.sort_by_key(|r| std::cmp::Reverse(r.1));
+                cell.body = CardBody::Usage {
+                    total: tm_core::format::number(p.totals.tokens),
+                    cost: cell.sub.clone(),
+                    rows: rows
+                        .into_iter()
+                        .filter(|(_, v)| *v > 0)
+                        .map(|(c, v)| {
+                            let label = tm_core::catalog::client(c).map_or(c.to_string(), |v| v.label.to_string());
+                            (label, input.tokens(v as f64))
+                        })
+                        .collect(),
+                };
+            }
+            None => {
+                cell.dim = true;
+                cell.body = CardBody::Usage {
+                    total: "—".into(),
+                    cost: t("edgeDock.periodUnavailable").to_string(),
+                    rows: Vec::new(),
+                };
+            }
+        },
     }
+    cell
+}
+
+/// `connectedLimitProviders`: providers with a reading, in the Limits order.
+pub fn connected_providers(limits: &LimitsSummary, selection: Option<&[String]>) -> Vec<&'static str> {
+    tm_core::limits::catalog::parse_limit_providers(selection)
+        .into_iter()
+        .filter(|id| limits.providers.iter().any(|p| p.provider == *id))
+        .collect()
+}
+
+/// `defaultEdgeDockItems`: the first three connected providers.
+pub fn default_items(limits: &LimitsSummary, selection: Option<&[String]>) -> Vec<Value> {
+    connected_providers(limits, selection)
+        .into_iter()
+        .take(DEFAULT_LIMIT_COUNT)
+        .map(|provider| {
+            serde_json::json!({
+                "type": "limit", "provider": provider, "hiddenAccounts": [], "showUsage": true,
+                "showSessions": true, "windowKey": "",
+                "accountMode": if provider == "codex" { "active" } else { "lowest" },
+            })
+        })
+        .collect()
 }
 
 /// The cells for the configured items (`edgeDockItems`; `None` = automatic).
-pub fn build_cells(
-    items: Option<&[Value]>,
-    limits: &LimitsSummary,
-    usage: &UsageSummary,
-    show_used: bool,
-    now: i64,
-) -> Vec<DockCell> {
-    match items {
-        None => {
-            let mut ids: Vec<&str> = Vec::new();
-            for p in &limits.providers {
-                if !ids.contains(&p.provider.as_str()) {
-                    ids.push(&p.provider);
+pub fn build_cells(input: &CellInputs) -> Vec<DockCell> {
+    let items = match input.items {
+        Some(items) => items.to_vec(),
+        None => default_items(input.limits, input.limit_providers),
+    };
+    let sessions = input.session_rows();
+    items
+        .iter()
+        .filter_map(|item| match item.get("type").and_then(Value::as_str)? {
+            "limit" => Some(limit_cell(item, input, &sessions)),
+            "stat" => Some(stat_cell(item, input, &sessions)),
+            // Plugin cells need the plugin runtime (not ported).
+            _ => None,
+        })
+        .collect()
+}
+
+/// Live token rate (`createLiveTokenRateTracker`, device scope, speed only):
+/// a sample is the delta of today's timed output over its timed duration
+/// between two snapshots; it stays live for `ACTIVE_MS`.
+#[derive(Debug, Default)]
+pub struct LiveRate {
+    baseline: Option<(u64, u64)>,
+    sample: Option<(f64, i64)>,
+}
+
+impl LiveRate {
+    const ACTIVE_MS: i64 = 8000;
+
+    pub fn observe(&mut self, usage: &UsageSummary, now_ms: i64) {
+        let today = usage.period(PeriodKind::Today);
+        let next = (today.timed_output_tokens, today.timed_duration_ms);
+        match self.baseline {
+            Some((out, dur)) if next.0 >= out && next.1 >= dur => {
+                let (d_out, d_dur) = (next.0 - out, next.1 - dur);
+                if d_out > 0 && d_dur > 0 {
+                    self.sample = Some((d_out as f64 * 1000.0 / d_dur as f64, now_ms));
                 }
             }
-            ids.into_iter().take(DEFAULT_LIMIT_COUNT).map(|id| limit_cell(id, limits, usage, show_used, now)).collect()
+            // A regression (midnight, reconfiguration) is a new baseline.
+            _ => self.sample = None,
         }
-        Some(items) => items
-            .iter()
-            .filter_map(|item| match item.get("type").and_then(Value::as_str)? {
-                "limit" => Some(limit_cell(item.get("provider")?.as_str()?, limits, usage, show_used, now)),
-                "stat" => Some(stat_cell(item.get("metric")?.as_str()?, usage)),
-                // Plugin cells need the plugin runtime (not ported).
-                _ => None,
-            })
-            .collect(),
+        self.baseline = Some(next);
+    }
+
+    pub fn reading(&self, now_ms: i64) -> Option<f64> {
+        self.sample.filter(|(_, at)| now_ms < at + Self::ACTIVE_MS).map(|(r, _)| r)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn limits() -> LimitsSummary {
+        let providers: Vec<Value> = ["kimi", "codex", "codex", "claude", "cursor"]
+            .iter()
+            .enumerate()
+            .map(|(i, id)| {
+                serde_json::json!({ "provider": id, "accountKey": format!("a{i}"), "status": "ok", "windows": [
+                { "kind": "session", "usedPercent": 60 - i as i64 * 10 }, { "kind": "weekly", "usedPercent": 30 }
+            ] })
+            })
+            .collect();
+        LimitsSummary::from_value(&serde_json::json!({ "providers": providers }))
+    }
+
+    fn input<'a>(limits: &'a LimitsSummary, usage: &'a UsageSummary, items: Option<&'a [Value]>) -> CellInputs<'a> {
+        CellInputs {
+            items,
+            limits,
+            usage,
+            limit_providers: None,
+            show_used: false,
+            now_ms: 0,
+            utc_offset_secs: 0,
+            live_rate: None,
+        }
+    }
 
     #[::core::prelude::v1::test]
     fn severity_thresholds_match_upstream() {
@@ -245,23 +579,45 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
-    fn automatic_items_take_the_first_three_providers() {
-        let providers: Vec<Value> = ["claude", "codex", "codex", "cursor", "kimi"]
-            .iter()
-            .enumerate()
-            .map(|(i, id)| {
-                serde_json::json!({ "provider": id, "accountKey": format!("a{i}"), "status": "ok", "windows": [
-                { "kind": "session", "usedPercent": 60 }, { "kind": "weekly", "usedPercent": 30 }
-            ] })
-            })
-            .collect();
-        let limits = LimitsSummary::from_value(&serde_json::json!({ "providers": providers }));
-        let cells = build_cells(None, &limits, &UsageSummary::default(), false, 0);
-        let ids: Vec<_> = cells.iter().map(|c| c.id.as_str()).collect();
-        assert_eq!(ids, ["limit:claude", "limit:codex", "limit:cursor"]);
-        assert_eq!(cells[0].value, "40%");
-        assert_eq!(cells[0].remaining, Some(40.0));
-        assert_eq!(build_cells(None, &limits, &UsageSummary::default(), true, 0)[0].value, "60%");
-        assert!(build_cells(Some(&[]), &limits, &UsageSummary::default(), false, 0).is_empty());
+    fn automatic_items_follow_the_limits_order_capped_at_three() {
+        let (l, u) = (limits(), UsageSummary::default());
+        let ids: Vec<String> = build_cells(&input(&l, &u, None)).into_iter().map(|c| c.id).collect();
+        let order = tm_core::limits::catalog::parse_limit_providers(None);
+        let mut expected: Vec<&str> =
+            order.into_iter().filter(|p| ["kimi", "codex", "claude", "cursor"].contains(p)).collect();
+        expected.truncate(3);
+        assert_eq!(ids, expected.iter().map(|p| format!("limit:{p}")).collect::<Vec<_>>());
+        let only = ["cursor".to_string(), "kimi".to_string()];
+        let mut i = input(&l, &u, None);
+        i.limit_providers = Some(&only);
+        let ids: Vec<String> = build_cells(&i).into_iter().map(|c| c.id).collect();
+        assert_eq!(ids, ["limit:cursor", "limit:kimi"]);
+        assert!(build_cells(&input(&l, &u, Some(&[]))).is_empty());
+    }
+
+    #[::core::prelude::v1::test]
+    fn codex_headlines_the_active_account_unless_lowest() {
+        let (l, u) = (limits(), UsageSummary::default());
+        let active = [serde_json::json!({ "type": "limit", "provider": "codex", "accountMode": "active" })];
+        assert_eq!(build_cells(&input(&l, &u, Some(&active)))[0].value, "50%");
+        let lowest = [serde_json::json!({ "type": "limit", "provider": "codex", "accountMode": "lowest" })];
+        assert_eq!(build_cells(&input(&l, &u, Some(&lowest)))[0].value, "50%");
+        // A hidden account leaves the headline and the card.
+        let hidden = [serde_json::json!({ "type": "limit", "provider": "codex", "hiddenAccounts": ["a1"] })];
+        let cell = &build_cells(&input(&l, &u, Some(&hidden)))[0];
+        assert_eq!(cell.accounts.len(), 1);
+        assert_eq!(cell.value, "60%");
+    }
+
+    #[::core::prelude::v1::test]
+    fn live_rate_samples_deltas_and_goes_idle() {
+        let mut usage = UsageSummary::default();
+        let mut rate = LiveRate::default();
+        rate.observe(&usage, 0);
+        usage.today.timed_output_tokens = 500;
+        usage.today.timed_duration_ms = 5000;
+        rate.observe(&usage, 1000);
+        assert_eq!(rate.reading(1000), Some(100.0));
+        assert_eq!(rate.reading(9000), None);
     }
 }

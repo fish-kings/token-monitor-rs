@@ -310,7 +310,8 @@ mod tests {
         if let Some(dir) = std::env::var_os("TM_TRAY_DUMP") {
             let dir = std::path::PathBuf::from(dir);
             std::fs::write(dir.join("bars.png"), png(&img).unwrap()).unwrap();
-            std::fs::write(dir.join("claude-badge.png"), png(&provider_icon("claude", true).unwrap()).unwrap()).unwrap();
+            std::fs::write(dir.join("claude-badge.png"), png(&provider_icon("claude", true).unwrap()).unwrap())
+                .unwrap();
             std::fs::write(dir.join("codex.png"), png(&provider_icon("codex", false).unwrap()).unwrap()).unwrap();
         }
     }

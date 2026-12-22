@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::*;
 
-use super::cells::{DockCell, build_cells};
-use super::controller::{DockController, Dropped, RailPaint, Surface};
+use super::cells::{CellInputs, DockCell, LiveRate, build_cells};
+use super::controller::{DockController, Dropped, Haptic, RailPaint, Surface};
 use super::geometry::{Point as DockPoint, Rect};
 use super::native::{self, Display, NativeWindow};
 use super::settings::{EdgeDockSettings, can_use_edge_dock};
@@ -19,9 +19,21 @@ use crate::app::TokenMonitor;
 
 /// How often the display list is re-read (`display-metrics-changed`).
 const DISPLAY_POLL_MS: f64 = 1000.0;
+/// How often the cells are re-projected without a data push.
+const CLOCK_MS: u64 = 1000;
+/// `FULL_SCREEN_POLL_MS`
+const FULL_SCREEN_POLL_MS: f64 = 500.0;
 
-/// Persists a dropped placement.
-type OnDrop = Rc<dyn Fn(Dropped, &mut App)>;
+/// Handles a dock's requests (placement saves, limits refreshes).
+type OnEvent = Rc<dyn Fn(DockEvent, &mut App)>;
+
+/// What a dock asks of the app.
+pub enum DockEvent {
+    /// `onPlacementChange`
+    Dropped(Dropped),
+    /// `onRefreshLimits` (the refresh button).
+    Refresh,
+}
 /// One window's pending frame / alpha / click-through change.
 type NativeOp = (NativeWindow, Option<Rect>, Option<f64>, Option<bool>);
 
@@ -40,18 +52,39 @@ pub struct EdgeDock {
     docks: Vec<Entity<DockState>>,
     settings: Option<EdgeDockSettings>,
     cells: Rc<Vec<DockCell>>,
+    live_rate: LiveRate,
+    /// Today's timed counters last fed to the live-rate tracker.
+    rate_seen: (u64, u64),
     _observe: Subscription,
+    /// Re-projects on a clock: running sessions and the live rate expire.
+    _clock: Task<()>,
 }
 
 impl EdgeDock {
     fn new(monitor: &Entity<TokenMonitor>, cx: &mut Context<Self>) -> Self {
         let observe = cx.observe(monitor, |this, monitor, cx| this.sync(&monitor, cx));
+        let clock = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(CLOCK_MS)).await;
+                let ok = this.update(cx, |this, cx| {
+                    if let Some(m) = this.monitor.upgrade() {
+                        this.sync(&m, cx);
+                    }
+                });
+                if ok.is_err() {
+                    break;
+                }
+            }
+        });
         let mut this = EdgeDock {
             monitor: monitor.downgrade(),
             docks: Vec::new(),
             settings: None,
             cells: Rc::new(Vec::new()),
+            live_rate: LiveRate::default(),
+            rate_seen: (0, 0),
             _observe: observe,
+            _clock: clock,
         };
         this.sync(monitor, cx);
         this
@@ -59,15 +92,44 @@ impl EdgeDock {
 
     /// `controller.sync()` / `setCells`: follow settings and data.
     fn sync(&mut self, monitor: &Entity<TokenMonitor>, cx: &mut Context<Self>) {
-        let (settings, cells) = {
+        let now = chrono::Utc::now().timestamp_millis();
+        let (settings, cells, show_used, glass) = {
             let m = monitor.read(cx);
+            let today = m.summary.period(tm_core::PeriodKind::Today);
+            let counters = (today.timed_output_tokens, today.timed_duration_ms);
+            if counters != self.rate_seen {
+                self.rate_seen = counters;
+                self.live_rate.observe(&m.summary, now);
+            }
             let s = &m.settings;
-            let items = s.edge_dock.items.as_deref();
-            let now = chrono::Utc::now().timestamp_millis();
             // The shared aggregate when it carries limits, else this machine's.
             let limits = Some(m.displayed_limits()).filter(|l| !l.providers.is_empty()).unwrap_or(&m.limits.summary);
-            (s.edge_dock.clone(), build_cells(items, limits, &m.summary, s.show_limit_used, now))
+            let input = CellInputs {
+                items: s.edge_dock.items.as_deref(),
+                limits,
+                usage: &m.summary,
+                limit_providers: s.limit_providers.as_deref(),
+                show_used: s.show_limit_used,
+                now_ms: now,
+                utc_offset_secs: chrono::Local::now().offset().local_minus_utc(),
+                live_rate: self.live_rate.reading(now),
+            };
+            let own =
+                if cfg!(target_os = "windows") { &s.edge_dock.windows_backdrop } else { &s.edge_dock.mac_backdrop };
+            let glass = if own == "inherit" { s.appearance.system_glass } else { own != "transparent" };
+            (s.edge_dock.clone(), build_cells(&input), s.show_limit_used, glass)
         };
+        // A refresh the button started has settled once nothing is probing.
+        let probing = monitor.read(cx).limits.probing > 0;
+        for dock in &self.docks {
+            dock.update(cx, |d, _| {
+                let now = d.now();
+                if !probing && d.refresh_started.is_some_and(|at| now - at > 300.0) {
+                    d.refresh_started = None;
+                    d.ctrl.refresh_finished(now);
+                }
+            });
+        }
         if !can_use_edge_dock(&settings) {
             self.stop(cx);
             self.settings = Some(settings);
@@ -101,13 +163,22 @@ impl EdgeDock {
             match existing {
                 Some(dock) => {
                     let (s, c) = (settings.clone(), self.cells.clone());
-                    dock.update(cx, |d, cx| d.update_inputs(s, c, settings_changed, cx));
+                    dock.update(cx, |d, cx| {
+                        d.show_used = show_used;
+                        d.glass = glass;
+                        d.update_inputs(s, c, settings_changed, cx)
+                    });
                 }
                 None => {
                     let monitor = self.monitor.clone();
-                    let on_drop: OnDrop = Rc::new(move |dropped, cx| save_drop(&monitor, dropped, cx));
+                    let on_event: OnEvent = Rc::new(move |event, cx| handle_event(&monitor, event, cx));
                     let (s, c, all) = (settings.clone(), self.cells.clone(), displays.clone());
-                    kept.push(cx.new(|cx| DockState::new(s, all, fixed, c, on_drop, cx)));
+                    let dock = cx.new(|cx| DockState::new(s, all, fixed, c, on_event, cx));
+                    dock.update(cx, |d, _| {
+                        d.show_used = show_used;
+                        d.glass = glass;
+                    });
+                    kept.push(dock);
                 }
             }
         }
@@ -123,7 +194,14 @@ impl EdgeDock {
 }
 
 /// `onPlacementChange`: persist a drop.
-fn save_drop(monitor: &WeakEntity<TokenMonitor>, dropped: Dropped, cx: &mut App) {
+fn handle_event(monitor: &WeakEntity<TokenMonitor>, event: DockEvent, cx: &mut App) {
+    let dropped = match event {
+        DockEvent::Dropped(dropped) => dropped,
+        DockEvent::Refresh => {
+            monitor.update(cx, |m, _| m.refresh_limits()).ok();
+            return;
+        }
+    };
     monitor
         .update(cx, |m, cx| {
             m.settings.edge_dock.apply_placement(dropped.placement, dropped.display_id, dropped.all_displays);
@@ -138,6 +216,14 @@ fn save_drop(monitor: &WeakEntity<TokenMonitor>, dropped: Dropped, cx: &mut App)
 /// One display's dock: its controller, windows and poll.
 pub struct DockState {
     pub ctrl: DockController,
+    /// `showLimitUsed` (card readings show the used share).
+    pub show_used: bool,
+    /// Native material behind the surfaces (`buildWindows` material key):
+    /// the dock's own style, or the widget's System Glass on `inherit`.
+    pub glass: bool,
+    full_screen_read_at: f64,
+    /// When the refresh button started a limits refresh still in flight.
+    pub refresh_started: Option<f64>,
     pub cells: Rc<Vec<DockCell>>,
     windows: Vec<AnyWindowHandle>,
     natives: [Option<NativeWindow>; 3],
@@ -145,7 +231,7 @@ pub struct DockState {
     last_paint: Option<(Option<RailPaint>, Option<usize>, Option<Rect>)>,
     epoch: Instant,
     displays_read_at: f64,
-    on_drop: OnDrop,
+    on_event: OnEvent,
     _poll: Task<()>,
 }
 
@@ -155,7 +241,7 @@ impl DockState {
         displays: Vec<Display>,
         fixed: Option<Display>,
         cells: Rc<Vec<DockCell>>,
-        on_drop: OnDrop,
+        on_event: OnEvent,
         cx: &mut Context<Self>,
     ) -> Self {
         let mut ctrl = DockController::new(settings, displays, fixed);
@@ -173,6 +259,8 @@ impl DockState {
         });
         DockState {
             ctrl,
+            show_used: false,
+            glass: true,
             cells,
             windows: Vec::new(),
             natives: [None, None, None],
@@ -180,7 +268,9 @@ impl DockState {
             last_paint: None,
             epoch: Instant::now(),
             displays_read_at: 0.0,
-            on_drop,
+            on_event,
+            full_screen_read_at: 0.0,
+            refresh_started: None,
             _poll: poll,
         }
     }
@@ -237,8 +327,26 @@ impl DockState {
         let open_before = self.ctrl.bubble_cell();
         let (cursor, button) = scripted_pointer().unwrap_or_else(|| (native::cursor(), native::primary_button_down()));
         self.ctrl.poll(cursor, button, now);
+        // `refreshFullScreen`: polled while the mode depends on it.
+        if self.ctrl.wants_full_screen_probe() && now - self.full_screen_read_at >= FULL_SCREEN_POLL_MS {
+            self.full_screen_read_at = now;
+            let full = self.ctrl.display().is_some_and(|d| native::is_full_screen(&d.id));
+            self.ctrl.set_full_screen(full, now);
+        } else if !self.ctrl.wants_full_screen_probe() {
+            self.ctrl.set_full_screen(false, now);
+        }
+        for haptic in self.ctrl.take_haptics() {
+            match haptic {
+                Haptic::Generic => native::perform_haptic(0, 0),
+                Haptic::Alignment => native::perform_haptic(1, 1),
+            }
+        }
+        if self.ctrl.take_refresh_request() {
+            self.refresh_started = Some(now);
+            (self.on_event)(DockEvent::Refresh, cx);
+        }
         if let Some(dropped) = self.ctrl.take_dropped() {
-            (self.on_drop)(dropped, cx);
+            (self.on_event)(DockEvent::Dropped(dropped), cx);
         }
         if let Some(cell) = self.ctrl.bubble_cell()
             && open_before != Some(cell)

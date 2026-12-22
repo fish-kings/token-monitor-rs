@@ -483,7 +483,6 @@ pub fn refresh_bounds(display: &Rect, rail: &Rect, m: &Metrics) -> Rect {
     Rect::new(x, below.min(max_y).max(min_y), size, size)
 }
 
-#[cfg_attr(not(test), allow(dead_code))] // Upstream API; the refresh button is not ported.
 /// `edgeDockRefreshCorridor`
 pub fn refresh_corridor(rail: &Rect, button: &Rect) -> Rect {
     if button.y >= rail.bottom() {

@@ -18,6 +18,25 @@ const RAIL_MORPH_MS: f64 = 160.0;
 const RAIL_UNFURL_MS: f64 = 600.0;
 /// Pointer travel (DIPs) that turns a rail press into a drag.
 const DRAG_SLOP: f64 = 4.0;
+/// `REFRESH_RESULT_HOLD_MS` / `REFRESH_FADE_OUT_MS`
+const REFRESH_RESULT_HOLD_MS: f64 = 900.0;
+const REFRESH_FADE_OUT_MS: f64 = 200.0;
+
+/// What the handle window is currently showing (`peekMode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeekMode {
+    Handle,
+    Refresh,
+}
+
+/// `NSHapticFeedbackPattern` (`HAPTIC_FEEDBACK_PATTERNS`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Haptic {
+    /// A reveal the pointer asked for (performance time `default`).
+    Generic,
+    /// Entering a new cell or the refresh button (performance time `now`).
+    Alignment,
+}
 
 /// The three dock windows (`SURFACES`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -148,6 +167,17 @@ pub struct DockController {
     dropped: Option<Dropped>,
     /// A rail press not yet past the drag slop: grab offsets, first cursor.
     press: Option<(f64, f64, Option<Point>)>,
+    /// Whether another app is full screen on the dock's display.
+    full_screen: bool,
+    pub peek_mode: PeekMode,
+    refresh_visible: bool,
+    refresh_hovered: bool,
+    /// Keeps the button up while a refresh runs and briefly after.
+    refresh_hold_until: f64,
+    refresh_requested: bool,
+    /// The cell (or the refresh button, `usize::MAX`) last ticked.
+    haptic_target: Option<usize>,
+    haptics: Vec<Haptic>,
 }
 
 impl DockController {
@@ -179,6 +209,14 @@ impl DockController {
             reduced_motion: false,
             dropped: None,
             press: None,
+            full_screen: false,
+            peek_mode: PeekMode::Handle,
+            refresh_visible: false,
+            refresh_hovered: false,
+            refresh_hold_until: 0.0,
+            refresh_requested: false,
+            haptic_target: None,
+            haptics: Vec::new(),
         }
     }
 
@@ -223,9 +261,13 @@ impl DockController {
         if self.placement().0.floating_x.is_some() {
             return true;
         }
-        // `alwaysExceptFullScreen` is `always` while no full-screen app covers
-        // the display; the full-screen probe is not ported (see report).
-        matches!(self.settings.mode.as_str(), "always" | "alwaysExceptFullScreen")
+        // `alwaysExceptFullScreen` is `always` on the desktop and `autoHide`
+        // while a full-screen app covers the dock's display.
+        match self.settings.mode.as_str() {
+            "always" => true,
+            "alwaysExceptFullScreen" => !self.full_screen,
+            _ => false,
+        }
     }
 
     /// `dockScale()`: the asked size, or the largest that fits the display.
@@ -361,8 +403,74 @@ impl DockController {
         if self.rail_visible {
             return;
         }
+        self.set_peek_mode(PeekMode::Handle, now);
         let visible = !self.always_visible();
         self.set_visible(Surface::Peek, visible, FADE_IN_MS, now);
+    }
+
+    /// `setPeekMode`: swap the hidden peek's role in place.
+    fn set_peek_mode(&mut self, mode: PeekMode, now: f64) {
+        if self.peek_mode == mode {
+            return;
+        }
+        self.set_visible(Surface::Peek, false, 0.0, now);
+        self.peek_mode = mode;
+        self.refresh_visible = false;
+    }
+
+    /// `syncRefresh`: the refresh button sits under a visible rail.
+    fn sync_refresh(&mut self, now: f64) {
+        let visible = self.settings.refresh_enabled
+            && self.rail_visible
+            && self.drag.is_none()
+            && self.rail_motion.is_none()
+            && self.rail_unfurl.is_none()
+            && (!self.always_visible() || self.refresh_hovered || now < self.refresh_hold_until);
+        if !visible {
+            if self.refresh_visible {
+                let fade = if self.always_visible() { REFRESH_FADE_OUT_MS } else { FADE_OUT_MS };
+                self.set_visible(Surface::Peek, false, fade, now);
+            }
+            self.refresh_visible = false;
+            return;
+        }
+        self.set_peek_mode(PeekMode::Refresh, now);
+        if !self.refresh_visible {
+            self.set_visible(Surface::Peek, true, FADE_IN_MS, now);
+        }
+        self.refresh_visible = true;
+    }
+
+    /// Set by the full-screen probe (`refreshFullScreen`).
+    pub fn set_full_screen(&mut self, full_screen: bool, now: f64) {
+        if full_screen == self.full_screen {
+            return;
+        }
+        self.full_screen = full_screen;
+        self.sync_always_visible(now);
+        if !self.rail_visible {
+            self.show_peek(now);
+        }
+    }
+
+    pub fn wants_full_screen_probe(&self) -> bool {
+        self.settings.mode == "alwaysExceptFullScreen"
+    }
+
+    /// The haptic ticks since the last call (`hapticTick`), when enabled.
+    pub fn take_haptics(&mut self) -> Vec<Haptic> {
+        let ticks = std::mem::take(&mut self.haptics);
+        if self.settings.haptic { ticks } else { Vec::new() }
+    }
+
+    /// Whether the refresh button was pressed since the last call.
+    pub fn take_refresh_request(&mut self) -> bool {
+        std::mem::take(&mut self.refresh_requested)
+    }
+
+    /// `refreshInFlight` settled: hold the result briefly, then let it go.
+    pub fn refresh_finished(&mut self, now: f64) {
+        self.refresh_hold_until = now + REFRESH_RESULT_HOLD_MS;
     }
 
     fn reveal_rail(&mut self, now: f64) {
@@ -381,8 +489,12 @@ impl DockController {
             }
             let duration = if self.rail_unfurl.is_some() { 0.0 } else { FADE_IN_MS };
             self.set_visible(Surface::Rail, true, duration, now);
+            self.haptic_target = None;
         }
-        self.set_visible(Surface::Peek, false, 0.0, now);
+        if self.peek_mode == PeekMode::Handle {
+            self.set_visible(Surface::Peek, false, 0.0, now);
+        }
+        self.sync_refresh(now);
     }
 
     fn retract_rail(&mut self, now: f64) {
@@ -440,6 +552,12 @@ impl DockController {
 
     /// `edgeDock:click` on the handle: reveal.
     pub fn click_peek(&mut self, now: f64) {
+        if self.peek_mode == PeekMode::Refresh {
+            // `edgeDock:refreshLimits`: the button stays up until it settles.
+            self.refresh_requested = true;
+            self.refresh_hold_until = now + 60_000.0;
+            return;
+        }
         let effects = self.intent.reveal(false);
         self.apply(effects, now);
     }
@@ -571,6 +689,14 @@ impl DockController {
                 current.trigger
             };
         let bubble_rect = self.bubble_visible.then(|| current.bubble.map(|b| b.rect)).flatten();
+        let in_refresh = self.refresh_visible && g::rect_contains(Some(&current.refresh), point);
+        let in_refresh_corridor = self.refresh_visible
+            && g::rect_contains(Some(&g::refresh_corridor(&current.rail.rect, &current.refresh)), point);
+        if in_refresh {
+            // The action takes precedence over a card it overlaps.
+            self.intent.focus_cell(None);
+            self.hide_bubble(now);
+        }
         let input = IntentInput {
             dragging: false,
             in_trigger: !always
@@ -579,7 +705,8 @@ impl DockController {
                 && g::rect_contains(trigger.as_ref(), point),
             in_peek: !revealed && g::rect_contains(Some(&current.resting_handle), point),
             in_wake: !revealed && g::rect_contains(current.wake.as_ref(), point) && primary_down == Some(false),
-            in_rail: revealed && g::rect_contains(Some(&current.rail.rect), point),
+            in_rail: revealed
+                && (g::rect_contains(Some(&current.rail.rect), point) || in_refresh || in_refresh_corridor),
             in_bubble: g::rect_contains(bubble_rect.as_ref(), point),
             in_corridor: g::rect_contains(
                 g::corridor_bounds(Some(&current.rail.rect), bubble_rect.as_ref(), 6.0).as_ref(),
@@ -593,6 +720,14 @@ impl DockController {
         };
         self.pointer_on_rail = input.in_rail;
         self.hovered_cell = input.cell_index;
+        // The readouts' and the refresh button's enter-once tick.
+        let target = if in_refresh { Some(usize::MAX) } else { input.cell_index };
+        if target != self.haptic_target {
+            if target.is_some() {
+                self.haptics.push(Haptic::Alignment);
+            }
+            self.haptic_target = target;
+        }
         // trackHandlePointer
         let near = !revealed && g::rect_contains(current.approach.as_ref(), point);
         if near != self.peek_near {
@@ -602,7 +737,13 @@ impl DockController {
             self.handle_fade = Some(Fade { from: self.handle_growth, to, start: now, duration });
         }
         let effects = self.intent.tick(input, now);
+        // A reveal the pointer asked for answers with a tick.
+        if effects.contains(&Effect::Reveal) && !self.always_visible() {
+            self.haptics.push(Haptic::Generic);
+        }
         self.apply(effects, now);
+        self.refresh_hovered = input.in_rail || input.in_bubble || input.in_corridor;
+        self.sync_refresh(now);
         self.advance(now);
     }
 
@@ -691,12 +832,12 @@ impl DockController {
         }
         let opacity = |s: Surface| self.fades[s as usize].at(now);
         let bubble = l.bubble.map(|b| b.rect).unwrap_or(Rect::new(rail.x, rail.y, 1.0, 1.0));
+        let (peek, peek_pointer) = match self.peek_mode {
+            PeekMode::Handle => (l.peek, self.fades[0].to > 0.0 && !self.intent.revealed),
+            PeekMode::Refresh => (l.refresh, self.refresh_visible),
+        };
         Some([
-            SurfaceFrame {
-                bounds: l.peek,
-                opacity: opacity(Surface::Peek),
-                takes_pointer: self.fades[0].to > 0.0 && !self.intent.revealed,
-            },
+            SurfaceFrame { bounds: peek, opacity: opacity(Surface::Peek), takes_pointer: peek_pointer },
             SurfaceFrame { bounds: rail, opacity: opacity(Surface::Rail), takes_pointer: self.rail_visible },
             SurfaceFrame { bounds: bubble, opacity: opacity(Surface::Bubble), takes_pointer: self.bubble_visible },
         ])
@@ -815,5 +956,44 @@ mod tests {
         let missing = EdgeDockSettings { display_id: Some("9".into()), ..Default::default() };
         let d = DockController::new(missing, vec![display()], None);
         assert_eq!(d.layout().unwrap().display_id, "1");
+    }
+
+    #[::core::prelude::v1::test]
+    fn fullscreen_auto_hide_retracts_over_a_full_screen_app() {
+        let mut d = dock("alwaysExceptFullScreen");
+        assert_eq!(d.frame(0.0).unwrap()[1].opacity, 1.0);
+        d.set_full_screen(true, 10.0);
+        let [peek, rail, _] = d.frame(1000.0).unwrap();
+        assert_eq!((peek.opacity, rail.opacity), (1.0, 0.0));
+        d.set_full_screen(false, 1000.0);
+        assert_eq!(d.frame(2000.0).unwrap()[1].opacity, 1.0);
+    }
+
+    #[::core::prelude::v1::test]
+    fn refresh_button_takes_the_handle_window_under_a_revealed_rail() {
+        let settings = EdgeDockSettings { enabled: true, refresh_enabled: true, ..Default::default() };
+        let mut d = DockController::new(settings, vec![display()], None);
+        d.reduced_motion = true;
+        d.set_cells(vec![CellKind::Provider; 3], 0.0);
+        d.start(0.0);
+        assert_eq!(d.peek_mode, PeekMode::Handle);
+        d.click_peek(0.0);
+        assert_eq!(d.peek_mode, PeekMode::Refresh);
+        let refresh = d.layout().unwrap().refresh;
+        let [peek, _, _] = d.frame(100.0).unwrap();
+        assert_eq!((peek.bounds, peek.opacity, peek.takes_pointer), (refresh, 1.0, true));
+        // Hovering the button keeps the rail and ticks once.
+        let on = Point { x: refresh.x + 4.0, y: refresh.y + 4.0 };
+        d.poll(on, Some(false), 100.0);
+        d.poll(on, Some(false), 1000.0);
+        assert!(d.intent.revealed);
+        assert_eq!(d.haptics, vec![Haptic::Alignment]);
+        d.click_peek(1000.0);
+        assert!(d.take_refresh_request());
+        // Leaving retracts the rail and hands the window back to the handle.
+        let away = Point { x: 300.0, y: 300.0 };
+        d.poll(away, Some(false), 1100.0);
+        d.poll(away, Some(false), 1100.0 + g::timing::HIDE_DELAY_MS);
+        assert_eq!(d.peek_mode, PeekMode::Handle);
     }
 }

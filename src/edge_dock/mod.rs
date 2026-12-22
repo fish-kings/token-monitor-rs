@@ -13,4 +13,5 @@ pub mod view;
 pub mod window;
 
 pub use window::install;
+pub mod composer;
 pub mod settings_panel;

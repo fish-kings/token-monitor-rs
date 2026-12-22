@@ -6,12 +6,12 @@
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
-use super::cells::DockCell;
-use super::controller::{RailPaint, Surface};
+use super::cells::{CardAccount, CardBody, DockCell};
+use super::controller::{PeekMode, RailPaint, Surface};
 use super::geometry::{CellKind, Point as DockPoint, Side};
 use super::shapes::{self, Cmd};
 use super::window::DockState;
-use crate::i18n::t_with;
+use crate::i18n::{t, t_with};
 use crate::theme;
 
 /// `RING_RADIUS` in the 42px ring box.
@@ -20,21 +20,23 @@ const RING_RADIUS: f32 = 18.5;
 pub struct SurfaceView {
     dock: Entity<DockState>,
     surface: Surface,
+    glass: Option<bool>,
     _observe: Subscription,
 }
 
 impl SurfaceView {
     pub fn new(dock: Entity<DockState>, surface: Surface, cx: &mut Context<Self>) -> Self {
         let observe = cx.observe(&dock, |_, _, cx| cx.notify());
-        SurfaceView { dock, surface, _observe: observe }
+        SurfaceView { dock, surface, glass: None, _observe: observe }
     }
 }
 
-/// `.edge-dock-shape-fill` without native material: the glass tint, at
-/// least 90% opaque so the surface stays legible over anything.
-fn surface_fill() -> Rgba {
+/// `.edge-dock-shape-fill`: the glass tint over the native material, or
+/// (`edge-dock-no-material`) at least 90% opaque so the surface stays
+/// legible over anything.
+fn surface_fill(material: bool) -> Rgba {
     let glass = theme::glass();
-    Rgba { a: glass.a.max(0.9), ..glass }
+    if material { glass } else { Rgba { a: glass.a.max(0.9), ..glass } }
 }
 
 fn paint_commands(
@@ -114,11 +116,46 @@ fn brand_mark(provider: &str, size: f32) -> AnyElement {
     }
 }
 
+fn client_mark(client: &str, size: f32) -> AnyElement {
+    match tm_core::catalog::client(client) {
+        Some(v) => svg()
+            .path(crate::assets::brand_icon(v.icon))
+            .size(px(size))
+            .flex_none()
+            .text_color(theme::text())
+            .into_any_element(),
+        None => div().size(px(size * 0.7)).flex_none().rounded_full().bg(theme::muted()).into_any_element(),
+    }
+}
+
+/// `runningMarksNode`: the tools with work in flight, `+n` past the limit.
+fn running_marks(cell: &DockCell, s: f32) -> Div {
+    let limit = super::cells::CELL_MARK_LIMIT;
+    let rest = cell.running_clients.len().saturating_sub(limit);
+    div()
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap(px(3. * s))
+        .h(px(13. * s))
+        .children(cell.running_clients.iter().take(limit).map(|c| client_mark(c, 11. * s)))
+        .when(rest > 0, |el| {
+            el.child(
+                div()
+                    .text_size(px(8.5 * s))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::muted())
+                    .child(format!("+{rest}")),
+            )
+        })
+}
+
 /// `ringNode`: a 42px ring (track + remaining arc) with the brand mark.
-fn ring(cell: &DockCell, s: f32) -> AnyElement {
+fn ring(cell: &DockCell, s: f32, show_running: bool) -> AnyElement {
     let color = crate::views::limits::provider_color(&cell.provider);
     let share = cell.remaining.unwrap_or(0.0) as f32 / 100.0;
     let dim = cell.dim;
+    let running = cell.running > 0 && show_running;
     let overlay = theme::overlay_rgb();
     div()
         .relative()
@@ -136,6 +173,10 @@ fn ring(cell: &DockCell, s: f32) -> AnyElement {
                     paint_arc(window, center, r, 1.0, 4. * s, theme::alpha(overlay, 0.12));
                     let fill = if dim { Rgba { a: color.a * 0.35, ..color } } else { color };
                     paint_arc(window, center, r, share, 4. * s, fill);
+                    // `.edge-dock-ring-spinner`: work in flight, inside the quota ring.
+                    if running {
+                        paint_arc(window, center, r - 5. * s, 0.25, 1.5 * s, theme::text());
+                    }
                 },
             )
             .absolute()
@@ -146,9 +187,17 @@ fn ring(cell: &DockCell, s: f32) -> AnyElement {
 }
 
 impl SurfaceView {
-    fn render_rail(&self, paint: RailPaint, cells: &[DockCell], warn: bool, cx: &mut Context<Self>) -> AnyElement {
+    fn render_rail(
+        &self,
+        paint: RailPaint,
+        cells: &[DockCell],
+        warn: bool,
+        running_indicator: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let s = paint.scale as f32;
         let m = paint.metrics;
+        let material = self.dock.read(cx).glass;
         let (width, height) = (paint.width, paint.height);
         let left = paint.side == Side::Left;
         let body = paint.body_length;
@@ -164,7 +213,7 @@ impl SurfaceView {
         let shape = canvas(
             |_, _, _| {},
             move |b, _, window, _| {
-                paint_commands(window, b.origin, &cmds, surface_fill(), None);
+                paint_commands(window, b.origin, &cmds, surface_fill(material), None);
                 paint_commands(window, b.origin, &outline, Rgba { a: 0.0, ..theme::line() }, Some(theme::line()));
             },
         )
@@ -200,8 +249,13 @@ impl SurfaceView {
             let visible = top + h / 2.0 >= body_top && top + h / 2.0 <= body_bottom;
             let active = paint.open_cell == Some(i) || paint.hovered_cell == Some(i);
             let content = match cell.kind {
-                CellKind::Provider => {
-                    div().flex().flex_col().items_center().gap(px(7. * s)).child(ring(cell, s)).child(
+                CellKind::Provider => div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(7. * s))
+                    .child(ring(cell, s, running_indicator))
+                    .child(
                         div()
                             .text_size(px(12. * s))
                             .font_weight(FontWeight(650.))
@@ -209,8 +263,7 @@ impl SurfaceView {
                             .text_color(severity_color(cell.severity, warn))
                             .whitespace_nowrap()
                             .child(cell.value.clone()),
-                    )
-                }
+                    ),
                 CellKind::Stat => div()
                     .flex()
                     .flex_col()
@@ -225,7 +278,7 @@ impl SurfaceView {
                             .text_color(theme::muted())
                             .whitespace_nowrap()
                             .overflow_hidden()
-                            .child(cell.label.to_uppercase()),
+                            .child(cell.short.clone()),
                     )
                     .child(
                         div()
@@ -233,10 +286,14 @@ impl SurfaceView {
                             .text_size(px(12. * s))
                             .font_weight(FontWeight(650.))
                             .line_height(px(12. * s))
-                            .text_color(theme::text())
+                            .text_color(if cell.dim { theme::muted() } else { theme::text() })
                             .whitespace_nowrap()
                             .overflow_hidden()
                             .child(cell.value.clone()),
+                    )
+                    .when(
+                        cell.provider == "sessions" && cell.sub.is_empty() && !cell.running_clients.is_empty(),
+                        |el| el.child(running_marks(cell, s)),
                     )
                     .when(!cell.sub.is_empty(), |el| {
                         el.child(
@@ -276,17 +333,51 @@ impl SurfaceView {
 
     fn render_peek(&self, cx: &mut Context<Self>) -> AnyElement {
         let dock = self.dock.read(cx);
+        let material = dock.glass;
+        let entity = self.dock.clone();
+        if dock.ctrl.peek_mode == PeekMode::Refresh {
+            // `.edge-dock-refresh`: a round button under the rail.
+            let size = dock.ctrl.metrics().refresh_size;
+            let cmds = shapes::refresh_commands(size, size);
+            return div()
+                .id("edge-dock-refresh")
+                .relative()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .child(
+                    canvas(
+                        |_, _, _| {},
+                        move |b, _, window, _| {
+                            paint_commands(window, b.origin, &cmds, surface_fill(material), Some(theme::line()))
+                        },
+                    )
+                    .absolute()
+                    .size_full(),
+                )
+                .child(
+                    svg()
+                        .path(crate::assets::ui_icon("actions", "refresh"))
+                        .size(px((size * 0.45) as f32))
+                        .text_color(theme::text()),
+                )
+                .on_click(move |_, _, cx| entity.update(cx, |d, cx| d.click_peek(cx)))
+                .into_any_element();
+        }
         let Some((side, peek, handle)) = dock.ctrl.handle_paint() else { return div().into_any_element() };
         let cmds =
             shapes::peek_commands(peek.width, peek.height, side == Side::Left, false, handle.width, handle.height);
-        let entity = self.dock.clone();
         div()
             .id("edge-dock-handle")
             .size_full()
             .child(
                 canvas(
                     |_, _, _| {},
-                    move |b, _, window, _| paint_commands(window, b.origin, &cmds, surface_fill(), Some(theme::line())),
+                    move |b, _, window, _| {
+                        paint_commands(window, b.origin, &cmds, surface_fill(material), Some(theme::line()))
+                    },
                 )
                 .size_full(),
             )
@@ -296,26 +387,32 @@ impl SurfaceView {
 
     fn render_bubble(&self, cx: &mut Context<Self>) -> AnyElement {
         let dock = self.dock.read(cx);
-        let now = dock.now();
         let Some(layout) = dock.ctrl.layout() else { return div().into_any_element() };
         let Some(cell) = dock.ctrl.bubble_cell().and_then(|i| dock.cells.get(i)).cloned() else {
             return div().into_any_element();
         };
         let Some(bubble) = layout.bubble else { return div().into_any_element() };
-        let _ = now;
+        let show_used = dock.show_used;
+        let material = dock.glass;
         let s = dock.ctrl.bubble_scale() as f32;
         let bm = super::geometry::scaled_metrics(dock.ctrl.bubble_scale());
         let left = layout.side == Side::Left;
-        let (w, h) = (bubble.rect.width, bubble.rect.height);
-        let cmds = shapes::bubble_commands(w, h, left, bm.bubble_tail, bubble.tail_y, bm.bubble_neck, bm.bubble_radius);
+        let w = bubble.rect.width;
+        let cmds = shapes::bubble_commands(
+            w,
+            bubble.rect.height,
+            left,
+            bm.bubble_tail,
+            bubble.tail_y,
+            bm.bubble_neck,
+            bm.bubble_radius,
+        );
         let shape = canvas(
             |_, _, _| {},
-            move |b, _, window, _| paint_commands(window, b.origin, &cmds, surface_fill(), Some(theme::line())),
+            move |b, _, window, _| paint_commands(window, b.origin, &cmds, surface_fill(material), Some(theme::line())),
         )
         .absolute()
         .size_full();
-        let show_used = false;
-        let suffix = crate::views::limits::mode_suffix(show_used);
         let mut card = div()
             .absolute()
             .top_0()
@@ -331,97 +428,216 @@ impl SurfaceView {
             .gap(px(10. * s))
             .text_size(px(12. * s))
             .text_color(theme::text())
-            .overflow_hidden();
-        // `.edge-dock-card-head`: mark + name, account count right.
-        let mut head = div().flex().items_center().gap(px(8. * s));
-        if cell.kind == CellKind::Provider {
-            head = head.child(brand_mark(&cell.provider, 16. * s));
-        }
-        head = head.child(div().text_size(px(14. * s)).font_weight(FontWeight::SEMIBOLD).child(cell.label.clone()));
-        if cell.accounts.len() > 1 {
-            head = head.child(div().flex_1()).child(
-                div()
-                    .text_color(theme::muted())
-                    .child(t_with("settings.limits.nAccounts", &[("count", &cell.accounts.len().to_string())])),
-            );
-        }
-        card = card.child(head);
-        for account in &cell.accounts {
-            let mut rows = div().flex().flex_col().gap(px(6. * s)).child(
-                div()
-                    .flex()
-                    .justify_between()
-                    .child(div().font_weight(FontWeight::MEDIUM).overflow_hidden().child(account.name.clone()))
-                    .child(div().text_color(theme::muted()).child(account.plan.clone())),
-            );
-            for win in &account.windows {
-                let share = win.remaining.unwrap_or(0.0) as f32 / 100.0;
-                let color = crate::views::limits::provider_color(&cell.provider);
-                rows = rows.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(4. * s))
-                        .child(
-                            div().flex().justify_between().child(win.label.clone()).child(
-                                win.remaining
-                                    .map(|r| format!("{} {}", crate::views::limits::format_percent(r), suffix))
-                                    .unwrap_or_else(|| "--".into()),
-                            ),
-                        )
-                        .child(
-                            div()
-                                .h(px(5. * s))
-                                .rounded_full()
-                                .bg(theme::alpha(theme::overlay_rgb(), 0.12))
-                                .child(div().h_full().rounded_full().w(relative(share)).bg(color)),
-                        )
-                        .when(!win.reset.is_empty(), |el| {
-                            el.child(div().text_size(px(11. * s)).text_color(theme::muted()).child(win.reset.clone()))
-                        }),
-                );
+            .overflow_hidden()
+            .child(card_head(&cell, s));
+        card = match &cell.body {
+            CardBody::Provider => {
+                for account in &cell.accounts {
+                    card = card.child(account_block(&cell.provider, account, show_used, s));
+                }
+                if !cell.sessions.is_empty() {
+                    card = card.child(sessions_block(&cell, s));
+                }
+                if !cell.usage.is_empty() {
+                    card = card.child(usage_tiles(&cell.usage, s));
+                }
+                card
             }
-            card = card.child(rows);
-        }
-        if !cell.usage.is_empty() {
-            let mut tiles = div().flex().gap(px(8. * s));
-            for (label, tokens, cost) in &cell.usage {
-                tiles = tiles.child(
+            CardBody::Sessions => card.child(sessions_block(&cell, s)),
+            CardBody::Usage { total, cost, rows } => card
+                .child(
                     div()
-                        .flex_1()
                         .flex()
                         .flex_col()
                         .gap(px(2. * s))
-                        .p(px(10. * s))
-                        .rounded(px(10. * s))
-                        .bg(theme::alpha(theme::overlay_rgb(), 0.06))
-                        .child(div().text_size(px(11. * s)).text_color(theme::muted()).child(label.clone()))
-                        .child(div().text_size(px(16. * s)).font_weight(FontWeight::SEMIBOLD).child(tokens.clone()))
-                        .child(div().text_size(px(11. * s)).text_color(theme::muted()).child(cost.clone())),
-                );
-            }
-            card = card.child(tiles);
-        }
-        let _ = h;
+                        .child(div().text_size(px(20. * s)).font_weight(FontWeight::SEMIBOLD).child(total.clone()))
+                        .child(div().text_color(theme::muted()).child(cost.clone())),
+                )
+                .children(rows.iter().map(|(label, tokens)| {
+                    div()
+                        .flex()
+                        .justify_between()
+                        .child(div().text_color(theme::muted()).child(label.clone()))
+                        .child(tokens.clone())
+                })),
+            CardBody::LiveRate { reading, live } => card.child(
+                div()
+                    .flex()
+                    .items_baseline()
+                    .justify_between()
+                    .child(div().text_size(px(20. * s)).font_weight(FontWeight::SEMIBOLD).child(reading.clone()))
+                    .child(div().text_color(theme::muted()).child(t(if *live {
+                        "edgeDock.rate.live"
+                    } else {
+                        "edgeDock.rate.idle"
+                    }))),
+            ),
+            CardBody::CacheHit { rate, detail } => card
+                .child(div().text_size(px(20. * s)).font_weight(FontWeight::SEMIBOLD).child(rate.clone()))
+                .child(div().text_color(theme::muted()).child(detail.clone()))
+                .child(
+                    div().text_size(px(11. * s)).text_color(theme::muted()).child(t("edgeDock.cacheHit.description")),
+                ),
+        };
         div().id("edge-dock-card").relative().size_full().child(shape).child(card).into_any_element()
     }
 }
 
 impl Render for SurfaceView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The native material behind the silhouette (`buildWindows`).
+        let glass = self.dock.read(cx).glass;
+        if self.glass != Some(glass) {
+            self.glass = Some(glass);
+            window.set_background_appearance(if glass {
+                WindowBackgroundAppearance::Blurred
+            } else {
+                WindowBackgroundAppearance::Transparent
+            });
+        }
         match self.surface {
             Surface::Peek => self.render_peek(cx),
             Surface::Rail => {
                 let dock = self.dock.read(cx);
                 let now = dock.now();
                 let warn = dock.ctrl.settings.warn_colors;
+                let running = dock.ctrl.settings.running_indicator_enabled;
                 let cells = dock.cells.clone();
                 match dock.ctrl.rail_paint(now) {
-                    Some(paint) => self.render_rail(paint, &cells, warn, cx),
+                    Some(paint) => self.render_rail(paint, &cells, warn, running, cx),
                     None => div().into_any_element(),
                 }
             }
             Surface::Bubble => self.render_bubble(cx),
         }
     }
+}
+
+/// `.edge-dock-card-head`: mark + name, account count / running count right.
+fn card_head(cell: &DockCell, s: f32) -> Div {
+    let mut head = div().flex().items_center().gap(px(8. * s));
+    if cell.kind == CellKind::Provider {
+        head = head.child(brand_mark(&cell.provider, 16. * s));
+    }
+    head = head.child(div().text_size(px(14. * s)).font_weight(FontWeight::SEMIBOLD).child(cell.label.clone()));
+    let right = if cell.accounts.len() > 1 {
+        Some(t_with("settings.limits.nAccounts", &[("count", &cell.accounts.len().to_string())]))
+    } else if matches!(cell.body, CardBody::Sessions) && cell.running > 0 {
+        Some(t_with("edgeDock.runningCount", &[("count", &cell.running.to_string())]))
+    } else {
+        None
+    };
+    head.child(div().flex_1()).children(right.map(|r| div().text_color(theme::muted()).child(r)))
+}
+
+fn account_block(provider: &str, account: &CardAccount, show_used: bool, s: f32) -> Div {
+    let suffix = crate::views::limits::mode_suffix(show_used);
+    let color = crate::views::limits::provider_color(provider);
+    let mut rows = div().flex().flex_col().gap(px(6. * s)).child(
+        div()
+            .flex()
+            .justify_between()
+            .gap(px(8. * s))
+            .child(div().min_w_0().font_weight(FontWeight::MEDIUM).truncate().child(account.name.clone()))
+            .child(div().flex_none().text_color(theme::muted()).child(account.plan.clone())),
+    );
+    for win in &account.windows {
+        let share = win.remaining.unwrap_or(0.0) as f32 / 100.0;
+        let shown = win.remaining.map(|r| if show_used { 100.0 - r } else { r });
+        rows = rows.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4. * s))
+                .child(
+                    div().flex().justify_between().child(win.label.clone()).child(
+                        shown
+                            .map(|r| format!("{} {}", crate::views::limits::format_percent(r), suffix))
+                            .unwrap_or_else(|| "--".into()),
+                    ),
+                )
+                .child(
+                    div()
+                        .h(px(5. * s))
+                        .rounded_full()
+                        .bg(theme::alpha(theme::overlay_rgb(), 0.12))
+                        .child(div().h_full().rounded_full().w(relative(share)).bg(color)),
+                )
+                .when(!win.reset.is_empty(), |el| {
+                    el.child(div().text_size(px(11. * s)).text_color(theme::muted()).child(win.reset.clone()))
+                }),
+        );
+    }
+    rows
+}
+
+/// `.edge-dock-sessions`: heading, then one row per session.
+fn sessions_block(cell: &DockCell, s: f32) -> Div {
+    let heading = if matches!(cell.body, CardBody::Sessions) {
+        None
+    } else {
+        Some(
+            div()
+                .flex()
+                .justify_between()
+                .child(div().font_weight(FontWeight::SEMIBOLD).text_color(theme::muted()).child(t("edgeDock.sessions")))
+                .when(cell.running > 0, |el| {
+                    el.child(
+                        div()
+                            .text_color(theme::muted())
+                            .child(t_with("edgeDock.runningCount", &[("count", &cell.running.to_string())])),
+                    )
+                }),
+        )
+    };
+    let empty = cell.sessions.is_empty().then(|| div().text_color(theme::muted()).child(t("edgeDock.sessionsNone")));
+    div().flex().flex_col().gap(px(8. * s)).children(heading).children(empty).children(cell.sessions.iter().map(
+        |row| {
+            div()
+                .flex()
+                .items_start()
+                .gap(px(6. * s))
+                .child(
+                    // `.edge-dock-session-state`: a filled dot while running.
+                    div()
+                        .mt(px(4. * s))
+                        .size(px(7. * s))
+                        .flex_none()
+                        .rounded_full()
+                        .border_1()
+                        .border_color(theme::muted())
+                        .when(row.running, |el| el.bg(theme::text()).border_color(theme::text())),
+                )
+                .child(client_mark(&row.client, 12. * s))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2. * s))
+                        .child(div().truncate().child(row.title.clone()))
+                        .child(
+                            div().truncate().text_size(px(11. * s)).text_color(theme::muted()).child(row.meta.clone()),
+                        ),
+                )
+                .child(div().flex_none().font_weight(FontWeight::MEDIUM).child(row.tokens.clone()))
+        },
+    ))
+}
+
+fn usage_tiles(usage: &[(String, String, String)], s: f32) -> Div {
+    div().flex().gap(px(8. * s)).children(usage.iter().map(|(label, tokens, cost)| {
+        div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .gap(px(2. * s))
+            .p(px(10. * s))
+            .rounded(px(10. * s))
+            .bg(theme::alpha(theme::overlay_rgb(), 0.06))
+            .child(div().text_size(px(11. * s)).text_color(theme::muted()).child(label.clone()))
+            .child(div().text_size(px(16. * s)).font_weight(FontWeight::SEMIBOLD).child(tokens.clone()))
+            .child(div().text_size(px(11. * s)).text_color(theme::muted()).child(cost.clone()))
+    }))
 }

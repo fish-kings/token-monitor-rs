@@ -359,50 +359,56 @@ impl TokenMonitor {
             show_limit_used: self.settings.show_limit_used,
         };
         let text = tray_text::format_tray_text(&stats, &mode, &options);
-        let (key, compose): (String, Box<dyn Fn() -> Option<tiny_skia::Pixmap>>) = if tray_text::is_bars_mode(&mode)
-            && text.is_empty()
-        {
-            let selection = match mode.as_str() {
-                "barsSession" => tray_text::pick_by_kind_priority(
-                    stats.providers,
-                    &[tm_core::limits::model::WindowKind::Session, tm_core::limits::model::WindowKind::Weekly],
-                ),
-                "barsWeekly" => {
-                    tray_text::pick_worst_limit_provider(stats.providers, Some(tm_core::limits::model::WindowKind::Weekly))
-                        .map(|(s, _)| s)
+        let (key, compose): (String, Box<dyn Fn() -> Option<tiny_skia::Pixmap>>) =
+            if tray_text::is_bars_mode(&mode) && text.is_empty() {
+                let selection = match mode.as_str() {
+                    "barsSession" => tray_text::pick_by_kind_priority(
+                        stats.providers,
+                        &[tm_core::limits::model::WindowKind::Session, tm_core::limits::model::WindowKind::Weekly],
+                    ),
+                    "barsWeekly" => tray_text::pick_worst_limit_provider(
+                        stats.providers,
+                        Some(tm_core::limits::model::WindowKind::Weekly),
+                    )
+                    .map(|(s, _)| s),
+                    "barsAllSessions" => None,
+                    _ => tray_text::pick_worst_limit_provider(stats.providers, None).map(|(s, _)| s),
+                };
+                let show_used = options.show_limit_used;
+                if mode == "barsAllSessions" {
+                    let picks = tray_text::pick_configured_limit_providers(stats.providers, &options);
+                    let key = format!(
+                        "{mode}|{show_used}|{}",
+                        picks
+                            .iter()
+                            .map(|p| format!(
+                                "{}:{:?}:{:?}",
+                                p.selection.provider.provider, p.remaining, p.selection.secondary_percent
+                            ))
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    );
+                    let image = tray_image::all_sessions_icon(&picks, show_used);
+                    (key, Box::new(move || image.clone()))
+                } else {
+                    let key = selection.as_ref().map(|s| {
+                        format!(
+                            "{mode}|{show_used}|{}:{:?}:{:?}",
+                            s.provider.provider, s.primary_percent, s.secondary_percent
+                        )
+                    });
+                    let image = selection.as_ref().and_then(|s| tray_image::bars_icon(s, show_used));
+                    (key.unwrap_or_default(), Box::new(move || image.clone()))
                 }
-                "barsAllSessions" => None,
-                _ => tray_text::pick_worst_limit_provider(stats.providers, None).map(|(s, _)| s),
-            };
-            let show_used = options.show_limit_used;
-            if mode == "barsAllSessions" {
-                let picks = tray_text::pick_configured_limit_providers(stats.providers, &options);
-                let key = format!(
-                    "{mode}|{show_used}|{}",
-                    picks
-                        .iter()
-                        .map(|p| format!("{}:{:?}:{:?}", p.selection.provider.provider, p.remaining, p.selection.secondary_percent))
-                        .collect::<Vec<_>>()
-                        .join(",")
-                );
-                let image = tray_image::all_sessions_icon(&picks, show_used);
-                (key, Box::new(move || image.clone()))
             } else {
-                let key = selection.as_ref().map(|s| {
-                    format!("{mode}|{show_used}|{}:{:?}:{:?}", s.provider.provider, s.primary_percent, s.secondary_percent)
-                });
-                let image = selection.as_ref().and_then(|s| tray_image::bars_icon(s, show_used));
-                (key.unwrap_or_default(), Box::new(move || image.clone()))
-            }
-        } else {
-            // Usage modes show the top provider's mark; everything else the
-            // app mark (`getDefaultTrayIcon`), which is also upstream's
-            // fallback while a generated image is unavailable.
-            let provider = tray_text::pick_usage_provider_id(&stats, &mode);
-            let badge = w.show_tray_provider_badge;
-            let key = format!("usage|{provider:?}|{badge}");
-            (key, Box::new(move || provider.as_deref().and_then(|id| tray_image::provider_icon(id, badge))))
-        };
+                // Usage modes show the top provider's mark; everything else the
+                // app mark (`getDefaultTrayIcon`), which is also upstream's
+                // fallback while a generated image is unavailable.
+                let provider = tray_text::pick_usage_provider_id(&stats, &mode);
+                let badge = w.show_tray_provider_badge;
+                let key = format!("usage|{provider:?}|{badge}");
+                (key, Box::new(move || provider.as_deref().and_then(|id| tray_image::provider_icon(id, badge))))
+            };
         if key != self.native.tray_key {
             // `shouldUseTemplateTrayIcon(id)`: generated images always, marks unless badged.
             let template = tray_text::is_generated_mode(&mode) || !w.show_tray_provider_badge;
