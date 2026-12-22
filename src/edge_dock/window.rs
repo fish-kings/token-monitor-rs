@@ -13,9 +13,14 @@ use gpui_kit::*;
 use super::cells::{CellInputs, DockCell, LiveRate, build_cells};
 use super::controller::{DockController, Dropped, Haptic, RailPaint, Surface};
 use super::geometry::{Point as DockPoint, Rect};
+use super::history::{HOVER_MS, InlineHistory};
 use super::native::{self, Display, NativeWindow};
 use super::settings::{EdgeDockSettings, can_use_edge_dock};
 use crate::app::TokenMonitor;
+use std::collections::HashMap;
+use std::sync::Arc;
+use tm_core::limits::LimitProvider;
+use tm_limits::history::{LimitsHistoryStore, history_row_key};
 
 /// How often the display list is re-read (`display-metrics-changed`).
 const DISPLAY_POLL_MS: f64 = 1000.0;
@@ -36,6 +41,16 @@ pub enum DockEvent {
 }
 /// One window's pending frame / alpha / click-through change.
 type NativeOp = (NativeWindow, Option<Rect>, Option<f64>, Option<bool>);
+
+/// The limits records and store the inline history reads.
+#[derive(Clone, Default)]
+pub struct HistorySource {
+    pub providers: Rc<Vec<LimitProvider>>,
+    pub store: Option<Arc<LimitsHistoryStore>>,
+    pub demo: bool,
+    /// Changes whenever a snapshot is published (`limitHistoryChanged`).
+    pub stamp: String,
+}
 
 /// Keeps the dock alive for the app's lifetime.
 struct EdgeDockGlobal(#[allow(dead_code)] Entity<EdgeDock>);
@@ -93,7 +108,7 @@ impl EdgeDock {
     /// `controller.sync()` / `setCells`: follow settings and data.
     fn sync(&mut self, monitor: &Entity<TokenMonitor>, cx: &mut Context<Self>) {
         let now = chrono::Utc::now().timestamp_millis();
-        let (settings, cells, show_used, glass) = {
+        let (settings, cells, show_used, glass, source) = {
             let m = monitor.read(cx);
             let today = m.summary.period(tm_core::PeriodKind::Today);
             let counters = (today.timed_output_tokens, today.timed_duration_ms);
@@ -117,7 +132,13 @@ impl EdgeDock {
             let own =
                 if cfg!(target_os = "windows") { &s.edge_dock.windows_backdrop } else { &s.edge_dock.mac_backdrop };
             let glass = if own == "inherit" { s.appearance.system_glass } else { own != "transparent" };
-            (s.edge_dock.clone(), build_cells(&input), s.show_limit_used, glass)
+            let source = HistorySource {
+                providers: Rc::new(limits.providers.clone()),
+                store: m.limit_history_store(),
+                demo: crate::app::demo_mode_requested() || matches!(m.data, crate::app::DataState::Demo),
+                stamp: format!("{:?}|{}", limits.updated_at, limits.providers.len()),
+            };
+            (s.edge_dock.clone(), build_cells(&input), s.show_limit_used, glass, source)
         };
         // A refresh the button started has settled once nothing is probing.
         let probing = monitor.read(cx).limits.probing > 0;
@@ -166,6 +187,7 @@ impl EdgeDock {
                     dock.update(cx, |d, cx| {
                         d.show_used = show_used;
                         d.glass = glass;
+                        d.set_history_source(source.clone(), cx);
                         d.update_inputs(s, c, settings_changed, cx)
                     });
                 }
@@ -174,9 +196,10 @@ impl EdgeDock {
                     let on_event: OnEvent = Rc::new(move |event, cx| handle_event(&monitor, event, cx));
                     let (s, c, all) = (settings.clone(), self.cells.clone(), displays.clone());
                     let dock = cx.new(|cx| DockState::new(s, all, fixed, c, on_event, cx));
-                    dock.update(cx, |d, _| {
+                    dock.update(cx, |d, cx| {
                         d.show_used = show_used;
                         d.glass = glass;
+                        d.set_history_source(source.clone(), cx);
                     });
                     kept.push(dock);
                 }
@@ -218,6 +241,15 @@ pub struct DockState {
     pub ctrl: DockController,
     /// `showLimitUsed` (card readings show the used share).
     pub show_used: bool,
+    /// The unfolded account history in the card (`inlineHistory`).
+    pub history: Option<InlineHistory>,
+    history_hovered: Option<String>,
+    history_task: Option<Task<()>>,
+    history_fold: Option<Task<()>>,
+    /// `rememberLimitHistoryWindow`: the window last chosen per provider.
+    history_windows: HashMap<String, String>,
+    /// What the history is read from (`readLimitHistory`).
+    pub history_source: HistorySource,
     /// Native material behind the surfaces (`buildWindows` material key):
     /// the dock's own style, or the widget's System Glass on `inherit`.
     pub glass: bool,
@@ -260,6 +292,12 @@ impl DockState {
         DockState {
             ctrl,
             show_used: false,
+            history: None,
+            history_hovered: None,
+            history_task: None,
+            history_fold: None,
+            history_windows: HashMap::new(),
+            history_source: HistorySource::default(),
             glass: true,
             cells,
             windows: Vec::new(),
@@ -348,6 +386,9 @@ impl DockState {
         if let Some(dropped) = self.ctrl.take_dropped() {
             (self.on_event)(DockEvent::Dropped(dropped), cx);
         }
+        if open_before != self.ctrl.bubble_cell() {
+            self.prune_history();
+        }
         if let Some(cell) = self.ctrl.bubble_cell()
             && open_before != Some(cell)
             && let Some(c) = self.cells.get(cell)
@@ -406,6 +447,168 @@ impl DockState {
         self.natives = [None, None, None];
     }
 
+    /// `edgeDock:limitHistoryChanged`: a published snapshot re-reads the
+    /// unfolded history.
+    fn set_history_source(&mut self, source: HistorySource, cx: &mut Context<Self>) {
+        let changed = source.stamp != self.history_source.stamp;
+        self.history_source = source;
+        if changed && let Some(open) = &self.history {
+            let (key, interactive) = (open.key.clone(), open.interactive);
+            self.read_history(key, interactive, cx);
+        }
+    }
+
+    fn history_mode(&self) -> &str {
+        self.ctrl.settings.history_open_mode.as_str()
+    }
+
+    /// `dockHistory.enter` / `leave` on an account row.
+    pub fn history_hover(&mut self, key: &str, hovered: bool, cx: &mut Context<Self>) {
+        if self.history_mode() == "off" {
+            return;
+        }
+        if hovered {
+            self.history_hovered = Some(key.to_string());
+            self.history_fold = None;
+            if self.history_mode() != "hover" || self.history.as_ref().is_some_and(|h| h.key == key || h.interactive) {
+                return;
+            }
+            // Another account's history is open: switch at once; else rest first.
+            if self.history.is_some() {
+                self.read_history(key.to_string(), false, cx);
+                return;
+            }
+            let key = key.to_string();
+            self.history_task = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(Duration::from_millis(HOVER_MS)).await;
+                this.update(cx, |d, cx| {
+                    if d.history_hovered.as_deref() == Some(key.as_str()) {
+                        d.read_history(key.clone(), false, cx);
+                    }
+                })
+                .ok();
+            }));
+            return;
+        }
+        if self.history_hovered.as_deref() == Some(key) {
+            self.history_hovered = None;
+        }
+        // Only leaving folds a hover expansion away; a clicked one stays.
+        if self.history.as_ref().is_some_and(|h| h.key == key && !h.interactive) {
+            let key = key.to_string();
+            self.history_fold = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(Duration::from_millis(HOVER_MS)).await;
+                this.update(cx, |d, cx| {
+                    if d.history.as_ref().is_some_and(|h| h.key == key && !h.interactive)
+                        && d.history_hovered.as_deref() != Some(key.as_str())
+                    {
+                        d.history = None;
+                        cx.notify();
+                    }
+                })
+                .ok();
+            }));
+        }
+    }
+
+    /// `openDockHistory(key, interactive)`: a click pins or folds it.
+    pub fn history_click(&mut self, key: &str, cx: &mut Context<Self>) {
+        if self.history_mode() == "off" {
+            return;
+        }
+        self.history_task = None;
+        match &mut self.history {
+            Some(open) if open.key == key => {
+                if open.interactive {
+                    self.history = None;
+                    cx.notify();
+                } else {
+                    open.interactive = true;
+                }
+            }
+            _ => self.read_history(key.to_string(), true, cx),
+        }
+    }
+
+    /// `readDockHistory`: read off the UI thread, then unfold or refresh.
+    fn read_history(&mut self, key: String, interactive: bool, cx: &mut Context<Self>) {
+        let Some(provider) = self.history_source.providers.iter().find(|p| history_row_key(p) == key).cloned() else {
+            if self.history.as_ref().is_some_and(|h| h.key == key) {
+                self.history = None;
+                cx.notify();
+            }
+            return;
+        };
+        let (store, demo) = (self.history_source.store.clone(), self.history_source.demo);
+        let read = cx.background_spawn(async move { super::history::read(store, demo, &provider) });
+        let provider_id = self
+            .history_source
+            .providers
+            .iter()
+            .find(|p| history_row_key(p) == key)
+            .map(|p| p.provider.clone())
+            .unwrap_or_default();
+        self.history_task = Some(cx.spawn(async move |this, cx| {
+            let data = read.await;
+            this.update(cx, |d, cx| {
+                match (data, &mut d.history) {
+                    (Some((windows, persistent)), Some(open)) if open.key == key => {
+                        open.replace(windows, persistent, &d.history_windows);
+                    }
+                    (Some((windows, persistent)), _) => {
+                        d.history = Some(InlineHistory::new(
+                            key,
+                            interactive,
+                            &provider_id,
+                            windows,
+                            persistent,
+                            &d.history_windows,
+                        ));
+                    }
+                    (None, Some(open)) if open.key == key => d.history = None,
+                    (None, _) => return,
+                }
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
+    /// A card without the unfolded account drops it (`keys.has(...)`).
+    fn prune_history(&mut self) {
+        let keys: Vec<&String> = self
+            .ctrl
+            .bubble_cell()
+            .and_then(|i| self.cells.get(i))
+            .map(|c| c.accounts.iter().filter_map(|a| a.history_key.as_ref()).collect())
+            .unwrap_or_default();
+        if self.history.as_ref().is_some_and(|h| !keys.contains(&&h.key)) {
+            self.history = None;
+            self.history_task = None;
+        }
+    }
+
+    /// The history's window selector (`rememberWindow`).
+    pub fn history_select(&mut self, window_key: String, cx: &mut Context<Self>) {
+        if let Some(open) = &mut self.history {
+            self.history_windows.insert(open.provider.clone(), window_key.clone());
+            if open.selected != window_key {
+                open.selected = window_key;
+                open.hovered_bucket = None;
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn history_bucket(&mut self, bucket: Option<String>, cx: &mut Context<Self>) {
+        if let Some(open) = &mut self.history
+            && open.hovered_bucket != bucket
+        {
+            open.hovered_bucket = bucket;
+            cx.notify();
+        }
+    }
+
     /// The card measured its content (`edgeDock:bubbleSize`).
     pub fn report_card_height(&mut self, cell_id: &str, height: f64, cx: &mut Context<Self>) {
         let current = self.ctrl.bubble_cell().and_then(|i| self.cells.get(i)).map(|c| c.id.as_str());
@@ -421,6 +624,7 @@ impl DockState {
     pub fn click_cell(&mut self, index: usize, cx: &mut Context<Self>) {
         let now = self.now();
         self.ctrl.click_cell(index, now);
+        self.prune_history();
         if let Some(c) = self.cells.get(index) {
             self.ctrl.set_bubble_height(c.card_height(), now);
         }

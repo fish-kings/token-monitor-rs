@@ -33,6 +33,8 @@ pub struct CardWindow {
 /// One account on a provider card.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CardAccount {
+    /// `data-limit-history`: the row's history key, when it has a reading.
+    pub history_key: Option<String>,
     pub name: String,
     pub plan: String,
     pub windows: Vec<CardWindow>,
@@ -287,6 +289,7 @@ fn limit_cell(item: &Value, input: &CellInputs, sessions: &[(SessionLine, i64)])
         .iter()
         .enumerate()
         .map(|(i, p)| CardAccount {
+            history_key: crate::views::limits::history::has_history(p).then(|| tm_limits::history::history_row_key(p)),
             name: crate::views::limits::account_title(p, i),
             plan: crate::views::limits::provider_plan(p),
             windows: p

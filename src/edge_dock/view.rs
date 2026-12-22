@@ -414,12 +414,8 @@ impl SurfaceView {
         .absolute()
         .size_full();
         let mut card = div()
-            .absolute()
-            .top_0()
-            .bottom_0()
-            .when(left, |el| el.left(px(bm.bubble_tail as f32)))
-            .when(!left, |el| el.left_0())
-            .w(px((w - bm.bubble_tail) as f32))
+            .relative()
+            .w_full()
             .px(px(14. * s))
             .pt(px(12. * s))
             .pb(px(10. * s))
@@ -428,12 +424,47 @@ impl SurfaceView {
             .gap(px(10. * s))
             .text_size(px(12. * s))
             .text_color(theme::text())
-            .overflow_hidden()
             .child(card_head(&cell, s));
+        let history = dock.history.clone();
+        let mode = dock.ctrl.settings.history_open_mode.clone();
         card = match &cell.body {
             CardBody::Provider => {
-                for account in &cell.accounts {
-                    card = card.child(account_block(&cell.provider, account, show_used, s));
+                for (i, account) in cell.accounts.iter().enumerate() {
+                    let mut block = account_block(&cell.provider, account, show_used, s);
+                    let open = history.as_ref().filter(|h| Some(&h.key) == account.history_key.as_ref());
+                    if let Some(open) = open {
+                        let (select, bucket) = (self.dock.clone(), self.dock.clone());
+                        block = block.child(super::history::render(
+                            open,
+                            crate::views::limits::provider_color(&cell.provider),
+                            s,
+                            super::history::HistoryActions {
+                                select: Box::new(move |key, cx| select.update(cx, |d, cx| d.history_select(key, cx))),
+                                hover_bucket: Box::new(move |key, cx| {
+                                    bucket.update(cx, |d, cx| d.history_bucket(key, cx))
+                                }),
+                            },
+                        ));
+                    }
+                    // `[data-limit-history]`: hover / click unfolds the history.
+                    let row = match (&account.history_key, mode.as_str()) {
+                        (Some(key), "hover" | "click") => {
+                            let (hover, click) = (self.dock.clone(), self.dock.clone());
+                            let (hover_key, click_key) = (key.clone(), key.clone());
+                            div()
+                                .id(SharedString::from(format!("edge-dock-account-{i}")))
+                                .test_support()
+                                .cursor_pointer()
+                                .on_hover(move |hovered, _, cx| {
+                                    hover.update(cx, |d, cx| d.history_hover(&hover_key, *hovered, cx))
+                                })
+                                .on_click(move |_, _, cx| click.update(cx, |d, cx| d.history_click(&click_key, cx)))
+                                .child(block)
+                                .into_any_element()
+                        }
+                        _ => block.into_any_element(),
+                    };
+                    card = card.child(row);
                 }
                 if !cell.sessions.is_empty() {
                     card = card.child(sessions_block(&cell, s));
@@ -485,16 +516,28 @@ impl SurfaceView {
         let cell_id = cell.id.clone();
         let marker = canvas(
             move |b, _, cx| {
-                let height = (f32::from(b.origin.y) + 10. * s) / s;
+                // The column's natural height, whatever the scroll offset.
+                let height = f32::from(b.size.height) / s;
                 let (entity, cell_id) = (entity.clone(), cell_id.clone());
                 cx.defer(move |cx| entity.update(cx, |d, cx| d.report_card_height(&cell_id, height as f64, cx)));
             },
             |_, _, _, _| {},
         )
-        .w_full()
-        .h(px(0.));
+        .absolute()
+        .size_full();
         card = card.child(marker);
-        div().id("edge-dock-card").relative().size_full().child(shape).child(card).into_any_element()
+        // A card taller than the work area scrolls (`overflow-y: auto`).
+        let scroller = div()
+            .id("edge-dock-card-scroll")
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .when(left, |el| el.left(px(bm.bubble_tail as f32)))
+            .when(!left, |el| el.left_0())
+            .w(px((w - bm.bubble_tail) as f32))
+            .overflow_y_scroll()
+            .child(card);
+        div().id("edge-dock-card").relative().size_full().child(shape).child(scroller).into_any_element()
     }
 }
 

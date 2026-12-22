@@ -141,6 +141,12 @@ impl TokenMonitor {
         HistoryHooks { owner: cx.entity().downgrade(), bounds }
     }
 
+    /// The history store, once a snapshot has been recorded (read by the
+    /// edge dock's inline history, `edgeDock:readLimitHistory`).
+    pub(crate) fn limit_history_store(&self) -> Option<Arc<LimitsHistoryStore>> {
+        self.limits.history.store.clone()
+    }
+
     /// Record a published snapshot (`getLimitsHistoryStore().record`) and
     /// refresh an open card.
     pub(crate) fn record_limit_history(&mut self, cx: &mut Context<Self>) {
