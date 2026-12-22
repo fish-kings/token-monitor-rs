@@ -14,6 +14,7 @@ pub mod l10n;
 pub mod model_vendor;
 pub mod projects;
 pub mod ranges;
+pub mod session_live;
 pub mod sessions;
 pub mod theme_presets;
 pub mod usage;

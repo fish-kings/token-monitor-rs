@@ -17,8 +17,35 @@ pub const SOURCE_HEIGHT: u32 = 44;
 /// `TRAY_PROVIDER_OPTICAL_RATIO`
 const OPTICAL_RATIO: f32 = 0.78;
 /// `TRAY_INK_ON_LIGHT_SURFACE` (macOS template images re-ink it).
-const TRACK: (u8, u8, u8, f32) = (0, 0, 0, 0.32);
-const FILL: (u8, u8, u8, f32) = (0, 0, 0, 1.0);
+const TRACK: Rgba = (0, 0, 0, 0.32);
+const FILL: Rgba = (0, 0, 0, 1.0);
+
+/// A canvas colour: rgb and alpha (0–1).
+pub type Rgba = (u8, u8, u8, f32);
+
+/// The `track` / `fill` / `text` colours a generated image is drawn in.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TrayColors {
+    pub track: Rgba,
+    pub fill: Rgba,
+    pub text: Rgba,
+}
+
+impl Default for TrayColors {
+    fn default() -> Self {
+        TrayColors { track: TRACK, fill: FILL, text: FILL }
+    }
+}
+
+/// How a provider mark is painted (`drawProviderImage`'s `contrastHalo` and
+/// `templateColor`).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct MarkStyle {
+    /// Re-ink the mark (`templateColor`); `None` keeps the artwork's colours.
+    pub ink: Option<Rgba>,
+    /// The halo's shadow colour (`providerContrastHalo`).
+    pub halo: Option<Rgba>,
+}
 
 /// The bundled menu-bar mark (`assets/icons/tray-token-monitor.png`).
 pub const APP_TRAY_PNG: &[u8] = include_bytes!("../../assets/tray/tray-token-monitor.png");
@@ -81,14 +108,14 @@ pub fn bars_layout(height: u32, content_only: bool) -> BarsLayout {
     }
 }
 
-fn paint(rgba: (u8, u8, u8, f32)) -> Paint<'static> {
+pub(crate) fn paint(rgba: (u8, u8, u8, f32)) -> Paint<'static> {
     let mut p = Paint::default();
     p.set_color(Color::from_rgba8(rgba.0, rgba.1, rgba.2, (rgba.3 * 255.0).round() as u8));
     p.anti_alias = true;
     p
 }
 
-fn rounded_rect(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_skia::Path> {
+pub(crate) fn rounded_rect(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_skia::Path> {
     let r = r.min(w / 2.0).min(h / 2.0);
     let k = 0.552_284_8 * r;
     let mut pb = PathBuilder::new();
@@ -105,18 +132,24 @@ fn rounded_rect(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_skia::Pat
     pb.finish()
 }
 
-/// `drawBar` in `renderBarsIcon`: a rounded track, the fill clipped to it.
-fn draw_bar(pixmap: &mut Pixmap, layout: &BarsLayout, y: u32, percent: Option<f64>, show_used: bool) {
+/// One bar in `track` / `fill` colours, `percent` already mode-adjusted
+/// (`drawBar` in `renderBarsIcon` / `renderCustomTrayItemCanvas`).
+pub fn draw_bar_colored(
+    pixmap: &mut Pixmap,
+    layout: &BarsLayout,
+    y: u32,
+    percent: Option<f64>,
+    track: Rgba,
+    fill: Rgba,
+) {
     let (x, w, h) = (layout.bars_x as f32, layout.bars_width as f32, layout.bar_height as f32);
-    let Some(track) = rounded_rect(x, y as f32, w, h, layout.radius) else { return };
-    pixmap.fill_path(&track, &paint(TRACK), FillRule::Winding, Transform::identity(), None);
-    // `limitFillPercent(percent, undefined, showUsed)`
-    let percent = percent.map(|p| if show_used { 100.0 - p } else { p });
+    let Some(track_path) = rounded_rect(x, y as f32, w, h, layout.radius) else { return };
+    pixmap.fill_path(&track_path, &paint(track), FillRule::Winding, Transform::identity(), None);
     let Some(fill_w) = bar_fill_width(percent, w as f64).filter(|w| *w > 0) else { return };
-    let mut mask = tiny_skia::Mask::new(pixmap.width(), pixmap.height()).expect("mask");
-    mask.fill_path(&track, FillRule::Winding, true, Transform::identity());
+    let Some(mut mask) = tiny_skia::Mask::new(pixmap.width(), pixmap.height()) else { return };
+    mask.fill_path(&track_path, FillRule::Winding, true, Transform::identity());
     if let Some(rect) = Rect::from_xywh(x, y as f32, fill_w as f32, h) {
-        pixmap.fill_rect(rect, &paint(FILL), Transform::identity(), Some(&mask));
+        pixmap.fill_rect(rect, &paint(fill), Transform::identity(), Some(&mask));
     }
 }
 
@@ -170,21 +203,55 @@ fn reink(pixmap: &mut Pixmap, ink: (u8, u8, u8)) {
     }
 }
 
-/// `paintProviderImage`: the mark's drawn pixels fitted into `size` at the
-/// optical ratio (Claude's wide mark keeps the full box), at (`x`, `y`).
-/// `template` re-inks it black for a template image.
-fn paint_provider(target: &mut Pixmap, id: &str, x: f32, y: f32, size: f32, template: bool) -> bool {
-    let Some(tree) = load_svg(id) else { return false };
+/// The mark rendered into a 128px sample: a provider's SVG, or the bundled
+/// app mark for `app` (`sources.app = tray-token-monitor.png`).
+fn mark_sample(id: &str) -> Option<Pixmap> {
     const SAMPLE: u32 = 128;
-    let Some(mut sample) = Pixmap::new(SAMPLE, SAMPLE) else { return false };
+    let mut sample = Pixmap::new(SAMPLE, SAMPLE)?;
+    if id == "app" {
+        let png = Pixmap::decode_png(APP_TRAY_PNG).ok()?;
+        let scale = SAMPLE as f32 / png.width().max(png.height()) as f32;
+        let dx = (SAMPLE as f32 - png.width() as f32 * scale) / 2.0;
+        let dy = (SAMPLE as f32 - png.height() as f32 * scale) / 2.0;
+        let paint = tiny_skia::PixmapPaint { quality: tiny_skia::FilterQuality::Bicubic, ..Default::default() };
+        sample.draw_pixmap(0, 0, png.as_ref(), &paint, Transform::from_row(scale, 0.0, 0.0, scale, dx, dy), None);
+        return Some(sample);
+    }
+    let tree = load_svg(id)?;
     let tsize = tree.size();
     let scale = SAMPLE as f32 / tsize.width().max(tsize.height());
     let dx = (SAMPLE as f32 - tsize.width() * scale) / 2.0;
     let dy = (SAMPLE as f32 - tsize.height() * scale) / 2.0;
     resvg::render(&tree, Transform::from_row(scale, 0.0, 0.0, scale, dx, dy), &mut sample.as_mut());
-    let Some((bx, by, bw, bh)) = opaque_bounds(&sample) else { return false };
-    if template {
-        reink(&mut sample, (0, 0, 0));
+    Some(sample)
+}
+
+/// Whether a mark exists for `id` (`trayProviderImages[id]`).
+pub fn has_mark(id: &str) -> bool {
+    !id.is_empty() && (id == "app" || load_svg(id).is_some())
+}
+
+/// `paintProviderImage`: the mark's drawn pixels fitted into `size` at the
+/// optical ratio (Claude's wide mark keeps the full box), at (`x`, `y`).
+/// `template` re-inks it black for a template image.
+fn paint_provider(target: &mut Pixmap, id: &str, x: f32, y: f32, size: f32, template: bool) -> bool {
+    let ink = template.then_some(FILL);
+    paint_mark(target, id, x, y, size, MarkStyle { ink, halo: None })
+}
+
+/// `paintProviderImage` into a fresh pixmap the size of `target`.
+fn painted_mark(target: &Pixmap, id: &str, x: f32, y: f32, size: f32, ink: Option<Rgba>) -> Option<Pixmap> {
+    let mut sample = mark_sample(id)?;
+    let (bx, by, bw, bh) = opaque_bounds(&sample)?;
+    if let Some(ink) = ink {
+        reink(&mut sample, (ink.0, ink.1, ink.2));
+        if ink.3 < 1.0 {
+            for px in sample.pixels_mut() {
+                let f = |c: u8| (c as f32 * ink.3).round() as u8;
+                *px = PremultipliedColorU8::from_rgba(f(px.red()), f(px.green()), f(px.blue()), f(px.alpha()))
+                    .unwrap_or(*px);
+            }
+        }
     }
     // `trayProviderOpticalLayout`
     let ratio = if id == "claude" { 1.0 } else { OPTICAL_RATIO };
@@ -192,36 +259,137 @@ fn paint_provider(target: &mut Pixmap, id: &str, x: f32, y: f32, size: f32, temp
     let (draw_w, draw_h) = (bw as f32 * s, bh as f32 * s);
     let ox = x + (size - draw_w) / 2.0 - bx as f32 * s;
     let oy = y + (size - draw_h) / 2.0 - by as f32 * s;
+    let mut out = Pixmap::new(target.width(), target.height())?;
     let paint = tiny_skia::PixmapPaint { quality: tiny_skia::FilterQuality::Bicubic, ..Default::default() };
-    target.draw_pixmap(0, 0, sample.as_ref(), &paint, Transform::from_row(s, 0.0, 0.0, s, ox, oy), None);
+    out.draw_pixmap(0, 0, sample.as_ref(), &paint, Transform::from_row(s, 0.0, 0.0, s, ox, oy), None);
+    Some(out)
+}
+
+/// `drawProviderImage(ctx, image, x, y, size, contrastHalo, templateColor)`:
+/// with a halo the mark is first painted under a blurred shadow
+/// (`shadowBlur = max(2, round(size * 0.1))`), then painted again.
+pub fn paint_mark(target: &mut Pixmap, id: &str, x: f32, y: f32, size: f32, style: MarkStyle) -> bool {
+    let Some(mark) = painted_mark(target, id, x, y, size, style.ink) else { return false };
+    let paint = tiny_skia::PixmapPaint::default();
+    if let Some(halo) = style.halo {
+        let blur = 2f32.max((size * 0.1).round());
+        if let Some(shadow) = shadow_of(&mark, halo, blur / 2.0) {
+            target.draw_pixmap(0, 0, shadow.as_ref(), &paint, Transform::identity(), None);
+        }
+        target.draw_pixmap(0, 0, mark.as_ref(), &paint, Transform::identity(), None);
+    }
+    target.draw_pixmap(0, 0, mark.as_ref(), &paint, Transform::identity(), None);
     true
+}
+
+/// A canvas shadow: the coverage in `color`, Gaussian-blurred by `sigma`
+/// (three box passes).
+fn shadow_of(mark: &Pixmap, color: Rgba, sigma: f32) -> Option<Pixmap> {
+    let (w, h) = (mark.width() as usize, mark.height() as usize);
+    let mut alpha: Vec<f32> = mark.pixels().iter().map(|p| p.alpha() as f32 / 255.0).collect();
+    // Box width for three passes (`sqrt(12σ²/n + 1)`).
+    let r = (((12.0 * sigma * sigma / 3.0 + 1.0).sqrt() - 1.0) / 2.0).round().max(1.0) as usize;
+    let mut tmp = vec![0.0f32; w * h];
+    for _ in 0..3 {
+        box_blur(&alpha, &mut tmp, w, h, r, true);
+        box_blur(&tmp, &mut alpha, w, h, r, false);
+    }
+    let mut out = Pixmap::new(w as u32, h as u32)?;
+    for (px, a) in out.pixels_mut().iter_mut().zip(alpha) {
+        let a = (a * color.3).clamp(0.0, 1.0);
+        let c = |v: u8| (v as f32 * a).round() as u8;
+        *px = PremultipliedColorU8::from_rgba(c(color.0), c(color.1), c(color.2), (a * 255.0).round() as u8)
+            .unwrap_or(*px);
+    }
+    Some(out)
+}
+
+fn box_blur(src: &[f32], dst: &mut [f32], w: usize, h: usize, r: usize, horizontal: bool) {
+    let (outer, inner) = if horizontal { (h, w) } else { (w, h) };
+    let at = |o: usize, i: usize| if horizontal { o * w + i } else { i * w + o };
+    let norm = 1.0 / (2 * r + 1) as f32;
+    for o in 0..outer {
+        let mut sum = 0.0;
+        for k in 0..=r.min(inner.saturating_sub(1)) {
+            sum += src[at(o, k)];
+        }
+        for i in 0..inner {
+            dst[at(o, i)] = sum * norm;
+            if i + r + 1 < inner {
+                sum += src[at(o, i + r + 1)];
+            }
+            if i >= r {
+                sum -= src[at(o, i - r)];
+            }
+        }
+    }
 }
 
 /// `renderBarsIcon`: the provider mark beside its two bars (primary, then
 /// secondary) — `None` without a selection.
 pub fn bars_icon(selection: &Selection, show_used: bool) -> Option<Pixmap> {
-    let layout = bars_layout(SOURCE_HEIGHT, false);
+    let template = MarkStyle { ink: Some(FILL), halo: None };
+    bars_icon_with(selection, show_used, SOURCE_HEIGHT, &TrayColors::default(), template)
+}
+
+/// `renderBarsIcon(stats, height, picker, colors, options)`.
+pub fn bars_icon_with(
+    selection: &Selection,
+    show_used: bool,
+    height: u32,
+    colors: &TrayColors,
+    mark: MarkStyle,
+) -> Option<Pixmap> {
+    let layout = bars_layout(height, false);
     let mut pixmap = Pixmap::new(layout.width, layout.height)?;
     let id = selection.provider.provider.trim().to_lowercase();
-    paint_provider(&mut pixmap, &id, 0.0, layout.icon_y as f32, layout.icon_size as f32, true);
-    draw_bar(&mut pixmap, &layout, layout.bars_start_y, selection.primary_percent, show_used);
+    paint_mark(&mut pixmap, &id, 0.0, layout.icon_y as f32, layout.icon_size as f32, mark);
+    let adjust = |p: Option<f64>| p.map(|p| if show_used { 100.0 - p } else { p });
+    draw_bar_colored(
+        &mut pixmap,
+        &layout,
+        layout.bars_start_y,
+        adjust(selection.primary_percent),
+        colors.track,
+        colors.fill,
+    );
     let second_y = layout.bars_start_y + layout.bar_height + layout.bar_gap;
-    draw_bar(&mut pixmap, &layout, second_y, selection.secondary_percent, show_used);
+    draw_bar_colored(&mut pixmap, &layout, second_y, adjust(selection.secondary_percent), colors.track, colors.fill);
     Some(pixmap)
 }
 
 /// `renderAllSessionsIcon`: one tool keeps its canonical pair (with its
 /// mark); two tools draw bars only, one lane each.
 pub fn all_sessions_icon(picks: &[ConfiguredPick], show_used: bool) -> Option<Pixmap> {
+    let template = MarkStyle { ink: Some(FILL), halo: None };
+    all_sessions_icon_with(picks, show_used, SOURCE_HEIGHT, &TrayColors::default(), template)
+}
+
+/// `renderAllSessionsIcon(stats, height, configOrder, colors, options)`.
+pub fn all_sessions_icon_with(
+    picks: &[ConfiguredPick],
+    show_used: bool,
+    height: u32,
+    colors: &TrayColors,
+    mark: MarkStyle,
+) -> Option<Pixmap> {
     match picks {
         [] => None,
-        [one] => bars_icon(&one.selection, show_used),
+        [one] => bars_icon_with(&one.selection, show_used, height, colors, mark),
         [first, second, ..] => {
-            let layout = bars_layout(SOURCE_HEIGHT, true);
+            let layout = bars_layout(height, true);
             let mut pixmap = Pixmap::new(layout.width, layout.height)?;
-            draw_bar(&mut pixmap, &layout, layout.bars_start_y, first.remaining, show_used);
+            let adjust = |p: Option<f64>| p.map(|p| if show_used { 100.0 - p } else { p });
+            draw_bar_colored(
+                &mut pixmap,
+                &layout,
+                layout.bars_start_y,
+                adjust(first.remaining),
+                colors.track,
+                colors.fill,
+            );
             let second_y = layout.bars_start_y + layout.bar_height + layout.bar_gap;
-            draw_bar(&mut pixmap, &layout, second_y, second.remaining, show_used);
+            draw_bar_colored(&mut pixmap, &layout, second_y, adjust(second.remaining), colors.track, colors.fill);
             Some(pixmap)
         }
     }

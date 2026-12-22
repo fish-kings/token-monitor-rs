@@ -24,13 +24,21 @@ vm.runInNewContext(code, sandbox, { filename: src });
 const api = sandbox.module.exports;
 if (!api || !api.MESSAGES || !api.LANGUAGE_OPTIONS) throw new Error(`${src}: unexpected i18n.js shape`);
 
+// Keys that exist only in the rewrite (no upstream message); their current
+// translations are carried over from the existing files.
+const RS_ONLY_KEYS = ['settings.appUpdate.noSource'];
+
 fs.mkdirSync(outDir, { recursive: true });
 const codes = api.LANGUAGE_OPTIONS.map((o) => o.value).filter((v) => v !== 'auto');
 for (const code of codes) {
-  const messages = api.MESSAGES[code];
-  if (!messages) throw new Error(`no dictionary for ${code}`);
+  const upstream = api.MESSAGES[code];
+  if (!upstream) throw new Error(`no dictionary for ${code}`);
+  const file = path.join(outDir, `${code}.json`);
+  const previous = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : {};
+  const messages = { ...upstream };
+  for (const key of RS_ONLY_KEYS) if (key in previous && !(key in messages)) messages[key] = previous[key];
   // Sort keys so regenerations diff cleanly.
   const sorted = Object.fromEntries(Object.keys(messages).sort().map((k) => [k, String(messages[k])]));
-  fs.writeFileSync(path.join(outDir, `${code}.json`), JSON.stringify(sorted, null, 2) + '\n');
+  fs.writeFileSync(file, JSON.stringify(sorted, null, 2) + '\n');
   console.log(`${code}: ${Object.keys(sorted).length} keys`);
 }

@@ -815,6 +815,7 @@
   "settings.appUpdate.latest": "最新版本",
   "settings.appUpdate.latestWithStatus": "v{version}（{status}）",
   "settings.appUpdate.metadataError": "暫時無法取得更新資訊",
+  "settings.appUpdate.noSource": "尚未設定更新來源。請設定 appUpdateRepo（owner/name）以檢查此 App 的 GitHub 發行版本。",
   "settings.appUpdate.olderReleases": "在 GitHub 查看更早的版本",
   "settings.appUpdate.rateLimited": "GitHub 請求額度已用完，請稍後再試",
   "settings.appUpdate.ready": "更新已準備好，重啟即可安裝。",

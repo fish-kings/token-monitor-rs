@@ -1,16 +1,16 @@
 //! Floating-bubble preferences (upstream `settings/defaults.mts` +
 //! `windowPreferences.mts`): `floatingBubbleEnabled`, `floatingBubbleTrigger`,
-//! `floatingBubbleContent` and `floatingBubbleBounds`.
+//! `floatingBubbleContent`, `floatingBubbleCustomLayout` and
+//! `floatingBubbleBounds`.
 //!
 //! `floatingBubbleBounds` is read from the rewrite's own `rs-settings.json`
-//! only, like `windowBounds`. `floatingBubbleCustomLayout` belongs to the
-//! tray composer, which is not ported; it is neither read nor written (a
-//! saved `custom` content shows the Σ fallback, as upstream does while a
-//! layout cannot be drawn).
+//! only, like `windowBounds`. `floatingBubbleCustomLayout` is normalized
+//! like upstream (`normalizeTrayLayout`) and drawn by the `custom` content.
 
 use serde_json::{Map, Value, json};
 
 use super::geometry::Rect;
+use crate::native::tray_layout;
 use crate::settings::window::{TRAY_CONTENTS, parse_boolean};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -21,13 +21,21 @@ pub struct FloatingBubbleSettings {
     pub trigger: String,
     /// `floatingBubbleContent`: a tray content value, default `icon`.
     pub content: String,
+    /// `floatingBubbleCustomLayout` (normalized; default: the app mark).
+    pub custom_layout: Value,
     /// `floatingBubbleBounds`: the collapsed bubble's last rectangle.
     pub bounds: Option<Rect>,
 }
 
 impl Default for FloatingBubbleSettings {
     fn default() -> Self {
-        FloatingBubbleSettings { enabled: false, trigger: "click".into(), content: "icon".into(), bounds: None }
+        FloatingBubbleSettings {
+            enabled: false,
+            trigger: "click".into(),
+            content: "icon".into(),
+            custom_layout: tray_layout::default_layout(),
+            bounds: None,
+        }
     }
 }
 
@@ -60,6 +68,7 @@ impl FloatingBubbleSettings {
                 "click".into()
             },
             content: normalize_content(get("floatingBubbleContent").and_then(Value::as_str).unwrap_or("")).into(),
+            custom_layout: tray_layout::normalize_layout(get("floatingBubbleCustomLayout")),
             bounds: None,
         }
     }
@@ -68,6 +77,7 @@ impl FloatingBubbleSettings {
         out.insert("floatingBubbleEnabled".into(), json!(self.enabled));
         out.insert("floatingBubbleTrigger".into(), json!(self.trigger));
         out.insert("floatingBubbleContent".into(), json!(self.content));
+        out.insert("floatingBubbleCustomLayout".into(), self.custom_layout.clone());
         out.insert(
             "floatingBubbleBounds".into(),
             match &self.bounds {

@@ -1,4 +1,4 @@
-//! Window-server calls for the bubble and the main window it replaces
+//! Window-server calls for the main window while it is the bubble
 //! (macOS, objc2), in the y-down global DIP space of
 //! [`crate::edge_dock::native`]. Other platforms get inert fallbacks.
 
@@ -31,6 +31,7 @@ pub fn display_matching(bounds: &Rect, displays: &[Display]) -> Option<Display> 
 #[cfg(target_os = "macos")]
 mod imp {
     use super::Rect;
+    use crate::native::window_behavior::Profile;
     use objc2::msg_send;
     use objc2::rc::Retained;
     use objc2::runtime::AnyObject;
@@ -86,24 +87,12 @@ mod imp {
             }
         }
 
-        pub fn set_alpha(&self, alpha: f64) {
-            unsafe {
-                let _: () = msg_send![&*self.0, setAlphaValue: alpha];
-            }
-        }
-
         pub fn is_visible(&self) -> bool {
             unsafe { msg_send![&*self.0, isVisible] }
         }
 
         pub fn is_key(&self) -> bool {
             unsafe { msg_send![&*self.0, isKeyWindow] }
-        }
-
-        pub fn order_out(&self) {
-            unsafe {
-                let _: () = msg_send![&*self.0, orderOut: std::ptr::null_mut::<AnyObject>()];
-            }
         }
 
         /// Shown without activating the app (`showInactive`).
@@ -113,27 +102,80 @@ mod imp {
             }
         }
 
-        /// The bubble's chrome: the window level of its window behaviour,
-        /// every Space, no shadow, and the 17px radius
-        /// (`--floating-bubble-radius`) clipping the native blur too.
-        pub fn prepare_bubble(&self, floating: bool, radius: f64) {
+        /// `applyBubbleProfile` + the collapsed material radius: pinned to the
+        /// handle size, not resizable, always on top at the floating level, on
+        /// every Space; the layer clips the blur to the 17px pill
+        /// (`nativeMaterialOptions` radius while collapsed). Returns the
+        /// layer's previous (radius, masks) for [`Self::restore_widget`].
+        pub fn apply_bubble_profile(&self, size: (f64, f64), radius: f64) -> (f64, bool) {
             unsafe {
-                let level: isize = if floating { 3 } else { 0 };
-                let _: () = msg_send![&*self.0, setLevel: level];
-                let _: () = msg_send![&*self.0, setHasShadow: false];
-                let _: () = msg_send![&*self.0, setOpaque: false];
-                // CanJoinAllSpaces | FullScreenAuxiliary | IgnoresCycle
-                let behavior: usize = 1 | (1 << 8) | (1 << 6);
-                let _: () = msg_send![&*self.0, setCollectionBehavior: behavior];
-                let view: *mut AnyObject = msg_send![&*self.0, contentView];
-                if !view.is_null() {
-                    let _: () = msg_send![view, setWantsLayer: true];
-                    let layer: *mut AnyObject = msg_send![view, layer];
-                    if !layer.is_null() {
-                        let _: () = msg_send![layer, setCornerRadius: radius];
-                        let _: () = msg_send![layer, setMasksToBounds: true];
-                    }
+                let s = NSSize::new(size.0.max(1.0), size.1.max(1.0));
+                let _: () = msg_send![&*self.0, setContentMinSize: s];
+                let _: () = msg_send![&*self.0, setContentMaxSize: s];
+                self.set_resizable(false);
+                let _: () = msg_send![&*self.0, setLevel: 3isize];
+                let previous = self.layer_radius();
+                self.set_layer_radius(radius, true);
+                previous
+            }
+        }
+
+        /// `restoreFloatingBubbleWindow(win, bounds, WINDOW_LIMITS)` then
+        /// `applyWindowSettings()`: unlock first, restore the limits, then the
+        /// bounds, then the widget profile and the expanded radius.
+        pub fn restore_widget(&self, bounds: Rect, limits: (f64, f64, f64, f64), profile: Profile, layer: (f64, bool)) {
+            unsafe {
+                self.set_resizable(true);
+                let _: () = msg_send![&*self.0, setContentMinSize: NSSize::new(limits.0, limits.1)];
+                let _: () = msg_send![&*self.0, setContentMaxSize: NSSize::new(limits.2, limits.3)];
+                self.set_frame(bounds);
+                self.set_layer_radius(layer.0, layer.1);
+                // `applyWidgetProfile`
+                let _: () = msg_send![&*self.0, setLevel: if profile.always_on_top { 3isize } else { 0isize }];
+                let _: () = msg_send![&*self.0, setMovable: profile.draggable];
+                self.set_resizable(profile.resizable);
+                let _: () = msg_send![&*self.0, setIgnoresMouseEvents: profile.mouse_passthrough];
+            }
+        }
+
+        fn set_resizable(&self, resizable: bool) {
+            const RESIZABLE: usize = 1 << 3;
+            unsafe {
+                let mask: usize = msg_send![&*self.0, styleMask];
+                let next = if resizable { mask | RESIZABLE } else { mask & !RESIZABLE };
+                if next != mask {
+                    let _: () = msg_send![&*self.0, setStyleMask: next];
                 }
+            }
+        }
+
+        fn layer(&self) -> *mut AnyObject {
+            unsafe {
+                let view: *mut AnyObject = msg_send![&*self.0, contentView];
+                if view.is_null() {
+                    return std::ptr::null_mut();
+                }
+                let _: () = msg_send![view, setWantsLayer: true];
+                msg_send![view, layer]
+            }
+        }
+
+        fn layer_radius(&self) -> (f64, bool) {
+            let layer = self.layer();
+            if layer.is_null() {
+                return (0.0, false);
+            }
+            unsafe { (msg_send![layer, cornerRadius], msg_send![layer, masksToBounds]) }
+        }
+
+        fn set_layer_radius(&self, radius: f64, masks: bool) {
+            let layer = self.layer();
+            if layer.is_null() {
+                return;
+            }
+            unsafe {
+                let _: () = msg_send![layer, setCornerRadius: radius];
+                let _: () = msg_send![layer, setMasksToBounds: masks];
             }
         }
     }
@@ -142,6 +184,7 @@ mod imp {
 #[cfg(not(target_os = "macos"))]
 mod imp {
     use super::Rect;
+    use crate::native::window_behavior::Profile;
 
     #[derive(Clone)]
     pub struct NativeWindow;
@@ -153,16 +196,19 @@ mod imp {
             Rect::default()
         }
         pub fn set_frame(&self, _: Rect) {}
-        pub fn set_alpha(&self, _: f64) {}
         pub fn is_visible(&self) -> bool {
             true
         }
         pub fn is_key(&self) -> bool {
             false
         }
-        pub fn order_out(&self) {}
         pub fn order_front_inactive(&self) {}
-        pub fn prepare_bubble(&self, _: bool, _: f64) {}
+        pub fn apply_bubble_profile(&self, _: (f64, f64), _: f64) -> (f64, bool) {
+            (0.0, false)
+        }
+        pub fn restore_widget(&self, bounds: Rect, _: (f64, f64, f64, f64), _: Profile, _: (f64, bool)) {
+            self.set_frame(bounds);
+        }
     }
 }
 

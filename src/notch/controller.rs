@@ -114,6 +114,67 @@ pub struct NotchController {
     viewport_display: Option<String>,
     hit: Option<HitCache>,
     effects: Vec<Effect>,
+    /// A scrolled-away summary stays hidden until a scroll down or an open.
+    summary_dismissed: bool,
+    scroll: ScrollGesture,
+    reduced_motion: bool,
+}
+
+/// `SCROLL_GESTURE_*`: one action per vertical swipe, with Lethargy-style
+/// momentum rejection (`scrollRearms`).
+const SCROLL_GESTURE_GAP_MS: f64 = 250.0;
+const SCROLL_GESTURE_DISTANCE: f64 = 24.0;
+const SCROLL_REVERSAL_MIN: f64 = 4.0;
+const SCROLL_DECAY: f64 = 0.5;
+const SCROLL_RISE: f64 = 3.0;
+const SCROLL_RISE_MIN: f64 = 8.0;
+/// `NOTCH_BAND_HEIGHT`
+const NOTCH_BAND_HEIGHT: f64 = 34.0;
+
+#[derive(Debug, Clone, Copy)]
+struct ScrollGesture {
+    at: f64,
+    travel: f64,
+    done: bool,
+    natural: bool,
+    direction: f64,
+    peak: f64,
+    decayed: bool,
+    low: f64,
+}
+
+impl Default for ScrollGesture {
+    fn default() -> Self {
+        ScrollGesture {
+            at: f64::NEG_INFINITY,
+            travel: 0.0,
+            done: false,
+            natural: true,
+            direction: 0.0,
+            peak: 0.0,
+            decayed: false,
+            low: f64::INFINITY,
+        }
+    }
+}
+
+impl ScrollGesture {
+    /// `scrollRearms(hand)`: after an action the stream must decay to half
+    /// its peak before a rise can count; a reversal always rearms.
+    fn rearms(&mut self, hand: f64) -> bool {
+        let size = hand.abs();
+        if hand.signum() == -self.direction && size >= SCROLL_REVERSAL_MIN {
+            return true;
+        }
+        self.peak = self.peak.max(size);
+        if !self.decayed {
+            self.decayed = size <= self.peak * SCROLL_DECAY;
+            self.low = size;
+            return false;
+        }
+        self.low = self.low.min(size);
+        size >= (self.low * SCROLL_RISE).max(self.low + SCROLL_RISE_MIN)
+    }
 }
 
 impl NotchController {
@@ -144,6 +205,9 @@ impl NotchController {
             viewport_display: None,
             hit: None,
             effects: Vec::new(),
+            summary_dismissed: false,
+            scroll: ScrollGesture::default(),
+            reduced_motion: false,
         }
     }
 
@@ -165,7 +229,6 @@ impl NotchController {
         self.full_screen
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn moving(&self) -> bool {
         self.motion.is_some()
     }
@@ -176,7 +239,7 @@ impl NotchController {
 
     /// `summaryVisible()`
     pub fn summary_visible(&self) -> bool {
-        self.has_summary && (!self.full_screen || self.expanded)
+        self.has_summary && (!(self.full_screen || self.summary_dismissed) || self.expanded)
     }
 
     /// Whether the summary waits for its first measurement (the window stays
@@ -242,6 +305,10 @@ impl NotchController {
         }
         let zoom_changed = settings.zoom() != self.settings.zoom();
         self.settings = settings;
+        // Turning swipes off, or the mode they need, brings a hidden summary back.
+        if self.summary_dismissed && !self.vertical_swipes_enabled() {
+            self.summary_dismissed = false;
+        }
         if zoom_changed {
             self.summary_measured = false;
         }
@@ -511,8 +578,22 @@ impl NotchController {
             started: now,
             duration: spring_duration(spring, velocity),
         };
+        let duration = motion.duration;
         self.motion = Some(motion);
         self.paint(l, from, from_progress, from_height, from_summary, from_box);
+        // `prefersReducedMotion`: land at once.
+        if self.reduced_motion {
+            self.advance(now + duration);
+        }
+    }
+
+    /// `prefersReducedMotion()` (System Settings → Accessibility).
+    pub fn set_reduced_motion(&mut self, value: bool) {
+        self.reduced_motion = value;
+    }
+
+    pub fn settings_reduced_motion(&self) -> bool {
+        self.reduced_motion
     }
 
     /// `advanceMotion(elapsed)`: the frame at `now`.
@@ -563,6 +644,7 @@ impl NotchController {
         self.leave_at = None;
         if value {
             self.peeked = false;
+            self.summary_dismissed = false;
         }
         let Some(current) = self.layout() else { return };
         if self.layout_key.as_ref() != Some(&current) {
@@ -600,6 +682,87 @@ impl NotchController {
             self.refresh_layout(now);
         } else {
             self.animate_shell(&current, now);
+        }
+    }
+
+    /// `verticalSwipesEnabled`: open/close gestures in click-to-open mode.
+    fn vertical_swipes_enabled(&self) -> bool {
+        self.settings.swipe_gestures && self.settings.hover_action == "peek"
+    }
+
+    /// `setSummaryDismissed`
+    fn set_summary_dismissed(&mut self, value: bool, now: f64) {
+        if self.summary_dismissed == value {
+            return;
+        }
+        self.summary_dismissed = value;
+        self.haptic();
+        self.refresh_layout(now);
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn summary_dismissed(&self) -> bool {
+        self.summary_dismissed
+    }
+
+    /// `wheeled(event)`: down steps closed → summary → panel, up steps back.
+    /// `delta_y` follows the page (`WheelEvent.deltaY`); `natural` is the
+    /// system scrolling direction. The open panel only takes the gesture on
+    /// its band, so lists and the limits strip keep theirs.
+    pub fn wheel(&mut self, delta_x: f64, delta_y: f64, point: Point, natural: bool, now: f64) {
+        if !self.vertical_swipes_enabled() || !delta_x.is_finite() || !delta_y.is_finite() {
+            return;
+        }
+        if now - self.scroll.at > SCROLL_GESTURE_GAP_MS {
+            self.scroll = ScrollGesture { at: now, natural, ..ScrollGesture::default() };
+        }
+        self.scroll.at = now;
+        if delta_y.abs() <= delta_x.abs() {
+            return;
+        }
+        let hand = if self.scroll.natural { -delta_y } else { delta_y };
+        if self.scroll.done {
+            if !self.scroll.rearms(hand) {
+                return;
+            }
+            self.scroll = ScrollGesture { at: now, natural: self.scroll.natural, ..ScrollGesture::default() };
+        }
+        let Some(current) = self.layout() else { return };
+        let band = Rect::new(
+            current.open.x,
+            current.open.y,
+            current.open.width,
+            if current.geometry.notched && current.geometry.gap_width > 0.0 {
+                current.geometry.height
+            } else {
+                NOTCH_BAND_HEIGHT * self.zoom()
+            },
+        );
+        let on_band = crate::edge_dock::geometry::rect_contains(Some(&band), point);
+        if !self.shell_contains(&current, point) || (self.expanded && !on_band) {
+            self.scroll.travel = 0.0;
+            return;
+        }
+        self.scroll.travel += hand;
+        if self.scroll.travel.abs() < SCROLL_GESTURE_DISTANCE {
+            return;
+        }
+        let down = self.scroll.travel > 0.0;
+        self.scroll.done = true;
+        self.scroll.direction = if down { 1.0 } else { -1.0 };
+        self.scroll.peak = hand.abs();
+        self.scroll.decayed = false;
+        self.scroll.low = f64::INFINITY;
+        if self.expanded {
+            if !down {
+                self.set_expanded(false, now);
+            }
+        } else if down && self.summary_dismissed && self.has_summary {
+            self.set_summary_dismissed(false, now);
+        } else if down {
+            self.set_expanded(true, now);
+        } else if self.has_summary && !self.summary_dismissed && !self.full_screen {
+            self.set_summary_dismissed(true, now);
         }
     }
 
@@ -856,6 +1019,45 @@ mod tests {
         c.set_full_screen(false, 20.0);
         c.set_full_screen(true, 30.0);
         assert!(!c.full_screen(), "the switch turns quiet mode off");
+    }
+
+    // notch.test.js: vertical swipes open, close, dismiss and restore.
+    #[::core::prelude::v1::test]
+    fn vertical_swipes_step_through_the_states() {
+        let mut c = controller("peek");
+        let on = Point { x: 735.5, y: 5.0 };
+        // Fingers toward the user (natural: negative page deltaY).
+        c.wheel(0.0, -30.0, on, true, 0.0);
+        assert!(c.expanded());
+        c.wheel(0.0, -30.0, on, true, 10.0);
+        assert!(c.expanded(), "one swipe acts once");
+        c.wheel(0.0, 30.0, on, true, 400.0);
+        assert!(!c.expanded(), "up on the band closes");
+        settle(&mut c, 400.0);
+        c.wheel(0.0, 30.0, on, true, 1000.0);
+        assert!(c.summary_dismissed() && !c.summary_visible());
+        c.wheel(0.0, -30.0, on, true, 1500.0);
+        assert!(!c.summary_dismissed() && !c.expanded());
+        // Open mode has no vertical gestures.
+        let mut o = controller("open");
+        o.wheel(0.0, -30.0, on, true, 0.0);
+        assert!(!o.expanded());
+        // Horizontal and small travel do nothing.
+        let mut h = controller("peek");
+        h.wheel(40.0, -30.0, on, true, 0.0);
+        h.wheel(0.0, -10.0, on, true, 10.0);
+        assert!(!h.expanded());
+    }
+
+    #[::core::prelude::v1::test]
+    fn momentum_cannot_act_twice() {
+        let mut g = ScrollGesture { direction: 1.0, peak: 20.0, low: f64::INFINITY, ..Default::default() };
+        assert!(!g.rearms(18.0));
+        assert!(!g.rearms(9.0), "decaying");
+        assert!(!g.rearms(8.0));
+        assert!(g.rearms(30.0), "a rise well above the decayed stream");
+        let mut r = ScrollGesture { direction: 1.0, ..Default::default() };
+        assert!(r.rearms(-5.0), "a reversal");
     }
 
     #[::core::prelude::v1::test]

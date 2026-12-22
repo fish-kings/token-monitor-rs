@@ -815,6 +815,7 @@
   "settings.appUpdate.latest": "Latest",
   "settings.appUpdate.latestWithStatus": "v{version} ({status})",
   "settings.appUpdate.metadataError": "Update information is temporarily unavailable",
+  "settings.appUpdate.noSource": "No update source configured. Set appUpdateRepo (owner/name) to check this app's GitHub releases.",
   "settings.appUpdate.olderReleases": "Older releases on GitHub",
   "settings.appUpdate.rateLimited": "GitHub request limit reached. Try again later.",
   "settings.appUpdate.ready": "Update ready. Restart to install.",

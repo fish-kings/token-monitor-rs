@@ -998,6 +998,10 @@ fn text_width(window: &Window, text: &str, font: Font, size: Pixels) -> Pixels {
 impl Render for TokenMonitor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_limits_demand();
+        // M7d: while collapsed, the main window is the floating bubble.
+        if let Some(pill) = crate::floating_bubble::collapsed_root(cx) {
+            return pill;
+        }
         let body: AnyElement =
             if self.settings_open { self.render_settings_panel(cx) } else { self.render_view_body(cx) };
         let total =
@@ -1041,5 +1045,6 @@ impl Render for TokenMonitor {
                     },
                 )),
             )
+            .into_any_element()
     }
 }

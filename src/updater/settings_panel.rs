@@ -12,16 +12,6 @@ use crate::i18n::{t, t_with};
 use crate::settings_panel::controls::{item_desc, page_card, settings_item, switch};
 use crate::theme::{self, alpha};
 
-/// Copy for the rewrite-only "no release source" state (no upstream key);
-/// `settings.appUpdate.noSource` wins once a locale defines it.
-const NO_SOURCE_FALLBACK: &str =
-    "No update source configured. Set appUpdateRepo (owner/name) to check this app's GitHub releases.";
-
-fn t_or(key: &str, fallback: &str) -> SharedString {
-    let text = t(key);
-    if text.as_ref() == key { fallback.to_string().into() } else { text }
-}
-
 /// `compactAge(value)`
 pub fn compact_age(value: &str, now: chrono::DateTime<chrono::Utc>) -> String {
     let Ok(at) = chrono::DateTime::parse_from_rfc3339(value) else { return String::new() };
@@ -189,7 +179,8 @@ impl TokenMonitor {
         .child(item_desc(t("settings.appUpdate.automaticUnsupported")));
 
         let message: Option<(SharedString, bool)> = if !has_source {
-            Some((t_or("settings.appUpdate.noSource", NO_SOURCE_FALLBACK), false))
+            // The rewrite's own "no release source" state (a rewrite-only key).
+            Some((t("settings.appUpdate.noSource"), false))
         } else if let Some((kind, _)) = &last_error {
             let error = t(release::error_message_key(*kind));
             let age = s.last_checked_at.as_deref().map(|at| compact_age(at, now)).unwrap_or_default();

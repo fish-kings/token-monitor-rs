@@ -1,4 +1,5 @@
-//! The pill (`#floatingBubbleTab` + `.floating-bubble-tab` CSS): a 34px-high
+//! The pill (`#floatingBubbleTab` + `.floating-bubble-tab` CSS), the main
+//! window's whole content while collapsed: a 34px-high
 //! rounded glass tab showing Σ, the tray text or the limit bars. Press and
 //! drag moves it (4px threshold); a click without movement expands the
 //! widget; with the hover trigger, resting on it peeks the widget.
@@ -18,7 +19,6 @@ pub struct BubbleView {
     bubble: Entity<FloatingBubble>,
     /// The last content size reported to the controller.
     reported: Option<(f64, f64)>,
-    glass: Option<bool>,
     /// Where the press started, in this window's coordinates.
     down_at: Option<gpui_kit::Point<Pixels>>,
     _observe: Subscription,
@@ -27,7 +27,7 @@ pub struct BubbleView {
 impl BubbleView {
     pub fn new(bubble: Entity<FloatingBubble>, cx: &mut Context<Self>) -> Self {
         let observe = cx.observe(&bubble, |_, _, cx| cx.notify());
-        BubbleView { bubble, reported: None, glass: None, down_at: None, _observe: observe }
+        BubbleView { bubble, reported: None, down_at: None, _observe: observe }
     }
 
     fn report_size(&mut self, width: f64, cx: &mut Context<Self>) {
@@ -52,15 +52,8 @@ impl BubbleView {
 
 impl Render for BubbleView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The main window keeps its own material (Appearance → System Glass).
         let monitor_glass = self.bubble.read(cx).native_glass(cx);
-        if self.glass != Some(monitor_glass) {
-            self.glass = Some(monitor_glass);
-            window.set_background_appearance(if monitor_glass {
-                WindowBackgroundAppearance::Blurred
-            } else {
-                WindowBackgroundAppearance::Transparent
-            });
-        }
         let content = self.bubble.read(cx).content.clone();
         let dragging = self.bubble.read(cx).drag.is_some_and(|d| d.moved);
         let font = Font { family: theme::ui_font(), weight: FontWeight::BOLD, ..Font::default() };

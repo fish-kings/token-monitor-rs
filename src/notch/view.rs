@@ -13,6 +13,7 @@ use super::data::{
     breakdown_rows, fit_summary_items, month_long, weekday_narrow,
 };
 use super::geometry::{Slots, metrics as m};
+use super::number_roll::{self, Rolls};
 use super::window::NotchState;
 use crate::edge_dock::shapes::Cmd;
 use crate::i18n::{t, t_with};
@@ -54,16 +55,22 @@ impl Ink {
     }
 }
 
+/// Draws a reading through [`number_roll`]: `(key, text, value, format,
+/// font size, animate)`.
+type Roller<'a> = dyn Fn(&str, &str, Option<f64>, &dyn Fn(f64) -> String, f32, bool) -> AnyElement + 'a;
+
 pub struct NotchView {
     state: Entity<NotchState>,
     reported: Option<Slots>,
+    rolls: std::cell::RefCell<Rolls>,
+    wave_bars: Vec<super::native::WaveBar>,
     _observe: Subscription,
 }
 
 impl NotchView {
     pub fn new(state: Entity<NotchState>, cx: &mut Context<Self>) -> Self {
         let observe = cx.observe(&state, |_, _, cx| cx.notify());
-        NotchView { state, reported: None, _observe: observe }
+        NotchView { state, reported: None, rolls: Default::default(), wave_bars: Vec::new(), _observe: observe }
     }
 }
 
@@ -133,14 +140,33 @@ fn client_color(id: &str) -> Rgba {
     crate::ui::vendor_fill(id)
 }
 
-/// `.notch-wave`: five static bars.
-fn wave(scale: f32, accent: Rgba) -> Div {
-    div()
-        .flex()
-        .items_center()
-        .gap(px(2.5 * scale))
-        .h(px(16. * scale))
-        .children(WAVE.iter().map(|h| div().w(px(3. * scale)).h(px(h * scale)).rounded(px(2.)).bg(accent)))
+/// `fitTokenFigure(number, size)`: the font size at which a tabular
+/// figure fits `width` CSS px (never below 18px).
+fn fit_figure(text: &str, size: f32, width: f32) -> f32 {
+    // Tabular digits are about .6em; separators about .3em.
+    let em: f32 = text.chars().map(|c| if c.is_ascii_digit() { 0.6 } else { 0.3 }).sum();
+    let natural = em * size;
+    if natural <= width || natural <= 0. { size } else { (size * width / natural).floor().max(18.) }
+}
+
+/// `relativeAgo`: "now", minutes, hours or days ago.
+fn relative_ago(ms: i64) -> String {
+    if ms <= 0 {
+        return String::new();
+    }
+    let now = chrono::Utc::now().timestamp_millis();
+    let minutes = ((now - ms).max(0) as f64 / 60_000.0).round() as i64;
+    if minutes < 1 {
+        return t("edgeDock.agoNow").to_string();
+    }
+    if minutes < 60 {
+        return t_with("edgeDock.agoMinutes", &[("count", &minutes.to_string())]).to_string();
+    }
+    let hours = (minutes as f64 / 60.0).round() as i64;
+    if hours < 24 {
+        return t_with("edgeDock.agoHours", &[("count", &hours.to_string())]).to_string();
+    }
+    t_with("edgeDock.agoDays", &[("count", &((hours as f64 / 24.0).round() as i64).to_string())]).to_string()
 }
 
 fn tokens(value: u64) -> String {
@@ -304,13 +330,33 @@ impl Render for NotchView {
             .font_family(theme::ui_font())
             .text_color(ink.text)
             .child(shell);
-        if let Some(summary) = data.summary.as_ref().filter(|_| summary_visible) {
-            let (left, right) = self.measure(summary, &layout, window, cx);
-            root = root.child(render_summary(summary, &left, &right, &layout, &frame, ink, notched));
+        let measured = data.summary.as_ref().filter(|_| summary_visible).map(|s| self.measure(s, &layout, window, cx));
+        let reduced = self.state.read(cx).ctrl.settings_reduced_motion();
+        let mode = settings.number_animation;
+        self.rolls.borrow_mut().begin_frame();
+        let rolls = &self.rolls;
+        let roller = |key: &str, text: &str, value: Option<f64>, format: &dyn Fn(f64) -> String, size: f32, animate: bool| {
+            let count_ms = if key.starts_with("summary:") { number_roll::SUMMARY_COUNT_MS } else { number_roll::DURATION_MS };
+            let reading = rolls.borrow_mut().reading(key, text, value, mode, count_ms, animate && !reduced, format);
+            number_roll::render(reading, size)
+        };
+        let native_wave = self.state.read(cx).native_wave_active();
+        NATIVE_WAVE.with(|n| n.set(native_wave));
+        // Bars are collected during prepaint and reported next frame.
+        let bars = WAVE_BARS.with(|w| std::mem::take(&mut *w.borrow_mut()));
+        if bars != self.wave_bars {
+            self.wave_bars = bars.clone();
+            let state = self.state.clone();
+            cx.defer(move |cx| state.update(cx, |s, _| s.set_wave_bars(bars)));
         }
+        if let (Some(summary), Some((left, right))) = (data.summary.as_ref().filter(|_| summary_visible), measured) {
+            let animate = !expanded && self.reported.is_some();
+            root = root.child(render_summary(summary, &left, &right, &layout, &frame, ink, notched, &roller, animate, reduced));
+        }
+        let mut moving = false;
         if frame.progress > 0.0 || expanded {
             let state = self.state.clone();
-            root = root.child(render_body(
+            let (body, animating) = render_body(
                 &data,
                 &layout,
                 &frame,
@@ -321,11 +367,31 @@ impl Render for NotchView {
                 refreshing,
                 show_used,
                 state,
-            ));
+                &roller,
+                expanded,
+                reduced,
+            );
+            moving = animating;
+            root = root.child(body);
+        }
+        self.rolls.borrow_mut().end_frame();
+        // Keep painting while numbers roll, pages move or the wave runs.
+        let wave_running = !reduced
+            && data.summary.as_ref().is_some_and(|s| {
+                s.items.iter().any(|i| matches!(i, SummaryItem::Activity { running: 1, waiting: 0, .. }))
+            });
+        if self.rolls.borrow().animating() || moving || (wave_running && !expanded && !native_wave) || (expanded && data.panel.sessions.iter().any(|s| s.running())) {
+            window.request_animation_frame();
         }
         let state = self.state.clone();
+        let wheel_state = self.state.clone();
         root.on_mouse_down(MouseButton::Left, move |_, _, cx| {
             state.update(cx, |s, cx| s.press(cx));
+        })
+        .on_scroll(move |e: &ScrollEvent, window, cx| {
+            // DOM `deltaY`: positive scrolls content down.
+            let d = e.delta.pixel_delta(window.line_height());
+            wheel_state.update(cx, |s, cx| s.wheel(-f64::from(f32::from(d.x)), -f64::from(f32::from(d.y)), cx));
         })
         .into_any_element()
     }
@@ -342,6 +408,10 @@ fn summary_part(
     session_only: bool,
     multi: bool,
     automatic_alert: bool,
+    roll: &Roller,
+    key: String,
+    animate: bool,
+    reduced: bool,
 ) -> AnyElement {
     match item {
         SummaryItem::Icon { provider, limit } => {
@@ -358,7 +428,7 @@ fn summary_part(
                 mark(provider, 17. * scale, ink)
             }
         }
-        SummaryItem::Text { text, unit, alert, available } => div()
+        SummaryItem::Text { text, unit, alert, available, measure } => div()
             .flex()
             .items_baseline()
             .font_family(theme::display_font())
@@ -374,7 +444,11 @@ fn summary_part(
                     } else {
                         theme::alpha(ink.overlay, 0.32)
                     })
-                    .child(text.clone()),
+                    .child({
+                        let m = *measure;
+                        let format = move |v: f64| m.map_or_else(String::new, |m| m.format(v));
+                        roll(&key, text, measure.map(|m| m.value), &format, 12. * scale, animate)
+                    }),
             )
             .when_some(*unit, |el, u| {
                 el.child(
@@ -408,7 +482,23 @@ fn summary_part(
         SummaryItem::Activity { running, waiting, provider } => {
             let accent = client_color(provider);
             if *running == 1 && *waiting == 0 {
-                return wave(scale, accent).into_any_element();
+                return summary_wave(scale, accent, !reduced).into_any_element();
+            }
+            if !session_only && *running == 0 {
+                // `.notch-activity-waiting`
+                return div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4. * scale))
+                    .when(*waiting > 0, |el| el.child(waiting_dot(scale)))
+                    .child(
+                        div()
+                            .text_size(px(12. * scale))
+                            .font_family(theme::display_font())
+                            .text_color(theme::yellow())
+                            .child(t("notch.waiting")),
+                    )
+                    .into_any_element();
             }
             let count = div()
                 .font_family(theme::display_font())
@@ -418,12 +508,19 @@ fn summary_part(
                 .text_color(if session_only && !multi { accent } else { ink.text })
                 .child(running.to_string());
             if session_only {
-                count.into_any_element()
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6. * scale))
+                    .when(*running > 0, |el| el.child(count))
+                    .when(*waiting > 0, |el| el.child(waiting_badge(*waiting, scale)))
+                    .into_any_element()
             } else {
                 div()
                     .flex()
-                    .items_baseline()
+                    .items_center()
                     .gap(px(4. * scale))
+                    .when(*waiting > 0, |el| el.child(waiting_dot(scale)))
                     .child(count)
                     .child(
                         div()
@@ -438,6 +535,57 @@ fn summary_part(
     }
 }
 
+/// `.notch-waiting-dot`
+fn waiting_dot(scale: f32) -> Div {
+    div().size(px(6. * scale)).flex_none().rounded_full().bg(theme::yellow())
+}
+
+/// `.notch-waiting-badge`: a speech bubble and the waiting count.
+fn waiting_badge(count: usize, scale: f32) -> Div {
+    let color = rgba(0xe7b764ff);
+    div()
+        .flex()
+        .items_center()
+        .gap(px(3. * scale))
+        .flex_none()
+        .px(px(4. * scale))
+        .py(px(3. * scale))
+        .rounded(px(5. * scale))
+        .bg(Rgba { a: 0.14, ..color })
+        .text_color(color)
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_size(px(12. * scale))
+        .line_height(px(12. * scale))
+        .child(
+            canvas(|_, _, _| {}, move |b, _, window, _| {
+                // `M4 2.5h8a1.5 1.5 0 0 1 1.5 1.5v5a1.5 1.5 0 0 1-1.5 1.5H7l-3.5 3v-3A1.5 1.5 0 0 1 2 9V4A1.5 1.5 0 0 1 4 2.5Z`
+                let k = f32::from(b.size.width) / 16.;
+                let at = |x: f32, y: f32| point(b.origin.x + px(x * k), b.origin.y + px(y * k));
+                let mut p = PathBuilder::stroke(px(1.4 * k));
+                p.move_to(at(4., 2.5));
+                p.line_to(at(12., 2.5));
+                p.line_to(at(13.5, 4.));
+                p.line_to(at(13.5, 9.));
+                p.line_to(at(12., 10.5));
+                p.line_to(at(7., 10.5));
+                p.line_to(at(3.5, 13.5));
+                p.line_to(at(3.5, 10.5));
+                p.line_to(at(2., 9.));
+                p.line_to(at(2., 4.));
+                p.line_to(at(4., 2.5));
+                p.move_to(at(5.5, 6.5));
+                p.line_to(at(10.5, 6.5));
+                if let Ok(path) = p.build() {
+                    window.paint_path(path, color);
+                }
+            })
+            .size(px(11. * scale))
+            .flex_none(),
+        )
+        .child(count.to_string())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_summary(
     summary: &Summary,
     left: &[usize],
@@ -446,13 +594,22 @@ fn render_summary(
     frame: &Frame,
     ink: Ink,
     notched: bool,
+    roll: &Roller,
+    animate: bool,
+    reduced: bool,
 ) -> AnyElement {
     let zoom = layout.summary_zoom as f32;
     let scale = (frame.summary_scale as f32) * zoom;
     let height = frame.summary_height as f32;
     let multi = summary.items.iter().filter(|i| matches!(i, SummaryItem::Icon { .. })).count() > 1;
     let alert = summary.automatic == Some("alert");
-    let part = |i: &usize| summary_part(&summary.items[*i], scale, ink, notched, summary.session_only, multi, alert);
+    let part = |i: &usize| {
+        let key = format!("summary:{i}:{}", match &summary.items[*i] {
+            SummaryItem::Text { measure: Some(m), unit, .. } => format!("{}:{unit:?}", m.kind),
+            _ => String::new(),
+        });
+        summary_part(&summary.items[*i], scale, ink, notched, summary.session_only, multi, alert, roll, key, animate, reduced)
+    };
     let left_content: AnyElement = if summary.session_only && left.len() > 1 {
         // `.notch-session-icons`: overlapping 21px discs.
         div()
@@ -521,7 +678,10 @@ fn render_body(
     refreshing: bool,
     show_used: bool,
     state: Entity<NotchState>,
-) -> AnyElement {
+    roll: &Roller,
+    expanded: bool,
+    reduced: bool,
+) -> (AnyElement, bool) {
     let z = settings.zoom() as f32;
     let opacity = (frame.progress * 1.4 - 0.2).clamp(0.0, 1.0) as f32;
     let pad = (m::OPEN_FLARE as f32 * if attached { 1. } else { 0. } + 24.) * z;
@@ -529,7 +689,27 @@ fn render_body(
     let gap_w = if attached { layout.geometry.gap_width as f32 } else { 0. };
     let open_w = layout.open.width as f32;
     let body_h = (frame.header_height + frame.body_height) as f32;
-    let p = Panel { ink, z, data, view, show_used, warn: settings.warn_colors, state: state.clone() };
+    let entering = view.opened_at.filter(|_| !reduced).map(|at| at.elapsed().as_secs_f32());
+    let p = Panel {
+        ink,
+        z,
+        data,
+        view,
+        show_used,
+        warn: settings.warn_colors,
+        state: state.clone(),
+        roll,
+        animate: expanded,
+        reduced,
+        entering,
+        inner_width: open_w - 2. * pad,
+        bg: if settings.style == "black" || layout.geometry.notched {
+            rgba(0x000000ff)
+        } else {
+            let g = theme::glass();
+            Rgba { a: g.a.max(0.9), ..g }
+        },
+    };
     let band = div()
         .h(px(band_h))
         .flex()
@@ -545,13 +725,8 @@ fn render_body(
                 .justify_end()
                 .child(p.status(settings.refresh_enabled, refreshing)),
         );
-    let page = match view.page.as_str() {
-        "limits" => p.limits(),
-        "sessions" => p.sessions(),
-        "breakdown" => p.breakdown(),
-        _ => p.home(),
-    };
-    div()
+    let (pages, moving) = p.pages();
+    let body = div()
         .absolute()
         .top_0()
         .left(px(frame.body_x as f32))
@@ -573,9 +748,72 @@ fn render_body(
                 .font_family(theme::ui_font())
                 .text_color(ink.text)
                 .child(band)
-                .child(div().mt(px(6. * z)).h(px(176. * z)).flex_none().child(page)),
+                .child(pages),
         )
-        .into_any_element()
+        .into_any_element();
+    // The bar entrance runs .12s + 6 × 40ms delay + .7s.
+    let entering_moves = entering.is_some_and(|t| t < 1.1);
+    (body, moving || entering_moves)
+}
+
+thread_local! {
+    /// The summary wave's bars as laid out this frame, for the native wave.
+    static WAVE_BARS: std::cell::RefCell<Vec<super::native::WaveBar>> = std::cell::RefCell::default();
+    /// Whether the native wave draws the summary wave (`has-native-notch-wave`).
+    static NATIVE_WAVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The summary's single-session wave: hidden while Core Animation draws it
+/// (`has-native-notch-wave`), and measured for it (`syncNativeWave`) either way.
+fn summary_wave(scale: f32, accent: Rgba, animate: bool) -> Div {
+    let native = NATIVE_WAVE.with(|n| n.get());
+    let color = [f64::from(accent.r), f64::from(accent.g), f64::from(accent.b), f64::from(accent.a)];
+    animated_wave(scale, accent, animate && !native)
+        .relative()
+        .when(native, |el| el.opacity(0.))
+        .child(
+            canvas(
+                move |b, _, _| {
+                    // `.notch-summary .notch-wave { scale: 1 1.15 }`
+                    let (x0, y0) = (f64::from(f32::from(b.origin.x)), f64::from(f32::from(b.origin.y)));
+                    let mid = y0 + f64::from(f32::from(b.size.height)) / 2.0;
+                    let s = f64::from(scale);
+                    let bars = WAVE.iter().enumerate().map(|(i, h)| {
+                        let height = f64::from(*h) * s * 1.15;
+                        (x0 + i as f64 * 5.5 * s, mid - height / 2.0, 3.0 * s, height, color)
+                    });
+                    WAVE_BARS.with(|w| w.borrow_mut().extend(bars));
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .size_full(),
+        )
+}
+
+/// `.notch-wave` with its `notch-wave` keyframes: each bar shrinks to 40%
+/// at mid-cycle (1.05s, ease-in-out, staggered delays).
+fn animated_wave(scale: f32, accent: Rgba, animate: bool) -> Div {
+    static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let now = EPOCH.get_or_init(std::time::Instant::now).elapsed().as_secs_f32();
+    const DELAYS: [f32; 5] = [-0.2, -0.55, -0.85, -0.35, -0.7];
+    div()
+        .flex()
+        .items_center()
+        .gap(px(2.5 * scale))
+        .h(px(16. * scale))
+        .children(WAVE.iter().zip(DELAYS).map(move |(h, delay)| {
+            let factor = if animate {
+                let phase = ((now - delay) / 1.05).rem_euclid(1.0);
+                // ease-in-out between 1 → .4 → 1
+                let half = if phase < 0.5 { phase * 2. } else { (1. - phase) * 2. };
+                let eased = half * half * (3. - 2. * half);
+                1. - 0.6 * eased
+            } else {
+                1.
+            };
+            div().w(px(3. * scale)).h(px(h * scale * factor)).rounded(px(2.)).bg(accent)
+        }))
 }
 
 struct Panel<'a> {
@@ -586,6 +824,16 @@ struct Panel<'a> {
     show_used: bool,
     warn: bool,
     state: Entity<NotchState>,
+    roll: &'a Roller<'a>,
+    /// Panel readings roll only while open.
+    animate: bool,
+    reduced: bool,
+    /// Seconds since the panel opened (`is-entering`).
+    entering: Option<f32>,
+    /// The pages' width inside the panel padding.
+    inner_width: f32,
+    /// The shell's fill (the strip's fade ends in it).
+    bg: Rgba,
 }
 
 impl Panel<'_> {
@@ -604,7 +852,7 @@ impl Panel<'_> {
     fn tabs(&self) -> Div {
         let ink = self.ink;
         let icons = [("home", "home"), ("limits", "limits"), ("sessions", "session"), ("breakdown", "model")];
-        let waiting = false;
+        let waiting = self.data.panel.sessions.iter().any(|s| s.waiting());
         div()
             .flex()
             .gap(self.px(2.))
@@ -719,18 +967,25 @@ impl Panel<'_> {
         let panel = &self.data.panel;
         let week = &panel.week;
         let scrub = self.view.scrub.and_then(|i| week.days.get(i)).filter(|d| !d.today && d.tokens.is_some());
-        let (label, big, cost) = match scrub {
+        let (label, big, big_value, cost) = match scrub {
             Some(day) => (
                 weekday_narrow(&day.date),
                 day.tokens.map_or("—".into(), tm_core::format::number),
+                day.tokens.map(|v| v as f64),
                 day.cost_usd.map(money).unwrap_or_default(),
             ),
             None => (
                 t("notch.today").to_string(),
                 if panel.today.available { tm_core::format::number(panel.today.tokens) } else { "—".into() },
+                panel.today.available.then_some(panel.today.tokens as f64),
                 if panel.today.available { money(panel.today.cost_usd) } else { String::new() },
             ),
         };
+        // `fitTokenFigure(big, 40)`: shrink a long figure to its column.
+        let column = self.inner_width / self.z - 236. - 34.;
+        let size = fit_figure(&big, 40., column);
+        let format = |v: f64| tm_core::format::number(v.round().max(0.0) as u64);
+        let big = (self.roll)("today", &big, big_value, &format, size * self.z, self.animate);
         let kicker = div()
             .flex()
             .items_center()
@@ -757,7 +1012,7 @@ impl Panel<'_> {
                     .mt(self.px(12.))
                     .font_family(theme::display_font())
                     .font_weight(FontWeight::MEDIUM)
-                    .text_size(self.px(40.))
+                    .text_size(self.px(size))
                     .line_height(self.px(42.))
                     .text_color(ink.text)
                     .whitespace_nowrap()
@@ -774,11 +1029,14 @@ impl Panel<'_> {
         let ink = self.ink;
         let sessions = &self.data.panel.sessions;
         let wrap = div().mt_auto().py(self.px(9.)).border_t_1().border_color(ink.rule());
-        let row = sessions.iter().find(|s| s.running).or(sessions.first());
-        let Some(row) = row else {
+        let waiting_count = sessions.iter().filter(|s| s.waiting()).count();
+        let picked = sessions.iter().find(|s| s.running()).or_else(|| sessions.iter().find(|s| s.waiting()));
+        let Some(row) = picked.or(sessions.first()) else {
             return wrap.text_size(self.px(11.)).text_color(ink.faint).child(t("notch.noSessions"));
         };
-        let live = row.running;
+        let live = picked.is_some();
+        let running = live && row.running();
+        let extra = if running { waiting_count } else { waiting_count.saturating_sub(1) };
         let accent = client_color(&row.client);
         let meta = div()
             .mt(self.px(5.))
@@ -789,8 +1047,17 @@ impl Panel<'_> {
             .text_color(ink.muted)
             .whitespace_nowrap()
             .overflow_hidden()
-            .when(live, |el| el.child(wave(self.z * 0.66, accent)))
-            .child(self.session_meta(row, live, true));
+            .when(running, |el| el.child(animated_wave(self.z * 0.66, accent, !self.reduced)))
+            .when(live && !running, |el| el.child(div().flex_none().text_color(theme::yellow()).child(t("notch.waiting"))))
+            .child(self.session_meta(row, live, true))
+            .when(extra > 0, |el| {
+                el.child(
+                    div()
+                        .flex_none()
+                        .text_color(theme::yellow())
+                        .child(t_with("notch.moreWaiting", &[("count", &extra.to_string())])),
+                )
+            });
         wrap.flex()
             .items_center()
             .gap(self.px(12.))
@@ -803,11 +1070,76 @@ impl Panel<'_> {
             )
             .child(
                 div()
-                    .text_size(self.px(14.))
-                    .text_color(ink.text)
-                    .whitespace_nowrap()
-                    .child(tm_core::format::number(row.tokens)),
+                    .flex()
+                    .flex_col()
+                    .items_end()
+                    .gap(self.px(5.))
+                    .child(
+                        div()
+                            .text_size(self.px(14.))
+                            .text_color(ink.text)
+                            .whitespace_nowrap()
+                            .child(self.session_tokens(row, false, 14.)),
+                    )
+                    .children(self.session_status(row)),
             )
+    }
+
+    /// `sessionTokens`: a rolling session total (compact on Recent).
+    fn session_tokens(&self, row: &SessionModel, compact: bool, size: f32) -> AnyElement {
+        let text = if compact { breakdown_tokens(row.tokens) } else { tm_core::format::number(row.tokens) };
+        let format = move |v: f64| {
+            let v = v.round().max(0.0) as u64;
+            if compact { breakdown_tokens(v) } else { tm_core::format::number(v) }
+        };
+        let key = format!("session:{}:{}", self.view.page, row.key);
+        (self.roll)(&key, &text, Some(row.tokens as f64), &format, size * self.z, self.animate)
+    }
+
+    /// `sessionStatusNode`: the context meter, else the prompt cache.
+    fn session_status(&self, row: &SessionModel) -> Option<Div> {
+        let ink = self.ink;
+        let base = || {
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(self.px(4.))
+                .whitespace_nowrap()
+                .text_size(self.px(10.))
+                .line_height(self.px(12.))
+                .text_color(ink.muted)
+        };
+        let Some(context) = row.context else {
+            let minutes = row.cache_minutes?;
+            return Some(base().child(t_with("session.cacheEstimate", &[("minutes", &minutes.to_string())])));
+        };
+        let percent = context.percent_used;
+        let tone = match context.tone {
+            "caution" => Some(theme::yellow()),
+            "low" => Some(theme::orange()),
+            _ => None,
+        };
+        Some(
+            base()
+                .when_some(tone, |el, c| el.text_color(c))
+                .child(
+                    div()
+                        .w(self.px(20.))
+                        .h(self.px(3.))
+                        .flex_none()
+                        .rounded(self.px(2.))
+                        .overflow_hidden()
+                        .bg(theme::alpha(ink.overlay, 0.18))
+                        .child(
+                            div()
+                                .h_full()
+                                .w(relative(percent as f32 / 100.))
+                                .bg(tone.unwrap_or(theme::alpha(ink.overlay, 0.5))),
+                        ),
+                )
+                .child(div().min_w(self.px(18.)).text_right().child(format!("{percent}%"))),
+        )
     }
 
     fn home_fuel(&self) -> Div {
@@ -875,9 +1207,14 @@ impl Panel<'_> {
                         day.tokens.map_or(0.0, |v| if v == 0 { 0.0 } else { (v as f64 / max as f64 * 100.0).max(8.0) });
                     let hovered = self.view.scrub == Some(index);
                     let colors = day.today || hovered;
+                    // `notch-bar-rise`: .7s from scaleY(.02), .12s + 40ms per bar.
+                    let rise = self.entering.map_or(1., |t| {
+                        let local = (t - 0.12 - index as f32 * 0.04).max(0.);
+                        if local >= 0.7 { 1. } else { 0.02 + 0.98 * number_roll::response(f64::from(local), 0.7, 0.42) as f32 }
+                    });
                     let mut bar = div()
                         .w_full()
-                        .h(relative(share as f32 / 100.))
+                        .h(relative(share as f32 / 100. * rise))
                         .rounded(self.px(6.))
                         .overflow_hidden()
                         .flex()
@@ -1025,22 +1362,64 @@ impl Panel<'_> {
         }
         let pages = columns.len().div_ceil(LIMIT_COLUMNS);
         let page = self.view.limit_page.min(pages - 1);
-        let shown: Vec<&LimitColumn> = columns.iter().skip(page * LIMIT_COLUMNS).take(LIMIT_COLUMNS).collect();
+        // `.notch-limits`: three columns a page; past one page the strip
+        // scrolls a page at a time and the next column peeks in under a fade.
         let gap = 40. * self.z;
-        let mut strip = div().h(self.px(160.)).flex();
-        for i in 0..LIMIT_COLUMNS {
-            let cell = match shown.get(i) {
-                Some(c) => self.limit_column(c).into_any_element(),
-                None => div().into_any_element(),
-            };
+        let peek = if pages > 1 { 64. * self.z } else { 0. };
+        let column_w = (self.inner_width - 2. * gap - peek) / 3.;
+        let page_w = 3. * (column_w + gap);
+        let position = match self.view.swipe.as_ref().and_then(|s| s.destination) {
+            Some((super::window::Lane::Strip, origin, target)) => {
+                let amount = self.view.swipe.as_ref().map_or(0., |s| s.amount.abs() as f32);
+                origin as f32 + (target as f32 - origin as f32) * amount.min(1.)
+            }
+            _ => match self.view.limit_motion {
+                Some((from, at)) => {
+                    let t = (at.elapsed().as_secs_f32() / 0.3).min(1.);
+                    let eased = 1. - (1. - t).powi(3);
+                    from + (page as f32 - from) * eased
+                }
+                None => page as f32,
+            },
+        };
+        let mut row = div().absolute().top_0().h_full().left(px(-position * page_w)).flex();
+        let total = if pages > 1 { pages * LIMIT_COLUMNS } else { columns.len() };
+        for i in 0..total {
             if i > 0 {
-                let rule = if shown.get(i).is_some() { ink.rule() } else { Rgba { a: 0., ..ink.rule() } };
-                strip = strip
+                let rule = if columns.get(i).is_some() { ink.rule() } else { Rgba { a: 0., ..ink.rule() } };
+                row = row
                     .child(div().w(px(gap / 2.)).flex_none())
                     .child(div().w(px(1.)).h_full().bg(rule))
                     .child(div().w(px(gap / 2. - 1.)).flex_none());
             }
-            strip = strip.child(div().flex_1().min_w_0().h_full().child(cell));
+            let cell = match columns.get(i) {
+                Some(c) => self.limit_column(c).into_any_element(),
+                None => div().into_any_element(),
+            };
+            row = row.child(div().w(px(column_w)).flex_none().h_full().child(cell));
+        }
+        let state = self.state.clone();
+        let mut strip = div()
+            .id("notch-limits")
+            .relative()
+            .h(self.px(160.))
+            .w_full()
+            .overflow_hidden()
+            .child(row)
+            .on_scroll(move |e: &ScrollEvent, window, cx| {
+                let d = e.delta.pixel_delta(window.line_height());
+                let (dx, dy) = (-f64::from(f32::from(d.x)), -f64::from(f32::from(d.y)));
+                state.update(cx, |s, cx| s.limits_wheel(dx, dy, pages, cx));
+            });
+        // `.has-after`: the peeking column fades out.
+        if pages > 1 && position < (pages - 1) as f32 {
+            strip = strip.child(
+                div().absolute().top_0().right_0().h_full().w(px(peek)).bg(linear_gradient(
+                    90.,
+                    linear_color_stop(Rgba { a: 0., ..self.bg }, 0.),
+                    linear_color_stop(self.bg, 1.),
+                )),
+            );
         }
         let mut root = div().relative().size_full().child(strip);
         if pages > 1 {
@@ -1066,16 +1445,64 @@ impl Panel<'_> {
                             )
                             .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                                 cx.stop_propagation();
-                                state.update(cx, |s, cx| {
-                                    s.view.limit_page = i;
-                                    cx.notify();
-                                });
+                                state.update(cx, |s, cx| s.go_to_limit_page(i, cx));
                             })
                     }),
                 ),
             );
         }
         root.into_any_element()
+    }
+
+    /// The page stack (`.notch-pages`): the selected page, the page a swipe
+    /// drags in beside it, or the outgoing page of a tab change
+    /// (`.notch-page` transitions: opacity .22s, translateX 12px .38s).
+    fn pages(&self) -> (Div, bool) {
+        let z = self.z;
+        let order = &self.data.panel.pages;
+        let page = |name: &str| match name {
+            "limits" => self.limits(),
+            "sessions" => self.sessions(),
+            "breakdown" => self.breakdown(),
+            _ => self.home(),
+        };
+        let container = div().relative().mt(px(6. * z)).h(px(176. * z)).flex_none().w_full();
+        let layer = |el: AnyElement, x: f32, opacity: f32| {
+            div().absolute().top_0().left(px(x)).w(px(self.inner_width)).h_full().opacity(opacity).child(el)
+        };
+        let step = self.inner_width + 40. * z;
+        if let Some(swipe) = &self.view.swipe
+            && let Some((super::window::Lane::Outer, origin, target)) = swipe.destination
+            && origin != target
+            && let (Some(from), Some(to)) = (order.get(origin), order.get(target))
+        {
+            let amount = swipe.amount as f32;
+            let travel = amount.abs().min(1.);
+            let sign = if target > origin { 1. } else { -1. };
+            return (
+                container
+                    .child(layer(page(from), -amount * step, 1.))
+                    .child(layer(page(to), sign * (1. - travel) * step, 1.)),
+                true,
+            );
+        }
+        if let Some((at, previous, forward)) = &self.view.page_motion
+            && !self.reduced
+        {
+            let t = at.elapsed().as_secs_f32();
+            if t < 0.38 {
+                let fade = (t / 0.22).min(1.);
+                let slide = number_roll::response(f64::from(t), 0.7, 0.42).min(1.15) as f32;
+                let dir = if *forward { 1. } else { -1. };
+                let mut stack = container;
+                if order.contains(previous) {
+                    stack = stack.child(layer(page(previous), -dir * 12. * z * slide, 1. - fade));
+                }
+                return (stack.child(layer(page(&self.view.page), dir * 12. * z * (1. - slide), fade)), true);
+            }
+        }
+        let limit_moving = self.view.limit_motion.is_some_and(|(_, at)| at.elapsed().as_secs_f32() < 0.3);
+        (container.child(layer(page(&self.view.page), 0., 1.)), limit_moving)
     }
 
     fn limit_column(&self, c: &LimitColumn) -> Div {
@@ -1274,8 +1701,8 @@ impl Panel<'_> {
     fn sessions(&self) -> AnyElement {
         let ink = self.ink;
         let sessions = &self.data.panel.sessions;
-        let active: Vec<&SessionModel> = sessions.iter().filter(|s| s.running).collect();
-        let recent: Vec<&SessionModel> = sessions.iter().filter(|s| !s.running).collect();
+        let active: Vec<&SessionModel> = sessions.iter().filter(|s| s.live()).collect();
+        let recent: Vec<&SessionModel> = sessions.iter().filter(|s| !s.live()).collect();
         let head = |label: SharedString, count: String| {
             div()
                 .flex()
@@ -1298,7 +1725,7 @@ impl Panel<'_> {
             .mb(self.px(2.)),
         );
         if active.is_empty() {
-            let last = sessions.first().map(|s| s.age_short.clone()).filter(|a| !a.is_empty());
+            let last = sessions.first().map(|s| relative_ago(s.last_ms)).filter(|a| !a.is_empty());
             left = left.child(
                 div()
                     .flex_1()
@@ -1331,6 +1758,7 @@ impl Panel<'_> {
                     .gap(self.px(8.))
                     .children(active.iter().map(|row| {
                         let accent = client_color(&row.client);
+                        let running = row.running();
                         div()
                             .flex_none()
                             .flex()
@@ -1340,27 +1768,57 @@ impl Panel<'_> {
                             .py(self.px(12.))
                             .ml(self.px(-8.))
                             .rounded(self.px(14.))
-                            .bg(Rgba { a: 0.12, ..accent })
+                            .when(running, |el| {
+                                el.bg(linear_gradient(
+                                    100.,
+                                    linear_color_stop(Rgba { a: 0.18, ..accent }, 0.),
+                                    linear_color_stop(Rgba { a: 0.0, ..accent }, 0.74),
+                                ))
+                            })
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
                                     .gap(self.px(12.))
                                     .child(div().flex_1().min_w_0().child(self.session_heading(row, 12., ink.text)))
-                                    .child(div().text_size(self.px(13.)).child(tm_core::format::number(row.tokens))),
+                                    .child(div().text_size(self.px(13.)).child(self.session_tokens(row, false, 13.))),
                             )
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
+                                    .justify_between()
                                     .gap(self.px(6.))
-                                    .text_size(self.px(9.5))
-                                    .line_height(self.px(13.))
-                                    .text_color(ink.muted)
-                                    .whitespace_nowrap()
-                                    .overflow_hidden()
-                                    .child(wave(self.z * 0.66, accent))
-                                    .child(self.session_meta(row, true, true)),
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(self.px(6.))
+                                            .min_w_0()
+                                            .text_size(self.px(9.5))
+                                            .line_height(self.px(13.))
+                                            .text_color(ink.muted)
+                                            .whitespace_nowrap()
+                                            .overflow_hidden()
+                                            .when(running, |el| el.child(animated_wave(self.z * 0.66, accent, !self.reduced)))
+                                            .when(!running, |el| {
+                                                // `.notch-pill`
+                                                el.child(
+                                                    div()
+                                                        .flex_none()
+                                                        .px(self.px(6.))
+                                                        .py(self.px(3.))
+                                                        .rounded(self.px(5.))
+                                                        .bg(theme::yellow())
+                                                        .text_color(rgba(0x1b1600ff))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .child(t("notch.waiting")),
+                                                )
+                                            })
+                                            .child(self.session_meta(row, true, true)),
+                                    )
+                                    .children(self.session_status(row)),
                             )
                     })),
             );
@@ -1407,9 +1865,17 @@ impl Panel<'_> {
                             )
                             .child(
                                 div()
-                                    .text_size(self.px(11.5))
-                                    .line_height(self.px(15.))
-                                    .child(breakdown_tokens(row.tokens)),
+                                    .flex()
+                                    .flex_col()
+                                    .items_end()
+                                    .gap(self.px(5.))
+                                    .child(
+                                        div()
+                                            .text_size(self.px(11.5))
+                                            .line_height(self.px(15.))
+                                            .child(self.session_tokens(row, true, 11.5)),
+                                    )
+                                    .children(self.session_status(row)),
                             )
                     })),
             );
@@ -1471,18 +1937,20 @@ impl Panel<'_> {
                     .items_baseline()
                     .gap(self.px(24.))
                     .whitespace_nowrap()
-                    .child(
+                    .child({
+                        let text = if period.available { tm_core::format::number(period.tokens) } else { "—".into() };
+                        // `fitTokenFigure(tokens, 30)` beside the cost and period switch.
+                        let size = fit_figure(&text, 30., self.inner_width / self.z - 260.);
+                        let format = |v: f64| tm_core::format::number(v.round().max(0.0) as u64);
+                        let key = format!("breakdown:{}", self.view.breakdown_period);
+                        let value = period.available.then_some(period.tokens as f64);
                         div()
                             .font_family(theme::display_font())
                             .font_weight(FontWeight::MEDIUM)
-                            .text_size(self.px(30.))
+                            .text_size(self.px(size))
                             .overflow_hidden()
-                            .child(if period.available {
-                                tm_core::format::number(period.tokens)
-                            } else {
-                                "—".into()
-                            }),
-                    )
+                            .child((self.roll)(&key, &text, value, &format, size * self.z, self.animate))
+                    })
                     .child(
                         div().flex_none().text_size(self.px(11.)).text_color(ink.muted).child(if period.available {
                             money(period.cost_usd)

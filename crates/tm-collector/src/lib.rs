@@ -12,6 +12,7 @@ pub mod delta;
 pub mod graph;
 pub mod hooks;
 pub mod runtime;
+pub mod session_activity;
 pub mod sources;
 pub mod tokscale;
 pub mod watch;

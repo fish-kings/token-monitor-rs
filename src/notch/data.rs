@@ -10,7 +10,8 @@ use tm_core::usage::Period;
 use tm_core::{PeriodKind, UsageSummary};
 
 use super::settings::NotchSettings;
-use crate::edge_dock::cells::{RUNNING_WINDOW_MS, remaining_severity};
+use crate::edge_dock::cells::remaining_severity;
+use tm_core::session_live::{self, ActivityState, ContextReading, LiveFactsMap, SessionRef, activity_state};
 use crate::native::tray_text;
 
 /// `NOTCH_WEEK_DAYS`
@@ -43,7 +44,14 @@ pub enum SummaryItem {
     /// provider's limits mark.
     Icon { provider: String, limit: bool },
     /// A reading, with an optional unit word (`notch.left` / `notch.used`).
-    Text { text: String, unit: Option<&'static str>, alert: bool, available: bool },
+    Text {
+        text: String,
+        unit: Option<&'static str>,
+        alert: bool,
+        available: bool,
+        /// `measure`: the numeric fact behind the text, for rolls / counts.
+        measure: Option<Measure>,
+    },
     /// Quota bars (`doubleBar`), with the mark of the provider they read.
     Bars { icon: Option<String>, rows: Vec<f64> },
     /// Live session activity.
@@ -64,6 +72,24 @@ pub struct Summary {
     pub session_only: bool,
     /// `automatic`: `activity` / `alert` when the automatic mode picked one.
     pub automatic: Option<&'static str>,
+}
+
+/// A reading's numeric fact and how a counted value is formatted.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Measure {
+    pub value: f64,
+    /// `tokens` (compact), `tray` (the tray's compact tokens) or `percent`.
+    pub kind: &'static str,
+}
+
+impl Measure {
+    pub fn format(&self, value: f64) -> String {
+        match self.kind {
+            "percent" => format!("{}%", value.round()),
+            "tray" => tray_text::format_compact_tray(value),
+            _ => tokens_text(value),
+        }
+    }
 }
 
 /// `allocateNotchSummary(items, cameraGap)`: which items sit left and right
@@ -163,7 +189,25 @@ pub struct SessionModel {
     pub age_short: String,
     pub last_ms: i64,
     pub tokens: u64,
-    pub running: bool,
+    /// `sessionActivityState` (`tm_core::session_live`).
+    pub state: ActivityState,
+    /// `sessionContextForRow`: context headroom while not idle.
+    pub context: Option<ContextReading>,
+    /// `sessionPromptCacheForRow`: minutes of Claude prompt cache left.
+    pub cache_minutes: Option<i64>,
+}
+
+impl SessionModel {
+    pub fn running(&self) -> bool {
+        self.state == ActivityState::Running
+    }
+    pub fn waiting(&self) -> bool {
+        self.state == ActivityState::Waiting
+    }
+    /// Running or waiting (`notch-active`).
+    pub fn live(&self) -> bool {
+        self.state.is_live()
+    }
 }
 
 /// A period's totals and its tool / model breakdown, largest first.
@@ -357,6 +401,8 @@ pub struct NotchInputs<'a> {
     pub now_ms: i64,
     pub utc_offset_secs: i32,
     pub today_key: String,
+    /// Live session evidence (`tm_collector::session_activity`).
+    pub live: &'a LiveFactsMap,
 }
 
 fn window_label(window: &LimitWindow) -> String {
@@ -387,7 +433,7 @@ fn ordered_windows(record: &LimitProvider) -> Vec<&LimitWindow> {
     lead.into_iter().chain(rest).collect()
 }
 
-fn session_models(usage: &UsageSummary, now_ms: i64, utc_offset_secs: i32) -> Vec<SessionModel> {
+fn session_models(usage: &UsageSummary, live: &LiveFactsMap, now_ms: i64, utc_offset_secs: i32) -> Vec<SessionModel> {
     let period = usage.period(PeriodKind::Month);
     let clock = Clock { now_ms, utc_offset_secs };
     tm_core::sessions::rows_for_period(period, clock, SortOrder::Newest)
@@ -395,7 +441,18 @@ fn session_models(usage: &UsageSummary, now_ms: i64, utc_offset_secs: i32) -> Ve
         .filter_map(|row| {
             let session = period.sessions.get(&row.key)?;
             let last = session.last_active_ms.unwrap_or(0);
-            let running = !session.archived && last > 0 && now_ms - last <= RUNNING_WINDOW_MS;
+            let models: Vec<&str> =
+                session.models.iter().filter(|(_, t)| t.tokens > 0).map(|(m, _)| m.as_str()).collect();
+            let reference = SessionRef {
+                client: &session.client,
+                session_id: &session.session_id,
+                last_used_ms: last,
+                archived: session.archived,
+                models: &models,
+                ..Default::default()
+            };
+            let facts = live.get(&row.key).copied().unwrap_or_default();
+            let state = activity_state(&reference, &facts, now_ms);
             Some(SessionModel {
                 key: row.key.clone(),
                 client: row.client.clone(),
@@ -405,7 +462,9 @@ fn session_models(usage: &UsageSummary, now_ms: i64, utc_offset_secs: i32) -> Ve
                 age_short: if last > 0 { tm_core::sessions::age_short(last, now_ms) } else { String::new() },
                 last_ms: last,
                 tokens: row.value,
-                running,
+                state,
+                context: session_live::context_for_row(&reference, &facts, now_ms),
+                cache_minutes: session_live::prompt_cache_for_row(&reference, &facts, now_ms).map(|c| c.2),
             })
         })
         .collect()
@@ -566,13 +625,15 @@ fn tokens_text(value: f64) -> String {
 
 /// `activitySummary`: running (and waiting) sessions with up to three marks.
 fn activity_summary(sessions: &[SessionModel], session_only: bool) -> Option<Summary> {
-    let running: Vec<&SessionModel> = sessions.iter().filter(|s| s.running).collect();
-    if running.is_empty() {
+    let (running, waiting, running_clients) =
+        session_live::activity_summary(sessions.iter().map(|s| (s.client.as_str(), s.state)));
+    if running == 0 && waiting == 0 {
         return None;
     }
+    // Waiting tools first, then running ones (`notchActivity`).
     let mut clients: Vec<String> = Vec::new();
-    for s in &running {
-        let id = s.client.to_lowercase();
+    let waiting_clients = sessions.iter().filter(|s| s.waiting()).map(|s| s.client.to_lowercase());
+    for id in waiting_clients.chain(running_clients) {
         if !id.is_empty() && !clients.contains(&id) {
             clients.push(id);
         }
@@ -580,8 +641,8 @@ fn activity_summary(sessions: &[SessionModel], session_only: bool) -> Option<Sum
     let mut items: Vec<SummaryItem> =
         clients.iter().take(3).map(|c| SummaryItem::Icon { provider: c.clone(), limit: false }).collect();
     items.push(SummaryItem::Activity {
-        running: running.len(),
-        waiting: 0,
+        running,
+        waiting,
         provider: clients.first().cloned().unwrap_or_default(),
     });
     Some(Summary { items, session_only, automatic: Some("activity") })
@@ -612,6 +673,7 @@ fn alert_summary(input: &NotchInputs, columns: &[LimitColumn]) -> Option<Summary
                 unit: Some(if input.show_used { "used" } else { "left" }),
                 alert: input.settings.warn_colors,
                 available: true,
+                measure: Some(Measure { value, kind: "percent" }),
             },
         ],
         session_only: false,
@@ -629,6 +691,7 @@ fn idle_summary(usage: &UsageSummary) -> Summary {
                 unit: None,
                 alert: false,
                 available: true,
+                measure: Some(Measure { value: usage.period(PeriodKind::Today).totals.tokens as f64, kind: "tokens" }),
             },
         ],
         session_only: false,
@@ -683,13 +746,22 @@ fn tray_summary(input: &NotchInputs) -> Summary {
     };
     let mut items = vec![SummaryItem::Icon { provider: icon, limit: false }];
     if !text.is_empty() {
-        items.push(SummaryItem::Text { text, unit: None, alert: false, available: true });
+        // `numericMeasure`: the token presets carry their period's total.
+        let tokens = match mode {
+            "tokens" => Some(input.usage.today.totals.tokens),
+            "tokensMonth" => Some(input.usage.month.totals.tokens),
+            "tokensAll" => Some(input.usage.all_time.totals.tokens),
+            _ => None,
+        };
+        let measure = tokens.map(|v| Measure { value: v as f64, kind: "tray" });
+        items.push(SummaryItem::Text { text, unit: None, alert: false, available: true, measure });
     } else if mode != "icon" {
         items.push(SummaryItem::Text {
             text: tokens_text(input.usage.today.totals.tokens as f64),
             unit: None,
             alert: false,
             available: true,
+            measure: Some(Measure { value: input.usage.today.totals.tokens as f64, kind: "tokens" }),
         });
     }
     Summary { items, session_only: false, automatic: None }
@@ -697,7 +769,7 @@ fn tray_summary(input: &NotchInputs) -> Summary {
 
 /// `buildNotchData`
 pub fn build_notch_data(input: &NotchInputs) -> NotchData {
-    let sessions = session_models(input.usage, input.now_ms, input.utc_offset_secs);
+    let sessions = session_models(input.usage, input.live, input.now_ms, input.utc_offset_secs);
     let (columns, fuel) = limit_columns(input);
     let today = PeriodModel::from_period(input.usage.period(PeriodKind::Today));
     let month = PeriodModel::from_period(input.usage.period(PeriodKind::Month));
@@ -771,7 +843,7 @@ mod tests {
     use super::*;
 
     fn text(t: &str) -> SummaryItem {
-        SummaryItem::Text { text: t.into(), unit: None, alert: false, available: true }
+        SummaryItem::Text { text: t.into(), unit: None, alert: false, available: true, measure: None }
     }
     fn icon(p: &str) -> SummaryItem {
         SummaryItem::Icon { provider: p.into(), limit: false }
@@ -851,6 +923,9 @@ mod tests {
     #[::core::prelude::v1::test]
     fn sessions_summary_is_quiet_without_running_work() {
         let row = |client: &str, running: bool| SessionModel {
+            state: if running { ActivityState::Running } else { ActivityState::Idle },
+            context: None,
+            cache_minutes: None,
             key: client.into(),
             client: client.into(),
             title: String::new(),
@@ -859,7 +934,6 @@ mod tests {
             age_short: String::new(),
             last_ms: 0,
             tokens: 1,
-            running,
         };
         assert!(activity_summary(&[row("codex", false)], true).is_none());
         let s = activity_summary(&[row("codex", true), row("claude", true), row("codex", true)], true).unwrap();

@@ -162,6 +162,9 @@ pub struct NotchSettings {
     /// `notchCustomLayout`: kept as saved (the custom composer is not ported).
     pub custom_layout: Value,
     pub display_id: Option<String>,
+    /// `tokenNumberAnimation` (an appearance key the notch reads; written
+    /// by the appearance settings, never here).
+    pub number_animation: &'static str,
 }
 
 impl Default for NotchSettings {
@@ -198,6 +201,7 @@ impl NotchSettings {
             summary_enabled: parse_boolean(get("notchSummaryEnabled"), true),
             custom_layout: get("notchCustomLayout").cloned().unwrap_or(Value::Null),
             display_id: eg::normalize_display_id(get("notchDisplayId")),
+            number_animation: super::number_roll::normalize(s("tokenNumberAnimation")),
         }
     }
 

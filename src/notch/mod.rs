@@ -14,3 +14,6 @@ pub mod window;
 
 pub use window::install;
 pub mod settings_panel;
+pub mod native;
+pub mod number_roll;
+pub mod blur;

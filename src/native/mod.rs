@@ -6,7 +6,9 @@ pub mod autostart;
 mod controls;
 pub mod shortcuts;
 pub mod tray;
+pub mod tray_compose;
 pub mod tray_image;
+pub mod tray_layout;
 pub mod tray_text;
 pub mod window_behavior;
 
@@ -186,12 +188,17 @@ impl TokenMonitor {
     /// `persistBoundsSoon`: 400ms after the last move/resize. Tray popovers
     /// keep only their size (the origin follows the tray icon).
     fn persist_bounds_soon(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if driver_session() || window.is_maximized() || window.is_fullscreen() {
+        // M7d: the collapsed pill persists as `floatingBubbleBounds` instead.
+        if driver_session() || window.is_maximized() || window.is_fullscreen() || crate::floating_bubble::is_collapsed()
+        {
             return;
         }
         let task = cx.spawn_in(window, async move |this, cx| {
             cx.background_executor().timer(Duration::from_millis(PERSIST_BOUNDS_MS)).await;
             let _ = this.update_in(cx, |this, window, _| {
+                if crate::floating_bubble::is_collapsed() {
+                    return;
+                }
                 let b = window.bounds();
                 let prev = this.settings.window.window_bounds;
                 let (width, height) = (f64::from(b.size.width), f64::from(b.size.height));
@@ -221,6 +228,10 @@ impl TokenMonitor {
 
     /// `showPopover` / `focusExistingWindow`.
     pub(crate) fn show_main_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // M7d: `if (floatingBubbleState.collapsed) expandFloatingBubble()`.
+        if crate::floating_bubble::expand_if_collapsed(window, cx) {
+            return;
+        }
         if self.settings.window.tray_mode {
             #[cfg(target_os = "macos")]
             if let Some(frame) = self.native.tray.as_ref().and_then(|t| t.frame()) {
@@ -257,6 +268,8 @@ impl TokenMonitor {
         eprintln!("[shortcut] pressed");
         if self.settings.window.tray_mode {
             self.toggle_popover(window, cx, false);
+        } else if crate::floating_bubble::expand_if_collapsed(window, cx) {
+            // `expandFloatingBubble`
         } else if window_behavior::is_shown(window) && !window_behavior::is_minimized(window) {
             self.hide_main_window(window, cx);
         } else {
@@ -324,7 +337,9 @@ impl TokenMonitor {
                 let mut saved = serde_json::Map::new();
                 self.settings.notch.write_json(&mut saved);
                 saved.insert(key.into(), value);
+                let animation = self.settings.notch.number_animation;
                 self.settings.notch = crate::notch::settings::NotchSettings::from_json(&saved);
+                self.settings.notch.number_animation = animation;
                 self.save_settings();
                 cx.notify();
             }

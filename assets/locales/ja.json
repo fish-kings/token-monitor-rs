@@ -815,6 +815,7 @@
   "settings.appUpdate.latest": "最新",
   "settings.appUpdate.latestWithStatus": "v{version}（{status}）",
   "settings.appUpdate.metadataError": "アップデート情報を一時的に取得できません",
+  "settings.appUpdate.noSource": "アップデートの取得元が設定されていません。このアプリの GitHub リリースを確認するには appUpdateRepo（owner/name）を設定してください。",
   "settings.appUpdate.olderReleases": "GitHub で以前のリリースを表示",
   "settings.appUpdate.rateLimited": "GitHubのリクエスト上限に達しました。しばらくしてから再試行してください",
   "settings.appUpdate.ready": "アップデートの準備ができました。再起動するとインストールします。",

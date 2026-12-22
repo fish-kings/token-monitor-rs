@@ -15,6 +15,8 @@ use super::geometry::Slots;
 use super::screen::read_screens;
 use super::settings::{NotchSettings, notch_supported};
 use crate::app::TokenMonitor;
+use tm_collector::session_activity::SessionQuery;
+use tm_core::session_live::LiveFactsMap;
 use crate::edge_dock::cells::LiveRate;
 use crate::edge_dock::geometry::{Point, Rect};
 use crate::edge_dock::native::{self as dock_native, NativeWindow};
@@ -26,6 +28,8 @@ const FULL_SCREEN_POLL_MS: f64 = 500.0;
 /// How often the data is re-projected without a push (running sessions and
 /// the live rate expire).
 const CLOCK_MS: u64 = 1000;
+/// How often live session evidence is re-read.
+const LIVE_READ_MS: u64 = 2000;
 
 /// Keeps the notch alive for the app's lifetime.
 struct NotchGlobal(#[allow(dead_code)] Entity<Notch>);
@@ -42,6 +46,10 @@ pub struct Notch {
     state: Option<Entity<NotchState>>,
     live_rate: LiveRate,
     rate_seen: (u64, u64),
+    /// Live session evidence and when it was last read (`refreshSessionActivity`).
+    live: Rc<LiveFactsMap>,
+    live_read_at: Option<Instant>,
+    live_reading: bool,
     _observe: Subscription,
     _clock: Task<()>,
 }
@@ -67,6 +75,9 @@ impl Notch {
             state: None,
             live_rate: LiveRate::default(),
             rate_seen: (0, 0),
+            live: Rc::new(LiveFactsMap::new()),
+            live_read_at: None,
+            live_reading: false,
             _observe: observe,
             _clock: clock,
         };
@@ -113,9 +124,11 @@ impl Notch {
                 now_ms: now,
                 utc_offset_secs: local.offset().local_minus_utc(),
                 today_key: local.format("%Y-%m-%d").to_string(),
+                live: &self.live,
             };
             build_notch_data(&input)
         };
+        self.refresh_live(monitor, now, cx);
         let show_used = monitor.read(cx).settings.show_limit_used;
         match &self.state {
             Some(state) => state.update(cx, |s, cx| {
@@ -132,6 +145,54 @@ impl Notch {
     }
 }
 
+impl Notch {
+    /// Re-read the transcript / registry evidence off the main thread, at
+    /// most every [`LIVE_READ_MS`] (`RENEW_INTERVAL_MS` is 10s upstream; the
+    /// collector's watcher reacts within seconds, so this stays close).
+    fn refresh_live(&mut self, monitor: &Entity<TokenMonitor>, now: i64, cx: &mut Context<Self>) {
+        if self.live_reading || self.live_read_at.is_some_and(|at| at.elapsed() < Duration::from_millis(LIVE_READ_MS)) {
+            return;
+        }
+        let m = monitor.read(cx);
+        // Demo data names no real transcripts.
+        if m.tokscale.is_none() {
+            return;
+        }
+        let Some(roots) = tm_collector::session_activity::Roots::from_env() else { return };
+        let period = m.summary.period(tm_core::PeriodKind::Month);
+        let queries: Vec<SessionQuery> = period
+            .sessions
+            .iter()
+            .filter(|(_, s)| !s.archived && tm_core::session_live::is_session_activity_client(&s.client))
+            .map(|(key, s)| SessionQuery {
+                key: key.clone(),
+                client: s.client.clone(),
+                session_id: s.session_id.clone(),
+                last_used_ms: s.last_active_ms.unwrap_or(0),
+            })
+            .collect();
+        self.live_reading = true;
+        self.live_read_at = Some(Instant::now());
+        let task = cx.background_executor().spawn(async move {
+            tm_collector::session_activity::read_live_facts(&roots, &queries, now)
+        });
+        cx.spawn(async move |this, cx| {
+            let facts = task.await;
+            this.update(cx, |this, cx| {
+                this.live_reading = false;
+                if *this.live != facts {
+                    this.live = Rc::new(facts);
+                    if let Some(m) = this.monitor.upgrade() {
+                        this.sync(&m, cx);
+                    }
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+}
+
 /// The open panel's own view state (`view` in `renderer/notch/panel.js`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct PanelView {
@@ -144,6 +205,62 @@ pub struct PanelView {
     pub highlight: Option<(&'static str, usize)>,
     /// Window page per limits column key.
     pub window_pages: Vec<(String, usize)>,
+    /// A native horizontal swipe in progress (`gesture`).
+    pub swipe: Option<Swipe>,
+    /// The last page change, for the `.notch-page` transition:
+    /// `(when, previous page, forward)`.
+    pub page_motion: Option<(Instant, String, bool)>,
+    /// Limits strip wheel stepping (`limitWheel`): `(sum, stepped, last at)`.
+    pub limit_wheel: (f64, bool, Option<Instant>),
+    /// Entrance motion (`is-entering`): when the panel last opened.
+    pub opened_at: Option<Instant>,
+    /// The limits strip's smooth scroll: `(from position, started)`.
+    pub limit_motion: Option<(f32, Instant)>,
+}
+
+/// Which lane a swipe moves (`swipeDestination`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lane {
+    /// The limits strip's account pages.
+    Strip,
+    /// The panel's pages.
+    Outer,
+}
+
+/// A swipe in flight (`gesture` in `renderer/notch/panel.js`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Swipe {
+    pub id: u64,
+    /// The origin page's index in the page order.
+    pub page: usize,
+    /// The limits strip's `(origin page, page count)` when it takes part.
+    pub strip: Option<(usize, usize)>,
+    pub destination: Option<(Lane, usize, usize)>,
+    pub amount: f64,
+    /// `decision`: the committed direction once fingers lift.
+    pub decision: i32,
+}
+
+/// `swipeDestination(page, count, strip, direction)`: account pages first
+/// while that direction has another; an edge passes on to the main pages.
+pub fn swipe_destination(page: usize, count: usize, strip: Option<(usize, usize)>, direction: f64) -> (Lane, usize, usize) {
+    let step: i64 = if direction > 0.0 {
+        1
+    } else if direction < 0.0 {
+        -1
+    } else {
+        0
+    };
+    if let Some((origin, pages)) = strip
+        && step != 0
+    {
+        let target = origin as i64 + step;
+        if target >= 0 && (target as usize) < pages {
+            return (Lane::Strip, origin, target as usize);
+        }
+    }
+    let target = (page as i64 + step).clamp(0, count.saturating_sub(1) as i64) as usize;
+    (Lane::Outer, page, target)
 }
 
 impl Default for PanelView {
@@ -155,6 +272,11 @@ impl Default for PanelView {
             scrub: None,
             highlight: None,
             window_pages: Vec::new(),
+            swipe: None,
+            page_motion: None,
+            limit_wheel: (0.0, false, None),
+            opened_at: None,
+            limit_motion: None,
         }
     }
 }
@@ -172,6 +294,21 @@ pub struct NotchState {
     epoch: Instant,
     screens_read_at: f64,
     full_screen_read_at: f64,
+    /// The progressive blur window and its mask state (`paintBlur`).
+    blur: Option<super::blur::BlurWindow>,
+    blur_key: String,
+    blur_opacity: f64,
+    blur_attempts: u32,
+    blur_failed: bool,
+    blur_masks: Option<(String, Vec<u8>, Vec<u8>)>,
+    reduce_transparency: bool,
+    shell: Option<super::blur::ShellWindow>,
+    /// Core Animation's summary wave (`createMacNotchWave`) and its bars.
+    native_wave: Option<super::native::NativeWave>,
+    wave_bars: Vec<super::native::WaveBar>,
+    /// The native swipe tracker and whether it may track now.
+    swipe_monitor: Option<super::native::SwipeMonitor>,
+    pub swipe_allowed: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// The last frame / summary drawn, to skip redundant repaints.
     painted: Option<(Option<super::controller::Frame>, bool, bool)>,
     _poll: Task<()>,
@@ -211,6 +348,18 @@ impl NotchState {
             screens_read_at: 0.0,
             full_screen_read_at: f64::NEG_INFINITY,
             painted: None,
+            swipe_monitor: None,
+            native_wave: None,
+            wave_bars: Vec::new(),
+            blur: None,
+            blur_key: String::new(),
+            blur_opacity: -1.0,
+            blur_attempts: 0,
+            blur_failed: false,
+            blur_masks: None,
+            reduce_transparency: false,
+            shell: None,
+            swipe_allowed: Default::default(),
             _poll: poll,
         }
     }
@@ -247,6 +396,8 @@ impl NotchState {
         let now = self.now();
         if now - self.screens_read_at >= GEOMETRY_POLL_MS {
             self.screens_read_at = now;
+            self.ctrl.set_reduced_motion(super::native::prefers_reduced_motion());
+            self.reduce_transparency = super::blur::reduce_transparency();
             let screens = read_screens();
             if !screens.displays.is_empty() {
                 self.ctrl.set_screens(screens, now);
@@ -270,17 +421,150 @@ impl NotchState {
                 Effect::Haptic => dock_native::perform_haptic(0, 0),
             }
         }
+        let was_open = self.view.opened_at.is_some();
         if !self.ctrl.expanded() {
             self.view.scrub = None;
             self.view.highlight = None;
+            self.view.opened_at = None;
+            if self.view.swipe.take().is_some() {
+                if let Some(m) = &self.swipe_monitor {
+                    m.cancel();
+                }
+            }
+        } else if !was_open {
+            // Entrance motion plays once per reveal, never on a data push.
+            self.view.opened_at = Some(Instant::now());
         }
+        self.swipe_allowed.store(
+            self.ctrl.settings.swipe_gestures && self.ctrl.expanded(),
+            std::sync::atomic::Ordering::Relaxed,
+        );
         self.apply();
+        self.paint_blur();
+        self.sync_native_wave();
         let paint = (self.ctrl.frame().cloned(), self.ctrl.expanded(), self.ctrl.summary_visible());
         if self.painted.as_ref() != Some(&paint) {
             self.painted = Some(paint);
             cx.notify();
         }
         self.ctrl.poll_delay_ms()
+    }
+
+    /// `syncNativeWave`: only at rest, with the measured summary showing.
+    fn native_wave_allowed(&self) -> bool {
+        self.native_wave.is_some()
+            && !self.ctrl.expanded()
+            && !self.ctrl.moving()
+            && self.ctrl.frame().is_none_or(|f| f.progress <= 0.0)
+            && !self.ctrl.shell_hidden()
+            && !self.ctrl.awaiting_measurement()
+            && !self.ctrl.settings_reduced_motion()
+            && self.ctrl.summary_visible()
+    }
+
+    /// Whether Core Animation draws the summary wave now.
+    pub fn native_wave_active(&self) -> bool {
+        self.native_wave_allowed() && !self.wave_bars.is_empty()
+    }
+
+    pub fn set_wave_bars(&mut self, bars: Vec<super::native::WaveBar>) {
+        self.wave_bars = bars;
+        self.sync_native_wave();
+    }
+
+    fn sync_native_wave(&mut self) {
+        let allowed = self.native_wave_allowed();
+        let bars = if allowed { self.wave_bars.clone() } else { Vec::new() };
+        if let Some(wave) = self.native_wave.as_mut() {
+            wave.update(&bars);
+        }
+    }
+
+    /// `paintBlur(current, progress)`: the blur fades with the open
+    /// progress; its mask stays fixed during motion.
+    fn paint_blur(&mut self) {
+        use super::blur;
+        use super::geometry::{NOTCH_BLUR_FEATHER, metrics, notch_blur_bounds};
+        // A blur given up on stays off until the setting or Reduce
+        // Transparency turns it off and on again.
+        if !self.ctrl.settings.progressive_blur || self.reduce_transparency {
+            self.blur_failed = false;
+        }
+        let enabled = cfg!(target_os = "macos") && self.ctrl.settings.progressive_blur && !self.reduce_transparency;
+        let progress = self.ctrl.frame().map_or(0.0, |f| f.progress);
+        let opacity = (progress.clamp(0.0, 1.0) * 100.0).round() / 100.0;
+        let layout = self.ctrl.layout();
+        let Some(layout) = layout.filter(|_| enabled && !self.blur_failed) else {
+            self.blur = None;
+            return;
+        };
+        if opacity == 0.0 && self.blur.is_none() {
+            return;
+        }
+        if self.blur.is_none() {
+            self.blur = blur::BlurWindow::new();
+            self.blur_key.clear();
+            self.blur_opacity = -1.0;
+        }
+        let Some(win) = self.blur.as_ref() else { return };
+        let zoom = self.ctrl.settings.zoom();
+        let flare = if layout.geometry.notched { metrics::OPEN_FLARE * zoom } else { 0.0 };
+        let o = layout.open;
+        let panel = Rect::new(o.x + flare, o.y, o.width - 2.0 * flare, o.height);
+        let bounds = notch_blur_bounds(&layout.display.bounds, &panel, NOTCH_BLUR_FEATHER);
+        let scale = if layout.display.scale_factor > 0.0 { layout.display.scale_factor } else { 2.0 };
+        let key = format!("{bounds:?}|{panel:?}|{scale}|{zoom}");
+        if opacity > 0.0 && !win.visible() {
+            // The material builds its layers only once on screen: show it
+            // transparent, mask it, then fade.
+            self.blur_key.clear();
+            self.blur_opacity = 0.0;
+            self.blur_attempts = 0;
+            win.set_alpha(0.0);
+            win.set_frame(bounds);
+            win.show_below(self.shell.as_ref());
+        }
+        if win.visible() && key != self.blur_key {
+            win.set_frame(bounds);
+            if self.blur_masks.as_ref().is_none_or(|m| m.0 != key) {
+                let relative = Rect::new(panel.x - bounds.x, panel.y - bounds.y, panel.width, panel.height);
+                let radius = metrics::OPEN_RADIUS * zoom;
+                let png = |scale: f64, curve: fn(f64) -> f64| {
+                    let (buf, w, h) =
+                        blur::blur_mask(bounds.width, bounds.height, relative, radius, NOTCH_BLUR_FEATHER, scale, curve);
+                    blur::mask_png(buf, w, h).unwrap_or_default()
+                };
+                // The blur mask is sampled per point; the visible fade at device scale.
+                self.blur_masks =
+                    Some((key.clone(), png(scale, blur::alpha_curve), png(1.0, blur::strength_curve)));
+            }
+            let masked = self.blur_masks.as_ref().is_some_and(|(_, alpha, strength)| {
+                win.apply_mask(alpha, strength, bounds.width, bounds.height, blur::NOTCH_BLUR_RADIUS)
+            });
+            if !masked {
+                if self.blur_opacity != 0.0 {
+                    win.set_alpha(0.0);
+                    self.blur_opacity = 0.0;
+                }
+                self.blur_key.clear();
+                self.blur_attempts += 1;
+                if self.blur_attempts > blur::MAX_ATTEMPTS {
+                    self.blur_failed = true;
+                    self.blur = None;
+                    eprintln!("[top-notch] progressive blur unavailable");
+                }
+                return;
+            }
+            self.blur_key = key;
+        }
+        if self.blur_key.is_empty() || opacity == self.blur_opacity {
+            return;
+        }
+        self.blur_opacity = opacity;
+        win.set_alpha(opacity);
+        if opacity == 0.0 {
+            win.hide();
+        }
     }
 
     /// Push frame, opacity and pointer pass-through on the main queue's
@@ -326,6 +610,9 @@ impl NotchState {
 
     fn close(&mut self, cx: &mut Context<Self>) {
         self._poll = Task::ready(());
+        self.swipe_monitor = None;
+        self.native_wave = None;
+        self.blur = None;
         if let Some(handle) = self.window.take() {
             handle.update(cx, |_, window, _| window.remove_window()).ok();
         }
@@ -343,9 +630,123 @@ impl NotchState {
 
     pub fn select_page(&mut self, page: &str, cx: &mut Context<Self>) {
         if self.view.page != page {
-            self.view.page = page.to_string();
-            self.view.scrub = None;
+            self.view.swipe = None;
+            self.commit_page(page);
             cx.notify();
+        }
+    }
+
+    /// `commitPage(page)`: the outgoing page slides out the way the order runs.
+    fn commit_page(&mut self, page: &str) {
+        let pages = &self.data.panel.pages;
+        let from = pages.iter().position(|p| *p == self.view.page);
+        let to = pages.iter().position(|p| p == page);
+        let forward = to > from;
+        let previous = std::mem::replace(&mut self.view.page, page.to_string());
+        self.view.scrub = None;
+        self.view.page_motion = (!self.ctrl.settings_reduced_motion()).then(|| (Instant::now(), previous, forward));
+    }
+
+    /// A wheel event on the page (`topNotch:wheel`).
+    pub fn wheel(&mut self, delta_x: f64, delta_y: f64, cx: &mut Context<Self>) {
+        let now = self.now();
+        let cursor = scripted_pointer().map(|p| p.0).unwrap_or_else(dock_native::cursor);
+        let natural = super::native::natural_scrolling();
+        self.ctrl.wheel(delta_x, delta_y, cursor, natural, now);
+        self.apply();
+        cx.notify();
+    }
+
+    /// The limits strip's vertical wheel: one page per gesture
+    /// (`limitWheel`, 24pt threshold, 180ms quiet resets).
+    pub fn limits_wheel(&mut self, delta_x: f64, delta_y: f64, page_count: usize, cx: &mut Context<Self>) {
+        if page_count <= 1 || delta_x.abs() >= delta_y.abs() {
+            return;
+        }
+        let w = &mut self.view.limit_wheel;
+        if w.2.is_none_or(|at| at.elapsed() > Duration::from_millis(180)) {
+            *w = (0.0, false, None);
+        }
+        w.2 = Some(Instant::now());
+        if w.1 {
+            return;
+        }
+        w.0 += delta_y;
+        if w.0.abs() < 24.0 {
+            return;
+        }
+        w.1 = true;
+        let step = w.0.signum() as i64;
+        let next = (self.view.limit_page as i64 + step).clamp(0, page_count as i64 - 1) as usize;
+        self.go_to_limit_page(next, cx);
+    }
+
+    /// `goTo(index)`: scroll the strip to an account page (smooth unless
+    /// Reduce Motion).
+    pub fn go_to_limit_page(&mut self, page: usize, cx: &mut Context<Self>) {
+        if page != self.view.limit_page {
+            let from = self.view.limit_page as f32;
+            self.view.limit_page = page;
+            self.view.limit_motion = (!self.ctrl.settings_reduced_motion()).then(|| (from, Instant::now()));
+            cx.notify();
+        }
+    }
+
+    /// `applyScroll(record)`: a native horizontal swipe step.
+    pub fn apply_swipe(&mut self, record: super::native::SwipeRecord, cx: &mut Context<Self>) {
+        use super::native::SwipePhase;
+        let pages = self.data.panel.pages.clone();
+        if !self.ctrl.expanded() || pages.is_empty() {
+            return;
+        }
+        if record.phase == SwipePhase::Began {
+            self.finish_swipe();
+            let columns = self.data.panel.columns.len();
+            let strip_pages = columns.div_ceil(3);
+            let strip = (self.view.page == "limits" && strip_pages > 1).then_some((self.view.limit_page, strip_pages));
+            let page = pages.iter().position(|p| *p == self.view.page).unwrap_or(0);
+            self.view.swipe = Some(Swipe { id: record.id, page, strip, destination: None, amount: 0.0, decision: 0 });
+        }
+        let reduced = self.ctrl.settings_reduced_motion();
+        let Some(swipe) = self.view.swipe.as_mut().filter(|s| s.id == record.id) else { return };
+        let amount = record.amount.clamp(-1.0, 1.0);
+        if amount != 0.0 {
+            swipe.destination = Some(swipe_destination(swipe.page, pages.len(), swipe.strip, amount));
+        }
+        swipe.amount = amount;
+        if matches!(record.phase, SwipePhase::Ended | SwipePhase::Cancelled) {
+            swipe.decision = if record.phase == SwipePhase::Ended { amount.signum() as i32 } else { 0 };
+            if reduced {
+                self.finish_swipe();
+                cx.notify();
+                return;
+            }
+        }
+        if record.complete {
+            self.finish_swipe();
+        }
+        cx.notify();
+    }
+
+    /// `finishSwipe()`: commit the decided page or account page.
+    fn finish_swipe(&mut self) {
+        let Some(swipe) = self.view.swipe.take() else { return };
+        let pages = self.data.panel.pages.clone();
+        match swipe.destination {
+            Some((Lane::Strip, origin, target)) => {
+                self.view.limit_page = if swipe.decision != 0 { target } else { origin };
+            }
+            Some((Lane::Outer, _, target)) if swipe.decision != 0 => {
+                if let Some(page) = pages.get(target).cloned()
+                    && page != self.view.page
+                {
+                    // The drag already moved the page; no second transition.
+                    self.view.page = page;
+                    self.view.scrub = None;
+                    self.view.page_motion = None;
+                }
+            }
+            _ => {}
         }
     }
 
@@ -407,15 +808,41 @@ fn open_window(state: Entity<NotchState>, cx: &mut Context<NotchState>) {
         let native = handle
             .update(cx, |_, window, _| {
                 super::screen::make_borderless(window);
-                NativeWindow::of(window)
+                (NativeWindow::of(window), super::blur::ShellWindow::of(window), super::native::NativeWave::of(window))
             })
-            .ok()
-            .flatten();
+            .ok();
+        // `startScrollMonitor`: steps arrive on a channel, outside AppKit's
+        // event dispatch.
+        let (tx, rx) = async_channel::unbounded::<super::native::SwipeRecord>();
+        let allowed = weak.update(cx, |s, _| s.swipe_allowed.clone()).ok();
+        let monitor = allowed.and_then(|allowed| {
+            handle
+                .update(cx, |_, window, _| {
+                    let send: Rc<dyn Fn(super::native::SwipeRecord)> = Rc::new(move |r| {
+                        let _ = tx.try_send(r);
+                    });
+                    super::native::install(window, send, allowed)
+                })
+                .ok()
+                .flatten()
+        });
+        let (native, shell, wave) = match native {
+            Some((n, s, w)) => (n, s, w),
+            None => (None, None, None),
+        };
         weak.update(cx, |s, cx| {
             s.attach(handle, native);
+            s.shell = shell;
+            s.native_wave = wave;
+            s.swipe_monitor = monitor;
             cx.notify();
         })
         .ok();
+        while let Ok(record) = rx.recv().await {
+            if weak.update(cx, |s, cx| s.apply_swipe(record, cx)).is_err() {
+                break;
+            }
+        }
     })
     .detach();
 }

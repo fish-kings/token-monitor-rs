@@ -5,10 +5,12 @@
 //! the nearer screen edge; clicking the pill (or hovering it, with the
 //! `hover` trigger) brings the widget back where the pill sits.
 //!
-//! Upstream shrinks the main window itself into the pill. Here the main
-//! window is hidden and the pill is its own small GPUI window, placed and
-//! sized by the same geometry ([`geometry`]); persistence, triggers and
-//! timings are upstream's.
+//! As upstream, the main window itself becomes the pill: collapsing applies
+//! the bubble profile (`applyBubbleProfile`: handle-sized min/max, not
+//! resizable, floating level) and sets its bounds, and the window's root view
+//! renders the pill ([`collapsed_root`]); expanding unlocks it, restores
+//! `WINDOW_LIMITS` and the bounds (`restoreFloatingBubbleWindow`) and
+//! re-applies the widget profile (`applyWindowSettings`).
 
 pub mod content;
 pub mod geometry;
@@ -17,6 +19,7 @@ pub mod settings;
 pub mod settings_panel;
 pub mod view;
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use gpui_kit::*;
@@ -39,16 +42,51 @@ const HOVER_COLLAPSE_GRACE_MS: u64 = 200;
 const HOVER_POLL_MS: u64 = 100;
 /// `--floating-bubble-radius`
 pub const BUBBLE_RADIUS: f64 = 17.0;
+/// `WINDOW_LIMITS` (main.js): min width/height, max width/height.
+const WINDOW_LIMITS: (f64, f64, f64, f64) = (240.0, 140.0, 1200.0, 1400.0);
+/// How often generated content (live rate expiry, reset countdowns) is
+/// recomposed while collapsed (`TRAY_LIVE_RATE_REPAINT_MS`).
+const CONTENT_REPAINT_MS: u64 = 1000;
 
-/// Keeps the bubble controller alive for the app's lifetime.
-struct FloatingBubbleGlobal(#[allow(dead_code)] Entity<FloatingBubble>);
+/// Whether the main window is currently the pill (read by the window-bounds
+/// persistence, which must not save the pill as `windowBounds`).
+static COLLAPSED: AtomicBool = AtomicBool::new(false);
+
+pub fn is_collapsed() -> bool {
+    COLLAPSED.load(Ordering::Relaxed)
+}
+
+/// The controller and the pill view, for the app's lifetime.
+struct FloatingBubbleGlobal {
+    bubble: Entity<FloatingBubble>,
+    view: Entity<view::BubbleView>,
+}
 impl Global for FloatingBubbleGlobal {}
 
 /// Start the controller beside the main window (hook in `main.rs`, inside
 /// the main window's `open_window` callback).
 pub fn install(monitor: &Entity<TokenMonitor>, window: &mut Window, cx: &mut App) {
     let bubble = cx.new(|cx| FloatingBubble::new(monitor, window, cx));
-    cx.set_global(FloatingBubbleGlobal(bubble));
+    let view = cx.new(|cx| view::BubbleView::new(bubble.clone(), cx));
+    cx.set_global(FloatingBubbleGlobal { bubble, view });
+}
+
+/// The main window's root content while it is the pill (hook at the top of
+/// `TokenMonitor::render`).
+pub fn collapsed_root(cx: &App) -> Option<AnyElement> {
+    let global = cx.try_global::<FloatingBubbleGlobal>()?;
+    global.bubble.read(cx).state.collapsed.then(|| global.view.clone().into_any_element())
+}
+
+/// `windowToggleShortcutAction` → `expandFloatingBubble` and the tray's
+/// show path: a collapsed widget expands instead (hook in
+/// `show_main_window` / `toggle_from_shortcut`). Returns whether it did.
+pub fn expand_if_collapsed(window: &mut Window, cx: &mut App) -> bool {
+    let Some(bubble) = cx.try_global::<FloatingBubbleGlobal>().map(|g| g.bubble.clone()) else { return false };
+    if !bubble.read(cx).state.collapsed {
+        return false;
+    }
+    bubble.update(cx, |b, cx| b.expand(true, window, cx))
 }
 
 /// `floatingBubbleState`
@@ -80,10 +118,14 @@ pub struct FloatingBubble {
     /// `canUseFloatingBubble(settings)`
     usable: bool,
     hover_mode: bool,
-    floating: bool,
-    pill: Option<AnyWindowHandle>,
-    pill_native: Option<NativeWindow>,
-    pill_opening: bool,
+    /// `windowBehavior`, re-applied on expansion.
+    behavior: String,
+    /// The window layer's (radius, masks) before collapsing.
+    expanded_layer: (f64, bool),
+    /// `devicePixelRatio` (generated images are drawn at 24px × this).
+    scale: f32,
+    live_rate: content::DisplayLiveRate,
+    _content_tick: Task<()>,
     pub drag: Option<Drag>,
     /// `suppressHoverRevealUntilReentry`
     pub suppress_hover_reveal: bool,
@@ -101,13 +143,10 @@ impl FloatingBubble {
         let mut subscriptions = vec![cx.observe(monitor, |this, monitor, cx| this.sync(&monitor, cx))];
         // `win.on('focus' | 'blur')`
         subscriptions.push(cx.observe_window_activation(window, |this, window, cx| {
+            // `win.on('focus')` only stops the auto-collapse timer: a press on
+            // the pill focuses the window without expanding it (a drag).
             if window.is_window_active() {
                 this.auto_collapse = None;
-                // Shown by the tray or the shortcut while collapsed
-                // (`windowToggleShortcutAction` → `expandFloatingBubble`).
-                if this.state.collapsed {
-                    this.expand(true, window, cx);
-                }
             } else {
                 this.schedule_auto_collapse(cx);
             }
@@ -133,6 +172,14 @@ impl FloatingBubble {
                 }
             }
         });
+        let content_tick = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(CONTENT_REPAINT_MS)).await;
+                if this.update(cx, |this, cx| this.refresh_generated(cx)).is_err() {
+                    break;
+                }
+            }
+        });
         let mut this = FloatingBubble {
             monitor: monitor.downgrade(),
             main: window.window_handle(),
@@ -141,10 +188,11 @@ impl FloatingBubble {
             content: BubbleContent::Icon,
             usable: false,
             hover_mode: false,
-            floating: true,
-            pill: None,
-            pill_native: None,
-            pill_opening: false,
+            behavior: String::new(),
+            expanded_layer: (0.0, false),
+            scale: window.scale_factor(),
+            live_rate: content::DisplayLiveRate::default(),
+            _content_tick: content_tick,
             drag: None,
             suppress_hover_reveal: false,
             hovered: false,
@@ -161,29 +209,21 @@ impl FloatingBubble {
     /// Follow settings and data (`syncFloatingBubbleAvailability`,
     /// `renderFloatingBubbleContent`).
     fn sync(&mut self, monitor: &Entity<TokenMonitor>, cx: &mut Context<Self>) {
-        let (usable, hover, floating, content) = {
+        let now = chrono::Utc::now().timestamp_millis();
+        let (usable, hover, behavior, content) = {
             let m = monitor.read(cx);
             let s = &m.settings;
+            self.live_rate.observe(&m.summary, now);
             let usable = geometry::can_use_floating_bubble(
                 s.floating_bubble.enabled,
                 s.window.tray_mode,
                 &s.window.window_behavior,
             );
-            let content = if self.state.collapsed { content::bubble_content(m) } else { self.content.clone() };
-            (
-                usable,
-                s.floating_bubble.enabled && s.floating_bubble.hover(),
-                s.window.window_behavior == "floating",
-                content,
-            )
+            let content = if self.state.collapsed { self.compose(m, now) } else { self.content.clone() };
+            (usable, s.floating_bubble.enabled && s.floating_bubble.hover(), s.window.window_behavior.clone(), content)
         };
         self.hover_mode = hover;
-        if floating != self.floating {
-            self.floating = floating;
-            if let Some(n) = &self.pill_native {
-                n.prepare_bubble(floating, BUBBLE_RADIUS);
-            }
-        }
+        self.behavior = behavior;
         if usable != self.usable {
             self.usable = usable;
             if !usable {
@@ -195,12 +235,36 @@ impl FloatingBubble {
                 }
             }
         }
+        self.set_content(content, cx);
+    }
+
+    fn compose(&self, m: &TokenMonitor, now: i64) -> BubbleContent {
+        content::bubble_content(m, self.scale, self.live_rate.samples(now), now)
+    }
+
+    fn set_content(&mut self, content: BubbleContent, cx: &mut Context<Self>) {
         if content != self.content {
             self.content = content;
-            if let Some(pill) = self.pill {
-                pill.update(cx, |_, window, _| window.refresh()).ok();
-            }
+            cx.notify();
         }
+    }
+
+    /// `scheduleDisplayLiveTokenRateExpiry` / `syncCustomTrayClockTimer`:
+    /// live-rate and countdown images follow the clock while collapsed.
+    fn refresh_generated(&mut self, cx: &mut Context<Self>) {
+        if !self.state.collapsed {
+            return;
+        }
+        let Some(monitor) = self.monitor.upgrade() else { return };
+        let now = chrono::Utc::now().timestamp_millis();
+        let content = {
+            let m = monitor.read(cx);
+            if !content::follows_clock(m) {
+                return;
+            }
+            self.compose(m, now)
+        };
+        self.set_content(content, cx);
     }
 
     fn main_frame(&self) -> Option<Rect> {
@@ -282,88 +346,39 @@ impl FloatingBubble {
         self.state.expanded_bounds = Some(plan.expanded);
         self.left_at = None;
         if let Some(m) = self.monitor.upgrade() {
-            self.content = content::bubble_content(m.read(cx));
+            let now = chrono::Utc::now().timestamp_millis();
+            self.content = self.compose(m.read(cx), now);
         }
         self.save(cx);
         eprintln!("[floating-bubble] collapse {:?} at {:?}", plan.side, plan.collapsed);
-        crate::native::window_behavior::hide(window);
-        self.show_pill(plan.collapsed, cx);
-    }
-
-    fn show_pill(&mut self, bounds: Rect, cx: &mut Context<Self>) {
-        match (&self.pill, &self.pill_native) {
-            (Some(_), Some(native)) => {
-                let (native, floating) = (native.clone(), self.floating);
-                native::on_main_later(Box::new(move || {
-                    native.set_frame(bounds);
-                    native.prepare_bubble(floating, BUBBLE_RADIUS);
-                    native.set_alpha(1.0);
-                    native.order_front_inactive();
-                }));
-            }
-            (Some(_), None) => {}
-            (None, _) if self.pill_opening => {}
-            (None, _) => self.open_pill(cx),
-        }
-    }
-
-    fn hide_pill(&mut self) {
-        if let Some(native) = self.pill_native.clone() {
+        COLLAPSED.store(true, Ordering::Relaxed);
+        // `applyCollapsedFloatingBubbleLimits(collapsedBounds)` +
+        // `mainWindow.setBounds(collapsedBounds)`, outside GPUI's borrow.
+        if let Some(native) = self.main_native.clone() {
+            let weak = cx.entity().downgrade();
+            let bounds = plan.collapsed;
+            let (async_cx, previous) = (cx.to_async(), self.expanded_layer);
             native::on_main_later(Box::new(move || {
-                native.set_alpha(0.0);
-                native.order_out();
+                let layer = native.apply_bubble_profile((bounds.width, bounds.height), BUBBLE_RADIUS);
+                native.set_frame(bounds);
+                let mut async_cx = async_cx;
+                let _ = weak.update(&mut async_cx, |this, _| {
+                    this.expanded_layer = if this.state.collapsed { layer } else { previous };
+                });
             }));
         }
+        window.refresh();
+        cx.notify();
     }
 
-    /// A frameless, transparent, non-activating window for the pill.
-    fn open_pill(&mut self, cx: &mut Context<Self>) {
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(Bounds {
-                origin: point(px(0.), px(0.)),
-                size: size(
-                    px(geometry::FLOATING_BUBBLE_HANDLE_HEIGHT as f32),
-                    px(geometry::FLOATING_BUBBLE_HANDLE_HEIGHT as f32),
-                ),
-            })),
-            titlebar: None,
-            focus: false,
-            show: true,
-            kind: WindowKind::PopUp,
-            is_movable: false,
-            is_resizable: false,
-            is_minimizable: false,
-            window_background: WindowBackgroundAppearance::Transparent,
-            app_id: Some("com.javis603.token-monitor".into()),
-            ..Default::default()
-        };
-        let entity = cx.entity();
-        let view_entity = entity.clone();
-        let task = gpui_kit::open_window(options, cx, move |window, cx| {
-            window.set_window_title("Floating Bubble");
-            cx.new(|cx| view::BubbleView::new(view_entity, cx))
-        });
-        // A second collapse before the window exists must not open another.
-        self.pill_opening = true;
-        let weak = entity.downgrade();
-        cx.spawn(async move |_, cx| {
-            let Ok((handle, _view)) = task.await else { return };
-            let native = handle.update(cx, |_, window, _| NativeWindow::of(window)).ok().flatten();
-            weak.update(cx, |this, cx| {
-                if let Some(n) = &native {
-                    n.set_alpha(0.0);
-                }
-                this.pill = Some(handle);
-                this.pill_native = native;
-                this.pill_opening = false;
-                match (this.state.collapsed, this.state.collapsed_bounds) {
-                    (true, Some(bounds)) => this.show_pill(bounds, cx),
-                    _ => this.hide_pill(),
-                }
-            })
-            .ok();
-        })
-        .detach();
+    /// The pill's size or position changed while collapsed.
+    fn place_collapsed(&self, bounds: Rect) {
+        if let Some(native) = self.main_native.clone() {
+            native::on_main_later(Box::new(move || {
+                native.apply_bubble_profile((bounds.width, bounds.height), BUBBLE_RADIUS);
+                native.set_frame(bounds);
+            }));
+        }
     }
 
     /// `expandFloatingBubble` from a context without the main window.
@@ -385,7 +400,7 @@ impl FloatingBubble {
         }
         self.auto_collapse = None;
         self.hover_reveal = None;
-        let current = self.pill_native.as_ref().map(NativeWindow::frame).or(self.state.collapsed_bounds);
+        let current = self.main_frame().or(self.state.collapsed_bounds);
         let displays = native::displays();
         let target = match (current, self.state.expanded_bounds) {
             (Some(current), Some(expanded)) => native::display_matching(&expanded, &displays)
@@ -400,24 +415,29 @@ impl FloatingBubble {
         self.state.expanded_bounds = target;
         self.state.collapsed = false;
         self.state.side = None;
-        self.hide_pill();
+        COLLAPSED.store(false, Ordering::Relaxed);
         eprintln!("[floating-bubble] expand (focus: {focus}) to {target:?}");
-        if let Some(target) = target {
+        if target.is_some() {
             self.state.suppress_next_collapse = true;
-            if let Some(native) = &self.main_native {
-                native.set_frame(target);
-            }
             cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(Duration::from_millis(SUPPRESS_MS)).await;
                 this.update(cx, |this, _| this.state.suppress_next_collapse = false).ok();
             })
             .detach();
         }
+        // `restoreFloatingBubbleWindow` + `applyWindowSettings()`.
+        if let Some(native) = self.main_native.clone() {
+            let profile = crate::native::window_behavior::profile(&self.behavior);
+            let bounds = target.unwrap_or_else(|| native.frame());
+            let layer = self.expanded_layer;
+            native::on_main_later(Box::new(move || native.restore_widget(bounds, WINDOW_LIMITS, profile, layer)));
+        }
         if focus {
             crate::native::window_behavior::show(window);
         } else if let Some(native) = &self.main_native {
             native.order_front_inactive();
         }
+        window.refresh();
         cx.notify();
         true
     }
@@ -468,7 +488,7 @@ impl FloatingBubble {
             return;
         };
         self.state.collapsed_bounds = Some(target);
-        self.show_pill(target, cx);
+        self.place_collapsed(target);
         self.save(cx);
     }
 
@@ -492,7 +512,7 @@ impl FloatingBubble {
         };
         self.state.collapsed_bounds = Some(target);
         self.state.side = Some(geometry::floating_bubble_side(&target, &area));
-        if let Some(native) = self.pill_native.clone() {
+        if let Some(native) = self.main_native.clone() {
             native::on_main_later(Box::new(move || native.set_frame(target)));
         }
         cx.notify();
