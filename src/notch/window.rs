@@ -12,7 +12,7 @@ use gpui_kit::*;
 use super::controller::{Effect, NotchController};
 use super::data::{HistoryDays, NotchData, NotchInputs, build_notch_data};
 use super::geometry::Slots;
-use super::screen::{Screens, read_screens};
+use super::screen::read_screens;
 use super::settings::{NotchSettings, notch_supported};
 use crate::app::TokenMonitor;
 use crate::edge_dock::cells::LiveRate;
@@ -419,6 +419,3 @@ fn open_window(state: Entity<NotchState>, cx: &mut Context<NotchState>) {
     })
     .detach();
 }
-
-#[allow(dead_code)]
-fn _screens_type_check(_: Screens) {}
