@@ -479,6 +479,21 @@ impl SurfaceView {
                     div().text_size(px(11. * s)).text_color(theme::muted()).child(t("edgeDock.cacheHit.description")),
                 ),
         };
+        // `edgeDock:bubbleSize`: report the laid-out content height (page
+        // units) so the window fits the card, as the page's ResizeObserver does.
+        let entity = self.dock.clone();
+        let cell_id = cell.id.clone();
+        let marker = canvas(
+            move |b, _, cx| {
+                let height = (f32::from(b.origin.y) + 10. * s) / s;
+                let (entity, cell_id) = (entity.clone(), cell_id.clone());
+                cx.defer(move |cx| entity.update(cx, |d, cx| d.report_card_height(&cell_id, height as f64, cx)));
+            },
+            |_, _, _, _| {},
+        )
+        .w_full()
+        .h(px(0.));
+        card = card.child(marker);
         div().id("edge-dock-card").relative().size_full().child(shape).child(card).into_any_element()
     }
 }

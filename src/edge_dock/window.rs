@@ -406,6 +406,18 @@ impl DockState {
         self.natives = [None, None, None];
     }
 
+    /// The card measured its content (`edgeDock:bubbleSize`).
+    pub fn report_card_height(&mut self, cell_id: &str, height: f64, cx: &mut Context<Self>) {
+        let current = self.ctrl.bubble_cell().and_then(|i| self.cells.get(i)).map(|c| c.id.as_str());
+        if current != Some(cell_id) || (self.ctrl.bubble_height() - height).abs() < 1.0 {
+            return;
+        }
+        let now = self.now();
+        self.ctrl.set_bubble_height(height, now);
+        self.apply(now);
+        cx.notify();
+    }
+
     pub fn click_cell(&mut self, index: usize, cx: &mut Context<Self>) {
         let now = self.now();
         self.ctrl.click_cell(index, now);

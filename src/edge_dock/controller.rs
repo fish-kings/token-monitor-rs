@@ -818,6 +818,10 @@ impl DockController {
         })
     }
 
+    pub fn bubble_height(&self) -> f64 {
+        self.bubble_height
+    }
+
     pub fn bubble_cell(&self) -> Option<usize> {
         self.bubble_cell
     }
