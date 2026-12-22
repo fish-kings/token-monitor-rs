@@ -45,7 +45,12 @@ fn declaration() -> &'static AccountDeclaration {
     DECL.get_or_init(|| {
         let mut decl = AccountDeclaration::new(
             "gemini",
-            vec![AccountSource { id: "web", kind: SourceKind::Web, relation: SourceRelation::Single, products: &["gemini"] }],
+            vec![AccountSource {
+                id: "web",
+                kind: SourceKind::Web,
+                relation: SourceRelation::Single,
+                products: &["gemini"],
+            }],
         );
         decl.fields = vec![
             AccountField::credential("geminiCookie").env_fallback(&["TOKEN_MONITOR_GEMINI_COOKIE"]),
@@ -88,7 +93,8 @@ pub fn normalize_gemini_cookie_header(value: &str) -> String {
     if has_control(value) {
         return String::new();
     }
-    let pairs: Vec<&str> = strip_cookie_prefix(value.trim()).split(';').map(str::trim).filter(|p| !p.is_empty()).collect();
+    let pairs: Vec<&str> =
+        strip_cookie_prefix(value.trim()).split(';').map(str::trim).filter(|p| !p.is_empty()).collect();
     if pairs.is_empty() || pairs.iter().any(|p| !is_cookie_pair(p)) || !pairs.iter().any(|p| session_cookie(p)) {
         return String::new();
     }
@@ -139,9 +145,10 @@ fn errors(entry: &Value) -> Vec<&Value> {
 }
 
 fn path_is(error: &Value, path: &[&str]) -> bool {
-    error.get("path").and_then(Value::as_array).is_some_and(|p| {
-        p.len() == path.len() && p.iter().zip(path).all(|(a, b)| a.as_str() == Some(b))
-    })
+    error
+        .get("path")
+        .and_then(Value::as_array)
+        .is_some_and(|p| p.len() == path.len() && p.iter().zip(path).all(|(a, b)| a.as_str() == Some(b)))
 }
 
 fn denied_at(entry: &Value, path: &[&str]) -> bool {
@@ -179,8 +186,7 @@ fn denied_container(entry: &Value) -> bool {
         .collect();
     let usage_path = |e: &Value| {
         let p = e.get("path").and_then(Value::as_array).cloned().unwrap_or_default();
-        p.len() == 2
-            || (p.len() == 4 && p[2].as_str() == Some("rpcs") && p[3].as_str() == Some("getUsageInfo"))
+        p.len() == 2 || (p.len() == 4 && p[2].as_str() == Some("rpcs") && p[3].as_str() == Some("getUsageInfo"))
     };
     !errs.is_empty() && errs.iter().all(|e| usage_path(e) && denied_code(e))
 }
@@ -249,20 +255,19 @@ pub fn parse_gemini_usage_response(text: &str) -> Result<GeminiUsage, ProbeError
     let pools = usage.get("pools").and_then(Value::as_array).ok_or_else(response_changed)?;
     let window = |ty: &str, kind: &str, label: &str, minutes: u32| -> Option<Value> {
         let pool = obj(pools.iter().find(|p| p.get("poolType").and_then(Value::as_str) == Some(ty)));
-        let fraction = pool.get("percentageUsed").filter(|v| v.is_number())?.as_f64().filter(|f| f.is_finite() && *f >= 0.0)?;
+        let fraction =
+            pool.get("percentageUsed").filter(|v| v.is_number())?.as_f64().filter(|f| f.is_finite() && *f >= 0.0)?;
         // percentageUsed is a fraction of the window, not a percentage.
         Some(json!({
             "kind": kind, "label": label, "windowMinutes": minutes, "usedPercent": (fraction * 100.0).min(100.0),
             "resetsAt": reset_time(obj(pool.get("gxu")).get("windowRefreshesAt"))
         }))
     };
-    let windows: Vec<Value> = [
-        window("GXU_FIVE_HOURLY", "session", "5-hour", 300),
-        window("GXU_WEEKLY", "weekly", "Weekly", 10080),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
+    let windows: Vec<Value> =
+        [window("GXU_FIVE_HOURLY", "session", "5-hour", 300), window("GXU_WEEKLY", "weekly", "Weekly", 10080)]
+            .into_iter()
+            .flatten()
+            .collect();
     if windows.is_empty() {
         return Err(ProbeError::unavailable("Gemini app reported no usage windows"));
     }
@@ -280,9 +285,9 @@ fn request_slot(ctx: &ProbeContext, prefix: &str, cookie: &str) -> Result<String
         .timeout_ms(REQUEST_TIMEOUT_MS);
     let response = ctx.http.send(request)?;
     let location = response.header("location").unwrap_or("").to_ascii_lowercase();
-    let sorry = ["https://google.com/sorry", "https://www.google.com/sorry"].iter().any(|p| {
-        location.strip_prefix(p).is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '?', '#']))
-    });
+    let sorry = ["https://google.com/sorry", "https://www.google.com/sorry"]
+        .iter()
+        .any(|p| location.strip_prefix(p).is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '?', '#'])));
     if sorry {
         // Google wants browser verification; the cookie is not proven bad.
         return Err(ProbeError::unavailable("Google requires browser verification"));
@@ -291,8 +296,11 @@ fn request_slot(ctx: &ProbeContext, prefix: &str, cookie: &str) -> Result<String
         return Err(ProbeError::unauthorized("Gemini session redirected to sign-in").with_http_status(response.status));
     }
     if response.status != 200 {
-        return Err(ProbeError::new(status_for_http(response.status), format!("Gemini app returned HTTP {}", response.status))
-            .with_http_status(response.status));
+        return Err(ProbeError::new(
+            status_for_http(response.status),
+            format!("Gemini app returned HTTP {}", response.status),
+        )
+        .with_http_status(response.status));
     }
     let body = response.text();
     // A signed-out session is served the HTML sign-in shell.
@@ -356,7 +364,10 @@ mod tests {
         ])
     }
     fn legacy() -> String {
-        format!(")]}}'\n{}", json!([{ "data": { "viewer": { "rpcs": { "getUsageInfo": { "subscriptionTier": "TIER1", "pools": pools(0.24, 0.01786011) } } } }, "errors": [{ "message": "Unrelated upsell unavailable" }] }]))
+        format!(
+            ")]}}'\n{}",
+            json!([{ "data": { "viewer": { "rpcs": { "getUsageInfo": { "subscriptionTier": "TIER1", "pools": pools(0.24, 0.01786011) } } } }, "errors": [{ "message": "Unrelated upsell unavailable" }] }])
+        )
     }
     fn nested() -> String {
         json!([{ "data": { "viewer": {
@@ -424,15 +435,23 @@ mod tests {
         assert!((windows[1]["usedPercent"].as_f64().unwrap() - 1.786011).abs() < 1e-6);
         let GeminiUsage::Ok { windows, .. } = parse_gemini_usage_response(&nested()).unwrap() else { panic!() };
         assert_eq!(windows.iter().map(|w| w["usedPercent"].as_f64().unwrap()).collect::<Vec<_>>(), vec![12.0, 3.42]);
-        let body = |list: Value| json!([{ "data": { "viewer": { "rpcs": { "getUsageInfo": { "pools": list } } } } }]).to_string();
+        let body = |list: Value| {
+            json!([{ "data": { "viewer": { "rpcs": { "getUsageInfo": { "pools": list } } } } }]).to_string()
+        };
         let GeminiUsage::Ok { windows, .. } = parse_gemini_usage_response(&body(json!([
             { "poolType": "GXU_FIVE_HOURLY", "percentageUsed": 0 },
             { "poolType": "GXU_WEEKLY", "percentageUsed": 1.4, "gxu": { "windowRefreshesAt": "soon" } }
         ])))
-        .unwrap() else { panic!() };
+        .unwrap() else {
+            panic!()
+        };
         assert_eq!((windows[0]["usedPercent"].as_f64(), windows[1]["usedPercent"].as_f64()), (Some(0.0), Some(100.0)));
         assert!(windows[1]["resetsAt"].is_null());
-        for list in [json!([]), json!([{ "poolType": "GXU_WEEKLY", "percentageUsed": -1 }]), json!([{ "poolType": "GXU_WEEKLY", "percentageUsed": "0.1" }])] {
+        for list in [
+            json!([]),
+            json!([{ "poolType": "GXU_WEEKLY", "percentageUsed": -1 }]),
+            json!([{ "poolType": "GXU_WEEKLY", "percentageUsed": "0.1" }]),
+        ] {
             assert!(parse_gemini_usage_response(&body(list)).is_err());
         }
     }
@@ -442,7 +461,10 @@ mod tests {
         assert_eq!(parse_gemini_usage_response(&permission()).unwrap(), GeminiUsage::Denied);
         assert_eq!(parse_gemini_usage_response(&nested_permission()).unwrap(), GeminiUsage::Denied);
         assert_eq!(parse_gemini_usage_response(&denied_container_body(7)).unwrap(), GeminiUsage::Denied);
-        assert_eq!(parse_gemini_usage_response(&json!([{ "data": { "viewer": null } }]).to_string()).unwrap(), GeminiUsage::SignedOut);
+        assert_eq!(
+            parse_gemini_usage_response(&json!([{ "data": { "viewer": null } }]).to_string()).unwrap(),
+            GeminiUsage::SignedOut
+        );
         let drift = [
             denied_container_body(13),
             json!([{ "data": { "viewer": { "if_can_see_usage_limits": null } }, "errors": [denied(&["viewer", "if_can_see_usage_limits", "rpcs", "otherRpc"], 7)] }]).to_string(),
@@ -497,7 +519,10 @@ mod tests {
             (text("<!doctype html><title>Sign in</title>"), "unauthorized"),
             (fail(401, vec![]), "unauthorized"),
             (fail(403, vec![]), "unauthorized"),
-            (fail(302, vec![("location".into(), "https://www.google.com/sorry/index?continue=x".into())]), "unavailable"),
+            (
+                fail(302, vec![("location".into(), "https://www.google.com/sorry/index?continue=x".into())]),
+                "unavailable",
+            ),
             (fail(429, vec![]), "sourceRateLimited"),
             (fail(503, vec![]), "unavailable"),
             (text("[{\"data\":null}]"), "unavailable"),

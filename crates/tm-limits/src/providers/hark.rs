@@ -14,7 +14,9 @@ use serde_json::{Value, json};
 use tm_core::limits::LimitStatus;
 use tm_core::limits::util::{hash_key, normalize_iso, number_or_null};
 
-use super::group_a_util::{clean_secret, decode_uri_component, has_control, merge, raw_setting, status_row, strip_cookie_prefix};
+use super::group_a_util::{
+    clean_secret, decode_uri_component, has_control, merge, raw_setting, status_row, strip_cookie_prefix,
+};
 use super::helpers;
 use crate::Env;
 use crate::account_slots::DiscoveredAccount;
@@ -55,7 +57,12 @@ fn declaration() -> &'static AccountDeclaration {
         let mut decl = AccountDeclaration::new(
             "hark",
             vec![
-                AccountSource { id: "web", kind: SourceKind::Web, relation: SourceRelation::Alternative, products: &["hark"] },
+                AccountSource {
+                    id: "web",
+                    kind: SourceKind::Web,
+                    relation: SourceRelation::Alternative,
+                    products: &["hark"],
+                },
                 AccountSource {
                     id: "local",
                     kind: SourceKind::Desktop,
@@ -64,7 +71,8 @@ fn declaration() -> &'static AccountDeclaration {
                 },
             ],
         );
-        decl.fields = vec![AccountField::credential("harkCookie").env_fallback(&["TOKEN_MONITOR_HARK_COOKIE", "HARK_COOKIE"])];
+        decl.fields =
+            vec![AccountField::credential("harkCookie").env_fallback(&["TOKEN_MONITOR_HARK_COOKIE", "HARK_COOKIE"])];
         decl.form_fields = vec![FormField { key: "harkCookie", required: true, secret: true }];
         decl.status_credential = Some("harkCookie");
         decl.account_slots = true;
@@ -101,7 +109,8 @@ impl LimitsProvider for HarkLimits {
         if !env_token.is_empty() && decode_uri_component(&env_token).as_deref() == Some(decoded.as_str()) {
             aliases.push(supplied);
         }
-        let aliases = helpers::unique_strings(aliases.into_iter().filter(|v| *v != decoded).map(|v| hash_key(&["hark", &v])));
+        let aliases =
+            helpers::unique_strings(aliases.into_iter().filter(|v| *v != decoded).map(|v| hash_key(&["hark", &v])));
         Ok(vec![DiscoveredAccount {
             values: [("harkCookie".to_string(), token)].into(),
             source_name: "Hark".into(),
@@ -118,7 +127,9 @@ pub fn hark_desktop_cookie_candidates(env: &Env) -> Vec<PathBuf> {
     if helpers::platform() != "darwin" {
         return Vec::new();
     }
-    helpers::home_dir(env).map(|h| vec![h.join("Library").join("HTTPStorages").join(HARK_COOKIE_FILE)]).unwrap_or_default()
+    helpers::home_dir(env)
+        .map(|h| vec![h.join("Library").join("HTTPStorages").join(HARK_COOKIE_FILE)])
+        .unwrap_or_default()
 }
 
 /// One WebKit cookie.
@@ -257,12 +268,13 @@ pub fn normalize_hark_session_token(value: &str) -> String {
     let lower_name = HARK_COOKIE_NAME.to_ascii_lowercase();
     for (i, part) in raw.split(';').enumerate() {
         let part = if i == 0 { part } else { part.trim_start() };
-        if part.len() >= lower_name.len() && part[..lower_name.len()].eq_ignore_ascii_case(&lower_name) {
-            if let Some(rest) = part[lower_name.len()..].trim_start().strip_prefix('=') {
-                let rest = rest.trim_start();
-                if !rest.is_empty() {
-                    return accept_hark_session_token(rest);
-                }
+        if part.len() >= lower_name.len()
+            && part[..lower_name.len()].eq_ignore_ascii_case(&lower_name)
+            && let Some(rest) = part[lower_name.len()..].trim_start().strip_prefix('=')
+        {
+            let rest = rest.trim_start();
+            if !rest.is_empty() {
+                return accept_hark_session_token(rest);
             }
         }
     }
@@ -289,7 +301,13 @@ fn changed() -> ProbeError {
     ProbeError::unavailable("Hark billing summary changed")
 }
 
-fn token_window(kind: &str, label: &str, used: Option<&Value>, limit: Option<&Value>, resets: Option<&Value>) -> Result<Option<Value>, ProbeError> {
+fn token_window(
+    kind: &str,
+    label: &str,
+    used: Option<&Value>,
+    limit: Option<&Value>,
+    resets: Option<&Value>,
+) -> Result<Option<Value>, ProbeError> {
     let Some(ceiling) = number_or_null(limit).filter(|c| *c > 0.0) else { return Ok(None) };
     let spent = number_or_null(used).filter(|s| *s >= 0.0).ok_or_else(changed)?;
     Ok(Some(json!({
@@ -307,7 +325,8 @@ fn feature_label(feature: Option<&Value>, period: &str, suffix: &str) -> String 
 
 /// `windowsFromSummary`: `(planLabel, windows)`.
 pub fn windows_from_summary(body: &Value) -> Result<(String, Vec<Value>), ProbeError> {
-    let (Some(plan), Some(meters)) = (body.get("plan").filter(|p| p.is_object()), body.get("meters").filter(|m| m.is_object()))
+    let (Some(plan), Some(meters)) =
+        (body.get("plan").filter(|p| p.is_object()), body.get("meters").filter(|m| m.is_object()))
     else {
         return Err(changed());
     };
@@ -318,8 +337,20 @@ pub fn windows_from_summary(body: &Value) -> Result<(String, Vec<Value>), ProbeE
         if number_or_null(tokens.get("dailyLimit")).is_none() || number_or_null(tokens.get("poolLimit")).is_none() {
             return Err(changed());
         }
-        windows.extend(token_window("daily", "Daily", tokens.get("dailyUsed"), tokens.get("dailyLimit"), tokens.get("dailyResetsAt"))?);
-        windows.extend(token_window("billing", "Monthly", tokens.get("poolUsed"), tokens.get("poolLimit"), tokens.get("poolResetsAt"))?);
+        windows.extend(token_window(
+            "daily",
+            "Daily",
+            tokens.get("dailyUsed"),
+            tokens.get("dailyLimit"),
+            tokens.get("dailyResetsAt"),
+        )?);
+        windows.extend(token_window(
+            "billing",
+            "Monthly",
+            tokens.get("poolUsed"),
+            tokens.get("poolLimit"),
+            tokens.get("poolResetsAt"),
+        )?);
         for row in meters.get("perFeature").and_then(Value::as_array).into_iter().flatten() {
             // Instance meters are never allowances.
             if !row.is_object() || row.get("meter").and_then(Value::as_str) == Some("instances") {
@@ -331,8 +362,20 @@ pub fn windows_from_summary(body: &Value) -> Result<(String, Vec<Value>), ProbeE
             }
             let kind = if period == "day" { "daily" } else { "billing" };
             let resets = row.get("resetsAt");
-            windows.extend(token_window(kind, &feature_label(row.get("feature"), period, ""), row.get("countUsed"), row.get("countLimit"), resets)?);
-            windows.extend(token_window(kind, &feature_label(row.get("feature"), period, "tokens"), row.get("harkUsed"), row.get("harkLimit"), resets)?);
+            windows.extend(token_window(
+                kind,
+                &feature_label(row.get("feature"), period, ""),
+                row.get("countUsed"),
+                row.get("countLimit"),
+                resets,
+            )?);
+            windows.extend(token_window(
+                kind,
+                &feature_label(row.get("feature"), period, "tokens"),
+                row.get("harkUsed"),
+                row.get("harkLimit"),
+                resets,
+            )?);
         }
     }
     let topup = body.get("autoTopup").unwrap_or(&Value::Null);
@@ -395,8 +438,11 @@ pub fn fetch_hark_limits(
         .header("User-Agent", BROWSER_USER_AGENT);
     let result = ctx.http.send(request).and_then(|response| {
         if !response.ok() {
-            return Err(ProbeError::new(status_for_http(response.status), format!("Hark billing summary returned {}", response.status))
-                .with_http_status(response.status));
+            return Err(ProbeError::new(
+                status_for_http(response.status),
+                format!("Hark billing summary returned {}", response.status),
+            )
+            .with_http_status(response.status));
         }
         windows_from_summary(&response.json()?)
     });
@@ -411,7 +457,11 @@ pub fn fetch_hark_limits(
     let mut rows = vec![row];
     // Hark exposes one selected session; retire the previous identities.
     if rows[0]["status"] == "ok" {
-        for prev in options.previous_limits.iter().filter(|r| r.provider == "hark" && !r.account_key.is_empty() && r.account_key != account_key) {
+        for prev in options
+            .previous_limits
+            .iter()
+            .filter(|r| r.provider == "hark" && !r.account_key.is_empty() && r.account_key != account_key)
+        {
             rows.push(json!({ "provider": "hark", "accountKey": prev.account_key, "removed": true }));
         }
     }
@@ -477,12 +527,16 @@ mod tests {
     fn summaries() {
         let (plan, w) = windows_from_summary(&free()).unwrap();
         assert_eq!(plan, "Hark Pro");
-        assert_eq!(w.iter().map(|w| (w["kind"].as_str().unwrap(), w["used"].as_f64().unwrap())).collect::<Vec<_>>(), vec![("daily", 136379.0), ("billing", 136379.0)]);
+        assert_eq!(
+            w.iter().map(|w| (w["kind"].as_str().unwrap(), w["used"].as_f64().unwrap())).collect::<Vec<_>>(),
+            vec![("daily", 136379.0), ("billing", 136379.0)]
+        );
         let mut uncapped = free();
         uncapped["meters"]["harkTokens"]["dailyLimit"] = json!(0);
         uncapped["meters"]["harkTokens"]["poolLimit"] = json!(0);
         assert!(windows_from_summary(&uncapped).unwrap().1.is_empty());
-        let unlimited = json!({ "plan": { "id": "pro", "name": "hark pro²", "unlimited": true }, "meters": { "harkTokens": {} } });
+        let unlimited =
+            json!({ "plan": { "id": "pro", "name": "hark pro²", "unlimited": true }, "meters": { "harkTokens": {} } });
         assert_eq!(windows_from_summary(&unlimited).unwrap(), ("Hark Pro 2".to_string(), vec![]));
         let paid = json!({ "plan": { "id": "scale", "unlimited": false }, "meters": {
             "harkTokens": { "dailyUsed": 1, "dailyLimit": 16, "poolUsed": 2, "poolLimit": 80 },
@@ -490,9 +544,12 @@ mod tests {
                 { "feature": "browser_session", "meter": "instances", "period": "day", "countUsed": 1, "countLimit": 2 },
                 { "feature": "message", "period": "week", "countUsed": 1, "countLimit": 2 }] },
             "autoTopup": { "enabled": true, "spentThisPeriodMinor": 250 } });
-        let labels: Vec<String> = windows_from_summary(&paid).unwrap().1.iter().map(|w| w["label"].as_str().unwrap().to_string()).collect();
+        let labels: Vec<String> =
+            windows_from_summary(&paid).unwrap().1.iter().map(|w| w["label"].as_str().unwrap().to_string()).collect();
         assert_eq!(labels, ["Daily", "Monthly", "Monthly Messages", "Monthly Messages tokens", "Top-up"]);
-        for tokens in [Value::Null, json!({}), json!({ "dailyUsed": "oops", "dailyLimit": 8, "poolLimit": 8, "poolUsed": 1 })] {
+        for tokens in
+            [Value::Null, json!({}), json!({ "dailyUsed": "oops", "dailyLimit": 8, "poolLimit": 8, "poolUsed": 1 })]
+        {
             let mut body = free();
             body["meters"] = json!({ "harkTokens": tokens });
             assert!(windows_from_summary(&body).is_err());
@@ -523,7 +580,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    fn run(o: &ProbeOptions, f: &Arc<FixtureTransport>, desktop: &dyn Fn() -> Result<String, ProbeError>) -> Vec<Value> {
+    fn run(
+        o: &ProbeOptions,
+        f: &Arc<FixtureTransport>,
+        desktop: &dyn Fn() -> Result<String, ProbeError>,
+    ) -> Vec<Value> {
         fetch_hark_limits(o, &ProbeContext::for_test(Env::new(), f.clone()), desktop).unwrap()
     }
     fn options(cookie: &str) -> ProbeOptions {
@@ -542,15 +603,23 @@ mod tests {
             f.respond_json(HARK_SUMMARY_URL, 200, &free());
             let row = normalize_limit_provider(&run(&options(token), &f, &never)[0]).unwrap();
             assert_eq!((row.status, row.source.as_str()), (LimitStatus::Ok, "web"));
-            assert!(f.requests.lock().unwrap()[0].headers.contains(&("Cookie".into(), format!("{HARK_COOKIE_NAME}={token}"))));
+            assert!(
+                f.requests.lock().unwrap()[0]
+                    .headers
+                    .contains(&("Cookie".into(), format!("{HARK_COOKIE_NAME}={token}")))
+            );
             keys.push(row.account_key);
         }
         assert_eq!(keys[0], keys[1]);
         let f = FixtureTransport::new();
         f.respond_json(HARK_SUMMARY_URL, 200, &free());
         let desktop = || Ok(ENCODED.to_string());
-        let mut o = ProbeOptions::default();
-        o.previous_limits = vec![normalize_limit_provider(&json!({ "provider": "hark", "accountKey": "old", "status": "ok" })).unwrap()];
+        let o = ProbeOptions {
+            previous_limits: vec![
+                normalize_limit_provider(&json!({ "provider": "hark", "accountKey": "old", "status": "ok" })).unwrap(),
+            ],
+            ..Default::default()
+        };
         let rows = run(&o, &f, &desktop);
         assert_eq!(rows[0]["source"], "local");
         assert_eq!(rows[1], json!({ "provider": "hark", "accountKey": "old", "removed": true }));

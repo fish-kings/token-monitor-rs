@@ -60,7 +60,12 @@ fn declaration() -> &'static AccountDeclaration {
         let mut decl = AccountDeclaration::new(
             "manus",
             vec![
-                AccountSource { id: "web", kind: SourceKind::Web, relation: SourceRelation::Alternative, products: &["manus"] },
+                AccountSource {
+                    id: "web",
+                    kind: SourceKind::Web,
+                    relation: SourceRelation::Alternative,
+                    products: &["manus"],
+                },
                 AccountSource {
                     id: "local",
                     kind: SourceKind::Desktop,
@@ -94,7 +99,10 @@ impl LimitsProvider for ManusLimits {
             Ok(session) => Ok(vec![DiscoveredAccount {
                 values: [("manusSessionToken".to_string(), session.token.clone())].into(),
                 source_name: "Manus".into(),
-                account_key: hash_key(&["manus", if session.user_id.is_empty() { &session.token } else { &session.user_id }]),
+                account_key: hash_key(&[
+                    "manus",
+                    if session.user_id.is_empty() { &session.token } else { &session.user_id },
+                ]),
                 account_email: session.email,
                 fetch_deps: json!({ "accountSource": "local" }),
                 ..Default::default()
@@ -111,8 +119,12 @@ pub fn manus_desktop_cookie_candidates(env: &Env) -> Vec<PathBuf> {
     match helpers::platform() {
         "darwin" => vec![home.join("Library").join("Application Support").join("Manus").join("Cookies")],
         "win32" => {
-            let app_data = helpers::env_text(env, "APPDATA").map(PathBuf::from).unwrap_or_else(|| home.join("AppData").join("Roaming"));
-            let local = helpers::env_text(env, "LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(|| home.join("AppData").join("Local"));
+            let app_data = helpers::env_text(env, "APPDATA")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| home.join("AppData").join("Roaming"));
+            let local = helpers::env_text(env, "LOCALAPPDATA")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| home.join("AppData").join("Local"));
             vec![
                 local
                     .join("Packages")
@@ -165,12 +177,16 @@ fn session_from_token(token: &str) -> ManusSession {
     ManusSession { token: token.to_string(), user_id, email }
 }
 
-fn read_cookie_row(db: &Path) -> rusqlite::Result<Option<(Option<String>, Option<Vec<u8>>)>> {
+/// A cookie row's `(value, encrypted_value)`.
+type CookieRow = (Option<String>, Option<Vec<u8>>);
+
+fn read_cookie_row(db: &Path) -> rusqlite::Result<Option<CookieRow>> {
     let conn = rusqlite::Connection::open_with_flags(
         db,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
-    let mut stmt = conn.prepare("SELECT value, encrypted_value FROM cookies WHERE host_key = ? AND name = ? LIMIT 1")?;
+    let mut stmt =
+        conn.prepare("SELECT value, encrypted_value FROM cookies WHERE host_key = ? AND name = ? LIMIT 1")?;
     let mut rows = stmt.query([COOKIE_HOST, COOKIE_NAME])?;
     match rows.next()? {
         Some(row) => Ok(Some((row.get(0).ok(), row.get(1).ok()))),
@@ -180,8 +196,12 @@ fn read_cookie_row(db: &Path) -> rusqlite::Result<Option<(Option<String>, Option
 
 /// Windows Chromium holds the store open exclusively: read a private
 /// snapshot (with committed WAL data), never the source's sidecars.
-fn read_snapshot_row(db: &Path) -> Result<Option<(Option<String>, Option<Vec<u8>>)>, ()> {
-    let scratch = std::env::temp_dir().join(format!("tm-manus-cookies-{}-{}", std::process::id(), tm_core::limits::util::now_ms()));
+fn read_snapshot_row(db: &Path) -> Result<Option<CookieRow>, ()> {
+    let scratch = std::env::temp_dir().join(format!(
+        "tm-manus-cookies-{}-{}",
+        std::process::id(),
+        tm_core::limits::util::now_ms()
+    ));
     std::fs::create_dir_all(&scratch).map_err(|_| ())?;
     let result = (|| {
         let copy = scratch.join("Cookies");
@@ -269,7 +289,8 @@ pub fn parse_manus_credits(body: &Value) -> Result<(f64, Vec<Value>), ProbeError
     credit_count(body, "freeCredits")?;
     let refresh = credit_count(body, "refreshCredits")?;
     let max_refresh = credit_count(body, "maxRefreshCredits")?;
-    let interval = body.get("refreshInterval").and_then(Value::as_str).map(|s| s.trim().to_lowercase()).unwrap_or_default();
+    let interval =
+        body.get("refreshInterval").and_then(Value::as_str).map(|s| s.trim().to_lowercase()).unwrap_or_default();
     let mut windows = Vec::new();
     if max_refresh > 0.0 {
         let remaining = refresh.min(max_refresh).max(0.0);
@@ -356,7 +377,9 @@ pub fn fetch_manus_limits(
                 429 => LimitStatus::SourceRateLimited,
                 _ => LimitStatus::Unavailable,
             };
-            return Err(ProbeError::new(status, format!("returned {}", response.status)).with_http_status(response.status));
+            return Err(
+                ProbeError::new(status, format!("returned {}", response.status)).with_http_status(response.status)
+            );
         }
         parse_manus_credits(&response.json()?)
     });
@@ -390,7 +413,11 @@ mod tests {
         out
     }
     fn token() -> String {
-        format!("{}.{}.c2lnbmF0dXJl", b64(&json!({ "alg": "HS256", "typ": "JWT" })), b64(&json!({ "user_id": "fixture-user", "email": "fixture@example.com" })))
+        format!(
+            "{}.{}.c2lnbmF0dXJl",
+            b64(&json!({ "alg": "HS256", "typ": "JWT" })),
+            b64(&json!({ "user_id": "fixture-user", "email": "fixture@example.com" }))
+        )
     }
     fn credits() -> Value {
         json!({ "totalCredits": 1180, "freeCredits": 1000, "refreshCredits": 180, "maxRefreshCredits": 300,
@@ -405,9 +432,14 @@ mod tests {
     fn cookie_db(dir: &Path, value: &str, encrypted: &[u8]) -> PathBuf {
         let db = dir.join("Cookies");
         let conn = rusqlite::Connection::open(&db).unwrap();
-        conn.execute_batch("CREATE TABLE cookies (host_key TEXT, name TEXT, value TEXT, encrypted_value BLOB);").unwrap();
+        conn.execute_batch("CREATE TABLE cookies (host_key TEXT, name TEXT, value TEXT, encrypted_value BLOB);")
+            .unwrap();
         conn.execute("INSERT INTO cookies VALUES ('other.site', 'session_id', 'x.y.z', x'')", []).unwrap();
-        conn.execute("INSERT INTO cookies VALUES (?1, ?2, ?3, ?4)", rusqlite::params![COOKIE_HOST, COOKIE_NAME, value, encrypted]).unwrap();
+        conn.execute(
+            "INSERT INTO cookies VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![COOKIE_HOST, COOKIE_NAME, value, encrypted],
+        )
+        .unwrap();
         db
     }
 
@@ -416,7 +448,10 @@ mod tests {
         let dir = scratch("read");
         let db = cookie_db(&dir, &token(), b"");
         let session = read_manus_desktop_session(std::slice::from_ref(&db)).unwrap();
-        assert_eq!(session, ManusSession { token: token(), user_id: "fixture-user".into(), email: "fixture@example.com".into() });
+        assert_eq!(
+            session,
+            ManusSession { token: token(), user_id: "fixture-user".into(), email: "fixture@example.com".into() }
+        );
         let status = |c: &[PathBuf]| read_manus_desktop_session(c).unwrap_err().provider_status();
         assert_eq!(status(&[]), LimitStatus::NotConfigured);
         assert_eq!(status(&[dir.join("missing")]), LimitStatus::NotConfigured);
@@ -446,7 +481,10 @@ mod tests {
         assert!(manus_session_claims(&format!("a.{}.c", b64(&json!([1, 2])))).is_empty());
         assert_eq!(manus_session_claims(&token())["user_id"], "fixture-user");
         assert_eq!(normalize_manus_session_token(&token()), token());
-        assert_eq!(normalize_manus_session_token(&format!("Cookie: other=ignored; session_id={}; tracking=ignored", token())), token());
+        assert_eq!(
+            normalize_manus_session_token(&format!("Cookie: other=ignored; session_id={}; tracking=ignored", token())),
+            token()
+        );
         for v in ["not-a-token".to_string(), format!("session_id={}\r\nX-Injected: 1", token()), "other=value".into()] {
             assert_eq!(normalize_manus_session_token(&v), "");
         }
@@ -473,12 +511,23 @@ mod tests {
         let mut over = credits();
         over["refreshCredits"] = json!(500);
         assert_eq!(parse_manus_credits(&over).unwrap().1[0]["used"], 0.0);
-        for body in [json!(null), json!([]), json!("x"), json!({}), json!({ "qualityTrial": 1 }), json!({ "totalCredits": "lots" })] {
+        for body in [
+            json!(null),
+            json!([]),
+            json!("x"),
+            json!({}),
+            json!({ "qualityTrial": 1 }),
+            json!({ "totalCredits": "lots" }),
+        ] {
             assert!(parse_manus_credits(&body).is_err());
         }
     }
 
-    fn run(o: &ProbeOptions, f: &Arc<FixtureTransport>, desktop: &dyn Fn() -> Result<ManusSession, ProbeError>) -> Value {
+    fn run(
+        o: &ProbeOptions,
+        f: &Arc<FixtureTransport>,
+        desktop: &dyn Fn() -> Result<ManusSession, ProbeError>,
+    ) -> Value {
         fetch_manus_limits(o, &ProbeContext::for_test(Env::new(), f.clone()), desktop).unwrap()
     }
 
@@ -500,7 +549,9 @@ mod tests {
         assert!(!req.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("cookie")));
 
         let bare = || Ok(ManusSession { token: token(), user_id: String::new(), email: String::new() });
-        for (status, expected) in [(401, "unauthorized"), (403, "unauthorized"), (429, "sourceRateLimited"), (500, "unavailable")] {
+        for (status, expected) in
+            [(401, "unauthorized"), (403, "unauthorized"), (429, "sourceRateLimited"), (500, "unavailable")]
+        {
             let f = FixtureTransport::new();
             f.respond(MANUS_CREDITS_URL, Ok(Response::new(status, Vec::new(), Vec::new())));
             let raw = run(&ProbeOptions::default(), &f, &bare);

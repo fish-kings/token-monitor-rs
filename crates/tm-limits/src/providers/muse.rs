@@ -24,7 +24,9 @@ use serde_json::{Value, json};
 use tm_core::limits::LimitStatus;
 use tm_core::limits::util::{iso_from_ms, now_ms};
 
-use super::group_a_util::{first_raw, has_control, is_cookie_pair, merge, raw_setting, status_row, strip_cookie_prefix};
+use super::group_a_util::{
+    first_raw, has_control, is_cookie_pair, merge, raw_setting, status_row, strip_cookie_prefix,
+};
 use super::helpers::{ProcessSpec, run_process};
 use crate::Env;
 use crate::accounts::{AccountDeclaration, AccountField, AccountSource, FormField, SourceKind, SourceRelation};
@@ -67,8 +69,18 @@ fn declaration() -> &'static AccountDeclaration {
         let mut decl = AccountDeclaration::new(
             "muse",
             vec![
-                AccountSource { id: "cli", kind: SourceKind::Cli, relation: SourceRelation::Complement, products: &["code"] },
-                AccountSource { id: "web", kind: SourceKind::Web, relation: SourceRelation::Complement, products: &["web"] },
+                AccountSource {
+                    id: "cli",
+                    kind: SourceKind::Cli,
+                    relation: SourceRelation::Complement,
+                    products: &["code"],
+                },
+                AccountSource {
+                    id: "web",
+                    kind: SourceKind::Web,
+                    relation: SourceRelation::Complement,
+                    products: &["web"],
+                },
             ],
         );
         decl.fields = vec![AccountField::credential("museWebCookie").env_fallback(ENV_NAMES)];
@@ -167,7 +179,10 @@ pub struct MuseUsage {
 /// `parseMuseUsage`.
 pub fn parse_muse_usage(text: &str) -> Result<MuseUsage, ProbeError> {
     let data: Value = serde_json::from_str(text).map_err(|_| ProbeError::parse("Invalid Muse usage JSON"))?;
-    let Some(allowance) = data.as_object().filter(|o| o.get("schemaVersion").and_then(Value::as_f64) == Some(1.0)).and_then(|o| o.get("allowance"))
+    let Some(allowance) = data
+        .as_object()
+        .filter(|o| o.get("schemaVersion").and_then(Value::as_f64) == Some(1.0))
+        .and_then(|o| o.get("allowance"))
     else {
         return Err(ProbeError::unavailable("Unsupported Muse usage schema"));
     };
@@ -178,10 +193,11 @@ pub fn parse_muse_usage(text: &str) -> Result<MuseUsage, ProbeError> {
     if !allowance.is_object() {
         return Err(ProbeError::unavailable("Invalid Muse allowance"));
     }
-    let windows: Vec<Value> = [allowance_window(allowance.get("window"), "session")?, allowance_window(allowance.get("weekly"), "weekly")?]
-        .into_iter()
-        .flatten()
-        .collect();
+    let windows: Vec<Value> =
+        [allowance_window(allowance.get("window"), "session")?, allowance_window(allowance.get("weekly"), "weekly")?]
+            .into_iter()
+            .flatten()
+            .collect();
     let plan_label = allowance.get("tier").and_then(Value::as_str).unwrap_or("").to_string();
     let as_of_ms = match allowance.get("asOfMs") {
         None | Some(Value::Null) => None,
@@ -236,7 +252,10 @@ pub fn fetch_muse_code_limits(ctx: &ProbeContext, system_dirs: bool) -> Result<V
             let status = if usage.windows.is_empty() { LimitStatus::Unavailable } else { LimitStatus::Ok };
             // The CLI exposes no stable account id; do not invent one.
             let mut row = status_row("muse", status, json!({ "source": "cli" }));
-            merge(&mut row, json!({ "windows": usage.windows, "planLabel": usage.plan_label, "updatedAt": iso_from_ms(updated) }));
+            merge(
+                &mut row,
+                json!({ "windows": usage.windows, "planLabel": usage.plan_label, "updatedAt": iso_from_ms(updated) }),
+            );
             Ok(row)
         }
         Err(e) if e.is_abort() => Err(e),
@@ -450,7 +469,9 @@ struct WebResponse {
 fn web_request(ctx: &ProbeContext, request: Request, with_cookie: bool) -> Result<WebResponse, ProbeError> {
     let response = ctx.http.send(request.header("User-Agent", BROWSER_USER_AGENT))?;
     let location = response.header("location").unwrap_or("");
-    if with_cookie && (response.status == 401 || response.status == 403 || location.starts_with("https://auth.muse.ai/")) {
+    if with_cookie
+        && (response.status == 401 || response.status == 403 || location.starts_with("https://auth.muse.ai/"))
+    {
         let challenge = response.header("cf-mitigated") == Some("challenge");
         let status = if challenge { LimitStatus::Unavailable } else { LimitStatus::Unauthorized };
         return Err(ProbeError::new(status, "Muse session rejected").with_http_status(response.status));
@@ -622,7 +643,10 @@ mod tests {
 
     #[test]
     fn cookie_and_subscription_parsing() {
-        assert_eq!(normalize_muse_web_cookie_header("Cookie: hatch_sess=fixture; other=value"), "hatch_sess=fixture; other=value");
+        assert_eq!(
+            normalize_muse_web_cookie_header("Cookie: hatch_sess=fixture; other=value"),
+            "hatch_sess=fixture; other=value"
+        );
         for v in ["bare-token", "curl https://muse.ai", "a=b\r\nx=y", "=value", "a=b; broken"] {
             assert_eq!(normalize_muse_web_cookie_header(v), "");
         }
@@ -636,16 +660,25 @@ mod tests {
         assert_eq!(plan, "Maximum");
         assert_eq!(w[0]["resetDescription"], "2.8B tokens left");
         assert_eq!((w[1]["remaining"].as_f64(), w[1]["currency"].as_str()), (Some(60.0), Some("USD")));
-        let no_topup = free().replace("\"topupBalance\":120000000,\"topupTotal\":120000000", "\"topupBalance\":null,\"topupTotal\":null");
+        let no_topup = free().replace(
+            "\"topupBalance\":120000000,\"topupTotal\":120000000",
+            "\"topupBalance\":null,\"topupTotal\":null",
+        );
         assert_eq!(parse_muse_web_subscription(&no_topup).unwrap().1.len(), 1);
-        for text in ["1:{\"success\":false}".to_string(), free().replace("\"percentUsed\":4", "\"percentUsed\":null"), free().replace("1797471379", "\"invalid\"")] {
+        for text in [
+            "1:{\"success\":false}".to_string(),
+            free().replace("\"percentUsed\":4", "\"percentUsed\":null"),
+            free().replace("1797471379", "\"invalid\""),
+        ] {
             assert!(parse_muse_web_subscription(&text).is_err());
         }
     }
 
     #[test]
     fn discovery_caches_and_rediscovers() {
-        for (dir, stored) in [("chunks", None), ("immutable/chunks", Some("40aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))] {
+        for (dir, stored) in
+            [("chunks", None), ("immutable/chunks", Some("40aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))]
+        {
             let f = FixtureTransport::new();
             layout(&f, dir);
             let root = format!("{ORIGIN}/");
@@ -671,7 +704,10 @@ mod tests {
                 }
                 let posts: Vec<&Request> = reqs.iter().filter(|r| r.method == reqwest::Method::POST).collect();
                 assert_eq!(posts.len(), if stored.is_some() { 2 } else { 1 });
-                assert_eq!(posts.last().unwrap().headers.iter().find(|(k, _)| k == "Next-Action").unwrap().1, ACTION_ID);
+                assert_eq!(
+                    posts.last().unwrap().headers.iter().find(|(k, _)| k == "Next-Action").unwrap().1,
+                    ACTION_ID
+                );
             }
             f.requests.lock().unwrap().clear();
             assert_eq!(fetch_muse_web_limits(&options(), &ctx).unwrap()["status"], "ok");
@@ -693,7 +729,9 @@ mod tests {
         assert_eq!(usage.windows[0]["windowMinutes"], 300.0);
         assert_eq!(usage.windows[0]["resetsAt"], iso_from_ms(reset));
         assert_eq!(usage.windows[1]["label"], "Weekly");
-        assert!(parse_muse_usage(&json!({ "schemaVersion": 1, "allowance": null }).to_string()).unwrap().windows.is_empty());
+        assert!(
+            parse_muse_usage(&json!({ "schemaVersion": 1, "allowance": null }).to_string()).unwrap().windows.is_empty()
+        );
         for bad in [
             json!({ "schemaVersion": 2, "allowance": null }),
             json!({ "schemaVersion": 1 }),

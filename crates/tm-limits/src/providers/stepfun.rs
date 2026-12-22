@@ -26,7 +26,8 @@ use crate::provider::{LimitsProvider, ProbeContext, ProbeOptions};
 
 pub const RATE_URL: &str = "https://platform.stepfun.com/api/step.openapi.devcenter.Dashboard/QueryStepPlanRateLimit";
 pub const PLAN_URL: &str = "https://platform.stepfun.com/api/step.openapi.devcenter.Dashboard/GetStepPlanStatus";
-pub const REFRESH_URL: &str = "https://platform.stepfun.com/passport/proto.api.passport.v1.PassportService/RefreshToken";
+pub const REFRESH_URL: &str =
+    "https://platform.stepfun.com/passport/proto.api.passport.v1.PassportService/RefreshToken";
 const DEFAULT_WEBID: &str = "c8a1002d2c457e758785a9979832217c7c0b884c";
 const ENV_NAMES: &[&str] = &["TOKEN_MONITOR_STEPFUN_TOKEN", "STEPFUN_TOKEN"];
 const PLAN_TIMEOUT_MS: u64 = 1_500;
@@ -46,7 +47,12 @@ fn declaration() -> &'static AccountDeclaration {
     DECL.get_or_init(|| {
         let mut decl = AccountDeclaration::new(
             "stepfun",
-            vec![AccountSource { id: "web", kind: SourceKind::Web, relation: SourceRelation::Single, products: &["stepfun"] }],
+            vec![AccountSource {
+                id: "web",
+                kind: SourceKind::Web,
+                relation: SourceRelation::Single,
+                products: &["stepfun"],
+            }],
         );
         decl.fields = vec![AccountField::credential("stepfunToken").env_fallback(ENV_NAMES)];
         decl.form_fields = vec![FormField { key: "stepfunToken", required: true, secret: true }];
@@ -260,7 +266,9 @@ fn request_json(ctx: &ProbeContext, url: &str, token: &str, timeout_ms: Option<u
             429 => LimitStatus::SourceRateLimited,
             _ => LimitStatus::Unavailable,
         };
-        return Err(ProbeError::new(status, format!("StepFun returned {}", response.status)).with_http_status(response.status));
+        return Err(
+            ProbeError::new(status, format!("StepFun returned {}", response.status)).with_http_status(response.status)
+        );
     }
     response.json().map_err(|_| ProbeError::unavailable("Invalid StepFun response"))
 }
@@ -429,7 +437,11 @@ mod tests {
         let f = FixtureTransport::new();
         f.respond(RATE_URL, fail(401));
         f.respond_json(RATE_URL, 200, &quota());
-        f.respond_json(REFRESH_URL, 200, &json!({ "accessToken": { "raw": fresh_access }, "refreshToken": { "raw": jwt("device-id") } }));
+        f.respond_json(
+            REFRESH_URL,
+            200,
+            &json!({ "accessToken": { "raw": fresh_access }, "refreshToken": { "raw": jwt("device-id") } }),
+        );
         f.respond_json(PLAN_URL, 200, &json!({ "status": 1, "subscription": { "name": "Coding Plan" } }));
         let row = run(&stale, &f);
         assert_eq!((row.status, row.account_label.as_str()), (LimitStatus::Ok, "Coding Plan"));
@@ -463,7 +475,11 @@ mod tests {
             let f = FixtureTransport::new();
             f.respond(RATE_URL, fail(401));
             f.respond(RATE_URL, retry);
-            f.respond_json(REFRESH_URL, 200, &json!({ "accessToken": { "raw": "new" }, "refreshToken": { "raw": "refresh" } }));
+            f.respond_json(
+                REFRESH_URL,
+                200,
+                &json!({ "accessToken": { "raw": "new" }, "refreshToken": { "raw": "refresh" } }),
+            );
             assert_eq!(run("old...refresh", &f).status, expected);
             assert_eq!(f.requests.lock().unwrap().len(), 3);
         }

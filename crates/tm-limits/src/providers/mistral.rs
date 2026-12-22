@@ -44,7 +44,12 @@ fn declaration() -> &'static AccountDeclaration {
     DECL.get_or_init(|| {
         let mut decl = AccountDeclaration::new(
             "mistral",
-            vec![AccountSource { id: "web", kind: SourceKind::Web, relation: SourceRelation::Single, products: &["mistral"] }],
+            vec![AccountSource {
+                id: "web",
+                kind: SourceKind::Web,
+                relation: SourceRelation::Single,
+                products: &["mistral"],
+            }],
         );
         decl.fields = vec![AccountField::credential("mistralCookie").env_fallback(ENV_NAMES)];
         decl.form_fields = vec![FormField { key: "mistralCookie", required: true, secret: true }];
@@ -73,7 +78,9 @@ pub fn mistral_cookie(env: &crate::Env, setting: &str) -> String {
     }
     let pairs: Vec<&str> = strip_cookie_prefix(value.trim()).split(';').map(str::trim).collect();
     let session = |p: &&str| {
-        p.strip_prefix("ory_session_").and_then(|rest| rest.split_once('=')).is_some_and(|(n, v)| !n.is_empty() && !v.is_empty())
+        p.strip_prefix("ory_session_")
+            .and_then(|rest| rest.split_once('='))
+            .is_some_and(|(n, v)| !n.is_empty() && !v.is_empty())
     };
     if pairs.iter().any(|p| !is_cookie_pair(p)) || !pairs.iter().any(session) {
         return String::new();
@@ -248,7 +255,9 @@ pub fn parse_mistral_vibe(data: &Value) -> Result<Value, ProbeError> {
         .and_then(Value::as_f64)
         .filter(|v| v.is_finite() && (0.0..=100.0).contains(v))
         .ok_or_else(|| unavailable("Invalid Mistral Vibe usage"))?;
-    Ok(json!({ "kind": "monthly", "label": "Included Vibe Code", "usedPercent": pct, "resetsAt": reset_time(usage.get("reset_at")) }))
+    Ok(
+        json!({ "kind": "monthly", "label": "Included Vibe Code", "usedPercent": pct, "resetsAt": reset_time(usage.get("reset_at")) }),
+    )
 }
 
 /// `parseMistralCredits`.
@@ -319,8 +328,8 @@ pub fn fetch_mistral_limits(options: &ProbeOptions, ctx: &ProbeContext) -> Resul
     };
     let mut failures: Vec<ProbeError> = Vec::new();
     let mut windows: Vec<Value> = Vec::new();
-    let subscription =
-        request(&format!("{ADMIN}/subscription"), false).and_then(|v| parse_mistral_subscription(v.as_str().unwrap_or("")));
+    let subscription = request(&format!("{ADMIN}/subscription"), false)
+        .and_then(|v| parse_mistral_subscription(v.as_str().unwrap_or("")));
     let credits = request(&format!("{ADMIN}/api/billing/credits"), false).and_then(|v| parse_mistral_credits(&v));
     for result in [subscription, credits.map(|w| vec![w])] {
         match result {
@@ -405,7 +414,9 @@ mod tests {
         assert_eq!(mistral_cookie(&e, ""), "ory_session_x=env");
         let e: Env = [("MISTRAL_COOKIE".to_string(), "ory_session_x=alias".to_string())].into();
         assert_eq!(mistral_cookie(&e, ""), "ory_session_x=alias");
-        for v in ["key", "csrftoken=c", "ory_session_x=", "ory_session_x=a\r\nInjected: yes", "ory_session_x=a; malformed"] {
+        for v in
+            ["key", "csrftoken=c", "ory_session_x=", "ory_session_x=a\r\nInjected: yes", "ory_session_x=a; malformed"]
+        {
             assert_eq!(mistral_cookie(&env, v), "", "{v}");
         }
     }
@@ -443,7 +454,11 @@ mod tests {
     fn flight_byte_payloads_are_skipped() {
         for sep in ["", "\u{2028}", "\u{2029}", "\r"] {
             let fake = format!("中文{sep}\n{}", row(&json!({ "budget": { "api_budget": budget(99.0, 20.0) } })));
-            let stream = format!("1:T{:x},{fake}{}", fake.len(), row(&json!({ "budget": { "api_budget": budget(12.0, 20.0) } })));
+            let stream = format!(
+                "1:T{:x},{fake}{}",
+                fake.len(),
+                row(&json!({ "budget": { "api_budget": budget(12.0, 20.0) } }))
+            );
             assert_eq!(parse_mistral_subscription(&flight(&[&stream])).unwrap()[0]["usedPercent"], 12.0);
         }
         assert!(parse_mistral_subscription(&flight(&["1:Tffff,short"])).is_err());

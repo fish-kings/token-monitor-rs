@@ -15,7 +15,9 @@ use tm_core::limits::util::hash_key;
 
 use super::group_a_util::{clean_secret, env_get, js_number, merge, raw_setting, status_row};
 use crate::Env;
-use crate::accounts::{AccountDeclaration, AccountField, AccountSource, FieldKind, FormField, SourceKind, SourceRelation};
+use crate::accounts::{
+    AccountDeclaration, AccountField, AccountSource, FieldKind, FormField, SourceKind, SourceRelation,
+};
 use crate::error::{ProbeError, status_for_http};
 use crate::http::Request;
 use crate::provider::{LimitsProvider, ProbeContext, ProbeOptions};
@@ -43,7 +45,12 @@ fn declaration() -> &'static AccountDeclaration {
     DECL.get_or_init(|| {
         let mut decl = AccountDeclaration::new(
             "openrouter",
-            vec![AccountSource { id: "api", kind: SourceKind::ApiKey, relation: SourceRelation::Single, products: &["openrouter"] }],
+            vec![AccountSource {
+                id: "api",
+                kind: SourceKind::ApiKey,
+                relation: SourceRelation::Single,
+                products: &["openrouter"],
+            }],
         );
         decl.fields = vec![
             AccountField::credential("openrouterApiKey").resolve(resolve_token),
@@ -68,10 +75,14 @@ impl LimitsProvider for OpenRouterLimits {
 
 /// `openrouterToken(env, explicitKey)`.
 pub fn openrouter_token(env: &Env, explicit: &str) -> String {
-    [clean_secret(explicit), clean_secret(env_get(env, "TOKEN_MONITOR_OPENROUTER_API_KEY")), clean_secret(env_get(env, "OPENROUTER_API_KEY"))]
-        .into_iter()
-        .find(|v| !v.is_empty())
-        .unwrap_or_default()
+    [
+        clean_secret(explicit),
+        clean_secret(env_get(env, "TOKEN_MONITOR_OPENROUTER_API_KEY")),
+        clean_secret(env_get(env, "OPENROUTER_API_KEY")),
+    ]
+    .into_iter()
+    .find(|v| !v.is_empty())
+    .unwrap_or_default()
 }
 
 /// `finiteNumber`.
@@ -88,7 +99,12 @@ fn finite_number(value: Option<&Value>) -> Option<f64> {
 pub fn openrouter_profile_name(value: &str) -> String {
     let raw = value.trim();
     let lower = raw.to_lowercase();
-    if raw.is_empty() || raw.chars().count() > 256 || raw.contains('@') || lower.starts_with("http://") || lower.starts_with("https://") {
+    if raw.is_empty()
+        || raw.chars().count() > 256
+        || raw.contains('@')
+        || lower.starts_with("http://")
+        || lower.starts_with("https://")
+    {
         return String::new();
     }
     let clean = raw.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -112,8 +128,11 @@ fn request_json(ctx: &ProbeContext, url: &str, api_key: &str) -> Result<Value, P
         .header("X-OpenRouter-Title", "Token Monitor");
     let response = ctx.http.send(request)?;
     if !response.ok() {
-        return Err(ProbeError::new(status_for_http(response.status), format!("OpenRouter request failed ({})", response.status))
-            .with_http_status(response.status));
+        return Err(ProbeError::new(
+            status_for_http(response.status),
+            format!("OpenRouter request failed ({})", response.status),
+        )
+        .with_http_status(response.status));
     }
     response.json()
 }
@@ -148,7 +167,9 @@ pub fn key_limit_window(data: &Value) -> Option<Value> {
         "monthly" => ("billing", "Monthly limit"),
         _ => ("billing", "API key limit"),
     };
-    Some(json!({ "kind": kind, "label": label, "used": used, "limit": limit, "remaining": remaining, "showMeter": true }))
+    Some(
+        json!({ "kind": kind, "label": label, "used": used, "limit": limit, "remaining": remaining, "showMeter": true }),
+    )
 }
 
 /// `creditsWindow`.
@@ -197,11 +218,13 @@ pub fn fetch_openrouter_account(ctx: &ProbeContext, name: &str, api_key: &str) -
     }
     let key_data = key.ok().and_then(|v| v.get("data").cloned()).unwrap_or(Value::Null);
     let credits_data = credits.ok().and_then(|v| v.get("data").cloned()).unwrap_or(Value::Null);
-    let windows: Vec<Value> = [key_limit_window(&key_data), credits_window(&credits_data)].into_iter().flatten().collect();
-    let amount = match (finite_number(credits_data.get("total_credits")), finite_number(credits_data.get("total_usage"))) {
-        (Some(t), Some(u)) => json!((t - u).max(0.0)),
-        _ => Value::Null,
-    };
+    let windows: Vec<Value> =
+        [key_limit_window(&key_data), credits_window(&credits_data)].into_iter().flatten().collect();
+    let amount =
+        match (finite_number(credits_data.get("total_credits")), finite_number(credits_data.get("total_usage"))) {
+            (Some(t), Some(u)) => json!((t - u).max(0.0)),
+            _ => Value::Null,
+        };
     let plan = if key_data.get("is_management_key") == Some(&Value::Bool(true)) {
         "Management"
     } else {
@@ -228,7 +251,11 @@ pub fn configured_accounts(options: &ProbeOptions, env: &Env) -> Vec<(String, St
             let profile_name = openrouter_profile_name(name);
             let api_key = clean_secret(profile.get("apiKey").and_then(Value::as_str).unwrap_or(""));
             let hash = hash_key(&["openrouter", &api_key]);
-            if profile.get("enabled") != Some(&Value::Bool(false)) && !profile_name.is_empty() && !api_key.is_empty() && !seen.contains(&hash) {
+            if profile.get("enabled") != Some(&Value::Bool(false))
+                && !profile_name.is_empty()
+                && !api_key.is_empty()
+                && !seen.contains(&hash)
+            {
                 accounts.push((profile_name, api_key));
                 seen.push(hash);
             }
@@ -249,7 +276,8 @@ pub fn configured_accounts(options: &ProbeOptions, env: &Env) -> Vec<(String, St
 fn fetch_openrouter_profiles(options: &ProbeOptions, ctx: &ProbeContext) -> Result<Vec<Value>, ProbeError> {
     let mut accounts = configured_accounts(options, &ctx.env);
     if let Some(scope) = options.refresh_scope.as_ref().filter(|s| s.provider == "openrouter") {
-        let name = if scope.account_name.trim().is_empty() { scope.account_label.trim() } else { scope.account_name.trim() };
+        let name =
+            if scope.account_name.trim().is_empty() { scope.account_label.trim() } else { scope.account_name.trim() };
         if scope.account_key.is_empty() {
             accounts.retain(|(n, _)| !name.is_empty() && n == name);
         } else {
@@ -290,13 +318,25 @@ mod tests {
 
     #[test]
     fn token_and_profile_names() {
-        let env: Env = [("TOKEN_MONITOR_OPENROUTER_API_KEY", "tm"), ("OPENROUTER_API_KEY", "std")].map(|(k, v)| (k.to_string(), v.to_string())).into();
+        let env: Env = [("TOKEN_MONITOR_OPENROUTER_API_KEY", "tm"), ("OPENROUTER_API_KEY", "std")]
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .into();
         assert_eq!(openrouter_token(&env, "\"explicit\""), "explicit");
         assert_eq!(openrouter_token(&env, ""), "tm");
         let env: Env = [("OPENROUTER_API_KEY".to_string(), "'std'".to_string())].into();
         assert_eq!(openrouter_token(&env, ""), "std");
-        for (input, expected) in [("work 2", "work 2"), ("工作", "工作"), ("업무", "업무"), ("a  b", "a b"), ("default (env)", ""),
-            ("Environment", ""), ("name@example.com", ""), ("a/b", ""), ("__proto__", ""), ("constructor", "")] {
+        for (input, expected) in [
+            ("work 2", "work 2"),
+            ("工作", "工作"),
+            ("업무", "업무"),
+            ("a  b", "a b"),
+            ("default (env)", ""),
+            ("Environment", ""),
+            ("name@example.com", ""),
+            ("a/b", ""),
+            ("__proto__", ""),
+            ("constructor", ""),
+        ] {
             assert_eq!(openrouter_profile_name(input), expected, "{input}");
         }
         assert_eq!(openrouter_profile_name(&"x".repeat(65)), "");
@@ -309,7 +349,10 @@ mod tests {
         assert_eq!(key_limit_window(&json!({ "limit": 30, "usage": 5, "limit_remaining": 18 })).unwrap(), expected);
         let key = json!({ "usage": 150, "usage_daily": 1, "usage_weekly": 20, "usage_monthly": 60, "limit": 5, "limit_remaining": 4, "limit_reset": "daily" });
         let w = key_limit_window(&key).unwrap();
-        assert_eq!((w["kind"].as_str(), w["used"].as_f64(), w["remaining"].as_f64()), (Some("session"), Some(1.0), Some(4.0)));
+        assert_eq!(
+            (w["kind"].as_str(), w["used"].as_f64(), w["remaining"].as_f64()),
+            (Some("session"), Some(1.0), Some(4.0))
+        );
         let mut no_rem = key.clone();
         no_rem.as_object_mut().unwrap().remove("limit_remaining");
         let pick = |patch: Value| {
@@ -352,19 +395,30 @@ mod tests {
     #[test]
     fn fetch_profiles_and_single_key() {
         let f = fixtures(
-            ok(json!({ "usage": 12, "usage_daily": 1.25, "usage_weekly": 4.5, "usage_monthly": 9.75, "limit": 30, "limit_remaining": 20.25,
-                "limit_reset": "monthly", "is_management_key": true, "is_free_tier": false })),
+            ok(
+                json!({ "usage": 12, "usage_daily": 1.25, "usage_weekly": 4.5, "usage_monthly": 9.75, "limit": 30, "limit_remaining": 20.25,
+                "limit_reset": "monthly", "is_management_key": true, "is_free_tier": false }),
+            ),
             ok(json!({ "total_credits": 100, "total_usage": 40 })),
         );
         let mut o = ProbeOptions::default();
-        o.settings.insert("openrouterProfiles".into(), json!({ "personal": { "apiKey": "sk-or-personal", "enabled": true } }));
+        o.settings.insert(
+            "openrouterProfiles".into(),
+            json!({ "personal": { "apiKey": "sk-or-personal", "enabled": true } }),
+        );
         let ctx = ProbeContext::for_test(Env::new(), f.clone());
         let rows = fetch_openrouter_limits(&o, &ctx).unwrap();
         assert!(!rows[0].to_string().contains("sk-or-personal"));
         let row = normalize_limit_provider(&rows[0]).unwrap();
         assert_eq!((row.account_name.as_str(), row.plan_label.as_str()), ("personal", "Management"));
         let w: Vec<_> = row.windows.iter().map(|w| (w.label.clone(), w.used, w.limit, w.remaining)).collect();
-        assert_eq!(w, vec![("Monthly limit".into(), Some(9.75), Some(30.0), Some(20.25)), ("Credits".into(), Some(40.0), Some(100.0), Some(60.0))]);
+        assert_eq!(
+            w,
+            vec![
+                ("Monthly limit".into(), Some(9.75), Some(30.0), Some(20.25)),
+                ("Credits".into(), Some(40.0), Some(100.0), Some(60.0))
+            ]
+        );
         assert_eq!(rows[0]["balance"]["amount"], 60.0);
         assert_eq!(rows[0]["balance"]["allTimeSpend"], 12.0);
         let req = &f.requests.lock().unwrap()[0];
@@ -379,11 +433,17 @@ mod tests {
         assert!(rows[0].get("accountName").is_none());
         assert_eq!(rows[0]["accountKey"], hash_key(&["openrouter", "sk-standard"]));
 
-        for (k, c, expected) in [(401, 401, "unauthorized"), (401, 429, "sourceRateLimited"), (401, 500, "unavailable")] {
-            let rows = fetch_openrouter_limits(&o, &ProbeContext::for_test(Env::new(), fixtures(status(k), status(c)))).unwrap();
+        for (k, c, expected) in [(401, 401, "unauthorized"), (401, 429, "sourceRateLimited"), (401, 500, "unavailable")]
+        {
+            let rows = fetch_openrouter_limits(&o, &ProbeContext::for_test(Env::new(), fixtures(status(k), status(c))))
+                .unwrap();
             assert_eq!(rows[0]["status"], expected);
         }
-        let rows = fetch_openrouter_limits(&ProbeOptions::default(), &ProbeContext::for_test(Env::new(), FixtureTransport::new())).unwrap();
+        let rows = fetch_openrouter_limits(
+            &ProbeOptions::default(),
+            &ProbeContext::for_test(Env::new(), FixtureTransport::new()),
+        )
+        .unwrap();
         assert_eq!(rows[0]["status"], "notConfigured");
     }
 
@@ -394,7 +454,10 @@ mod tests {
         o.settings.insert("openrouterProfiles".into(), json!({ "work": { "apiKey": "sk-work" }, "home": { "apiKey": "sk-home" }, "dup": { "apiKey": "sk-env", "enabled": false } }));
         let accounts = configured_accounts(&o, &env);
         assert_eq!(accounts.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["home", "work", "environment"]);
-        o.refresh_scope = Some(RefreshScope { account_key: hash_key(&["openrouter", "sk-work"]), ..RefreshScope::provider("openrouter") });
+        o.refresh_scope = Some(RefreshScope {
+            account_key: hash_key(&["openrouter", "sk-work"]),
+            ..RefreshScope::provider("openrouter")
+        });
         let f = fixtures(ok(json!({ "usage": 1 })), ok(json!({ "total_credits": 1, "total_usage": 0 })));
         let rows = fetch_openrouter_limits(&o, &ProbeContext::for_test(env, f.clone())).unwrap();
         assert_eq!(rows.len(), 1);

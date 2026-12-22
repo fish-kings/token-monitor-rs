@@ -123,7 +123,6 @@ pub fn shared_data_dir(env: &Env) -> Option<PathBuf> {
     })
 }
 
-
 /// `Number(value)` for JSON (strings parsed, null → 0, bool → 0/1).
 pub fn js_number(value: Option<&Value>) -> f64 {
     match value {
@@ -142,7 +141,6 @@ pub fn js_number(value: Option<&Value>) -> f64 {
     }
 }
 
-
 /// JS truthiness of a JSON value.
 pub fn truthy(value: &Value) -> bool {
     match value {
@@ -153,7 +151,6 @@ pub fn truthy(value: &Value) -> bool {
         _ => true,
     }
 }
-
 
 /// `Buffer.from(text, 'base64url')` (also accepts standard base64 and
 /// padding); invalid characters end the decode like Node does.

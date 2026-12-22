@@ -11,7 +11,9 @@ use serde_json::{Value, json};
 use tm_core::limits::LimitStatus;
 use tm_core::limits::util::hash_key;
 
-use super::group_a_util::{first_raw, has_control, is_cookie_pair, merge, raw_setting, status_row, strip_cookie_prefix};
+use super::group_a_util::{
+    first_raw, has_control, is_cookie_pair, merge, raw_setting, status_row, strip_cookie_prefix,
+};
 use super::helpers::plan_label_from_parts;
 use crate::account_slots::Values;
 use crate::accounts::{AccountDeclaration, AccountField, AccountSource, FormField, SourceKind, SourceRelation};
@@ -103,7 +105,7 @@ fn credits(value: Option<&Value>) -> Result<f64, ProbeError> {
         _ => None,
     };
     match number {
-        Some(v) if v.is_finite() && v >= 0.0 && v <= 9_007_199_254_740_991.0 => Ok(v),
+        Some(v) if (0.0..=9_007_199_254_740_991.0).contains(&v) => Ok(v),
         _ => Err(invalid_response()),
     }
 }
@@ -204,7 +206,8 @@ pub fn fetch_opendesign_limits(options: &ProbeOptions, ctx: &ProbeContext) -> Re
         if !workspace.get("workspaceId").is_some_and(Value::is_string) || !valid_workspace_id(&id) {
             return Err(invalid_response());
         }
-        identity = json!({ "accountKey": hash_key(&["opendesign", &id]), "accountName": workspace.get("workspaceName") });
+        identity =
+            json!({ "accountKey": hash_key(&["opendesign", &id]), "accountName": workspace.get("workspaceName") });
         let usage = get(&format!("{id}/billing/coding-plan-usage"), Some(&id))?;
         let parsed = parse_opendesign_usage(&usage, &id)?;
         let tier = usage.get("tier").and_then(Value::as_str).unwrap_or("");

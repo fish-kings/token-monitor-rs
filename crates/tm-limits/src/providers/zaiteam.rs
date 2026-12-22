@@ -43,7 +43,12 @@ fn declaration() -> &'static AccountDeclaration {
     DECL.get_or_init(|| {
         let mut decl = AccountDeclaration::new(
             "zaiteam",
-            vec![AccountSource { id: "api", kind: SourceKind::ApiKey, relation: SourceRelation::Single, products: &["zaiteam"] }],
+            vec![AccountSource {
+                id: "api",
+                kind: SourceKind::ApiKey,
+                relation: SourceRelation::Single,
+                products: &["zaiteam"],
+            }],
         );
         decl.fields = vec![
             AccountField::credential("zaiTeamApiKey").resolve(resolve_token),
@@ -178,7 +183,13 @@ fn plan_from_quota(quota: &Value) -> String {
     String::new()
 }
 
-fn zai_window(limit: &Value, kind: &str, label: &str, include_minutes: bool, reset_description: Option<&str>) -> Option<Value> {
+fn zai_window(
+    limit: &Value,
+    kind: &str,
+    label: &str,
+    include_minutes: bool,
+    reset_description: Option<&str>,
+) -> Option<Value> {
     let used = zai_used_percent(limit)?;
     let minutes = zai_window_minutes(number_or_null(limit.get("unit")), number_or_null(limit.get("number")));
     let resets_at = normalize_iso(first_present(limit, &["nextResetTime", "next_reset_time"]));
@@ -217,7 +228,8 @@ pub fn parse_zai_usage(quota: &Value) -> (String, Vec<Value>) {
         }
     }
     let minutes_of = |l: &Value| {
-        zai_window_minutes(number_or_null(l.get("unit")), number_or_null(l.get("number"))).unwrap_or(9_007_199_254_740_991.0)
+        zai_window_minutes(number_or_null(l.get("unit")), number_or_null(l.get("number")))
+            .unwrap_or(9_007_199_254_740_991.0)
     };
     token_limits.sort_by(|a, b| minutes_of(a).partial_cmp(&minutes_of(b)).unwrap_or(std::cmp::Ordering::Equal));
     let is_session = |l: &Value| {
@@ -282,7 +294,9 @@ pub fn fetch_zai_team_limits(options: &ProbeOptions, ctx: &ProbeContext) -> Resu
                 429 => LimitStatus::SourceRateLimited,
                 _ => LimitStatus::Unavailable,
             };
-            return Err(ProbeError::new(status, format!("returned {}", response.status)).with_http_status(response.status));
+            return Err(
+                ProbeError::new(status, format!("returned {}", response.status)).with_http_status(response.status)
+            );
         }
         read_zai_body(response.json()?)
     })();
@@ -384,7 +398,8 @@ mod tests {
         let (row, _) = run(&o, Env::new(), Some((401, json!({}))));
         assert_eq!(row.status, LimitStatus::Unauthorized);
         for code in [401, 403] {
-            let (row, _) = run(&o, Env::new(), Some((200, json!({ "code": code, "msg": "token expired or incorrect" }))));
+            let (row, _) =
+                run(&o, Env::new(), Some((200, json!({ "code": code, "msg": "token expired or incorrect" }))));
             assert_eq!(row.status, LimitStatus::Unauthorized);
             assert!(row.windows.is_empty());
         }
@@ -405,7 +420,8 @@ mod tests {
         ]
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .into();
-        let body = json!({ "data": { "limits": [{ "type": "TOKENS_LIMIT", "unit": 6, "number": 1, "percentage": 7 }] } });
+        let body =
+            json!({ "data": { "limits": [{ "type": "TOKENS_LIMIT", "unit": 6, "number": 1, "percentage": 7 }] } });
         let (row, _) = run(&ProbeOptions::default(), env, Some((200, body)));
         assert_eq!(row.status, LimitStatus::Ok);
         assert_eq!(row.account_key, hash_key(&["zaiteam", "org-env", "proj-env"]));

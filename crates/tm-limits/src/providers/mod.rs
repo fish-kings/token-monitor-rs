@@ -19,6 +19,10 @@ pub mod typesafe;
 pub mod factory;
 pub mod qoder;
 pub mod hermes;
+pub mod devin;
+pub mod commandcode;
+pub mod cline;
+pub mod kiro;
 mod group_a_util;
 pub mod opendesign;
 pub mod zaiteam;
@@ -26,6 +30,11 @@ pub mod mistral;
 pub mod deepseek;
 pub mod stepfun;
 pub mod muse;
+pub mod antigravity;
+pub mod notion;
+pub mod zed;
+pub mod trae;
+pub mod openrouter;
 pub mod hark;
 pub mod manus;
 pub mod gemini;
@@ -46,12 +55,21 @@ pub fn builtin() -> Vec<Arc<dyn LimitsProvider>> {
         Arc::new(factory::FactoryLimits::new()),
         Arc::new(qoder::QoderLimits::new()),
         Arc::new(hermes::HermesLimits::new()),
+        Arc::new(devin::DevinLimits::new()),
+        Arc::new(commandcode::CommandcodeLimits::new()),
+        Arc::new(cline::ClineLimits::new()),
+        Arc::new(kiro::KiroLimits::new()),
         Arc::new(opendesign::OpendesignLimits::new()),
         Arc::new(zaiteam::ZaiTeamLimits::new()),
         Arc::new(mistral::MistralLimits::new()),
         Arc::new(deepseek::DeepSeekLimits::new()),
         Arc::new(stepfun::StepfunLimits::new()),
         Arc::new(muse::MuseLimits::new()),
+        Arc::new(antigravity::AntigravityLimits::new()),
+        Arc::new(notion::NotionLimits::new()),
+        Arc::new(zed::ZedLimits::new()),
+        Arc::new(trae::TraeLimits::new()),
+        Arc::new(openrouter::OpenRouterLimits::new()),
         Arc::new(hark::HarkLimits::new()),
         Arc::new(manus::ManusLimits::new()),
         Arc::new(gemini::GeminiLimits::new()),

@@ -99,7 +99,12 @@ fn declaration() -> &'static AccountDeclaration {
                     relation: SourceRelation::Complement,
                     products: &["deepseek"],
                 },
-                AccountSource { id: "web", kind: SourceKind::Web, relation: SourceRelation::Complement, products: &["deepseek"] },
+                AccountSource {
+                    id: "web",
+                    kind: SourceKind::Web,
+                    relation: SourceRelation::Complement,
+                    products: &["deepseek"],
+                },
             ],
         );
         decl.fields = vec![
@@ -122,9 +127,8 @@ impl LimitsProvider for DeepSeekLimits {
     }
 
     fn fetch(&self, options: &ProbeOptions, ctx: &ProbeContext) -> Result<Vec<Value>, ProbeError> {
-        let paths = shared_data_dir(&ctx.env).map(|dir| {
-            (dir.join(STORE_FILE), UPSTREAM_STORE_FILES.iter().map(|f| dir.join(f)).collect::<Vec<_>>())
-        });
+        let paths = shared_data_dir(&ctx.env)
+            .map(|dir| (dir.join(STORE_FILE), UPSTREAM_STORE_FILES.iter().map(|f| dir.join(f)).collect::<Vec<_>>()));
         fetch_deepseek_limits(options, ctx, now_ms(), self.io.as_ref(), paths).map(|row| vec![row])
     }
 }
@@ -135,7 +139,11 @@ pub fn deepseek_token(env: &Env, explicit: &str) -> String {
     if !explicit.is_empty() {
         return explicit;
     }
-    ["DEEPSEEK_API_KEY", "DEEPSEEK_KEY"].iter().map(|n| clean_secret(env_get(env, n))).find(|v| !v.is_empty()).unwrap_or_default()
+    ["DEEPSEEK_API_KEY", "DEEPSEEK_KEY"]
+        .iter()
+        .map(|n| clean_secret(env_get(env, n)))
+        .find(|v| !v.is_empty())
+        .unwrap_or_default()
 }
 
 /// One funded balance row.
@@ -155,7 +163,11 @@ pub fn select_funded_row(rows: &[Value]) -> Result<FundedRow, ProbeError> {
             let amount = js_number(row.get("total_balance"));
             let paid = js_number(row.get("topped_up_balance"));
             let currency = tm_core::limits::util::text(row.get("currency")).to_uppercase();
-            (amount.is_finite() && paid.is_finite() && !currency.is_empty()).then_some(FundedRow { currency, amount, paid })
+            (amount.is_finite() && paid.is_finite() && !currency.is_empty()).then_some(FundedRow {
+                currency,
+                amount,
+                paid,
+            })
         })
         .collect();
     if parsed.is_empty() {
@@ -191,7 +203,11 @@ pub fn normalize_deepseek_web_token(value: &str) -> String {
         }
     }
     let raw = raw.trim().to_string();
-    if raw.chars().any(|c| (c as u32) < 0x20 || c as u32 == 0x7f || c == ';' || c.is_whitespace()) { String::new() } else { raw }
+    if raw.chars().any(|c| (c as u32) < 0x20 || c as u32 == 0x7f || c == ';' || c.is_whitespace()) {
+        String::new()
+    } else {
+        raw
+    }
 }
 
 const CONSOLE_TOOL_NAMES: [(&str, [&str; 2]); 2] =
@@ -201,13 +217,21 @@ const CONSOLE_TOOL_NAMES: [(&str, [&str; 2]); 2] =
 fn console_window(now: i64) -> Option<(i64, i64, i64)> {
     let date = Local.timestamp_millis_opt(now).single()?;
     let tz = i64::from(date.offset().local_minus_utc());
-    let utc = |y: i32, m: u32, d: u32| NaiveDate::from_ymd_opt(y, m, d).map(|n| n.and_hms_opt(0, 0, 0).unwrap_or_default().and_utc().timestamp());
+    let utc = |y: i32, m: u32, d: u32| {
+        NaiveDate::from_ymd_opt(y, m, d).map(|n| n.and_hms_opt(0, 0, 0).unwrap_or_default().and_utc().timestamp())
+    };
     let start = utc(date.year(), date.month(), 1)? - tz;
     let end = utc(date.year(), date.month(), date.day())? + 86_400 - tz;
     Some((start, end, tz))
 }
 
-fn fetch_tool_spends(token: &str, account_key: &str, currency: &str, now: i64, ctx: &ProbeContext) -> Option<Map<String, Value>> {
+fn fetch_tool_spends(
+    token: &str,
+    account_key: &str,
+    currency: &str,
+    now: i64,
+    ctx: &ProbeContext,
+) -> Option<Map<String, Value>> {
     if token.is_empty() {
         return None;
     }
@@ -236,7 +260,8 @@ fn fetch_tool_spends(token: &str, account_key: &str, currency: &str, now: i64, c
         .and_then(Value::as_array)?
         .iter()
         .find(|item| tm_core::limits::util::text(item.get("currency")).to_uppercase() == currency)?;
-    let lists: Vec<&Vec<Value>> = ["series", "function_series"].iter().filter_map(|k| row.get(*k)?.as_array()).collect();
+    let lists: Vec<&Vec<Value>> =
+        ["series", "function_series"].iter().filter_map(|k| row.get(*k)?.as_array()).collect();
     if lists.is_empty() {
         return None;
     }
@@ -269,7 +294,9 @@ pub fn fetch_deepseek_limits(
     let updated_at = iso_from_ms(now);
     let key = deepseek_token(&ctx.env, &raw_setting(&options.settings, "deepseekApiKey"));
     if key.is_empty() {
-        return Ok(json!({ "provider": "deepseek", "source": "api", "status": "notConfigured", "updatedAt": updated_at, "windows": [] }));
+        return Ok(
+            json!({ "provider": "deepseek", "source": "api", "status": "notConfigured", "updatedAt": updated_at, "windows": [] }),
+        );
     }
     // The key names the account before any request, so a failed read stays
     // on that account.
@@ -660,7 +687,9 @@ mod tests {
     fn prunes_old_days_and_keeps_all_time() {
         let old = local(2026, 4, 1, 8);
         let now = local(2026, 6, 7, 9);
-        let io = seeded(json!({ "k": { "version": 2, "currency": "CNY", "trackingSince": old, "lastPaid": 9, "allTimeSpend": 12, "dailySpend": { "2026-04-02": 12 } } }));
+        let io = seeded(
+            json!({ "k": { "version": 2, "currency": "CNY", "trackingSince": old, "lastPaid": 9, "allTimeSpend": 12, "dailySpend": { "2026-04-02": 12 } } }),
+        );
         let r = record_consumption(&io, "k", "CNY", 8.0, now, &x(), &[]).unwrap();
         assert_eq!(peek(&io, "k")["dailySpend"], json!({ "2026-06-07": 1 }));
         assert_eq!(peek(&io, "k")["allTimeSpend"], 13);
@@ -672,7 +701,9 @@ mod tests {
     #[test]
     fn migrates_legacy_snapshots_and_files() {
         let (t0, t1, t2) = (local(2026, 6, 7, 8), local(2026, 6, 7, 9), local(2026, 6, 7, 10));
-        let io = seeded(json!({ "k": { "currency": "CNY", "snapshots": [{ "ts": t0, "paid": 10 }, { "ts": t1, "paid": 10 }, { "ts": t2, "paid": 7 }] } }));
+        let io = seeded(
+            json!({ "k": { "currency": "CNY", "snapshots": [{ "ts": t0, "paid": 10 }, { "ts": t1, "paid": 10 }, { "ts": t2, "paid": 7 }] } }),
+        );
         let r = record_consumption(&io, "k", "CNY", 7.0, t2 + 1000, &x(), &[]).unwrap();
         assert_eq!(
             peek(&io, "k"),
@@ -684,10 +715,13 @@ mod tests {
         let (old0, old1) = (local(2026, 4, 1, 8), local(2026, 4, 2, 8));
         let io = MemIo::default();
         let legacy = PathBuf::from("/legacy.json");
-        io.files.lock().unwrap().insert(legacy.clone(), json!({
-            "k": { "currency": "CNY", "snapshots": [{ "ts": t0, "paid": 10 }, { "ts": t1, "paid": 7 }] },
-            "retired": { "currency": "CNY", "snapshots": [{ "ts": old0, "paid": 9 }, { "ts": old1, "paid": 5 }] }
-        }));
+        io.files.lock().unwrap().insert(
+            legacy.clone(),
+            json!({
+                "k": { "currency": "CNY", "snapshots": [{ "ts": t0, "paid": 10 }, { "ts": t1, "paid": 7 }] },
+                "retired": { "currency": "CNY", "snapshots": [{ "ts": old0, "paid": 9 }, { "ts": old1, "paid": 5 }] }
+            }),
+        );
         let v2 = PathBuf::from("/v2.json");
         let r = record_consumption(&io, "k", "CNY", 7.0, t1 + 1000, &v2, std::slice::from_ref(&legacy)).unwrap();
         assert_eq!(*io.writes.lock().unwrap(), vec![v2.clone()]);
@@ -717,7 +751,9 @@ mod tests {
         assert_eq!(io.writes.lock().unwrap().len(), 1);
 
         let now = local(2026, 6, 7, 9);
-        let io = seeded(json!({ "k": { "version": 2, "currency": "CNY", "trackingSince": 9007199254740991_i64, "lastPaid": 4.61, "allTimeSpend": 0, "dailySpend": {} } }));
+        let io = seeded(
+            json!({ "k": { "version": 2, "currency": "CNY", "trackingSince": 9007199254740991_i64, "lastPaid": 4.61, "allTimeSpend": 0, "dailySpend": {} } }),
+        );
         let r = record_consumption(&io, "k", "CNY", 4.61, now, &x(), &[]).unwrap();
         assert_eq!(r.tracking_since, iso_from_ms(now));
         assert_eq!(io.writes.lock().unwrap().len(), 1);
@@ -726,8 +762,10 @@ mod tests {
     #[test]
     fn week_spans_month_boundary() {
         let now = local(2026, 7, 2, 9);
-        let io = seeded(json!({ "k": { "version": 2, "currency": "CNY", "trackingSince": local(2026, 6, 25, 9), "lastPaid": 20, "allTimeSpend": 15,
-            "dailySpend": { "2026-06-25": 1, "2026-06-26": 2, "2026-06-30": 3, "2026-07-01": 4, "2026-07-02": 5 } } }));
+        let io = seeded(
+            json!({ "k": { "version": 2, "currency": "CNY", "trackingSince": local(2026, 6, 25, 9), "lastPaid": 20, "allTimeSpend": 15,
+            "dailySpend": { "2026-06-25": 1, "2026-06-26": 2, "2026-06-30": 3, "2026-07-01": 4, "2026-07-02": 5 } } }),
+        );
         let r = record_consumption(&io, "k", "CNY", 20.0, now, &x(), &[]).unwrap();
         assert_eq!((r.today, r.week, r.month), (5.0, 14.0, 9.0));
     }
@@ -784,11 +822,18 @@ mod tests {
         assert_eq!(raw["balance"]["todaySpend"], 3.0);
         assert_eq!(raw["balance"]["trackingSince"], iso_from_ms(t0));
         let w = &row.windows[0];
-        assert_eq!((w.label.as_str(), w.remaining, w.currency.as_deref(), w.used_percent), ("Balance", Some(7.0), Some("CNY"), None));
+        assert_eq!(
+            (w.label.as_str(), w.remaining, w.currency.as_deref(), w.used_percent),
+            ("Balance", Some(7.0), Some("CNY"), None)
+        );
         assert_eq!(*io.writes.lock().unwrap().last().unwrap(), PathBuf::from("/rs.json"));
         assert_eq!(f.requests.lock().unwrap()[0].headers[0], ("Authorization".into(), "Bearer sk-secret-123".into()));
 
-        for (status, body, expected) in [(401, json!({}), "unauthorized"), (403, json!({}), "unavailable"), (200, json!({ "nope": true }), "unavailable")] {
+        for (status, body, expected) in [
+            (401, json!({}), "unauthorized"),
+            (403, json!({}), "unavailable"),
+            (200, json!({ "nope": true }), "unavailable"),
+        ] {
             let f = FixtureTransport::new();
             f.respond_json(DEEPSEEK_BALANCE_URL, status, &body);
             let ctx = ProbeContext::for_test(Env::new(), f);

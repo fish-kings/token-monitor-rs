@@ -215,6 +215,30 @@ pub fn strip_nulls(mut value: Value) -> Value {
     value
 }
 
+/// `new URL(text)`'s `(protocol without ':', hostname, pathname)` for an
+/// absolute URL; `None` when the text is not one.
+pub fn url_parts(text: &str) -> Option<(String, String, String)> {
+    let (scheme, rest) = text.split_once("://")?;
+    if scheme.is_empty() || !scheme.chars().all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c)) {
+        return None;
+    }
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..end];
+    let host_port = authority.rsplit('@').next().unwrap_or("");
+    let host = if host_port.starts_with('[') {
+        host_port.split(']').next().map(|h| format!("{h}]")).unwrap_or_default()
+    } else {
+        host_port.split(':').next().unwrap_or("").to_string()
+    };
+    if host.is_empty() {
+        return None;
+    }
+    let after = &rest[end..];
+    let path_end = after.find(['?', '#']).unwrap_or(after.len());
+    let path = if after.starts_with('/') { after[..path_end].to_string() } else { "/".to_string() };
+    Some((scheme.to_lowercase(), host.to_lowercase(), path))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
