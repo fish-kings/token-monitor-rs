@@ -18,9 +18,7 @@ use regex::Regex;
 use serde_json::{Value, json};
 use tm_core::limits::util::{hash_key, now_ms, parse_iso_ms};
 
-use super::group_b_util::{
-    abort_or, iso_ms, local_ymd, safe_non_negative_integer, status_row, ymd_key,
-};
+use super::group_b_util::{abort_or, iso_ms, local_ymd, safe_non_negative_integer, status_row, ymd_key};
 use crate::accounts::{AccountDeclaration, AccountField, AccountSource, FormField, SourceKind, SourceRelation};
 use crate::error::ProbeError;
 use crate::http::{Request, Response};
@@ -92,10 +90,16 @@ fn declaration() -> &'static AccountDeclaration {
     DECL.get_or_init(|| {
         let mut decl = AccountDeclaration::new(
             "typesafe",
-            vec![AccountSource { id: "web", kind: SourceKind::Web, relation: SourceRelation::Single, products: &["typesafe"] }],
+            vec![AccountSource {
+                id: "web",
+                kind: SourceKind::Web,
+                relation: SourceRelation::Single,
+                products: &["typesafe"],
+            }],
         );
         decl.fields = vec![
-            AccountField::credential("typesafeCookie").env_fallback(&["TOKEN_MONITOR_TYPESAFE_COOKIE", "TYPESAFE_COOKIE"]),
+            AccountField::credential("typesafeCookie")
+                .env_fallback(&["TOKEN_MONITOR_TYPESAFE_COOKIE", "TYPESAFE_COOKIE"]),
         ];
         decl.form_fields = vec![FormField { key: "typesafeCookie", required: true, secret: true }];
         decl.status_credential = Some("typesafeCookie");
@@ -182,7 +186,8 @@ fn is_cloudflare_response(response: &Response, body: &str) -> bool {
     let server = response.header("server").unwrap_or("").to_lowercase();
     static CF: OnceLock<Regex> = OnceLock::new();
     let sample: String = body.chars().take(8000).collect();
-    server.contains("cloudflare") && re(r"(?i)Just a moment|Attention Required|challenge-platform|cf-chl", &CF).is_match(&sample)
+    server.contains("cloudflare")
+        && re(r"(?i)Just a moment|Attention Required|challenge-platform|cf-chl", &CF).is_match(&sample)
 }
 
 fn response_error(response: &Response, body: &str) -> ProbeError {
@@ -305,7 +310,8 @@ fn script_urls(html: &str) -> Vec<String> {
     let mut urls: Vec<String> = Vec::new();
     for caps in re(r#"(?i)<script\b[^>]*\bsrc=["']([^"']+)["'][^>]*>"#, &SCRIPT).captures_iter(html) {
         let url = resolve_script_url(&caps[1]);
-        if url.starts_with(&format!("{ORIGIN}/")) && re(r"(?i)\.js(?:$|\?)", &JS).is_match(&url) && !urls.contains(&url) {
+        if url.starts_with(&format!("{ORIGIN}/")) && re(r"(?i)\.js(?:$|\?)", &JS).is_match(&url) && !urls.contains(&url)
+        {
             urls.push(url);
         }
     }
@@ -570,13 +576,26 @@ mod tests {
 
     /// The fixture transport keys by URL only, so the GET page and the POST
     /// action share `BILLING_URL`: queue page, then action answers.
-    fn run(billing: Value, chunk: &str, usage: Value, usage_status: u16, stale_once: bool) -> (Value, Arc<FixtureTransport>) {
+    fn run(
+        billing: Value,
+        chunk: &str,
+        usage: Value,
+        usage_status: u16,
+        stale_once: bool,
+    ) -> (Value, Arc<FixtureTransport>) {
         let t = FixtureTransport::new();
         let page = Response::new(200, vec![], b"<html><script src=\"/_next/chunk.js\"></script></html>".to_vec());
-        let action = Response::new(200, vec![], format!("0:{}\n", json!({ "ok": true, "data": { "billing": billing } })).into_bytes());
+        let action = Response::new(
+            200,
+            vec![],
+            format!("0:{}\n", json!({ "ok": true, "data": { "billing": billing } })).into_bytes(),
+        );
         t.respond(BILLING_URL, Ok(page.clone()));
         if stale_once {
-            t.respond(BILLING_URL, Ok(Response::new(404, vec![("x-nextjs-action-not-found".into(), "1".into())], Vec::new())));
+            t.respond(
+                BILLING_URL,
+                Ok(Response::new(404, vec![("x-nextjs-action-not-found".into(), "1".into())], Vec::new())),
+            );
             t.respond(BILLING_URL, Ok(page));
         }
         t.respond(BILLING_URL, Ok(action));
@@ -702,12 +721,18 @@ mod tests {
         };
         let a = |prefix: &str| format!("{prefix}\"{ACTION}\",\"getBillingOverviewResult\"");
         let close = |a: f64, b: f64| (a - b).abs() < 1e-15;
-        assert!(close(cost(a("let gt=.05/1e6;t.s([\"INPUT_TOKEN_COST_USD\",0,gt,\"OUTPUT_TOKEN_COST_USD\",0,0]);")), 1888.0 * 0.05 / 1e6));
+        assert!(close(
+            cost(a("let gt=.05/1e6;t.s([\"INPUT_TOKEN_COST_USD\",0,gt,\"OUTPUT_TOKEN_COST_USD\",0,0]);")),
+            1888.0 * 0.05 / 1e6
+        ));
         assert!(close(cost(a("t.s([\"INPUT_TOKEN_COST_USD\",0,0.000000042]);")), 1888.0 * 0.000000042));
         assert!(close(cost(a("t.s([\"INPUT_TOKEN_COST_USD\",0,4.2e-8]);")), 1888.0 * 4.2e-8));
         assert!(close(cost(a("gt=1;gt=.042/1e6;t.s([\"INPUT_TOKEN_COST_USD\",0,gt]);gt=2;")), 1888.0 * 0.042 / 1e6));
         assert!(close(cost(a("gt=.05/1e6;gt=1/0;t.s([\"INPUT_TOKEN_COST_USD\",0,gt]);")), 1888.0 * 0.042 / 1e6));
-        assert!(close(cost(a("let gt=.05/1e6;(()=>{let gt=1})();t.s([\"INPUT_TOKEN_COST_USD\",0,gt]);")), 1888.0 * 0.042 / 1e6));
+        assert!(close(
+            cost(a("let gt=.05/1e6;(()=>{let gt=1})();t.s([\"INPUT_TOKEN_COST_USD\",0,gt]);")),
+            1888.0 * 0.042 / 1e6
+        ));
         assert!(close(cost(a("gt=-1/1e6;t.s([\"INPUT_TOKEN_COST_USD\",0,gt]);")), 1888.0 * 0.042 / 1e6));
         assert!(close(cost(a("t.s([\"INPUT_TOKEN_COST_USD\",0,1]);")), 1888.0 * 0.042 / 1e6));
         assert!(close(cost(default_chunk()), 1888.0 * 0.042 / 1e6));
@@ -715,7 +740,8 @@ mod tests {
 
     #[test]
     fn prettifies_plan_label() {
-        let (row, _) = run(json!({ "balance": 25, "spent": 3, "plan": "pro_plan" }), &default_chunk(), one_bucket(), 200, false);
+        let (row, _) =
+            run(json!({ "balance": 25, "spent": 3, "plan": "pro_plan" }), &default_chunk(), one_bucket(), 200, false);
         assert_eq!(norm(&row).account_label, "Pro");
         assert_eq!(plan_label("team_max_plan"), "Team Max");
     }
@@ -729,8 +755,14 @@ mod tests {
             TypesafeLimits::new().fetch_at(&settings("session=secret"), &ctx, now()).unwrap()["status"].clone()
         };
         let body = b"<html><title>Just a moment...</title>challenge-platform</html>".to_vec();
-        assert_eq!(status_for(Response::new(403, vec![("server".into(), "cloudflare".into())], body.clone())), "unavailable");
-        assert_eq!(status_for(Response::new(403, vec![("cf-mitigated".into(), "challenge".into())], body)), "unavailable");
+        assert_eq!(
+            status_for(Response::new(403, vec![("server".into(), "cloudflare".into())], body.clone())),
+            "unavailable"
+        );
+        assert_eq!(
+            status_for(Response::new(403, vec![("cf-mitigated".into(), "challenge".into())], body)),
+            "unavailable"
+        );
         assert_eq!(status_for(Response::new(403, vec![], b"Forbidden".to_vec())), "unauthorized");
     }
 
@@ -739,7 +771,11 @@ mod tests {
         let provider = TypesafeLimits::new();
         let t = FixtureTransport::new();
         let page = Response::new(200, vec![], b"<script src=\"/chunk.js\"></script>".to_vec());
-        let action = Response::new(200, vec![], format!("0:{}", json!({ "ok": true, "data": { "billing": { "balance": 5 } } })).into_bytes());
+        let action = Response::new(
+            200,
+            vec![],
+            format!("0:{}", json!({ "ok": true, "data": { "billing": { "balance": 5 } } })).into_bytes(),
+        );
         // page then action; repeated action answers afterwards.
         t.respond(BILLING_URL, Ok(page));
         t.respond(BILLING_URL, Ok(action));

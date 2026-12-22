@@ -53,7 +53,12 @@ fn declaration() -> &'static AccountDeclaration {
     DECL.get_or_init(|| {
         let mut decl = AccountDeclaration::new(
             "devin",
-            vec![AccountSource { id: "web", kind: SourceKind::Web, relation: SourceRelation::Single, products: &["devin"] }],
+            vec![AccountSource {
+                id: "web",
+                kind: SourceKind::Web,
+                relation: SourceRelation::Single,
+                products: &["devin"],
+            }],
         );
         decl.fields = vec![
             AccountField::credential("devinBearerToken").resolve(resolve_token),
@@ -330,7 +335,9 @@ fn quota_percent(value: &Value) -> Option<f64> {
     if !value.is_object() {
         return None;
     }
-    for key in ["used_percent", "usedPercent", "usage_percent", "usagePercent", "percent_used", "percentUsed", "percent"] {
+    for key in
+        ["used_percent", "usedPercent", "usage_percent", "usagePercent", "percent_used", "percentUsed", "percent"]
+    {
         if let Some(r) = percent(value.get(key)) {
             return Some(r);
         }
@@ -474,7 +481,12 @@ fn quota_window(kind: &str, label: &str, value: &Option<QuotaWindow>, window_min
 // Fetch
 // ---------------------------------------------------------------------------
 
-fn fetch_json(ctx: &ProbeContext, url: &str, headers: &[(String, String)], timeout_ms: u64) -> Result<(Response, Value), ProbeError> {
+fn fetch_json(
+    ctx: &ProbeContext,
+    url: &str,
+    headers: &[(String, String)],
+    timeout_ms: u64,
+) -> Result<(Response, Value), ProbeError> {
     let mut request = Request::get(url).timeout_ms(timeout_ms.max(1));
     request.headers = headers.to_vec();
     let response = ctx.http.send(request)?;
@@ -539,7 +551,11 @@ pub fn fetch_devin_limits(options: &ProbeOptions, ctx: &ProbeContext, now: fn() 
     fetch_devin_limits_with(options, ctx, &now)
 }
 
-fn fetch_devin_limits_with(options: &ProbeOptions, ctx: &ProbeContext, now: &dyn Fn() -> i64) -> Result<Value, ProbeError> {
+fn fetch_devin_limits_with(
+    options: &ProbeOptions,
+    ctx: &ProbeContext,
+    now: &dyn Fn() -> i64,
+) -> Result<Value, ProbeError> {
     let updated_at = iso_ms(now() as f64).unwrap_or_default();
     let token = devin_bearer_token(&ctx.env, &options.text("devinBearerToken"));
     let organization = devin_organization(&ctx.env, &options.text("devinOrganization"));
@@ -602,7 +618,11 @@ fn fetch_devin_limits_with(options: &ProbeOptions, ctx: &ProbeContext, now: &dyn
             }
             if response.status == 401 || response.status == 403 {
                 let missing_org = body["detail"].as_str() == Some("No organizations found for auth1 user");
-                let error = if missing_org { ProbeError::not_configured("Devin returned no organization") } else { ProbeError::unauthorized("Devin rejected the token") };
+                let error = if missing_org {
+                    ProbeError::not_configured("Devin returned no organization")
+                } else {
+                    ProbeError::unauthorized("Devin rejected the token")
+                };
                 return Err(error.with_http_status(response.status));
             }
             last_error = Some(
@@ -636,7 +656,10 @@ mod tests {
         assert_eq!(normalize_devin_organization("example-org"), "org/example-org");
         assert_eq!(normalize_devin_organization("org/example-org"), "org/example-org");
         assert_eq!(normalize_devin_organization("org_GQ6LhcfkW1TSinM6"), "organizations/org_GQ6LhcfkW1TSinM6");
-        assert_eq!(normalize_devin_organization("https://app.devin.ai/org/example-org/settings/usage"), "org/example-org");
+        assert_eq!(
+            normalize_devin_organization("https://app.devin.ai/org/example-org/settings/usage"),
+            "org/example-org"
+        );
         let env: Env = [("DEVIN_ORG".to_string(), "example-org".to_string())].into_iter().collect();
         assert_eq!(devin_organization(&env, ""), "org/example-org");
         assert_eq!(
@@ -679,8 +702,14 @@ mod tests {
 
         let current = parse_devin_usage(&json!({ "daily_percentage": 1, "weekly_percentage": 0.5 }), "").unwrap();
         assert_eq!((current.daily.unwrap().used_percent, current.weekly.unwrap().used_percent), (1.0, 50.0));
-        assert_eq!(parse_devin_usage(&json!({ "daily_percentage": 0.99 }), "").unwrap().daily.unwrap().used_percent, 99.0);
-        assert_eq!(parse_devin_usage(&json!({ "daily_percentage": 1.5 }), "").unwrap().daily.unwrap().used_percent, 1.5);
+        assert_eq!(
+            parse_devin_usage(&json!({ "daily_percentage": 0.99 }), "").unwrap().daily.unwrap().used_percent,
+            99.0
+        );
+        assert_eq!(
+            parse_devin_usage(&json!({ "daily_percentage": 1.5 }), "").unwrap().daily.unwrap().used_percent,
+            1.5
+        );
         let fallback = parse_devin_usage(
             &json!({ "quota_usage": { "daily_quota": { "used_percent": 1 }, "weekly_quota": { "remaining_percent": 1 } } }),
             "",
@@ -695,9 +724,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!((unallocated.daily, unallocated.weekly, unallocated.overage_balance), (None, None, Some(0.0)));
-        let hidden_weekly =
-            parse_devin_usage(&json!({ "daily_percentage": 3, "weekly_percentage": 7, "hide_weekly_quota": true, "overage_balance": 10 }), "")
-                .unwrap();
+        let hidden_weekly = parse_devin_usage(
+            &json!({ "daily_percentage": 3, "weekly_percentage": 7, "hide_weekly_quota": true, "overage_balance": 10 }),
+            "",
+        )
+        .unwrap();
         assert_eq!((hidden_weekly.daily.unwrap().used_percent, hidden_weekly.weekly), (3.0, None));
         let balance_only = parse_devin_usage(&json!({ "overage_balance": 10 }), "").unwrap();
         assert_eq!((balance_only.daily, balance_only.weekly, balance_only.overage_balance), (None, None, Some(10.0)));
@@ -718,7 +749,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!((with_usage.daily.unwrap().used_percent, with_usage.weekly.unwrap().used_percent), (25.0, 40.0));
-        assert_eq!(parse_devin_usage(&json!({ "daily_limit": { "used": 25, "limit": 100 } }), "").unwrap().daily.unwrap().used_percent, 25.0);
+        assert_eq!(
+            parse_devin_usage(&json!({ "daily_limit": { "used": 25, "limit": 100 } }), "")
+                .unwrap()
+                .daily
+                .unwrap()
+                .used_percent,
+            25.0
+        );
         assert!(parse_devin_usage(&json!({}), "").is_err());
     }
 
@@ -774,8 +812,16 @@ mod tests {
     fn membership_cache_by_token_and_organization() {
         let clock = Cell::new(0i64);
         let t = FixtureTransport::new();
-        t.respond_json("https://app.devin.ai/api/org_example/billing/quota/usage", 200, &json!({ "plan_name": "pro", "weekly_percentage": 25 }));
-        t.respond_json("https://app.devin.ai/api/org_other/billing/quota/usage", 200, &json!({ "plan_name": "pro", "weekly_percentage": 25 }));
+        t.respond_json(
+            "https://app.devin.ai/api/org_example/billing/quota/usage",
+            200,
+            &json!({ "plan_name": "pro", "weekly_percentage": 25 }),
+        );
+        t.respond_json(
+            "https://app.devin.ai/api/org_other/billing/quota/usage",
+            200,
+            &json!({ "plan_name": "pro", "weekly_percentage": 25 }),
+        );
         let member = |org: &str| json!({ "org": { "org_id": org }, "user": { "email": "member@example.com" } });
         let url = "https://app.devin.ai/api/users/current-membership";
         // Answers in request order: ok, ok(second token), ok(other org)...

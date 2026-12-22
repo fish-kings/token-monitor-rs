@@ -69,8 +69,18 @@ fn declaration() -> &'static AccountDeclaration {
         let mut decl = AccountDeclaration::new(
             "cline",
             vec![
-                AccountSource { id: "api", kind: SourceKind::ApiKey, relation: SourceRelation::Alternative, products: &["cline"] },
-                AccountSource { id: "oauth", kind: SourceKind::File, relation: SourceRelation::Alternative, products: &["cline"] },
+                AccountSource {
+                    id: "api",
+                    kind: SourceKind::ApiKey,
+                    relation: SourceRelation::Alternative,
+                    products: &["cline"],
+                },
+                AccountSource {
+                    id: "oauth",
+                    kind: SourceKind::File,
+                    relation: SourceRelation::Alternative,
+                    products: &["cline"],
+                },
             ],
         );
         decl.fields = vec![AccountField::credential("clineApiKey").resolve(resolve_env_key)];
@@ -189,10 +199,8 @@ pub fn parse_cline_session(document: &Value) -> Result<ClineSession, ProbeError>
 pub fn read_cline_session(env: &Env) -> Result<ClineSession, ProbeError> {
     let not_found = || ProbeError::not_configured("Cline providers.json not found");
     let path = cline_providers_path(env).ok_or_else(not_found)?;
-    let text = read_text_file(&path, "Cline providers.json", PROVIDERS_FILE_MAX_BYTES)
-        .ok()
-        .flatten()
-        .ok_or_else(not_found)?;
+    let text =
+        read_text_file(&path, "Cline providers.json", PROVIDERS_FILE_MAX_BYTES).ok().flatten().ok_or_else(not_found)?;
     let document: Value = serde_json::from_str(&text).map_err(|_| not_found())?;
     parse_cline_session(&document)
 }
@@ -243,8 +251,8 @@ pub fn discover_account_slots(env: &Env) -> Result<Vec<DiscoveredAccount>, Probe
         Some(t) => t,
         None => return Ok(Vec::new()),
     };
-    let document: Value = serde_json::from_str(&text)
-        .map_err(|_| ProbeError::unavailable("Cline providers.json could not be read"))?;
+    let document: Value =
+        serde_json::from_str(&text).map_err(|_| ProbeError::unavailable("Cline providers.json could not be read"))?;
     let session = match parse_cline_session(&document) {
         Ok(s) => s,
         Err(e) if e.status == "unauthorized" => return Ok(Vec::new()),
@@ -469,7 +477,8 @@ pub fn fetch_cline_limits(options: &ProbeOptions, ctx: &ProbeContext, now: i64) 
     ctx.cancel.check()?;
     let spend = if account_id.is_empty() { None } else { read_spend(ctx, &account_id, &credential, now) };
     ctx.cancel.check()?;
-    let account_seed = if credential.account_seed.is_empty() { account_id.clone() } else { credential.account_seed.clone() };
+    let account_seed =
+        if credential.account_seed.is_empty() { account_id.clone() } else { credential.account_seed.clone() };
     let mut readings = plan_windows;
     readings.extend(credits);
     readings.extend(spend);
@@ -519,8 +528,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("settings")).unwrap();
         if let Some(p) = providers {
-            std::fs::write(dir.join("settings").join("providers.json"), json!({ "version": 1, "providers": p }).to_string())
-                .unwrap();
+            std::fs::write(
+                dir.join("settings").join("providers.json"),
+                json!({ "version": 1, "providers": p }).to_string(),
+            )
+            .unwrap();
         }
         let env: Env = [("CLINE_DATA_DIR".to_string(), dir.display().to_string())].into_iter().collect();
         (dir, env)
@@ -543,7 +555,11 @@ mod tests {
         json!({ "success": true, "data": { "limits": limits } })
     }
 
-    fn run(env: Env, options: &ProbeOptions, setup: impl Fn(&FixtureTransport)) -> (LimitProvider, Arc<FixtureTransport>) {
+    fn run(
+        env: Env,
+        options: &ProbeOptions,
+        setup: impl Fn(&FixtureTransport),
+    ) -> (LimitProvider, Arc<FixtureTransport>) {
         let t = FixtureTransport::new();
         setup(&t);
         let ctx = ProbeContext::for_test(env, t.clone());
@@ -561,8 +577,14 @@ mod tests {
             cline_providers_path(&e("CLINE_SESSION_DATA_DIR", "/root/data/sessions")).unwrap(),
             PathBuf::from("/root/data/settings/providers.json")
         );
-        assert_eq!(cline_providers_path(&e("CLINE_DATA_DIR", "/data")).unwrap(), PathBuf::from("/data/settings/providers.json"));
-        assert_eq!(cline_providers_path(&e("CLINE_DIR", "/dir")).unwrap(), PathBuf::from("/dir/data/settings/providers.json"));
+        assert_eq!(
+            cline_providers_path(&e("CLINE_DATA_DIR", "/data")).unwrap(),
+            PathBuf::from("/data/settings/providers.json")
+        );
+        assert_eq!(
+            cline_providers_path(&e("CLINE_DIR", "/dir")).unwrap(),
+            PathBuf::from("/dir/data/settings/providers.json")
+        );
         assert_eq!(
             cline_providers_path(&e("HOME", "/home/u")).unwrap(),
             PathBuf::from("/home/u/.cline/data/settings/providers.json")
@@ -571,10 +593,14 @@ mod tests {
 
     #[test]
     fn session_reading() {
-        let (_d, env) = data_dir("sections", Some(json!({ "cline": cline_auth(json!({ "accessToken": "workos:current" })),
-            "cline-pass": cline_auth(json!({ "accessToken": "workos:legacy" })) })));
+        let (_d, env) = data_dir(
+            "sections",
+            Some(json!({ "cline": cline_auth(json!({ "accessToken": "workos:current" })),
+            "cline-pass": cline_auth(json!({ "accessToken": "workos:legacy" })) })),
+        );
         assert_eq!(read_cline_session(&env).unwrap().access_token, "workos:current");
-        let (_d, env) = data_dir("legacy", Some(json!({ "cline-pass": cline_auth(json!({ "accessToken": "workos:legacy" })) })));
+        let (_d, env) =
+            data_dir("legacy", Some(json!({ "cline-pass": cline_auth(json!({ "accessToken": "workos:legacy" })) })));
         let s = read_cline_session(&env).unwrap();
         assert_eq!((s.access_token.as_str(), s.email.as_str()), ("workos:legacy", "User@Example.com"));
         let (dir, env) = data_dir("missing", None);
@@ -583,15 +609,21 @@ mod tests {
         assert_eq!(read_cline_session(&env).unwrap_err().status, "notConfigured");
         std::fs::write(dir.join("settings").join("providers.json"), r#"{"providers":{}}"#).unwrap();
         assert_eq!(read_cline_session(&env).unwrap_err().status, "unauthorized");
-        let env2: Env = [("CLINE_API_KEY".to_string(), "from-cline".to_string()), ("CLINEPASS_API_KEY".to_string(), "p".to_string())]
-            .into_iter()
-            .collect();
+        let env2: Env = [
+            ("CLINE_API_KEY".to_string(), "from-cline".to_string()),
+            ("CLINEPASS_API_KEY".to_string(), "p".to_string()),
+        ]
+        .into_iter()
+        .collect();
         assert_eq!(cline_api_key(&env2, ""), "from-cline");
         let env3: Env = [("CLINEPASS_API_KEY".to_string(), "  \"from-pass\"  ".to_string())].into_iter().collect();
         assert_eq!(cline_api_key(&env3, ""), "from-pass");
         assert_eq!(cline_api_key(&Env::new(), "explicit"), "explicit");
         let c = resolve_cline_credential("cline-key", &env).unwrap();
-        assert_eq!((c.access_token.as_str(), c.source.as_str(), c.account_seed.as_str()), ("cline-key", "api", "cline-key"));
+        assert_eq!(
+            (c.access_token.as_str(), c.source.as_str(), c.account_seed.as_str()),
+            ("cline-key", "api", "cline-key")
+        );
         assert_eq!(format_access_token("jwt-bare"), "workos:jwt-bare");
         assert_eq!(format_access_token("WorkOS:jwt-mixed"), "WorkOS:jwt-mixed");
     }
@@ -609,7 +641,11 @@ mod tests {
                     { "type": "monthly", "percentUsed": 0 }
                 ])),
             );
-            t.respond_json(&url(&balance_path("usr-1")), 200, &json!({ "success": true, "data": { "balance": 500000 } }));
+            t.respond_json(
+                &url(&balance_path("usr-1")),
+                200,
+                &json!({ "success": true, "data": { "balance": 500000 } }),
+            );
             t.respond_json(
                 &url(&format!("{}{}", usages_daily_path("usr-1"), spend_query(now()))),
                 200,
@@ -644,10 +680,15 @@ mod tests {
         assert_eq!(one(json!({ "type": "weekly", "percentUsed": "lots" })), None);
         assert_eq!(one(json!({ "type": {}, "percentUsed": 1 })), None);
         assert_eq!(one(json!({ "type": "daily", "percentUsed": 1 })), Some(vec![]));
-        assert_eq!(one(json!({ "type": "weekly", "percentUsed": 1, "resetsAt": "" })).unwrap()[0]["resetsAt"], Value::Null);
+        assert_eq!(
+            one(json!({ "type": "weekly", "percentUsed": 1, "resetsAt": "" })).unwrap()[0]["resetsAt"],
+            Value::Null
+        );
         assert_eq!(parse_cline_limits(&json!({ "success": false, "data": { "limits": [] } })), None);
         assert_eq!(parse_cline_limits(&json!({ "data": {} })), None);
-        let partial = parse_cline_limits(&ok_body(json!([{ "type": "five_hour", "percentUsed": 12 }, { "type": "weekly" }]))).unwrap();
+        let partial =
+            parse_cline_limits(&ok_body(json!([{ "type": "five_hour", "percentUsed": 12 }, { "type": "weekly" }])))
+                .unwrap();
         assert_eq!(partial.len(), 1);
         let repeated = parse_cline_limits(&ok_body(json!([
             { "type": "monthly", "percentUsed": 9 }, { "type": "weekly", "percentUsed": 1 },
@@ -679,7 +720,8 @@ mod tests {
             t.respond(&url(USAGE_LIMITS_PATH), Ok(Response::new(404, vec![], b"{}".to_vec())));
         });
         assert_eq!(p.status.as_str(), "unavailable");
-        let (p, _) = run(env, &ProbeOptions::default(), |t| t.respond_json(&url(USAGE_LIMITS_PATH), 200, &ok_body(json!([]))));
+        let (p, _) =
+            run(env, &ProbeOptions::default(), |t| t.respond_json(&url(USAGE_LIMITS_PATH), 200, &ok_body(json!([]))));
         assert_eq!(p.status.as_str(), "unavailable");
         assert!(p.windows.is_empty());
         // API key lane: profile read supplies the id; key stays the identity.
@@ -687,9 +729,15 @@ mod tests {
         o.settings.insert("clineApiKey".into(), json!("cline-key"));
         let (p, t) = run(Env::new(), &o, |t| {
             t.respond_json(&url(USAGE_LIMITS_PATH), 200, &ok_body(json!([{ "type": "five_hour", "percentUsed": 1 }])));
-            t.respond_json(&url(USERS_ME_PATH), 200, &json!({ "data": { "id": "usr-9", "email": "From@Profile.example" } }));
+            t.respond_json(
+                &url(USERS_ME_PATH),
+                200,
+                &json!({ "data": { "id": "usr-9", "email": "From@Profile.example" } }),
+            );
         });
-        assert!(t.requests.lock().unwrap()[0].headers.iter().any(|(k, v)| k == "Authorization" && v == "Bearer cline-key"));
+        assert!(
+            t.requests.lock().unwrap()[0].headers.iter().any(|(k, v)| k == "Authorization" && v == "Bearer cline-key")
+        );
         assert_eq!((p.source.as_str(), p.status.as_str()), ("api", "ok"));
         assert_eq!(p.account_key, hash_key(&["cline", "cline-key"]));
         assert_eq!(p.account_key_aliases, vec![hash_key(&["cline", "usr-9"])]);

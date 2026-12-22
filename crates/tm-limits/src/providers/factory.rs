@@ -190,9 +190,8 @@ fn factory_window(window: Option<&Value>, spec: WindowSpec<'_>) -> Option<Value>
         _ => None,
     };
     let end_ms = window_end.as_deref().and_then(tm_core::limits::util::parse_iso_ms);
-    let resets_at = reset_from_remaining
-        .clone()
-        .or_else(|| window_end.clone().filter(|_| end_ms.is_some_and(|ms| ms > spec.now)));
+    let resets_at =
+        reset_from_remaining.clone().or_else(|| window_end.clone().filter(|_| end_ms.is_some_and(|ms| ms > spec.now)));
     let stale_expired = window_end.is_some()
         && reset_from_remaining.is_none()
         && seconds_remaining.is_none()
@@ -305,7 +304,9 @@ pub fn parse_factory_legacy_usage(body: &Value) -> FactoryUsage {
     };
     let resets_at = to_iso(usage.get("endDate"));
     let mut windows = Vec::new();
-    for (field, label, limit_id) in [("standard", "Standard", "factory-standard"), ("premium", "Premium", "factory-premium")] {
+    for (field, label, limit_id) in
+        [("standard", "Standard", "factory-standard"), ("premium", "Premium", "factory-premium")]
+    {
         let bucket = usage.get(field).unwrap_or(&Value::Null);
         let Some(used_percent) = factory_legacy_percent(bucket) else { continue };
         let mut w = json!({ "kind": "billing", "label": label, "limitId": limit_id, "usedPercent": used_percent });
@@ -379,8 +380,9 @@ fn factory_fetch_json(ctx: &ProbeContext, base_url: &str, route: &str, token: &s
             429 => LimitStatus::SourceRateLimited,
             _ => LimitStatus::Unavailable,
         };
-        return Err(ProbeError::new(status, format!("Factory returned {}", response.status))
-            .with_http_status(response.status));
+        return Err(
+            ProbeError::new(status, format!("Factory returned {}", response.status)).with_http_status(response.status)
+        );
     }
     response.json()
 }
@@ -431,10 +433,11 @@ pub fn fetch_factory_with_token(ctx: &ProbeContext, token: &str, source: &str, n
                     parse_factory_legacy_usage(&legacy)
                 }
             };
-            if usage.windows.is_empty() && usage.balance.is_none() {
-                if let Some(e) = &rate_limit_error {
-                    return Err(e.clone());
-                }
+            if usage.windows.is_empty()
+                && usage.balance.is_none()
+                && let Some(e) = &rate_limit_error
+            {
+                return Err(e.clone());
             }
             let mut row = factory_identity(&auth, token, &usage_user_id);
             let healthy = !usage.windows.is_empty() || usage.balance.is_some();
@@ -469,7 +472,9 @@ pub fn fetch_factory_limits(options: &ProbeOptions, ctx: &ProbeContext, now: i64
     if !key.is_empty() {
         return fetch_factory_with_token(ctx, &key, "api", now);
     }
-    Ok(json!({ "provider": "factory", "source": "", "status": "notConfigured", "updatedAt": iso_ms(now as f64), "windows": [] }))
+    Ok(
+        json!({ "provider": "factory", "source": "", "status": "notConfigured", "updatedAt": iso_ms(now as f64), "windows": [] }),
+    )
 }
 
 #[cfg(test)]
@@ -560,8 +565,12 @@ mod tests {
         assert_eq!((balance.amount, balance.currency.as_deref()), (Some(12.34), Some("USD")));
         let requests = t.requests.lock().unwrap();
         assert!(!requests.iter().any(|r| r.url.contains("/api/organization/subscription/usage")));
-        assert!(requests.iter().all(|r| r.headers.iter().any(|(k, v)| k == "Authorization" && v == "Bearer settings-key")));
-        assert!(requests.iter().all(|r| r.headers.iter().any(|(k, v)| k == "Referer" && v == "https://app.factory.ai/")));
+        assert!(
+            requests.iter().all(|r| r.headers.iter().any(|(k, v)| k == "Authorization" && v == "Bearer settings-key"))
+        );
+        assert!(
+            requests.iter().all(|r| r.headers.iter().any(|(k, v)| k == "Referer" && v == "https://app.factory.ai/"))
+        );
         assert!(!row.to_string().contains("settings-key"));
     }
 
@@ -569,7 +578,10 @@ mod tests {
     fn legacy_usage_when_billing_flag_is_false() {
         let (_dir, env) = home("legacy", Some(b"  export FACTORY_API_KEY='factory-api-key' # Droid key\n"));
         assert_eq!(resolve_factory_automatic_api_key(&env), ("factory-api-key".to_string(), "droid-env"));
-        assert_eq!(factory_legacy_percent(&json!({ "userTokens": 250, "totalAllowance": 1000, "usedRatio": 0 })), Some(25.0));
+        assert_eq!(
+            factory_legacy_percent(&json!({ "userTokens": 250, "totalAllowance": 1000, "usedRatio": 0 })),
+            Some(25.0)
+        );
         assert_eq!(factory_legacy_percent(&json!({ "totalAllowance": 1e20, "usedRatio": 25 })), Some(25.0));
         let t = FixtureTransport::new();
         t.respond_json(&format!("{FACTORY_API_BASE_URL}/api/app/auth/me"), 200, &auth_body());
@@ -609,8 +621,14 @@ mod tests {
     fn classified_failures_survive_host_fallbacks() {
         for (status, expected) in [(401u16, "unauthorized"), (429, "sourceRateLimited")] {
             let t = FixtureTransport::new();
-            t.respond(&format!("{FACTORY_API_BASE_URL}/api/app/auth/me"), Ok(Response::new(status, vec![], b"{}".to_vec())));
-            t.respond(&format!("{FACTORY_APP_BASE_URL}/api/app/auth/me"), Ok(Response::new(404, vec![], b"{}".to_vec())));
+            t.respond(
+                &format!("{FACTORY_API_BASE_URL}/api/app/auth/me"),
+                Ok(Response::new(status, vec![], b"{}".to_vec())),
+            );
+            t.respond(
+                &format!("{FACTORY_APP_BASE_URL}/api/app/auth/me"),
+                Ok(Response::new(404, vec![], b"{}".to_vec())),
+            );
             let ctx = ProbeContext::for_test(Env::new(), t);
             let err = fetch_factory_limits(&options("factory-api-key"), &ctx, 0).unwrap_err();
             assert_eq!(err.status, expected);
@@ -620,7 +638,10 @@ mod tests {
             t.respond_json(&format!("{base}/api/app/auth/me"), 200, &json!({}));
             t.respond_json(&format!("{base}/api/organization/subscription/usage?useCache=true"), 200, &json!({}));
         }
-        t.respond(&format!("{FACTORY_API_BASE_URL}/api/billing/limits"), Ok(Response::new(429, vec![], b"{}".to_vec())));
+        t.respond(
+            &format!("{FACTORY_API_BASE_URL}/api/billing/limits"),
+            Ok(Response::new(429, vec![], b"{}".to_vec())),
+        );
         let ctx = ProbeContext::for_test(Env::new(), t);
         assert_eq!(fetch_factory_limits(&options("factory-api-key"), &ctx, 0).unwrap_err().status, "sourceRateLimited");
     }

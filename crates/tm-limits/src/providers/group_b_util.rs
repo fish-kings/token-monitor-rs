@@ -38,16 +38,6 @@ pub fn clean_secret(value: Option<&Value>) -> String {
     }
 }
 
-/// A settings value as `cleanSecret` reads it.
-pub fn setting_secret(settings: &serde_json::Map<String, Value>, key: &str) -> String {
-    clean_secret(settings.get(key))
-}
-
-/// A trimmed env value (`''` when unset).
-pub fn env_str(env: &crate::Env, name: &str) -> String {
-    env.get(name).map(|v| v.trim().to_string()).unwrap_or_default()
-}
-
 /// `numberOrNull`: finite numbers and numeric strings.
 pub fn number_or_null(value: Option<&Value>) -> Option<f64> {
     tm_core::limits::util::number_or_null(value)
@@ -205,14 +195,6 @@ pub fn status_row(provider: &str, source: &str, status: &str, updated_at: &str) 
         row["source"] = json!(source);
     }
     row
-}
-
-/// Remove keys whose value is JSON `null` (JS spreads of `undefined`).
-pub fn strip_nulls(mut value: Value) -> Value {
-    if let Some(map) = value.as_object_mut() {
-        map.retain(|_, v| !v.is_null());
-    }
-    value
 }
 
 /// `new URL(text)`'s `(protocol without ':', hostname, pathname)` for an

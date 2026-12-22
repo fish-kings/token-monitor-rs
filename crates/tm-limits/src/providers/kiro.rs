@@ -47,7 +47,12 @@ fn declaration() -> &'static AccountDeclaration {
     DECL.get_or_init(|| {
         AccountDeclaration::new(
             "kiro",
-            vec![AccountSource { id: "cli", kind: SourceKind::Cli, relation: SourceRelation::Single, products: &["kiro"] }],
+            vec![AccountSource {
+                id: "cli",
+                kind: SourceKind::Cli,
+                relation: SourceRelation::Single,
+                products: &["kiro"],
+            }],
         )
     })
 }
@@ -116,7 +121,9 @@ pub fn display_plan_name(plan: &str) -> String {
                 "Kiro".to_string()
             } else {
                 let mut c = w.chars();
-                c.next().map(|f| f.to_uppercase().chain(c.as_str().to_lowercase().chars()).collect()).unwrap_or_default()
+                c.next()
+                    .map(|f| f.to_uppercase().chain(c.as_str().to_lowercase().chars()).collect())
+                    .unwrap_or_default()
             }
         })
         .collect::<Vec<_>>()
@@ -321,7 +328,8 @@ pub fn existing_kiro_cli(env: &Env, platform: &str, exists: &dyn Fn(&Path) -> bo
     if let Some(cmd) = env.get("TOKEN_MONITOR_KIRO_COMMAND").filter(|v| !v.is_empty()) {
         return Some(cmd.clone());
     }
-    let names: &[&str] = if platform == "win32" { &["kiro-cli.exe", "kiro-cli.cmd", "kiro-cli"] } else { &["kiro-cli"] };
+    let names: &[&str] =
+        if platform == "win32" { &["kiro-cli.exe", "kiro-cli.cmd", "kiro-cli"] } else { &["kiro-cli"] };
     let raw_path = env.get("PATH").or_else(|| env.get("Path")).cloned().unwrap_or_default();
     let sep = if platform == "win32" { ';' } else { ':' };
     for dir in raw_path.split(sep).filter(|d| !d.is_empty()) {
@@ -366,7 +374,9 @@ fn output_text(out: ProcessOutput) -> String {
 }
 
 /// `runKiroUsageCli`: pinned v2, unpinned retry, v1 legacy-UI retry.
-pub fn run_kiro_usage_cli(spawn: &mut dyn FnMut(&[&str]) -> Result<ProcessOutput, ProbeError>) -> Result<String, ProbeError> {
+pub fn run_kiro_usage_cli(
+    spawn: &mut dyn FnMut(&[&str]) -> Result<ProcessOutput, ProbeError>,
+) -> Result<String, ProbeError> {
     let pinned = spawn(&["chat", "--no-interactive", "--agent-engine=v2", "/usage"])?;
     let retry = should_retry_without_engine(&pinned);
     let mut output = output_text(pinned);
@@ -429,7 +439,8 @@ mod tests {
     const BOXED: &str = "┃                                                          | KIRO FREE      ┃\n┃ Monthly credits:                                                          ┃\n┃ ████████████████████████████████████████ 100% (resets on 01/01)          ┃\n┃                              (0.00 of 50 covered in plan)                 ┃\n┃ Bonus credits:                                                            ┃\n┃ 0.00/100 credits used, expires in 88 days                                 ┃";
     const ANSI: &str = "\x1b[32m| KIRO FREE                                          |\x1b[0m\n\x1b[38;5;11m████████████████████████████████████████████████████\x1b[0m 50%\n(25.00 of 50 covered in plan), resets on 03/15";
     const OVERAGE: &str = "| KIRO PRO                                           |\n████████████████████████████████████████████████████ 100%\n(50.00 of 50 covered in plan), resets on 02/01\nOverages: enabled\nCredits used: 12.50\nEst. cost: $3.20 USD";
-    const MANAGED: &str = "Plan: Q Developer Pro\nYour plan is managed by admin\n\nTip: to see context window usage, run /context";
+    const MANAGED: &str =
+        "Plan: Q Developer Pro\nYour plan is managed by admin\n\nTip: to see context window usage, run /context";
     const V2_SUMMARY: &str = "Plan: KIRO POWER | 1 usage breakdowns";
     const V2_ESTIMATED: &str = "Estimated Usage | resets on 2026-12-01 | KIRO STUDENT\nCredits (16.27 of 1000 covered in plan), 1.6%\nManage your plan at https://app.kiro.dev/account/usage";
     const UNKNOWN_FLAG: &str = "error: unexpected argument '--agent-engine' found\n\n  tip: to pass '--agent-engine' as a value, use '-- --agent-engine'\n\nUsage: kiro-cli chat [OPTIONS] [INPUT]";
@@ -446,18 +457,35 @@ mod tests {
         assert_eq!(p.bonus, None);
         assert!(p.resets_at.is_some());
         let p = parse_kiro_usage(LEGACY_BONUS, now()).unwrap();
-        assert_eq!((p.plan_name.as_str(), p.credits_percent, p.bonus), ("KIRO PRO", 80.0, Some((5.0, 10.0, Some(7.0)))));
+        assert_eq!(
+            (p.plan_name.as_str(), p.credits_percent, p.bonus),
+            ("KIRO PRO", 80.0, Some((5.0, 10.0, Some(7.0))))
+        );
         let p = parse_kiro_usage(BOXED, now()).unwrap();
-        assert_eq!((p.plan_name.as_str(), p.credits_percent, p.bonus), ("KIRO FREE", 100.0, Some((0.0, 100.0, Some(88.0)))));
-        assert_eq!(parse_kiro_usage("| KIRO FREE |\n(12.50 of 50 covered in plan), resets on 01/15", now()).unwrap().credits_percent, 25.0);
+        assert_eq!(
+            (p.plan_name.as_str(), p.credits_percent, p.bonus),
+            ("KIRO FREE", 100.0, Some((0.0, 100.0, Some(88.0))))
+        );
+        assert_eq!(
+            parse_kiro_usage("| KIRO FREE |\n(12.50 of 50 covered in plan), resets on 01/15", now())
+                .unwrap()
+                .credits_percent,
+            25.0
+        );
         let p = parse_kiro_usage(ANSI, now()).unwrap();
         assert_eq!((p.plan_name.as_str(), p.credits_percent, p.credits_used), ("KIRO FREE", 50.0, 25.0));
         assert_eq!(parse_kiro_usage(OVERAGE, now()).unwrap().overage, Some((Some(12.5), Some(3.2))));
         assert_eq!(parse_kiro_usage(LEGACY_BASIC, now()).unwrap().overage, None);
         assert_eq!(parse_kiro_usage(&format!("{LEGACY_BASIC}\nOverages: disabled"), now()).unwrap().overage, None);
         let p = parse_kiro_usage(MANAGED, now()).unwrap();
-        assert_eq!((p.plan_name.as_str(), p.managed, p.has_metrics, p.credits_percent), ("Q Developer Pro", true, false, 0.0));
-        assert_eq!(parse_kiro_usage("Not logged in\nRun kiro-cli login to continue", now()).unwrap_err().status, "notConfigured");
+        assert_eq!(
+            (p.plan_name.as_str(), p.managed, p.has_metrics, p.credits_percent),
+            ("Q Developer Pro", true, false, 0.0)
+        );
+        assert_eq!(
+            parse_kiro_usage("Not logged in\nRun kiro-cli login to continue", now()).unwrap_err().status,
+            "notConfigured"
+        );
         assert_eq!(parse_kiro_usage("| KIRO FREE |", now()).unwrap_err().status, "unavailable");
         let p = parse_kiro_usage(V2_ESTIMATED, now()).unwrap();
         assert_eq!(p.plan_name, "KIRO STUDENT");
@@ -479,7 +507,8 @@ mod tests {
         let none = |_: &Path| false;
         let env: Env = [("PATH".to_string(), "/nope".to_string())].into_iter().collect();
         assert_eq!(existing_kiro_cli(&env, "linux", &none), None);
-        let env: Env = [("TOKEN_MONITOR_KIRO_COMMAND".to_string(), "/custom/kiro-cli".to_string())].into_iter().collect();
+        let env: Env =
+            [("TOKEN_MONITOR_KIRO_COMMAND".to_string(), "/custom/kiro-cli".to_string())].into_iter().collect();
         assert_eq!(existing_kiro_cli(&env, "linux", &none).as_deref(), Some("/custom/kiro-cli"));
         let env: Env = [("PATH".to_string(), "/custom/bin".to_string())].into_iter().collect();
         let both = |p: &Path| p == Path::new("/custom/bin/kiro-cli") || p == Path::new("/usr/local/bin/kiro-cli");
@@ -526,12 +555,20 @@ mod tests {
         let mut calls = 0;
         let mut spawn = |args: &[&str]| {
             calls += 1;
-            if args.iter().any(|a| a.starts_with("--agent-engine=")) { done(V2_ESTIMATED, "", 0) } else { done("model prose", "", 0) }
+            if args.iter().any(|a| a.starts_with("--agent-engine=")) {
+                done(V2_ESTIMATED, "", 0)
+            } else {
+                done("model prose", "", 0)
+            }
         };
         assert_eq!(run_kiro_usage_cli(&mut spawn).unwrap(), V2_ESTIMATED);
         assert_eq!(calls, 1);
 
-        for (stdout, stderr) in [(UNKNOWN_FLAG, ""), ("kiro wrapper v1\n", UNKNOWN_FLAG), ("", "error: unrecognized option '--agent-engine'")] {
+        for (stdout, stderr) in [
+            (UNKNOWN_FLAG, ""),
+            ("kiro wrapper v1\n", UNKNOWN_FLAG),
+            ("", "error: unrecognized option '--agent-engine'"),
+        ] {
             let mut calls: Vec<Vec<String>> = Vec::new();
             let mut spawn = |args: &[&str]| {
                 calls.push(args.iter().map(|a| a.to_string()).collect());

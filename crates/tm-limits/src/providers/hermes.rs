@@ -47,7 +47,12 @@ fn declaration() -> &'static AccountDeclaration {
     DECL.get_or_init(|| {
         AccountDeclaration::new(
             "hermes",
-            vec![AccountSource { id: "oauth", kind: SourceKind::OAuth, relation: SourceRelation::Single, products: &["hermes"] }],
+            vec![AccountSource {
+                id: "oauth",
+                kind: SourceKind::OAuth,
+                relation: SourceRelation::Single,
+                products: &["hermes"],
+            }],
         )
     })
 }
@@ -104,9 +109,7 @@ fn select_pool_entry(entries: Option<&Value>) -> Option<Value> {
         let key = [expiry(entry.get("agent_key_expires_at")), expiry(entry.get("expires_at")), -priority];
         let better = match &best {
             None => true,
-            Some((_, b)) => {
-                key[0] > b[0] || (key[0] == b[0] && (key[1] > b[1] || (key[1] == b[1] && key[2] > b[2])))
-            }
+            Some((_, b)) => key[0] > b[0] || (key[0] == b[0] && (key[1] > b[1] || (key[1] == b[1] && key[2] > b[2]))),
         };
         if better {
             best = Some((entry, key));
@@ -156,7 +159,8 @@ pub fn resolve_hermes_home(env: &Env, user_home: &Path, platform: &str) -> PathB
         return dot_hermes;
     }
     if platform == "win32" {
-        let local = env.get("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(|| user_home.join("AppData").join("Local"));
+        let local =
+            env.get("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(|| user_home.join("AppData").join("Local"));
         let native = local.join("hermes");
         if native.join("state.db").exists() {
             return native;
@@ -396,8 +400,10 @@ pub fn parse_hermes_account(body: &Value, now: i64) -> Result<Value, ProbeError>
     let subscription = body.get("subscription").filter(|v| v.is_object()).unwrap_or(&empty);
     let access = body.get("paid_service_access").filter(|v| v.is_object()).unwrap_or(&empty);
     let renews_at = nonblank(subscription.get("current_period_end"));
-    let gauges = parse_hermes_gauges(body.get("usage_window").filter(|v| v.is_object()).and_then(|u| u.get("gauges")), now);
-    let purchased = finite(access.get("purchased_credits_remaining")).or_else(|| finite(body.get("purchased_credits_remaining")));
+    let gauges =
+        parse_hermes_gauges(body.get("usage_window").filter(|v| v.is_object()).and_then(|u| u.get("gauges")), now);
+    let purchased =
+        finite(access.get("purchased_credits_remaining")).or_else(|| finite(body.get("purchased_credits_remaining")));
     let mut windows = Vec::new();
     if !gauges.is_empty() {
         windows.extend(gauges);
@@ -465,8 +471,11 @@ pub fn fetch_hermes_limits(
             .timeout_ms(HERMES_FETCH_TIMEOUT_MS);
         let response = ctx.http.send(request)?;
         if !response.ok() {
-            return Err(ProbeError::new(status_for_http(response.status), format!("Nous Portal returned {}", response.status))
-                .with_http_status(response.status));
+            return Err(ProbeError::new(
+                status_for_http(response.status),
+                format!("Nous Portal returned {}", response.status),
+            )
+            .with_http_status(response.status));
         }
         let body = response.json()?;
         let mut row = parse_hermes_account(&body, now)?;
@@ -596,7 +605,10 @@ mod tests {
 
     fn bearer(t: &FixtureTransport) -> Option<String> {
         t.requests.lock().unwrap().first().and_then(|r| {
-            r.headers.iter().find(|(k, _)| k == "Authorization").map(|(_, v)| v.trim_start_matches("Bearer ").to_string())
+            r.headers
+                .iter()
+                .find(|(k, _)| k == "Authorization")
+                .map(|(_, v)| v.trim_start_matches("Bearer ").to_string())
         })
     }
 
@@ -628,7 +640,8 @@ mod tests {
 
     #[test]
     fn key_survives_token_rotation() {
-        let rotated = jwt(json!({ "sub": "user-1", "org_id": "org-1", "exp": (now() + 2 * HOUR) / 1000, "jti": "next" }));
+        let rotated =
+            jwt(json!({ "sub": "user-1", "org_id": "org-1", "exp": (now() + 2 * HOUR) / 1000, "jti": "next" }));
         let (a, _) = run("rot-a", Some(store(json!({}))), window_account(), 200);
         let (b, _) = run("rot-b", Some(store(json!({ "access_token": rotated }))), window_account(), 200);
         assert_eq!(a.account_key, b.account_key);
@@ -676,40 +689,60 @@ mod tests {
                 json!({ "kind": "billing", "label": "Sprint", "limitId": "hermes-sprint", "usedPercent": 25.0 })
             ]
         );
-        assert!(parse_hermes_gauges(Some(&json!([{ "id": "top_tier", "scope": "top_tier", "used_bp": 100 }])), n).is_empty());
+        assert!(
+            parse_hermes_gauges(Some(&json!([{ "id": "top_tier", "scope": "top_tier", "used_bp": 100 }])), n)
+                .is_empty()
+        );
     }
 
     #[test]
     fn bearer_only_goes_to_production_portal() {
-        let (row, t) = run("evil", Some(store(json!({ "portal_base_url": "https://evil.example.com" }))), window_account(), 200);
+        let (row, t) =
+            run("evil", Some(store(json!({ "portal_base_url": "https://evil.example.com" }))), window_account(), 200);
         assert_eq!(row.status.as_str(), "ok");
         assert_eq!(t.requests.lock().unwrap()[0].url, format!("{HERMES_PORTAL_URL}/api/oauth/account"));
     }
 
     #[test]
     fn expiring_tokens_wait_for_hermes() {
-        let (row, t) = run("expiring", Some(store(json!({ "expires_at": iso_ms((now() + 30_000) as f64) }))), window_account(), 200);
+        let (row, t) = run(
+            "expiring",
+            Some(store(json!({ "expires_at": iso_ms((now() + 30_000) as f64) }))),
+            window_account(),
+            200,
+        );
         assert_eq!(row.status.as_str(), "unauthorized");
         assert!(t.requests.lock().unwrap().is_empty());
         let expired = jwt(json!({ "sub": "user-1", "exp": (now() - HOUR) / 1000 }));
-        let (row, t) = run("jwt-exp", Some(store(json!({ "access_token": expired, "expires_at": null }))), window_account(), 200);
+        let (row, t) =
+            run("jwt-exp", Some(store(json!({ "access_token": expired, "expires_at": null }))), window_account(), 200);
         assert_eq!(row.status.as_str(), "unauthorized");
         assert!(t.requests.lock().unwrap().is_empty());
     }
 
     #[test]
     fn status_mapping() {
-        assert_eq!(run("401", Some(store(json!({}))), json!({ "error": "unauthorized" }), 401).0.status.as_str(), "unauthorized");
+        assert_eq!(
+            run("401", Some(store(json!({}))), json!({ "error": "unauthorized" }), 401).0.status.as_str(),
+            "unauthorized"
+        );
         assert_eq!(run("429", Some(store(json!({}))), json!({}), 429).0.status.as_str(), "sourceRateLimited");
-        assert_eq!(run("err", Some(store(json!({}))), json!({ "error": "account_lookup_failed" }), 200).0.status.as_str(), "unavailable");
-        assert_eq!(run("free", Some(store(json!({}))), json!({ "subscription": { "plan": "Free" } }), 200).0.status.as_str(), "unavailable");
+        assert_eq!(
+            run("err", Some(store(json!({}))), json!({ "error": "account_lookup_failed" }), 200).0.status.as_str(),
+            "unavailable"
+        );
+        assert_eq!(
+            run("free", Some(store(json!({}))), json!({ "subscription": { "plan": "Free" } }), 200).0.status.as_str(),
+            "unavailable"
+        );
     }
 
     #[test]
     fn no_login_or_guest_is_not_configured() {
-        for (i, auth) in [None, Some(json!({ "version": 1, "providers": {} })), Some(store(json!({ "auth_method": "anonymous" })))]
-            .into_iter()
-            .enumerate()
+        for (i, auth) in
+            [None, Some(json!({ "version": 1, "providers": {} })), Some(store(json!({ "auth_method": "anonymous" })))]
+                .into_iter()
+                .enumerate()
         {
             let (row, t) = run(&format!("none-{i}"), auth, window_account(), 200);
             assert_eq!(row.status.as_str(), "notConfigured");
@@ -759,7 +792,9 @@ mod tests {
     #[test]
     fn shared_copy_fills_in_and_renews_same_account_only() {
         let issued = |sub: &str, hours: i64| {
-            jwt(json!({ "sub": sub, "org_id": "org-1", "iat": (now() + hours * HOUR) / 1000, "exp": (now() + (hours + 1) * HOUR) / 1000 }))
+            jwt(
+                json!({ "sub": sub, "org_id": "org-1", "iat": (now() + hours * HOUR) / 1000, "exp": (now() + (hours + 1) * HOUR) / 1000 }),
+            )
         };
         let login = |t: &str, h: i64| json!({ "access_token": t, "refresh_token": "r", "expires_at": iso_ms((now() + h * HOUR) as f64) });
         let stale = issued("user-1", -2);
@@ -783,7 +818,10 @@ mod tests {
         let mut with_renewal = login(&other, 1);
         with_renewal["renewal"] = login(&fresh, 1);
         assert_eq!(bearer_for(Some(json!({ "providers": { "nous": login(&stale, -1) } })), with_renewal), fresh);
-        assert_eq!(bearer_for(Some(json!({ "providers": { "nous": login(&stale, -1) } })), login(&other, 1)), "unauthorized");
+        assert_eq!(
+            bearer_for(Some(json!({ "providers": { "nous": login(&stale, -1) } })), login(&other, 1)),
+            "unauthorized"
+        );
         assert_eq!(bearer_for(None, json!({ "auth_method": "anonymous", "anon_token": "anon_1" })), "notConfigured");
     }
 
@@ -793,7 +831,11 @@ mod tests {
         let work = user_home.join(".hermes").join("work");
         std::fs::create_dir_all(user_home.join(".hermes").join("shared")).unwrap();
         std::fs::create_dir_all(&work).unwrap();
-        std::fs::write(user_home.join(".hermes").join("shared").join("nous_auth.json"), nous_state(json!({})).to_string()).unwrap();
+        std::fs::write(
+            user_home.join(".hermes").join("shared").join("nous_auth.json"),
+            nous_state(json!({})).to_string(),
+        )
+        .unwrap();
         let env_for = |home: &str| -> Env {
             [("HERMES_HOME".to_string(), home.to_string()), ("HOME".to_string(), user_home.display().to_string())]
                 .into_iter()
@@ -815,15 +857,17 @@ mod tests {
         let dir = scratch("retire");
         std::fs::write(dir.join("auth.json"), store(json!({})).to_string()).unwrap();
         let current = hash_key(&["hermes", "user-1", "org-1"]);
-        let mut options = ProbeOptions::default();
-        options.previous_limits = [
-            json!({ "provider": "hermes", "status": "notConfigured" }),
-            json!({ "provider": "hermes", "accountKey": current, "status": "ok" }),
-            json!({ "provider": "hermes", "accountKey": "sha256:old-account", "status": "ok" }),
-        ]
-        .iter()
-        .map(|v| normalize_limit_provider(v).unwrap())
-        .collect();
+        let options = ProbeOptions {
+            previous_limits: [
+                json!({ "provider": "hermes", "status": "notConfigured" }),
+                json!({ "provider": "hermes", "accountKey": current, "status": "ok" }),
+                json!({ "provider": "hermes", "accountKey": "sha256:old-account", "status": "ok" }),
+            ]
+            .iter()
+            .map(|v| normalize_limit_provider(v).unwrap())
+            .collect(),
+            ..Default::default()
+        };
         let env: Env = [("HERMES_HOME".to_string(), dir.display().to_string())].into_iter().collect();
         let (rows, _) = run_in(env.clone(), window_account(), 200, &options);
         assert_eq!(rows[0]["accountKey"], current);

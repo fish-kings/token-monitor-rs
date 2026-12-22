@@ -44,7 +44,12 @@ fn declaration() -> &'static AccountDeclaration {
     DECL.get_or_init(|| {
         let mut decl = AccountDeclaration::new(
             "qoder",
-            vec![AccountSource { id: "web", kind: SourceKind::Web, relation: SourceRelation::Single, products: &["qoder"] }],
+            vec![AccountSource {
+                id: "web",
+                kind: SourceKind::Web,
+                relation: SourceRelation::Single,
+                products: &["qoder"],
+            }],
         );
         decl.fields = vec![
             AccountField::credential("qoderCookie").resolve(resolve_env_cookie),
@@ -482,7 +487,11 @@ pub fn fetch_qoder_limits(options: &ProbeOptions, ctx: &ProbeContext, now: i64) 
         Ok(row) => Ok(row),
         Err(error) => {
             let error = abort_or(error, ctx)?;
-            let status = if error.status == "timeout" { "unavailable".into() } else { error.provider_status().as_str().to_string() };
+            let status = if error.status == "timeout" {
+                "unavailable".into()
+            } else {
+                error.provider_status().as_str().to_string()
+            };
             Ok(failed(&status))
         }
     }
@@ -518,7 +527,9 @@ mod tests {
         let env3: Env = [("TOKEN_MONITOR_QODER_COOKIE".to_string(), "tm-cookie".to_string())].into_iter().collect();
         assert_eq!(qoder_cookie(&env3, &opts("", "")), "tm-cookie");
         assert_eq!(qoder_cookie(&Env::new(), &opts("", "")), "");
-        for (site, expected) in [("cn", "cn"), ("china", "cn"), ("https://qoder.com.cn/account/usage", "cn"), ("global", "global")] {
+        for (site, expected) in
+            [("cn", "cn"), ("china", "cn"), ("https://qoder.com.cn/account/usage", "cn"), ("global", "global")]
+        {
             assert_eq!(qoder_site(&opts("", site), &Env::new()), expected);
         }
         assert_eq!(qoder_usage_url("cn"), "https://qoder.com.cn/api/v2/me/usages/big_model_credits");
@@ -528,10 +539,15 @@ mod tests {
     #[test]
     fn plan_labels() {
         assert_eq!(parse_qoder_plan_label(&json!({ "data": { "plan_tier": "PLAN_TIER_PRO_PLUS" } })), "Pro+");
-        assert_eq!(parse_qoder_plan_label(&json!({ "data": { "subscription": { "planTier": "PLAN_TIER_ULTRA" } } })), "Ultra");
+        assert_eq!(
+            parse_qoder_plan_label(&json!({ "data": { "subscription": { "planTier": "PLAN_TIER_ULTRA" } } })),
+            "Ultra"
+        );
         assert_eq!(parse_qoder_plan_label(&json!({ "plan_tier": "PLAN_TIER_FREE" })), "Community Edition");
         assert_eq!(
-            parse_qoder_plan_label(&json!({ "data": { "current_plan": { "plan_tier": "ORGANIZATION_PLAN_TIER_ENTERPRISE" } } })),
+            parse_qoder_plan_label(
+                &json!({ "data": { "current_plan": { "plan_tier": "ORGANIZATION_PLAN_TIER_ENTERPRISE" } } })
+            ),
             "Enterprise"
         );
     }
@@ -609,10 +625,14 @@ mod tests {
 
     #[test]
     fn fetch_scenarios() {
-        let s = |l: &str, u: f64, li: f64, r: f64, reset: Option<&str>| (l.to_string(), u, li, r, reset.map(str::to_string));
+        let s = |l: &str, u: f64, li: f64, r: f64, reset: Option<&str>| {
+            (l.to_string(), u, li, r, reset.map(str::to_string))
+        };
         let row = run(
             json!({ "data": { "total_quota": quota(25.0, 100.0, 75.0), "shared_quota": quota(9.0, 50.0, 41.0), "next_reset_at": "2026-11-22T16:00:00Z" } }),
-            Some(json!({ "data": { "shared_quota": quota(10.0, 50.0, 40.0), "next_reset_at": "2026-12-01T00:00:00Z" } })),
+            Some(
+                json!({ "data": { "shared_quota": quota(10.0, 50.0, 40.0), "next_reset_at": "2026-12-01T00:00:00Z" } }),
+            ),
             200,
             None,
         );
@@ -625,23 +645,37 @@ mod tests {
         );
         let row = run(
             json!({ "total_quota": quota(0.0, 0.0, 0.0), "nextResetAt": "2026-09-22T16:00:00Z" }),
-            Some(json!({ "shared_quota": quota(4478.0, 20000.0, 15522.0), "organization_pool": { "used_value": 7252788, "limit_value": 300000000 } })),
+            Some(
+                json!({ "shared_quota": quota(4478.0, 20000.0, 15522.0), "organization_pool": { "used_value": 7252788, "limit_value": 300000000 } }),
+            ),
             200,
             None,
         );
         assert_eq!(summary(&row), vec![s("Team credits", 4478.0, 20000.0, 15522.0, None)]);
         let row = run(
             json!({ "total_quota": quota(0.0, 0.0, 0.0) }),
-            Some(json!({ "organizationId": "org-1", "organization_id": "org-1", "sharedQuota": quota(10.0, 50.0, 40.0), "shared_quota": quota(10.0, 50.0, 40.0) })),
+            Some(
+                json!({ "organizationId": "org-1", "organization_id": "org-1", "sharedQuota": quota(10.0, 50.0, 40.0), "shared_quota": quota(10.0, 50.0, 40.0) }),
+            ),
             200,
             None,
         );
         assert_eq!(summary(&row), vec![s("Team credits", 10.0, 50.0, 40.0, None)]);
         for status in [404u16, 403] {
-            let row = run(json!({ "total_quota": quota(20.0, 100.0, 80.0), "nextResetAt": "2026-11-01T00:00:00Z" }), None, status, None);
+            let row = run(
+                json!({ "total_quota": quota(20.0, 100.0, 80.0), "nextResetAt": "2026-11-01T00:00:00Z" }),
+                None,
+                status,
+                None,
+            );
             assert_eq!(summary(&row), vec![s("Credits", 20.0, 100.0, 80.0, Some("2026-11-01T00:00:00.000Z"))]);
         }
-        let row = run(json!({ "total_quota": quota(20.0, 100.0, 80.0) }), Some(json!({ "organization_id": "", "shared_quota": null })), 200, None);
+        let row = run(
+            json!({ "total_quota": quota(20.0, 100.0, 80.0) }),
+            Some(json!({ "organization_id": "", "shared_quota": null })),
+            200,
+            None,
+        );
         assert_eq!(summary(&row), vec![s("Credits", 20.0, 100.0, 80.0, None)]);
         let row = run(
             json!({ "total_quota": quota(0.0, 0.0, 0.0), "nextResetAt": "2026-09-22T16:00:00Z" }),
@@ -654,10 +688,20 @@ mod tests {
             let row = run(json!({ "total_quota": quota(0.0, 0.0, 0.0) }), None, status, None);
             assert_eq!((row["status"].as_str(), row["windows"].as_array().unwrap().len()), (Some("unavailable"), 0));
         }
-        let row = run(json!({ "total_quota": quota(20.0, 100.0, 80.0), "nextResetAt": "2026-11-01T00:00:00Z" }), None, 401, None);
+        let row = run(
+            json!({ "total_quota": quota(20.0, 100.0, 80.0), "nextResetAt": "2026-11-01T00:00:00Z" }),
+            None,
+            401,
+            None,
+        );
         assert_eq!(summary(&row), vec![s("Credits", 20.0, 100.0, 80.0, Some("2026-11-01T00:00:00.000Z"))]);
         assert_eq!(row["invalidateCachedWindowLabels"], json!([]));
-        let row = run(json!({ "total_quota": quota(0.0, 0.0, 0.0) }), Some(json!({ "shared_quota": quota(0.0, 0.0, 0.0) })), 200, None);
+        let row = run(
+            json!({ "total_quota": quota(0.0, 0.0, 0.0) }),
+            Some(json!({ "shared_quota": quota(0.0, 0.0, 0.0) })),
+            200,
+            None,
+        );
         assert!(summary(&row).is_empty());
         // Conflicting aliases fail the reading.
         let row = run(
@@ -683,8 +727,14 @@ mod tests {
         body["total_quota"] = quota(25.0, 100.0, 75.0);
         t.respond_json(&qoder_usage_url(site), 200, &body);
         match shared {
-            Some(s) => t.respond_json(&format!("{origin}/api/v1/me/organization-shared-usages/big_model_credits"), 200, &s),
-            None => t.respond_json(&format!("{origin}/api/v1/me/organization-shared-usages/big_model_credits"), 404, &json!(null)),
+            Some(s) => {
+                t.respond_json(&format!("{origin}/api/v1/me/organization-shared-usages/big_model_credits"), 200, &s)
+            }
+            None => t.respond_json(
+                &format!("{origin}/api/v1/me/organization-shared-usages/big_model_credits"),
+                404,
+                &json!(null),
+            ),
         }
         t.respond_json(&qoder_user_plan_url(site), 200, &json!({}));
         let ctx = ProbeContext::for_test(Env::new(), t);
@@ -700,7 +750,10 @@ mod tests {
             Some(json!({ "user_id": "user-1", "shared_quota": quota(10.0, 50.0, 40.0) })),
         );
         assert_eq!(first["accountKey"], hash_key(&["qoder", "global", "user:user-1"]));
-        assert_eq!(first["accountKeyAliases"], json!([hash_key(&["qoder", "qoderuid=user-1; qoder_session_cookie=first-session"])]));
+        assert_eq!(
+            first["accountKeyAliases"],
+            json!([hash_key(&["qoder", "qoderuid=user-1; qoder_session_cookie=first-session"])])
+        );
         let china = identity_run("qoderuid=user-1", "cn", json!({ "user_id": "user-1" }), None);
         assert_eq!(china["accountKey"], hash_key(&["qoder", "cn", "user:user-1"]));
         let cookie_only = identity_run("qoderuid=user-2; qoder_visitor_id=visitor", "global", json!({}), None);
@@ -709,7 +762,9 @@ mod tests {
         assert_eq!(bare["accountKey"], hash_key(&["qoder", "qoder_session_cookie=only-session"]));
         assert!(normalize_limit_provider(&bare).unwrap().account_key_aliases.is_empty());
         // `isQoderServerAccountKey`.
-        let values: Values = [("qoderCookie".to_string(), "qoderuid=user-2; qoder_visitor_id=visitor".to_string())].into_iter().collect();
+        let values: Values = [("qoderCookie".to_string(), "qoderuid=user-2; qoder_visitor_id=visitor".to_string())]
+            .into_iter()
+            .collect();
         let cookie_key = hash_key(&["qoder", "qoderuid=user-2; qoder_visitor_id=visitor"]);
         let provider = QoderLimits::new();
         assert!(provider.proves_server_account("k", &values, std::slice::from_ref(&cookie_key)));

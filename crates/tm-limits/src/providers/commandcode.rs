@@ -58,10 +58,19 @@ pub struct Plan {
 /// `COMMANDCODE_PLANS` (published pricing, checked 2026-08-15 upstream).
 pub const COMMANDCODE_PLANS: [(&str, Plan); 5] = [
     ("individual-go", Plan { label: "Go", monthly_credits_usd: 10.0, five_hour_cap_usd: 3.0, weekly_cap_usd: 6.0 }),
-    ("individual-goat", Plan { label: "GOAT", monthly_credits_usd: 70.0, five_hour_cap_usd: 14.0, weekly_cap_usd: 35.0 }),
+    (
+        "individual-goat",
+        Plan { label: "GOAT", monthly_credits_usd: 70.0, five_hour_cap_usd: 14.0, weekly_cap_usd: 35.0 },
+    ),
     ("individual-pro", Plan { label: "Pro", monthly_credits_usd: 80.0, five_hour_cap_usd: 16.0, weekly_cap_usd: 40.0 }),
-    ("individual-max", Plan { label: "Max 10x", monthly_credits_usd: 150.0, five_hour_cap_usd: 45.0, weekly_cap_usd: 90.0 }),
-    ("individual-ultra", Plan { label: "Max 20x", monthly_credits_usd: 300.0, five_hour_cap_usd: 90.0, weekly_cap_usd: 180.0 }),
+    (
+        "individual-max",
+        Plan { label: "Max 10x", monthly_credits_usd: 150.0, five_hour_cap_usd: 45.0, weekly_cap_usd: 90.0 },
+    ),
+    (
+        "individual-ultra",
+        Plan { label: "Max 20x", monthly_credits_usd: 300.0, five_hour_cap_usd: 90.0, weekly_cap_usd: 180.0 },
+    ),
 ];
 
 /// The Command Code provider.
@@ -445,20 +454,25 @@ pub fn fetch_commandcode_limits(options: &ProbeOptions, ctx: &ProbeContext, now:
         }
     };
     // Optional enrichment: any failure reads as "no plan".
-    let subscription = match fetch_json(ctx, COMMANDCODE_SUBSCRIPTIONS_URL, &cookie, COMMANDCODE_SUBSCRIPTION_TIMEOUT_MS)
-        .and_then(|body| parse_commandcode_subscription(&body))
-    {
-        Ok(s) => s,
-        Err(error) => {
-            abort_or(error, ctx)?;
-            None
-        }
-    };
+    let subscription =
+        match fetch_json(ctx, COMMANDCODE_SUBSCRIPTIONS_URL, &cookie, COMMANDCODE_SUBSCRIPTION_TIMEOUT_MS)
+            .and_then(|body| parse_commandcode_subscription(&body))
+        {
+            Ok(s) => s,
+            Err(error) => {
+                abort_or(error, ctx)?;
+                None
+            }
+        };
     let plan = subscription.as_ref().and_then(|s| plan_for(&s.plan_id));
     let limit = trusted_monthly_allowance(plan, &credits);
     let mut windows: Vec<Value> = [credits.five_hour.clone(), credits.weekly.clone()].into_iter().flatten().collect();
     windows.extend(billing_windows(&credits, limit, subscription.as_ref()));
-    let seed = subscription.as_ref().map(|s| s.account_id.clone()).filter(|s| !s.is_empty()).unwrap_or_else(|| account_seed(&cookie));
+    let seed = subscription
+        .as_ref()
+        .map(|s| s.account_id.clone())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| account_seed(&cookie));
     Ok(json!({
         "provider": "commandcode", "accountKey": hash_key(&["commandcode", &seed]),
         "accountLabel": plan.map(|p| p.label).unwrap_or(""), "source": "web", "status": "ok",
@@ -505,7 +519,11 @@ mod tests {
             "planId": "individual-go" } })
     }
 
-    fn run_with(cookie: &str, credits: Result<Value, u16>, subscription: Result<Value, u16>) -> (LimitProvider, std::sync::Arc<FixtureTransport>) {
+    fn run_with(
+        cookie: &str,
+        credits: Result<Value, u16>,
+        subscription: Result<Value, u16>,
+    ) -> (LimitProvider, std::sync::Arc<FixtureTransport>) {
         let t = FixtureTransport::new();
         for (url, answer) in [(COMMANDCODE_CREDITS_URL, credits), (COMMANDCODE_SUBSCRIPTIONS_URL, subscription)] {
             match answer {
@@ -536,10 +554,14 @@ mod tests {
         assert_eq!(commandcode_cookie(&env, ""), SESSION);
         let env: Env = [("TOKEN_MONITOR_COMMANDCODE_COOKIE".to_string(), SESSION.to_string())].into_iter().collect();
         assert_eq!(commandcode_cookie(&env, ""), SESSION);
-        let env: Env = [("COMMANDCODE_COOKIE".to_string(), "sidebar=open; stripe_mid=mid".to_string())].into_iter().collect();
+        let env: Env =
+            [("COMMANDCODE_COOKIE".to_string(), "sidebar=open; stripe_mid=mid".to_string())].into_iter().collect();
         assert_eq!(commandcode_cookie(&env, ""), "");
         let n = normalize_commandcode_cookie_header;
-        assert_eq!(n(&format!("{SESSION}; {DATA}; __stripe_mid=m; _ga=GA1.1.x; cookie-perms=2")), format!("{SESSION}; {DATA}"));
+        assert_eq!(
+            n(&format!("{SESSION}; {DATA}; __stripe_mid=m; _ga=GA1.1.x; cookie-perms=2")),
+            format!("{SESSION}; {DATA}")
+        );
         assert_eq!(n("commandcode_prod_.session_token=tok"), "commandcode_prod_.session_token=tok");
         assert_eq!(n("__Host-commandcode_prod_.session_token=tok"), "__Host-commandcode_prod_.session_token=tok");
         assert_eq!(n(&format!("{SESSION}; __Secure-commandcode_prod_.dont_remember=1")), SESSION);
@@ -551,7 +573,9 @@ mod tests {
     #[test]
     fn curl_pastes() {
         let n = normalize_commandcode_cookie_header;
-        let curl = format!("curl 'https://api.commandcode.ai/internal/billing/credits' -H 'accept: application/json' -H 'cookie: {SESSION}; {DATA}; _ga=GA1.1.x'");
+        let curl = format!(
+            "curl 'https://api.commandcode.ai/internal/billing/credits' -H 'accept: application/json' -H 'cookie: {SESSION}; {DATA}; _ga=GA1.1.x'"
+        );
         assert_eq!(n(&curl), format!("{SESSION}; {DATA}"));
         assert_eq!(n(&format!("curl 'https://commandcode.ai/settings/usage' -H $'cookie: {SESSION}'")), SESSION);
         assert_eq!(n(&format!("curl.exe 'https://www.commandcode.ai/' -b '{SESSION}'")), SESSION);
@@ -560,10 +584,15 @@ mod tests {
             assert_eq!(n(&format!("curl '{origin}/api/me' -H 'cookie: {SESSION}'")), "", "{origin}");
         }
         assert_eq!(
-            n(&format!("curl 'https://commandcode.ai/settings/usage' -H 'referer: https://evil.example' -H 'cookie: {SESSION}'")),
+            n(&format!(
+                "curl 'https://commandcode.ai/settings/usage' -H 'referer: https://evil.example' -H 'cookie: {SESSION}'"
+            )),
             SESSION
         );
-        assert_eq!(n(&format!("curl 'https://evil.example/x' -H 'referer: https://commandcode.ai/' -H 'cookie: {SESSION}'")), "");
+        assert_eq!(
+            n(&format!("curl 'https://evil.example/x' -H 'referer: https://commandcode.ai/' -H 'cookie: {SESSION}'")),
+            ""
+        );
         assert_eq!(n(&format!("curl -H 'cookie: {SESSION}'")), "");
     }
 
@@ -612,7 +641,9 @@ mod tests {
         assert_eq!(b[0].resets_at.as_deref(), Some("2026-06-06T07:28:50.000Z"));
         assert_eq!(b[0].window_minutes, Some(31.0 * 1440.0));
         assert!(b[0].show_meter);
-        assert!(t.requests.lock().unwrap().iter().all(|r| r.headers.iter().any(|(k, v)| k == "Cookie" && v == SESSION)));
+        assert!(
+            t.requests.lock().unwrap().iter().all(|r| r.headers.iter().any(|(k, v)| k == "Cookie" && v == SESSION))
+        );
     }
 
     #[test]
@@ -670,7 +701,9 @@ mod tests {
         assert_ne!(key(json!({ "userId": "someone-else" }), &both), base);
         assert_eq!(key(json!({ "userId": null, "metadata": { "commandCodeUserId": "user-abc" } }), &both), base);
         assert_eq!(key(json!({ "userId": null, "user_id": "user-abc", "metadata": null }), &both), base);
-        let no_plan = |cookie: &str| run_with(cookie, Ok(credits_body()), Ok(json!({ "success": true, "data": null }))).0.account_key;
+        let no_plan = |cookie: &str| {
+            run_with(cookie, Ok(credits_body()), Ok(json!({ "success": true, "data": null }))).0.account_key
+        };
         assert_eq!(no_plan(&both), no_plan(&format!("{SESSION}; __Secure-commandcode_prod_.session_data=rotated")));
         let values: Values = [("commandcodeCookie".to_string(), both.clone())].into_iter().collect();
         let provider = CommandcodeLimits::new();
@@ -686,12 +719,20 @@ mod tests {
             json!({ "success": true, "data": { "userId": "u", "planId": "individual-go",
                 "currentPeriodStart": "2026-08-15T04:42:16.000Z", "currentPeriodEnd": "2026-09-15T04:42:16.000Z" } }),
         );
-        assert_eq!((p.windows[0].used, p.windows[0].limit, p.windows[0].resets_at.clone()), (Some(0.0), Some(3.0), None));
+        assert_eq!(
+            (p.windows[0].used, p.windows[0].limit, p.windows[0].resets_at.clone()),
+            (Some(0.0), Some(3.0), None)
+        );
         let b = billing(&p);
-        assert_eq!((b[0].remaining, b[0].limit, b[0].used, b[0].used_percent), (Some(10.0), Some(10.0), Some(0.0), Some(0.0)));
+        assert_eq!(
+            (b[0].remaining, b[0].limit, b[0].used, b[0].used_percent),
+            (Some(10.0), Some(10.0), Some(0.0), Some(0.0))
+        );
         let (p, _) = run_with(SESSION, Ok(credits_body()), Err(503));
         assert_eq!((p.status.as_str(), p.account_label.as_str()), ("ok", ""));
-        for (status, expected) in [(401u16, "unauthorized"), (403, "unauthorized"), (429, "sourceRateLimited"), (500, "unavailable")] {
+        for (status, expected) in
+            [(401u16, "unauthorized"), (403, "unauthorized"), (429, "sourceRateLimited"), (500, "unavailable")]
+        {
             let (p, _) = run_with(SESSION, Err(status), Ok(subscription_body()));
             assert_eq!(p.status.as_str(), expected);
             assert!(p.windows.is_empty());

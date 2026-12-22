@@ -23,8 +23,13 @@ pub mod devin;
 pub mod commandcode;
 pub mod cline;
 pub mod kiro;
+pub mod copilot;
+pub mod cursor;
+pub mod opencode;
 mod group_a_util;
 pub mod opendesign;
+mod group_d_util;
+pub mod zai;
 pub mod zaiteam;
 pub mod mistral;
 pub mod deepseek;
@@ -59,7 +64,11 @@ pub fn builtin() -> Vec<Arc<dyn LimitsProvider>> {
         Arc::new(commandcode::CommandcodeLimits::new()),
         Arc::new(cline::ClineLimits::new()),
         Arc::new(kiro::KiroLimits::new()),
+        Arc::new(copilot::CopilotLimits::new()),
+        Arc::new(cursor::CursorLimits::new()),
+        Arc::new(opencode::OpencodeLimits::new()),
         Arc::new(opendesign::OpendesignLimits::new()),
+        Arc::new(zai::ZaiLimits::new()),
         Arc::new(zaiteam::ZaiTeamLimits::new()),
         Arc::new(mistral::MistralLimits::new()),
         Arc::new(deepseek::DeepSeekLimits::new()),
