@@ -155,26 +155,9 @@ pub fn truthy(value: &Value) -> bool {
 /// `Buffer.from(text, 'base64url')` (also accepts standard base64 and
 /// padding); invalid characters end the decode like Node does.
 pub fn base64url_decode(text: &str) -> Vec<u8> {
-    let mut out = Vec::new();
-    let (mut acc, mut bits) = (0u32, 0u32);
-    for c in text.bytes() {
-        let v = match c {
-            b'A'..=b'Z' => c - b'A',
-            b'a'..=b'z' => c - b'a' + 26,
-            b'0'..=b'9' => c - b'0' + 52,
-            b'-' | b'+' => 62,
-            b'_' | b'/' => 63,
-            _ => break,
-        };
-        acc = (acc << 6) | u32::from(v);
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((acc >> bits) as u8);
-            acc &= (1 << bits) - 1;
-        }
-    }
-    out
+    let valid = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '+' | '/');
+    let end = text.find(|c: char| !valid(c)).unwrap_or(text.len());
+    super::helpers::base64_decode_lenient(&text[..end]).unwrap_or_default()
 }
 
 /// `decodeURIComponent`; `None` where JS throws (malformed escapes or UTF-8).

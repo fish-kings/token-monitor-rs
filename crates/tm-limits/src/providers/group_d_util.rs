@@ -1,13 +1,15 @@
 //! Private helpers shared by the Z.ai, Grok, MiniMax, Alibaba and
 //! Third-party providers: `providerHelpers.js` coercions, local-calendar
-//! dates, URL encoding, base64url, a small AES-256-GCM decryptor (ZCode's
-//! credential envelope) and a line-oriented stdio child (Grok's JSON-RPC).
+//! dates, URL encoding, base64url, an AES-256-GCM decryptor over the
+//! RustCrypto `aes-gcm` crate (ZCode's credential envelope) and a line-oriented stdio child (Grok's JSON-RPC).
 
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::time::{Duration, Instant};
 
+use aes_gcm::Aes256Gcm;
+use aes_gcm::aead::{Aead, KeyInit};
 use chrono::{Datelike, Local, TimeZone};
 use serde_json::{Map, Value, json};
 
@@ -215,28 +217,10 @@ pub fn decode_uri_component(text: &str) -> Option<String> {
 
 /// Base64url (or standard base64) decoding, padding optional.
 pub fn base64url_decode(text: &str) -> Option<Vec<u8>> {
-    let mut out = Vec::new();
-    let mut buffer = 0u32;
-    let mut bits = 0;
-    for c in text.trim_end_matches('=').bytes() {
-        let v = match c {
-            b'A'..=b'Z' => c - b'A',
-            b'a'..=b'z' => c - b'a' + 26,
-            b'0'..=b'9' => c - b'0' + 52,
-            b'-' | b'+' => 62,
-            b'_' | b'/' => 63,
-            _ => return None,
-        } as u32;
-        buffer = (buffer << 6) | v;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((buffer >> bits) as u8);
-            buffer &= (1 << bits) - 1;
-        }
-    }
-    Some(out)
+    super::helpers::base64_decode_lenient(text)
 }
+
+pub use super::helpers::base64url_encode;
 
 /// Bytes of a lowercase hex string.
 pub fn hex_bytes(hex: &str) -> Vec<u8> {
@@ -245,185 +229,35 @@ pub fn hex_bytes(hex: &str) -> Vec<u8> {
 
 /// SHA-256 digest bytes.
 pub fn sha256(input: &str) -> Vec<u8> {
-    hex_bytes(&tm_core::limits::util::sha256_hex(input))
+    use sha2::Digest as _;
+    sha2::Sha256::digest(input.as_bytes()).to_vec()
 }
 
 // ---------------------------------------------------------------------------
-// AES-256-GCM (decrypt only)
+// AES-256-GCM (RustCrypto `aes-gcm`)
 // ---------------------------------------------------------------------------
 
-const SBOX: [u8; 256] = [
-    0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5, 0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7, 0xab, 0x76, 0xca, 0x82, 0xc9,
-    0x7d, 0xfa, 0x59, 0x47, 0xf0, 0xad, 0xd4, 0xa2, 0xaf, 0x9c, 0xa4, 0x72, 0xc0, 0xb7, 0xfd, 0x93, 0x26, 0x36, 0x3f,
-    0xf7, 0xcc, 0x34, 0xa5, 0xe5, 0xf1, 0x71, 0xd8, 0x31, 0x15, 0x04, 0xc7, 0x23, 0xc3, 0x18, 0x96, 0x05, 0x9a, 0x07,
-    0x12, 0x80, 0xe2, 0xeb, 0x27, 0xb2, 0x75, 0x09, 0x83, 0x2c, 0x1a, 0x1b, 0x6e, 0x5a, 0xa0, 0x52, 0x3b, 0xd6, 0xb3,
-    0x29, 0xe3, 0x2f, 0x84, 0x53, 0xd1, 0x00, 0xed, 0x20, 0xfc, 0xb1, 0x5b, 0x6a, 0xcb, 0xbe, 0x39, 0x4a, 0x4c, 0x58,
-    0xcf, 0xd0, 0xef, 0xaa, 0xfb, 0x43, 0x4d, 0x33, 0x85, 0x45, 0xf9, 0x02, 0x7f, 0x50, 0x3c, 0x9f, 0xa8, 0x51, 0xa3,
-    0x40, 0x8f, 0x92, 0x9d, 0x38, 0xf5, 0xbc, 0xb6, 0xda, 0x21, 0x10, 0xff, 0xf3, 0xd2, 0xcd, 0x0c, 0x13, 0xec, 0x5f,
-    0x97, 0x44, 0x17, 0xc4, 0xa7, 0x7e, 0x3d, 0x64, 0x5d, 0x19, 0x73, 0x60, 0x81, 0x4f, 0xdc, 0x22, 0x2a, 0x90, 0x88,
-    0x46, 0xee, 0xb8, 0x14, 0xde, 0x5e, 0x0b, 0xdb, 0xe0, 0x32, 0x3a, 0x0a, 0x49, 0x06, 0x24, 0x5c, 0xc2, 0xd3, 0xac,
-    0x62, 0x91, 0x95, 0xe4, 0x79, 0xe7, 0xc8, 0x37, 0x6d, 0x8d, 0xd5, 0x4e, 0xa9, 0x6c, 0x56, 0xf4, 0xea, 0x65, 0x7a,
-    0xae, 0x08, 0xba, 0x78, 0x25, 0x2e, 0x1c, 0xa6, 0xb4, 0xc6, 0xe8, 0xdd, 0x74, 0x1f, 0x4b, 0xbd, 0x8b, 0x8a, 0x70,
-    0x3e, 0xb5, 0x66, 0x48, 0x03, 0xf6, 0x0e, 0x61, 0x35, 0x57, 0xb9, 0x86, 0xc1, 0x1d, 0x9e, 0xe1, 0xf8, 0x98, 0x11,
-    0x69, 0xd9, 0x8e, 0x94, 0x9b, 0x1e, 0x87, 0xe9, 0xce, 0x55, 0x28, 0xdf, 0x8c, 0xa1, 0x89, 0x0d, 0xbf, 0xe6, 0x42,
-    0x68, 0x41, 0x99, 0x2d, 0x0f, 0xb0, 0x54, 0xbb, 0x16,
-];
-
-struct Aes256 {
-    round_keys: [[u8; 16]; 15],
-}
-
-impl Aes256 {
-    fn new(key: &[u8; 32]) -> Self {
-        let mut w = [[0u8; 4]; 60];
-        for (i, word) in w.iter_mut().take(8).enumerate() {
-            word.copy_from_slice(&key[i * 4..i * 4 + 4]);
-        }
-        let mut rcon = 1u8;
-        for i in 8..60 {
-            let mut t = w[i - 1];
-            if i % 8 == 0 {
-                t = [SBOX[t[1] as usize] ^ rcon, SBOX[t[2] as usize], SBOX[t[3] as usize], SBOX[t[0] as usize]];
-                rcon = xtime(rcon);
-            } else if i % 8 == 4 {
-                t = t.map(|b| SBOX[b as usize]);
-            }
-            for j in 0..4 {
-                w[i][j] = w[i - 8][j] ^ t[j];
-            }
-        }
-        let mut round_keys = [[0u8; 16]; 15];
-        for (r, rk) in round_keys.iter_mut().enumerate() {
-            for c in 0..4 {
-                rk[c * 4..c * 4 + 4].copy_from_slice(&w[r * 4 + c]);
-            }
-        }
-        Aes256 { round_keys }
-    }
-
-    fn encrypt(&self, block: &[u8; 16]) -> [u8; 16] {
-        let mut s = *block;
-        xor_into(&mut s, &self.round_keys[0]);
-        for (round, round_key) in self.round_keys.iter().enumerate().skip(1) {
-            s = s.map(|b| SBOX[b as usize]);
-            // ShiftRows (column-major state).
-            let t = s;
-            for c in 0..4 {
-                for r in 0..4 {
-                    s[c * 4 + r] = t[((c + r) % 4) * 4 + r];
-                }
-            }
-            if round != 14 {
-                for c in 0..4 {
-                    let a = [s[c * 4], s[c * 4 + 1], s[c * 4 + 2], s[c * 4 + 3]];
-                    let all = a[0] ^ a[1] ^ a[2] ^ a[3];
-                    for r in 0..4 {
-                        s[c * 4 + r] = a[r] ^ all ^ xtime(a[r] ^ a[(r + 1) % 4]);
-                    }
-                }
-            }
-            xor_into(&mut s, round_key);
-        }
-        s
-    }
-}
-
-fn xtime(b: u8) -> u8 {
-    (b << 1) ^ if b & 0x80 != 0 { 0x1b } else { 0 }
-}
-
-fn xor_into(a: &mut [u8; 16], b: &[u8; 16]) {
-    for i in 0..16 {
-        a[i] ^= b[i];
-    }
-}
-
-fn gf_mul(x: u128, y: u128) -> u128 {
-    let mut z = 0u128;
-    let mut v = y;
-    for i in 0..128 {
-        if (x >> (127 - i)) & 1 == 1 {
-            z ^= v;
-        }
-        v = if v & 1 == 1 { (v >> 1) ^ (0xe1u128 << 120) } else { v >> 1 };
-    }
-    z
-}
-
-/// AES-256-GCM seal (tests build ZCode envelopes with it).
+/// AES-256-GCM seal with a 12-byte IV and no AAD, returning
+/// `(ciphertext, tag)` (tests build ZCode envelopes with it).
 #[cfg(test)]
 pub fn aes256_gcm_encrypt(key: &[u8; 32], iv: &[u8; 12], plain: &[u8]) -> (Vec<u8>, Vec<u8>) {
-    let aes = Aes256::new(key);
-    let h = u128::from_be_bytes(aes.encrypt(&[0u8; 16]));
-    let mut j0 = [0u8; 16];
-    j0[..12].copy_from_slice(iv);
-    j0[15] = 1;
-    let mut out = Vec::new();
-    let mut counter = 1u32;
-    for chunk in plain.chunks(16) {
-        counter += 1;
-        let mut block = j0;
-        block[12..].copy_from_slice(&counter.to_be_bytes());
-        let stream = aes.encrypt(&block);
-        out.extend(chunk.iter().zip(stream.iter()).map(|(c, k)| c ^ k));
-    }
-    let mut y = 0u128;
-    for chunk in out.chunks(16) {
-        let mut block = [0u8; 16];
-        block[..chunk.len()].copy_from_slice(chunk);
-        y = gf_mul(y ^ u128::from_be_bytes(block), h);
-    }
-    y = gf_mul(y ^ (out.len() as u128 * 8), h);
-    let tag = (y ^ u128::from_be_bytes(aes.encrypt(&j0))).to_be_bytes().to_vec();
-    (out, tag)
-}
-
-/// Base64url without padding (`digest('base64url')`).
-pub fn base64url_encode(bytes: &[u8]) -> String {
-    const A: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    let mut out = String::new();
-    for chunk in bytes.chunks(3) {
-        let n = chunk.iter().enumerate().fold(0u32, |acc, (i, b)| acc | (*b as u32) << (16 - 8 * i));
-        for i in 0..=chunk.len() {
-            out.push(A[((n >> (18 - 6 * i)) & 63) as usize] as char);
-        }
-    }
-    out
+    let cipher = Aes256Gcm::new(&(*key).into());
+    let mut sealed = cipher.encrypt(&(*iv).into(), plain).expect("AES-GCM seal");
+    let tag = sealed.split_off(sealed.len() - 16);
+    (sealed, tag)
 }
 
 /// AES-256-GCM open with a 12-byte IV and no AAD; `None` when the tag
 /// does not verify.
 pub fn aes256_gcm_decrypt(key: &[u8; 32], iv: &[u8], ciphertext: &[u8], tag: &[u8]) -> Option<Vec<u8>> {
-    if iv.len() != 12 || tag.len() != 16 {
+    if tag.len() != 16 {
         return None;
     }
-    let aes = Aes256::new(key);
-    let h = u128::from_be_bytes(aes.encrypt(&[0u8; 16]));
-    let mut j0 = [0u8; 16];
-    j0[..12].copy_from_slice(iv);
-    j0[15] = 1;
-    // GHASH over the ciphertext and the length block.
-    let mut y = 0u128;
-    for chunk in ciphertext.chunks(16) {
-        let mut block = [0u8; 16];
-        block[..chunk.len()].copy_from_slice(chunk);
-        y = gf_mul(y ^ u128::from_be_bytes(block), h);
-    }
-    y = gf_mul(y ^ (ciphertext.len() as u128 * 8), h);
-    let expected = (y ^ u128::from_be_bytes(aes.encrypt(&j0))).to_be_bytes();
-    if expected.iter().zip(tag).fold(0u8, |acc, (a, b)| acc | (a ^ b)) != 0 {
-        return None;
-    }
-    let mut counter = u32::from_be_bytes([j0[12], j0[13], j0[14], j0[15]]);
-    let mut out = Vec::with_capacity(ciphertext.len());
-    for chunk in ciphertext.chunks(16) {
-        counter = counter.wrapping_add(1);
-        let mut block = j0;
-        block[12..].copy_from_slice(&counter.to_be_bytes());
-        let stream = aes.encrypt(&block);
-        out.extend(chunk.iter().zip(stream.iter()).map(|(c, k)| c ^ k));
-    }
-    Some(out)
+    let iv: [u8; 12] = iv.try_into().ok()?;
+    let mut sealed = Vec::with_capacity(ciphertext.len() + tag.len());
+    sealed.extend_from_slice(ciphertext);
+    sealed.extend_from_slice(tag);
+    Aes256Gcm::new(&(*key).into()).decrypt(&iv.into(), sealed.as_slice()).ok()
 }
 
 // ---------------------------------------------------------------------------

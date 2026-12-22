@@ -69,6 +69,10 @@ pub struct AccountField {
     pub config_default: &'static str,
     /// `config: false` excludes the field from the account config.
     pub config: bool,
+    /// `storePath`: the credential-store path when it is not the one
+    /// derived from the key (`providers.<id>.<key minus the id prefix>`),
+    /// e.g. `minimaxApiProfiles` -> `providers.minimax.profiles`.
+    pub store_path: Option<&'static [&'static str]>,
 }
 
 impl AccountField {
@@ -80,6 +84,7 @@ impl AccountField {
             env_fallback: &[],
             config_default: "",
             config: true,
+            store_path: None,
         }
     }
 
@@ -94,6 +99,12 @@ impl AccountField {
 
     pub const fn resolve(mut self, f: fn(&Env) -> String) -> Self {
         self.resolve = Some(f);
+        self
+    }
+
+    /// Declare an explicit `storePath` (see [`AccountField::store_path`]).
+    pub const fn store_path(mut self, path: &'static [&'static str]) -> Self {
+        self.store_path = Some(path);
         self
     }
 }

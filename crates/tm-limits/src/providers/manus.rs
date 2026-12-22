@@ -402,16 +402,7 @@ mod tests {
     use tm_core::limits::normalize_limit_provider;
 
     fn b64(value: &Value) -> String {
-        const A: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-        let bytes = value.to_string().into_bytes();
-        let mut out = String::new();
-        for chunk in bytes.chunks(3) {
-            let n = chunk.iter().fold(0u32, |acc, b| (acc << 8) | u32::from(*b)) << (8 * (3 - chunk.len()));
-            for i in 0..=chunk.len() {
-                out.push(A[((n >> (18 - 6 * i)) & 63) as usize] as char);
-            }
-        }
-        out
+        crate::providers::helpers::base64url_encode(value.to_string().as_bytes())
     }
     fn token() -> String {
         format!(

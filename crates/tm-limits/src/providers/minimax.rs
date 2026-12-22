@@ -4,12 +4,13 @@
 //! Two complementary lanes: Token Plan / pay-as-you-go API keys (named
 //! profiles, owner slots, the legacy key or `MINIMAX_CODING_API_KEY`) with
 //! Auto region recovery, and the local MiniMax Code login (official
-//! `mcode` file store, read without renewal; an expired login is renewed
-//! only by running the installed CLI, exactly as upstream does).
+//! `mcode` file store, read-only). Upstream renews an expired login by
+//! running the installed `mcode` CLI; the rewrite never touches another
+//! tool's login state, so an expired login reads as `unauthorized`
+//! ("MiniMax Code sign-in required") until MiniMax Code renews it itself.
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::time::Duration;
 
 use serde_json::{Map, Value, json};
 use tm_core::limits::util::{hash_key, iso_from_ms, now_ms, number_or_null, sha256_hex, text};
@@ -18,7 +19,7 @@ use super::group_d_util::{
     base64url_encode, clean_secret, clean_value, env_get, hex_bytes, jnum, local_day_key, normalize_named_profile_name,
     setting_raw, start_of_local_month, start_of_local_week, status_error,
 };
-use super::helpers::{self, ProcessSpec, env_value, run_process, unique_strings};
+use super::helpers;
 use crate::Env;
 use crate::account_slots::owner_slot_accounts;
 use crate::accounts::{
@@ -26,7 +27,6 @@ use crate::accounts::{
 };
 use crate::error::{ProbeError, status_for_http};
 use crate::http::Request;
-use crate::probe::CancelToken;
 use crate::provider::{LimitsProvider, ProbeContext, ProbeOptions, ProviderRuntimeState};
 
 const MINIMAX_KEY_NAMES: &[&str] = &["MINIMAX_CODING_API_KEY"];
@@ -88,7 +88,8 @@ fn declaration() -> &'static AccountDeclaration {
                 },
             ],
         );
-        let profiles = AccountField { kind: FieldKind::Profiles, ..AccountField::credential("minimaxApiProfiles") };
+        let profiles = AccountField { kind: FieldKind::Profiles, ..AccountField::credential("minimaxApiProfiles") }
+            .store_path(&["providers", "minimax", "profiles"]);
         let mut region = AccountField::setting("minimaxApiRegion").env_fallback(&[
             "TOKEN_MONITOR_MINIMAX_API_REGION",
             "MINIMAX_API_REGION",
@@ -747,7 +748,6 @@ pub fn mcode_data_dirs(env: &Env) -> Vec<PathBuf> {
 /// A discovered official login (`session`).
 #[derive(Debug, Clone)]
 pub struct CodeSession {
-    data_dir: PathBuf,
     auth_path: PathBuf,
     state_path: PathBuf,
     region_dir: &'static str,
@@ -889,7 +889,6 @@ pub fn code_auth_files(env: &Env, now: i64) -> Result<Vec<CodeSession>, ProbeErr
             };
             let Some(record) = auth["records"].get(&record_key).cloned() else { continue };
             sessions.push(CodeSession {
-                data_dir: std::path::absolute(&base).unwrap_or(base.clone()),
                 auth_path,
                 state_path: dir.join("auth-state.json"),
                 region_dir,
@@ -932,42 +931,12 @@ fn read_code_session(session: &CodeSession) -> Result<(CodeSession, Value), Prob
     Ok((current, state))
 }
 
-/// `minimaxCodeCommand`: the installed `mcode` CLI.
-fn code_command(env: &Env) -> Option<String> {
-    let win = cfg!(windows);
-    let home = helpers::home_dir(env)?;
-    let install = env_value(env, "MCODE_INSTALL_DIR")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home.join(".minimax-code"));
-    let mut dirs: Vec<String> = env_value(env, "PATH")
-        .unwrap_or("")
-        .split(if win { ';' } else { ':' })
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .collect();
-    dirs.push(if win { install.clone() } else { install.join("bin") }.to_string_lossy().into_owned());
-    if win {
-        if let Some(appdata) = env_value(env, "APPDATA").filter(|v| !v.is_empty()) {
-            dirs.push(PathBuf::from(appdata).join("npm").to_string_lossy().into_owned());
-        }
-        dirs.push(home.join(".npm-global").to_string_lossy().into_owned());
-    } else {
-        dirs.extend(["/opt/homebrew/bin".into(), "/usr/local/bin".into(), "/usr/bin".into()]);
-        dirs.push(home.join(".npm-global").join("bin").to_string_lossy().into_owned());
-        dirs.push(home.join(".local").join("bin").to_string_lossy().into_owned());
-    }
-    let names: &[&str] = if win { &["mcode.exe", "mcode.cmd"] } else { &["mcode"] };
-    unique_strings(dirs)
-        .into_iter()
-        .filter(|d| Path::new(d).is_absolute())
-        .flat_map(|d| names.iter().map(move |n| Path::new(&d).join(n)))
-        .find(|p| p.exists())
-        .map(|p| p.to_string_lossy().into_owned())
-}
-
-/// `refreshMinimaxCodeSession`: let the official CLI rotate its own login
-/// (`mcode provider list --json`), then reread it.
+/// `refreshMinimaxCodeSession`, read-only: upstream renews an expired login
+/// by running the installed `mcode` CLI (`mcode provider list --json`), which
+/// rotates and rewrites MiniMax Code's own credential store. The rewrite never
+/// changes another tool's login state, so it only picks up a login that
+/// MiniMax Code already renewed itself; otherwise the user must sign in again
+/// (upstream's `MiniMax Code sign-in required` / `unauthorized`).
 fn refresh_code_session(ctx: &ProbeContext, session: &CodeSession, now: i64) -> Result<CodeSession, ProbeError> {
     ctx.cancel.check().map_err(|_| status_error("unavailable", "Refresh skipped"))?;
     if text(session.record.get("loginEpoch")).is_empty() {
@@ -980,39 +949,7 @@ fn refresh_code_session(ctx: &ProbeContext, session: &CodeSession, now: i64) -> 
     {
         return Ok(current);
     }
-    let command = code_command(&ctx.env).ok_or_else(|| status_error("unavailable", "MiniMax Code CLI unavailable"))?;
-    let mut env = (*ctx.env).clone();
-    let data_dir = session.data_dir.to_string_lossy().into_owned();
-    env.insert("MINIMAX_DATA_DIR".into(), data_dir.clone());
-    env.insert("MAVIS_DATA_DIR".into(), data_dir);
-    env.insert("MAVIS_REGION".into(), session.region_dir.into());
-    env.insert("MAVIS_BUILD_ENV".into(), "prod".into());
-    let cwd = std::env::temp_dir().join(format!("token-monitor-mcode-{}-{}", std::process::id(), now_ms()));
-    std::fs::create_dir_all(&cwd).map_err(|_| status_error("unavailable", "MiniMax Code refresh could not start"))?;
-    // Official rotation must finish even when the collection is superseded.
-    let result = run_process(
-        &ProcessSpec {
-            command: &command,
-            args: vec!["provider".into(), "list".into(), "--json".into()],
-            env,
-            cwd: Some(&cwd),
-            timeout: Duration::from_millis(12_000),
-            max_output: 256 * 1024,
-        },
-        &CancelToken::new(),
-    );
-    let _ = std::fs::remove_dir_all(&cwd);
-    let _ = result;
-    let (reread, state) = read_code_session(session)?;
-    let unchanged = access_token(&reread) == access_token(session);
-    let expired = expires_at(&reread) <= now_ms() as f64;
-    if state.get("status").and_then(Value::as_str) != Some("authenticated") || unchanged || expired {
-        return Err(status_error(
-            if unchanged && expired { "unauthorized" } else { "unavailable" },
-            "MiniMax Code CLI did not renew the login",
-        ));
-    }
-    Ok(reread)
+    Err(status_error("unauthorized", "MiniMax Code sign-in required"))
 }
 
 /// `minimaxCodeRequest`.
@@ -1842,5 +1779,32 @@ mod tests {
         // A world-readable store is refused.
         std::fs::set_permissions(&auth, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert_eq!(code_auth_files(&ctx.env, now_ms()).unwrap_err().status, "unavailable");
+
+        // An expired login needs a new sign-in: the installed `mcode` CLI is
+        // never run to renew it (that would rewrite MiniMax Code's store).
+        let mut expired = record.clone();
+        expired["expiresAtMs"] = json!(now_ms() - 1_000);
+        std::fs::write(&auth, json!({ "schemaVersion": 1, "records": { key.clone(): expired } }).to_string()).unwrap();
+        std::fs::set_permissions(&auth, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let bin = base.join(".minimax-code").join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let marker = base.join("mcode-ran");
+        std::fs::write(bin.join("mcode"), format!("#!/bin/sh\ntouch '{}'\n", marker.display())).unwrap();
+        std::fs::set_permissions(bin.join("mcode"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let fx = FixtureTransport::new();
+        let mut env = (*ctx.env).clone();
+        env.insert("PATH".into(), bin.to_string_lossy().into_owned());
+        let ctx = ProbeContext::for_test(env, fx.clone());
+        let rows = fetch_minimax_limits(&ProbeOptions::default(), &ctx, false).unwrap();
+        let code = rows.iter().find(|r| r["source"] == "oauth").unwrap();
+        assert_eq!(code["status"], "unauthorized");
+        assert!(!marker.exists(), "the mcode CLI must not run");
+        assert!(fx.requests.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn profiles_declare_the_upstream_store_path() {
+        let field = declaration().fields.iter().find(|f| f.key == "minimaxApiProfiles").unwrap();
+        assert_eq!(field.store_path, Some(&["providers", "minimax", "profiles"][..]));
     }
 }

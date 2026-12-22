@@ -389,6 +389,46 @@ pub fn strip_ansi(text: &str) -> String {
     out
 }
 
+// ---------------------------------------------------------------------------
+// Base64
+// ---------------------------------------------------------------------------
+
+/// Lenient base64 / base64url engine: either alphabet (normalised to the
+/// URL-safe one by [`base64_decode_lenient`]), padding optional, trailing
+/// bits ignored -- like Node's `Buffer.from(text, 'base64url')`.
+const LENIENT_B64: base64::engine::GeneralPurpose = base64::engine::GeneralPurpose::new(
+    &base64::alphabet::URL_SAFE,
+    base64::engine::GeneralPurposeConfig::new()
+        .with_decode_allow_trailing_bits(true)
+        .with_decode_padding_mode(base64::engine::DecodePaddingMode::Indifferent),
+);
+
+/// Decode base64 or base64url text (padding optional, alphabets mixable).
+/// A dangling final sextet is dropped as Node does; any other invalid
+/// character gives `None`.
+pub fn base64_decode_lenient(text: &str) -> Option<Vec<u8>> {
+    use base64::Engine as _;
+    let mut clean: String = text
+        .trim_end_matches('=')
+        .chars()
+        .map(|c| match c {
+            '+' => '-',
+            '/' => '_',
+            c => c,
+        })
+        .collect();
+    if clean.len() % 4 == 1 {
+        clean.pop();
+    }
+    LENIENT_B64.decode(clean).ok()
+}
+
+/// Base64url without padding (`digest('base64url')`).
+pub fn base64url_encode(bytes: &[u8]) -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

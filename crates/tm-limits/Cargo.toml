@@ -20,3 +20,7 @@ reqwest = { version = "0.12", default-features = false, features = ["blocking", 
 async-channel = "2"
 # provider response/CLI text parsing (already in the tree via tm-core)
 regex = "1"
+aes-gcm = "0.11.1"
+sha2 = "0.11"
+hmac = "0.13"
+base64 = "0.22"

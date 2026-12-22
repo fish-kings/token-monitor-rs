@@ -335,15 +335,7 @@ mod tests {
 
     fn jwt(device: &str) -> String {
         let claims = json!({ "device_id": device }).to_string();
-        const A: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-        let bytes = claims.as_bytes();
-        let mut out = String::new();
-        for chunk in bytes.chunks(3) {
-            let n = chunk.iter().fold(0u32, |acc, b| (acc << 8) | u32::from(*b)) << (8 * (3 - chunk.len()));
-            for i in 0..=chunk.len() {
-                out.push(A[((n >> (18 - 6 * i)) & 63) as usize] as char);
-            }
-        }
+        let out = crate::providers::helpers::base64url_encode(claims.as_bytes());
         format!("header.{out}.signature")
     }
     fn quota() -> Value {
