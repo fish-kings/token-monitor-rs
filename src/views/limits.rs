@@ -20,6 +20,11 @@ use crate::theme::{self, alpha};
 use crate::ui::{empty_message, tabular_nums, vendor_fill};
 use crate::views::View;
 
+/// The quota history card (`src/views/limits_history.rs`).
+#[path = "limits_history.rs"]
+pub(crate) mod history;
+use history::{HistoryHooks, HistoryState};
+
 /// The demand owner for the main window's limits surfaces.
 const MAIN_DEMAND: &str = "main.limits";
 
@@ -35,6 +40,8 @@ pub struct LimitsState {
     service: Option<LimitsService>,
     demanded: bool,
     _task: Option<Task<()>>,
+    /// The quota history card and store.
+    pub(crate) history: HistoryState,
 }
 
 /// Brand marks that exist under `assets/icons/brands`, by provider id.
@@ -52,6 +59,11 @@ pub(crate) fn provider_icon(id: &str) -> &'static str {
         }
         _ => "token-monitor",
     }
+}
+
+/// A provider's colour (the history card's accent).
+pub(crate) fn provider_color(id: &str) -> Rgba {
+    vendor_fill(provider_fill_id(id))
 }
 
 /// The client id whose bar colour a provider uses.
@@ -376,6 +388,7 @@ impl TokenMonitor {
                             LimitsUpdate::Snapshot(summary) => {
                                 this.limits.summary = summary;
                                 this.limits.received = true;
+                                this.record_limit_history(cx);
                             }
                             LimitsUpdate::Event(event) => {
                                 use tm_limits::runtime::RuntimeEvent;
@@ -422,7 +435,7 @@ impl TokenMonitor {
 
     /// `#limitsPanel` (`renderLimits`): one row per provider in order; a
     /// provider with several accounts is a group of account rows.
-    pub(crate) fn render_limits(&mut self, _cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn render_limits(&mut self, cx: &mut Context<Self>) -> AnyElement {
         if !self.settings.limits_enabled || self.settings.limit_providers.as_ref().is_some_and(|list| list.is_empty()) {
             return empty_message(t("settings.views.limitsUnavailable"));
         }
@@ -432,13 +445,14 @@ impl TokenMonitor {
         if ordered.is_empty() {
             return empty_message(t(if self.limits.received { "home.noLimits" } else { "home.limitsInitializing" }));
         }
+        let hooks = self.limit_history_hooks(cx);
         let rows = ordered.iter().map(|(id, entries)| {
             if entries.len() > 1 {
-                limit_group(id, entries, rc)
+                limit_group(id, entries, rc, &hooks)
             } else {
                 let head =
                     RowHead { title: provider_label(id).to_string(), plan: provider_plan(&entries[0]), meta: true };
-                limit_row(SharedString::from(format!("limit-row-{id}")), id, &entries[0], head, false, rc)
+                limit_row(SharedString::from(format!("limit-row-{id}")), id, &entries[0], head, false, rc, &hooks)
             }
         });
         div()
@@ -451,6 +465,10 @@ impl TokenMonitor {
             .gap(px(12.))
             .overflow_y_scroll()
             .pr(px(2.))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, _, cx| this.limit_history_mouse_down(event.position, cx)),
+            )
             .children(rows)
             .into_any_element()
     }
@@ -596,18 +614,17 @@ fn limit_row(
     head: RowHead,
     account_row: bool,
     rc: RowCtx,
+    hooks: &HistoryHooks,
 ) -> AnyElement {
     let head = limit_head(provider_id, provider, &head, account_row, rc.icons, rc.now);
     let windows = limit_windows(provider_id, provider, account_row, rc);
-    if account_row {
-        return div().id(id).flex().flex_col().gap(px(10.)).child(head).children(windows).into_any_element();
-    }
-    row_frame(id, provider.stale).child(head).children(windows).into_any_element()
+    let row = if account_row { div().id(id).flex().flex_col().gap(px(10.)) } else { row_frame(id, provider.stale) };
+    hooks.attach(row, provider).test_support().child(head).children(windows).into_any_element()
 }
 
 /// `renderLimitProviderGroup`: a header ("2 accounts") over account rows
 /// separated by hairlines.
-fn limit_group(id: &str, entries: &[std::borrow::Cow<LimitProvider>], rc: RowCtx) -> AnyElement {
+fn limit_group(id: &str, entries: &[std::borrow::Cow<LimitProvider>], rc: RowCtx, hooks: &HistoryHooks) -> AnyElement {
     let count = entries.len().to_string();
     let key = format!("settings.{id}.nAccounts");
     let text = t_with(&key, &[("count", &count)]);
@@ -618,7 +635,7 @@ fn limit_group(id: &str, entries: &[std::borrow::Cow<LimitProvider>], rc: RowCtx
     let stale = entries.iter().any(|p| p.stale);
     let accounts = entries.iter().enumerate().map(|(i, provider)| {
         let head = RowHead { title: account_title(provider, i), plan: provider_plan(provider), meta: true };
-        let row = limit_row(SharedString::from(format!("limit-account-{id}-{i}")), id, provider, head, true, rc);
+        let row = limit_row(SharedString::from(format!("limit-account-{id}-{i}")), id, provider, head, true, rc, hooks);
         // `.limit-account-row + .limit-account-row`: a feathered rule above.
         div()
             .flex()
