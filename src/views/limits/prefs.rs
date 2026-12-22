@@ -67,6 +67,8 @@ pub(crate) struct LimitViewPrefs {
     /// `reduceMotion: 'on'` (`prefersReducedMotion`; the system setting is
     /// not read).
     pub reduce_motion: bool,
+    /// `tokenNumberAnimation`: `roll` (default) or `count`.
+    pub token_number_animation: Option<String>,
     /// The provider settings the account order reads saved slots from.
     pub raw: Map<String, Value>,
 }
@@ -114,6 +116,7 @@ impl LimitViewPrefs {
             account_presentation: account_presentation(saved.get("limitAccountPresentation")),
             show_home_limit_bars: flag("showHomeLimitBars") == Some(true),
             reduce_motion: saved.get("reduceMotion").and_then(Value::as_str) == Some("on"),
+            token_number_animation: saved.get("tokenNumberAnimation").and_then(Value::as_str).map(str::to_string),
             raw: saved.clone(),
         }
     }

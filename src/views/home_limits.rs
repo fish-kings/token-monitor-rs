@@ -275,6 +275,10 @@ impl TokenMonitor {
         let highlight = self.limits.prefs.show_home_limit_bars;
         let mut motion = self.limits.home_motion.borrow_mut();
         motion.begin();
+        let mut rolls = self.limits.home_rolls.borrow_mut();
+        rolls.begin_frame();
+        let roll_mode = crate::notch::number_roll::normalize(self.limits.prefs.token_number_animation.as_deref());
+        let animate = !self.limits.prefs.reduce_motion;
         let body = div().flex().flex_col().min_w_0().children(rows.into_iter().enumerate().map(|(i, row)| {
             let head = account_head(&row, icons);
             let group = SharedString::from(format!("home-limit-hover-{}", row.key));
@@ -298,12 +302,15 @@ impl TokenMonitor {
                     } else {
                         Default::default()
                     };
-                    home_limit_window(line, used, highlight, frame, &group, vendor)
+                    let value = home_reading(&mut rolls, &line, used, roll_mode, animate);
+                    home_limit_window(line, used, highlight, frame, &group, vendor, value)
                 })))
         }));
         motion.end();
-        let animating = motion.animating();
+        rolls.end_frame();
+        let animating = motion.animating() || rolls.animating();
         drop(motion);
+        drop(rolls);
         self.schedule_home_limit_frames(animating, cx);
         self.home_module_shell("limits", "home.limits", View::Limits, heading, body, cx)
     }
@@ -332,6 +339,24 @@ impl TokenMonitor {
     }
 }
 
+/// The reading (`homeMotion.js playReading`): a plain percentage rolls its
+/// digits (`numbers.beginRoll`, `tokenNumberAnimation: roll`) or counts
+/// (`count`) when it changes; plan states and amounts stay put.
+fn home_reading(
+    rolls: &mut crate::notch::number_roll::Rolls,
+    line: &WindowLine,
+    used: bool,
+    mode: &'static str,
+    animate: bool,
+) -> AnyElement {
+    use crate::notch::number_roll::{DURATION_MS, render};
+    use crate::views::limits::format_percent;
+    let reading = line.remaining.filter(|_| !line.fixed).map(|r| if used { 100.0 - r } else { r });
+    let reading = reading.filter(|r| format_percent(*r) == line.value);
+    let shown = rolls.reading(&line.key, &line.value, reading, mode, DURATION_MS, animate, &|v| format_percent(v));
+    render(shown, f32::from(theme::ts(10.)))
+}
+
 /// `.home-limit-window`: label, reset, meter, reading on shared columns;
 /// with `showHomeLimitBars` a low (< 20 %) window reads yellow and an
 /// exhausted one red (`app.js:7436–7452`).
@@ -342,6 +367,7 @@ fn home_limit_window(
     frame: crate::views::limits::motion::HomeFrame,
     group: &SharedString,
     vendor: Rgba,
+    value: AnyElement,
 ) -> AnyElement {
     let untouched = line.remaining == Some(100.0) && !line.fixed;
     let percent_used = used && !line.fixed;
@@ -357,10 +383,7 @@ fn home_limit_window(
         Some(Warning::Low) => Some(theme::yellow()),
         None => None,
     };
-    let value = match frame.number {
-        Some(n) if !line.fixed => crate::views::limits::format_percent(n),
-        _ => line.value.clone(),
-    };
+    let _ = frame.number;
     div()
         .flex()
         .min_w_0()
@@ -411,6 +434,8 @@ fn home_limit_window(
                 .line_height(theme::ts(12.))
                 .text_color(value_color)
                 .font_features(tabular_nums())
+                // The rolling glyphs travel inside the reading's box.
+                .overflow_hidden()
                 .child(value),
         )
         .into_any_element()

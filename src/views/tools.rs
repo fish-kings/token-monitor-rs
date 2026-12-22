@@ -26,12 +26,47 @@ pub struct ToolsState {
     pub detail_mode: ToolDetailMode,
 }
 
+/// `qoderDisplay.groupRows`: Qoder and Qoder CN as one `qoder` row at the
+/// first edition's position, values summed.
+fn group_qoder_rows(rows: Vec<(String, Totals)>, separate: bool) -> Vec<(String, Totals)> {
+    if separate || !rows.iter().any(|r| client_prefs::is_qoder(&r.0)) {
+        return rows;
+    }
+    let mut group = Totals::default();
+    for (_, t) in rows.iter().filter(|r| client_prefs::is_qoder(&r.0)) {
+        group.tokens += t.tokens;
+        group.cost_usd += t.cost_usd;
+        group.cache_read += t.cache_read;
+        group.cache_write += t.cache_write;
+        group.output += t.output;
+        group.unpriced += t.unpriced;
+    }
+    let mut inserted = false;
+    let mut out = Vec::new();
+    for row in rows {
+        if !client_prefs::is_qoder(&row.0) {
+            out.push(row);
+        } else if !inserted {
+            inserted = true;
+            out.push(("qoder".to_string(), group.clone()));
+        }
+    }
+    out
+}
+
 impl TokenMonitor {
+    /// `separateQoderClients` (default off: Qoder and Qoder CN share a row).
+    fn separate_qoder(&self) -> bool {
+        false
+    }
+
     /// `toolRowsForPeriod`: clients with usage minus `hiddenClients`,
-    /// largest first, then `clientDisplayOrder` or `pinnedClients` applied.
+    /// Qoder editions grouped (`qoderDisplay.groupRows`), largest first, then
+    /// `clientDisplayOrder` or `pinnedClients` applied.
     fn tool_rows(&self) -> Vec<(String, Totals)> {
         let known: Vec<&str> = catalog::CLIENTS.iter().map(|v| v.id).collect();
         let s = &self.settings;
+        let separate = self.separate_qoder();
         let mut rows: Vec<(String, Totals)> = self
             .current_period()
             .clients
@@ -46,7 +81,16 @@ impl TokenMonitor {
                 .then(catalog::display_index(&a.0).cmp(&catalog::display_index(&b.0)))
         });
         let rows = client_prefs::apply(rows, |r| r.0.as_str(), "", &s.hidden_clients, &known, "");
-        client_prefs::apply(rows, |r| r.0.as_str(), &s.client_display_order, "", &known, &s.pinned_clients)
+        let mut rows = group_qoder_rows(rows, separate);
+        rows.sort_by_key(|a| std::cmp::Reverse(a.1.tokens));
+        client_prefs::apply(
+            rows,
+            |r| r.0.as_str(),
+            &client_prefs::qoder_display_preference(&s.client_display_order, separate),
+            "",
+            &known,
+            &client_prefs::qoder_display_preference(&s.pinned_clients, separate),
+        )
     }
 
     /// `.breakdown` for the Tools view.
@@ -238,11 +282,24 @@ impl TokenMonitor {
 
     /// `toolDetails.modelRowsForTool`
     pub(crate) fn model_rows(&self, client: &str) -> Vec<(String, Totals, f64)> {
-        let period = self.current_period();
-        let total = period.clients.get(client).map(|t| t.tokens).unwrap_or(0);
-        let mut rows: Vec<(String, Totals, f64)> = period
-            .client_models
-            .get(client)
+        let period = self.aliased_period();
+        // The grouped Qoder row lists both editions' models.
+        let members: Vec<&str> =
+            if client == "qoder" && !self.separate_qoder() { client_prefs::QODER_IDS.to_vec() } else { vec![client] };
+        let total: u64 = members.iter().filter_map(|c| period.clients.get(*c)).map(|t| t.tokens).sum();
+        let mut merged: std::collections::BTreeMap<String, Totals> = std::collections::BTreeMap::new();
+        for member in &members {
+            for (model, t) in period.client_models.get(*member).into_iter().flatten() {
+                let row = merged.entry(model.clone()).or_default();
+                row.tokens += t.tokens;
+                row.cost_usd += t.cost_usd;
+                row.cache_read += t.cache_read;
+                row.cache_write += t.cache_write;
+                row.output += t.output;
+                row.unpriced += t.unpriced;
+            }
+        }
+        let mut rows: Vec<(String, Totals, f64)> = Some(&merged)
             .map(|models| {
                 models
                     .iter()

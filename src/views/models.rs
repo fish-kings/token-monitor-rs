@@ -6,6 +6,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 use tm_core::catalog::BarPaint;
 use tm_core::format;
+use tm_core::model_alias::{self, AliasResolver};
 use tm_core::model_vendor::{self, model_vendor_for, vendor_mark};
 use tm_core::projects::locale_cmp;
 use tm_core::usage::{Period, TokenBreakdown, Totals};
@@ -81,6 +82,62 @@ pub(crate) fn row_fraction(value: u64, max: u64) -> f32 {
 
 impl TokenMonitor {
     /// `effectiveRankingMetric(rows, metric) === 'cost'`.
+    /// `modelAliases` / `modelAliasGrouping` from the saved settings
+    /// (`rs-settings.json`, else the installed app's `settings.json`; read
+    /// only, re-read when the file changes).
+    fn model_alias_settings(&self) -> (serde_json::Value, String) {
+        type Cached = Option<(std::path::PathBuf, Option<std::time::SystemTime>, serde_json::Value, String)>;
+        static CACHE: std::sync::Mutex<Cached> = std::sync::Mutex::new(None);
+        let path = [self.settings.rs_path.as_ref(), self.settings.source.as_ref()]
+            .into_iter()
+            .flatten()
+            .find(|p| p.exists())
+            .cloned();
+        let Some(path) = path else { return (serde_json::Value::Null, "off".into()) };
+        let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+        let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((p, t, aliases, grouping)) = cache.as_ref()
+            && *p == path
+            && *t == mtime
+        {
+            return (aliases.clone(), grouping.clone());
+        }
+        let saved: serde_json::Value =
+            std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let aliases = saved.get("modelAliases").cloned().unwrap_or_default();
+        let grouping =
+            model_alias::normalize_grouping(saved.get("modelAliasGrouping").and_then(|v| v.as_str()).unwrap_or(""))
+                .to_string();
+        *cache = Some((path, mtime, aliases.clone(), grouping.clone()));
+        (aliases, grouping)
+    }
+
+    /// The alias resolver for the shown data (`aliasPlan`: explicit aliases
+    /// plus those inferred from the summary's model ids).
+    pub(crate) fn model_alias_resolver(&self) -> AliasResolver {
+        let (aliases, grouping) = self.model_alias_settings();
+        let ids = if grouping == "off" { Vec::new() } else { model_alias::summary_model_ids(&self.summary) };
+        let mut ids = ids;
+        if grouping != "off" {
+            let mut set: std::collections::BTreeSet<String> = ids.drain(..).collect();
+            model_alias::period_model_ids(self.current_period(), &mut set);
+            ids = set.into_iter().collect();
+        }
+        AliasResolver::from_settings(&aliases, &grouping, &ids)
+    }
+
+    /// The current period with model aliases applied (`projectModelAliasStats`).
+    pub(crate) fn aliased_period(&self) -> std::borrow::Cow<'_, Period> {
+        let resolver = self.model_alias_resolver();
+        let period = self.current_period();
+        if !resolver.is_active() {
+            return std::borrow::Cow::Borrowed(period);
+        }
+        let mut owned = period.clone();
+        model_alias::project_period(&mut owned, &resolver);
+        std::borrow::Cow::Owned(owned)
+    }
+
     fn models_rank_by_cost(&self, rows: &[(String, Totals)]) -> bool {
         self.settings.model_ranking_metric == "cost"
             && rows.iter().any(|(k, t)| k != UNATTRIBUTED_KEY && t.cost_usd > 0.0)
@@ -89,7 +146,8 @@ impl TokenMonitor {
     /// `modelRowsForPeriod` ranked by the Model ranking setting
     /// (`rankRowsWithValues`).
     fn models_rows(&self) -> Vec<ModelRow> {
-        let period = self.current_period();
+        let period = self.aliased_period();
+        let period = period.as_ref();
         let mut rows: Vec<(String, Totals)> = period
             .models
             .iter()

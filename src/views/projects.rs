@@ -38,7 +38,8 @@ fn share_color(share: Option<&str>, share_by: ShareBy, project_color: Rgba) -> R
 
 impl TokenMonitor {
     fn projects_rows(&self) -> Vec<ProjectRow> {
-        let rollup = project_rollup_from_sessions(&self.current_period().sessions);
+        let period = self.aliased_period();
+        let rollup = project_rollup_from_sessions(&period.sessions);
         project_rows(&rollup, self.projects.share_by)
     }
 

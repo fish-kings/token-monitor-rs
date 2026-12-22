@@ -71,6 +71,9 @@ pub(crate) struct HeadModel {
     pub ghost_meta: bool,
     /// A ghost account title.
     pub ghost_title: bool,
+    /// The ✓ on the account this device's Codex is signed into
+    /// (`showActiveBadge`, `providers/codex/accountControl.js activeControl`).
+    pub active: bool,
 }
 
 /// `.limit-row` (or `.limit-account-row`).
@@ -152,6 +155,8 @@ pub(crate) struct Build<'a> {
     pub sync_active: bool,
     /// Whether a refresh control is drawn (a running limits runtime).
     pub can_refresh: bool,
+    /// The active Codex account key (read-only; `codexActiveAccount`).
+    pub active_codex: Option<String>,
 }
 
 fn rgba(hex: u32) -> Rgba {
@@ -280,6 +285,11 @@ impl Build<'_> {
             account_row: o.account_row,
             ghost_meta: false,
             ghost_title: false,
+            // Only a grouped Codex row disambiguates (`showActiveBadge`).
+            active: id == "codex"
+                && o.account_row
+                && !p.account_key.is_empty()
+                && self.active_codex.as_deref() == Some(p.account_key.as_str()),
         }
     }
 
@@ -344,6 +354,7 @@ impl Build<'_> {
             account_row: false,
             ghost_meta: false,
             ghost_title: false,
+            active: false,
         });
         row
     }
@@ -607,6 +618,7 @@ impl Build<'_> {
             account_row: ghost_title,
             ghost_meta: meta,
             ghost_title,
+            active: false,
         };
         let mut row = RowModel::new(format!("pending:{id}"), color);
         row.pending = true;
@@ -881,7 +893,10 @@ fn head_node(head: &HeadModel, id: &str, group: &SharedString, stale: bool, ctx:
         .text_color(name_color)
         .children(head.mark.as_ref().map(|m| mark_node(m, ctx.icons, 12.)))
         .when(head.ghost_title, |el| el.child(ghost_bar(92., 7., 1.)))
-        .when(!head.title.is_empty(), |el| el.child(div().min_w_0().truncate().child(head.title.clone())));
+        .when(!head.title.is_empty() && !head.active, |el| {
+            el.child(div().min_w_0().truncate().child(head.title.clone()))
+        })
+        .when(head.active, |el| el.child(active_zone(&head.title, id)));
     let meta = if head.ghost_meta {
         Some(div().h(theme::ts(12.)).flex().items_center().child(ghost_bar(48., 6., 1.)).into_any_element())
     } else {
@@ -908,6 +923,57 @@ fn head_node(head: &HeadModel, id: &str, group: &SharedString, stale: bool, ctx:
                     .child(head.plan.clone()),
             )
         })
+        .into_any_element()
+}
+
+/// `activeControl` (`.limit-account-active-zone`): the title, the ✓ and,
+/// on hover, the "Local" hint beside it. Read-only: no switching.
+fn active_zone(title: &str, id: &str) -> AnyElement {
+    let group = SharedString::from(format!("{id}-active"));
+    div()
+        .id(SharedString::from(format!("{id}-active")))
+        .test_support()
+        .group(group.clone())
+        .relative()
+        .flex()
+        .min_w_0()
+        .max_w_full()
+        .items_center()
+        .gap(px(8.))
+        .child(div().min_w_0().truncate().child(title.to_string()))
+        .child(
+            // `.limit-live-badge`
+            div()
+                .flex_none()
+                .size(px(14.))
+                .ml(px(-6.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(theme::accent())
+                .text_size(px(10.))
+                .line_height(px(10.))
+                .font_weight(FontWeight::BOLD)
+                .child("\u{2713}"),
+        )
+        .child(
+            // `.limit-account-active-popover`
+            div()
+                .absolute()
+                .left(relative(1.))
+                .ml(px(2.))
+                .top(px(-4.))
+                .px(px(6.))
+                .rounded(px(6.))
+                .bg(theme::alpha(theme::overlay_rgb(), 0.075))
+                .text_color(theme::muted())
+                .text_size(theme::ts(9.))
+                .line_height(px(22.))
+                .whitespace_nowrap()
+                .opacity(0.)
+                .group_hover(group, |s| s.opacity(1.))
+                .child(t("limits.codex.activeAccountHint")),
+        )
         .into_any_element()
 }
 
@@ -1065,6 +1131,7 @@ mod tests {
             local_device: None,
             sync_active: false,
             can_refresh: true,
+            active_codex: Some("b".into()),
         };
         let a = account(json!({ "provider": "codex", "status": "ok", "accountKey": "a", "accountEmail": "a@x.co",
             "windows": [{ "kind": "weekly", "usedPercent": 40 }] }));
@@ -1073,6 +1140,7 @@ mod tests {
         let row = build.group("codex", &[&a, &b]).unwrap();
         assert!(row.group && row.forecast);
         assert_eq!(row.children.len(), 2);
+        assert!(!row.children[0].head.as_ref().unwrap().active && row.children[1].head.as_ref().unwrap().active);
         assert_eq!(row.head.as_ref().unwrap().plan, group_count_text("codex", 2));
         assert_eq!(row.shape(), vec!["w".to_string(), "hh".to_string()]);
         let pending = build.pending("codex", Some(&row.shape()));

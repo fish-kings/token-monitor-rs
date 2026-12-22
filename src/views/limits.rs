@@ -71,6 +71,8 @@ pub struct LimitsState {
     /// Home's limit meter motion (painted from `&self`).
     pub(crate) home_motion: std::cell::RefCell<motion::HomeMotion>,
     pub(crate) home_frame_task: std::cell::RefCell<Option<Task<()>>>,
+    /// Home's rolling readings (`tokenNumberAnimation`).
+    pub(crate) home_rolls: std::cell::RefCell<crate::notch::number_roll::Rolls>,
     on_home: bool,
     /// The Limits view is on screen (entry motion on the way in).
     on_view: bool,
@@ -575,6 +577,10 @@ impl TokenMonitor {
             sync_active: self.sync.active(),
             // A layout fixture shows the control too (its clicks settle as
             // deferred: no runtime answers them).
+            active_codex: crate::native::tray_layout::active_codex_key(
+                &self.limits.summary.providers,
+                &self.displayed_limits().providers,
+            ),
             can_refresh: self.limits.service.is_some() || std::env::var_os("TOKEN_MONITOR_LIMITS_FIXTURE").is_some(),
         };
         let shapes = self.limits.shapes().clone();
