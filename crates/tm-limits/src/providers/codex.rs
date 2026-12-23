@@ -7,19 +7,22 @@
 //! snapshot helpers), managed accounts (`codexManagedAccounts`) and the
 //! scoped live/managed account union of `fetchCodexLimits`.
 //!
-//! Not ported yet: the `codex app-server` JSON-RPC fallback (and its
-//! empty-quota retry) and the login flow. Where upstream would fall back to
-//! RPC the probe reports the RPC lane as not configured, so an `auth.json`
-//! holding only an API key (no ChatGPT tokens) reads as `notConfigured`.
+//! The `codex app-server` JSON-RPC lane (`-s read-only -a never`,
+//! `account/read` with `refreshToken: false`) is the fallback for a missing
+//! or rejected OAuth read, with the one empty-quota retry. The login flow
+//! (`runCodexLogin`, which writes Codex's own login) is deliberately not
+//! ported: this app never logs another tool in or out.
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
 use tm_core::limits::scope::row_matches_scope;
 use tm_core::limits::util::{hash_key, iso_from_ms, now_ms, parse_iso_ms};
 use tm_core::limits::{LimitStatus, RefreshScope, normalize_limit_provider};
 
+use super::group_d_util::{ChildLine, StdioChild};
 use super::helpers::{self, clean_plan_text, display_plan_text};
 use crate::Env;
 use crate::accounts::{AccountDeclaration, AccountField, AccountSource, FieldKind, SourceKind, SourceRelation};
@@ -425,6 +428,9 @@ fn rate_limit_snapshot(payload: &Value) -> Value {
 
 /// `codexCreditsSnapshot`.
 fn credits_snapshot(payload: &Value) -> Option<Value> {
+    if let Some(retry) = payload.get(RPC_RETRY_CREDITS) {
+        return Some(retry.clone()).filter(|c| !c.is_null());
+    }
     let by_id = rate_limits_by_id(payload);
     let direct = direct_rate_limits(payload);
     let has_named = by_id.contains_key("codex");
@@ -986,9 +992,488 @@ fn oauth_can_fallback_to_rpc(error: &ProbeError, deps: &AccountDeps<'_>, managed
     !["notConfigured", "unauthorized", "sourceRateLimited"].contains(&error.status.as_str())
 }
 
-/// `readCodexRpc` is not ported: the RPC lane reads as not configured.
-fn read_codex_rpc(_deps: &AccountDeps<'_>) -> Result<Value, ProbeError> {
-    Err(ProbeError::not_configured("Codex app-server RPC is not available").with_code("CODEX_RPC_UNSUPPORTED"))
+// ---------------------------------------------------------------------------
+// `codex app-server` JSON-RPC lane
+// ---------------------------------------------------------------------------
+
+const CODEX_RPC_TIMEOUT_MS: u64 = 20_000;
+const CODEX_EMPTY_QUOTA_RETRY_DELAY_MS: u64 = 300;
+/// `RPC_RETRY_CREDITS`: the wallet a retry read, which replaces the first
+/// reading's (an explicit `null` included).
+const RPC_RETRY_CREDITS: &str = "__tokenMonitorRpcRetryCredits";
+/// `codexTransportFailure`: the app-server pipe broke (try the next binary).
+const CODEX_RPC_TRANSPORT: &str = "CODEX_RPC_TRANSPORT";
+
+/// `hasCodexQuotaData`.
+fn has_quota_data(payload: &Value) -> bool {
+    has_rate_limit_windows(&rate_limit_snapshot(payload))
+        || credits_snapshot(payload).is_some_and(|c| c.get("hasCredits").is_some_and(truthy))
+}
+
+/// `codexPlanCanHaveQuotaWindows`.
+fn plan_can_have_quota_windows(payload: &Value) -> bool {
+    let raw = plan_parts(payload).into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join(" ").to_lowercase();
+    !(raw.contains("usage_based") || raw.contains("usage based") || raw.contains("cbp"))
+}
+
+/// `shouldRetryCodexEmptyQuotaPayload`: an identified account whose plan
+/// has quota windows answered without any (the app-server's cold read).
+fn should_retry_empty_quota(payload: &Value) -> bool {
+    if has_rate_limit_windows(&rate_limit_snapshot(payload)) || !plan_can_have_quota_windows(payload) {
+        return false;
+    }
+    let account = payload.get("account").cloned().unwrap_or(Value::Null);
+    !codex_account_label(payload).is_empty()
+        || ["email", "planType", "plan_type", "type"].iter().any(|k| account.get(*k).is_some_and(truthy))
+}
+
+/// `withCodexPathHints`.
+fn with_codex_path_hints(env: &Env, platform: &str) -> Env {
+    let mut hints: Vec<String> = Vec::new();
+    if platform == "win32" {
+        if let Some(app) = helpers::env_text(env, "APPDATA") {
+            hints.push(format!("{app}\\npm"));
+        }
+        if let Some(local) = helpers::env_text(env, "LOCALAPPDATA") {
+            hints.push(format!("{local}\\pnpm"));
+            hints.push(format!("{local}\\Microsoft\\WindowsApps"));
+        }
+        if let Some(profile) = helpers::env_text(env, "USERPROFILE") {
+            hints.push(format!("{profile}\\.bun\\bin"));
+        }
+    } else {
+        hints.extend(["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"].map(String::from));
+        if let Some(home) = helpers::env_text(env, "HOME") {
+            hints.push(format!("{home}/.npm-global/bin"));
+            hints.push(format!("{home}/.bun/bin"));
+            hints.push(format!("{home}/.local/bin"));
+        }
+    }
+    helpers::with_path_hints(env, &hints)
+}
+
+fn win_join(base: &str, parts: &[&str]) -> String {
+    let mut out = base.trim_end_matches(['\\', '/']).to_string();
+    for part in parts {
+        out.push('\\');
+        out.push_str(part);
+    }
+    out
+}
+
+fn dir_names(dir: &str) -> Vec<String> {
+    std::fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// `windowsCodexBinCandidates`.
+fn windows_bin_candidates(bin_dir: &str) -> Vec<String> {
+    let mut out = vec![win_join(bin_dir, &["codex.exe"])];
+    for name in dir_names(bin_dir) {
+        if !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c)) {
+            out.push(win_join(bin_dir, &[&name, "codex.exe"]));
+        }
+    }
+    out
+}
+
+/// `windowsCodexPackageVersion` / `compareWindowsCodexPackages`: newest first.
+fn sort_codex_packages(names: &mut [String]) {
+    let version = |name: &str| -> Vec<u64> {
+        let Some(rest) = name.strip_prefix("OpenAI.Codex_") else { return Vec::new() };
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
+        if !rest[digits.len()..].starts_with('_') || digits.is_empty() {
+            return Vec::new();
+        }
+        digits.split('.').map(|p| p.parse().unwrap_or(0)).collect()
+    };
+    names.sort_by(|a, b| {
+        let (va, vb) = (version(a), version(b));
+        for i in 0..va.len().max(vb.len()) {
+            let (x, y) = (va.get(i).copied().unwrap_or(0), vb.get(i).copied().unwrap_or(0));
+            if x != y {
+                return y.cmp(&x);
+            }
+        }
+        a.cmp(b)
+    });
+}
+
+fn codex_package_name(name: &str) -> bool {
+    name.strip_prefix("OpenAI.Codex_")
+        .is_some_and(|rest| !rest.is_empty() && !rest.chars().any(|c| "\\/:*?\"<>|".contains(c)))
+}
+
+/// `windowsCodexStoreCandidates`.
+fn windows_store_candidates(env: &Env) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(local) = helpers::env_text(env, "LOCALAPPDATA") {
+        out.extend(windows_bin_candidates(&win_join(&local, &["OpenAI", "Codex", "bin"])));
+        let packages = win_join(&local, &["Packages"]);
+        let mut names = dir_names(&packages);
+        sort_codex_packages(&mut names);
+        for name in names.iter().filter(|n| codex_package_name(n)) {
+            out.extend(windows_bin_candidates(&win_join(
+                &packages,
+                &[name, "LocalCache", "Local", "OpenAI", "Codex", "bin"],
+            )));
+        }
+        let alias = win_join(&local, &["Microsoft", "WindowsApps"]);
+        out.push(win_join(&alias, &["codex.exe"]));
+        out.push(win_join(&alias, &["Codex.exe"]));
+    }
+    let roots = helpers::unique_strings(
+        ["PROGRAMFILES", "ProgramW6432"].iter().filter_map(|k| helpers::env_text(env, k)).collect::<Vec<_>>(),
+    );
+    for root in roots {
+        let appx = win_join(&root, &["WindowsApps"]);
+        let mut names = dir_names(&appx);
+        sort_codex_packages(&mut names);
+        for name in names.iter().filter(|n| codex_package_name(n)) {
+            out.push(win_join(&appx, &[name, "app", "resources", "codex.exe"]));
+            out.push(win_join(&appx, &[name, "app", "Codex.exe"]));
+        }
+    }
+    out
+}
+
+/// `codexCommandCandidates`.
+pub fn codex_command_candidates(env: &Env, platform: &str) -> Vec<String> {
+    if let Some(command) = helpers::env_text(env, "TOKEN_MONITOR_CODEX_COMMAND") {
+        return vec![command];
+    }
+    let mut out: Vec<String> = Vec::new();
+    if platform == "darwin" {
+        out.extend(
+            [
+                "/Applications/Codex.app/Contents/Resources/codex",
+                "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex",
+                "/Applications/ChatGPT.app/Contents/Resources/codex",
+            ]
+            .map(String::from),
+        );
+    } else if platform == "win32" {
+        let local = helpers::env_text(env, "LOCALAPPDATA");
+        if let Some(local) = &local {
+            out.push(win_join(local, &["Programs", "Codex", "resources", "codex.exe"]));
+        }
+        for key in ["PROGRAMFILES", "PROGRAMFILES(X86)"] {
+            if let Some(root) = helpers::env_text(env, key) {
+                out.push(win_join(&root, &["Codex", "resources", "codex.exe"]));
+            }
+        }
+        out.extend(windows_store_candidates(env));
+        out.push("codex.exe".into());
+        if let Some(app) = helpers::env_text(env, "APPDATA") {
+            out.push(win_join(&app, &["npm", "codex.cmd"]));
+        }
+        out.push("codex.cmd".into());
+        if let Some(local) = &local {
+            out.push(win_join(local, &["Programs", "Codex", "Codex.exe"]));
+        }
+    }
+    out.push("codex".into());
+    helpers::unique_strings(out)
+}
+
+/// `existingCodexCommandCandidates`: absolute candidates must exist; a bare
+/// `codex.cmd` on Windows must be on the hinted `PATH`.
+fn existing_codex_candidates(candidates: Vec<String>, env: &Env, platform: &str) -> Vec<String> {
+    candidates
+        .into_iter()
+        .filter(|candidate| {
+            let absolute = Path::new(candidate).is_absolute()
+                || (platform == "win32" && (candidate.starts_with("\\\\") || candidate.chars().nth(1) == Some(':')));
+            if absolute {
+                return Path::new(candidate).exists();
+            }
+            if platform == "win32"
+                && candidate == "codex.cmd"
+                && helpers::env_text(env, "TOKEN_MONITOR_CODEX_COMMAND").is_none()
+            {
+                let hinted = with_codex_path_hints(env, platform);
+                let search = hinted
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("path"))
+                    .map(|(_, v)| v.clone())
+                    .unwrap_or_default();
+                return Path::new(candidate).exists()
+                    || search
+                        .split(';')
+                        .filter(|d| !d.is_empty())
+                        .any(|d| Path::new(d.trim_matches('"')).join(candidate).exists());
+            }
+            true
+        })
+        .collect()
+}
+
+/// `quoteWindowsCmdArg`.
+fn quote_windows_cmd_arg(value: &str) -> String {
+    if !value.is_empty() && value.chars().all(|c| c.is_ascii_alphanumeric() || "_./:=\\-".contains(c)) {
+        return value.to_string();
+    }
+    static QUOTE: OnceLock<regex::Regex> = OnceLock::new();
+    static TRAIL: OnceLock<regex::Regex> = OnceLock::new();
+    let escaped = QUOTE.get_or_init(|| regex::Regex::new(r#"(\\*)""#).expect("regex")).replace_all(value, "$1$1\\\"");
+    let escaped = TRAIL.get_or_init(|| regex::Regex::new(r"(\\+)$").expect("regex")).replace(&escaped, "$1$1");
+    format!("\"{escaped}\"")
+}
+
+/// `codexSpawnSpec`: a read-only, never-approving app-server.
+fn codex_spawn_spec(command: &str, platform: &str) -> (String, Vec<String>) {
+    let args: Vec<String> = ["-s", "read-only", "-a", "never", "app-server"].map(String::from).to_vec();
+    let lower = command.to_lowercase();
+    if platform != "win32" || !(lower.ends_with(".cmd") || lower.ends_with(".bat")) {
+        return (command.to_string(), args);
+    }
+    let line = std::iter::once(command.to_string())
+        .chain(args)
+        .map(|a| quote_windows_cmd_arg(&a))
+        .collect::<Vec<_>>()
+        .join(" ");
+    ("cmd.exe".into(), vec!["/d".into(), "/s".into(), "/c".into(), line])
+}
+
+/// `codexCommandSourceDetail`: `app`, `cli` or `unknown`.
+pub fn codex_command_source_detail(command: &str, platform: &str) -> &'static str {
+    let raw = command.trim();
+    if raw.is_empty() {
+        return "unknown";
+    }
+    let n = raw.replace('\\', "/").to_lowercase();
+    if n.contains("/codex.app/") || n.contains("/chatgpt.app/") {
+        return "app";
+    }
+    if platform == "win32" {
+        if [
+            "/programs/codex/",
+            "/program files/codex/",
+            "/program files (x86)/codex/",
+            "/openai/codex/bin/",
+            "/packages/openai.codex_",
+            "/windowsapps/openai.codex_",
+            "/microsoft/windowsapps/",
+        ]
+        .iter()
+        .any(|p| n.contains(p))
+        {
+            return "app";
+        }
+        if ["codex", "codex.cmd", "codex.exe"].contains(&n.as_str())
+            || ["/npm/codex.cmd", "/node_modules/@openai/codex/", "/.bun/bin/codex.exe"].iter().any(|p| n.contains(p))
+        {
+            return "cli";
+        }
+    }
+    static TAIL: OnceLock<regex::Regex> = OnceLock::new();
+    if TAIL.get_or_init(|| regex::Regex::new(r"(^|/)codex(\.cmd|\.exe)?$").expect("regex")).is_match(&n) {
+        return "cli";
+    }
+    "unknown"
+}
+
+/// `createJsonRpcClient` over a line-oriented stdio child.
+struct JsonRpc<'a> {
+    child: StdioChild,
+    next_id: u64,
+    timeout: Duration,
+    cancel: &'a crate::probe::CancelToken,
+    closed: Option<ProbeError>,
+}
+
+fn transport_failure(message: impl Into<String>) -> ProbeError {
+    ProbeError::unavailable(message).with_code(CODEX_RPC_TRANSPORT)
+}
+
+impl JsonRpc<'_> {
+    fn write(&mut self, message: &Value) -> Result<(), ProbeError> {
+        if let Some(error) = &self.closed {
+            return Err(error.clone());
+        }
+        self.child.write_line(&message.to_string()).map_err(|e| {
+            let failure = transport_failure(e.message);
+            self.closed = Some(failure.clone());
+            failure
+        })
+    }
+
+    fn send(&mut self, method: &str, params: Option<Value>) -> Result<Value, ProbeError> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let mut message = json!({ "method": method, "id": id });
+        if let Some(params) = params {
+            message["params"] = params;
+        }
+        self.write(&message)?;
+        let deadline = Instant::now() + self.timeout;
+        loop {
+            match self.child.next_line(deadline, self.cancel)? {
+                None => return Err(ProbeError::unavailable(format!("{method} timed out"))),
+                Some(ChildLine::Exited(code)) => {
+                    let code = code.map(|c| c.to_string()).unwrap_or_else(|| "null".into());
+                    let failure = transport_failure(format!("codex app-server exited {code}"));
+                    self.closed = Some(failure.clone());
+                    return Err(failure);
+                }
+                Some(ChildLine::Line(line)) => {
+                    let Ok(reply) = serde_json::from_str::<Value>(line.trim()) else { continue };
+                    if reply.get("id").and_then(Value::as_u64) != Some(id) {
+                        continue;
+                    }
+                    if let Some(error) = reply.get("error").filter(|e| !e.is_null()) {
+                        let text = error
+                            .get("message")
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                            .unwrap_or_else(|| error.to_string());
+                        return Err(ProbeError::unavailable(text));
+                    }
+                    return Ok(reply.get("result").cloned().unwrap_or(Value::Null));
+                }
+            }
+        }
+    }
+
+    fn notify(&mut self, method: &str, params: Value) -> Result<(), ProbeError> {
+        self.write(&json!({ "method": method, "params": params }))
+    }
+}
+
+/// `shouldTryNextCodexCommand`.
+fn should_try_next_command(error: &ProbeError) -> bool {
+    if error.code == CODEX_RPC_TRANSPORT || error.code == "ENOENT" {
+        return true;
+    }
+    let m = error.message.to_lowercase();
+    ["app-server exited", "initialize timed out", "enoent", "not recognized", "not found"].iter().any(|p| m.contains(p))
+}
+
+/// `codexRpcPayload`.
+fn codex_rpc_payload(result: &Value, account: &Value, command: &str) -> Value {
+    let by_id = nullish(result, &["rateLimitsByLimitId", "rate_limits_by_limit_id"])
+        .filter(|v| truthy(v))
+        .cloned()
+        .unwrap_or(json!({}));
+    let rate_limits = nullish(result, &["rateLimits", "rate_limits"])
+        .filter(|v| truthy(v))
+        .cloned()
+        .or_else(|| by_id.get("codex").filter(|v| truthy(v)).cloned())
+        .unwrap_or(json!({}));
+    let mut payload = json!({
+        "account": account,
+        "rateLimits": rate_limits,
+        "rateLimitsByLimitId": by_id,
+        "rateLimitResetCredits": nullish(result, &["rateLimitResetCredits", "rate_limit_reset_credits"]).filter(|v| truthy(v)).cloned().unwrap_or(Value::Null),
+        "sourceDetail": codex_command_source_detail(command, helpers::platform()),
+    });
+    if let Some(credits) = result.get("credits") {
+        payload["credits"] = credits.clone();
+    }
+    payload
+}
+
+/// `readCodexRpcWithCommand`: initialize, `account/rateLimits/read`,
+/// `account/read` (`refreshToken: false`: the app-server is never asked to
+/// renew the login), one empty-quota retry.
+fn read_codex_rpc_with_command(command: &str, deps: &AccountDeps<'_>) -> Result<Value, ProbeError> {
+    let ctx = deps.ctx;
+    let platform = helpers::platform();
+    let routed = crate::cli_env::resolve_limits_cli_env(deps.env, &ctx.cancel)?;
+    ctx.cancel.check()?;
+    let (program, args) = codex_spawn_spec(command, platform);
+    let child = StdioChild::spawn(&program, &args, &with_codex_path_hints(&routed, platform))?;
+    let mut rpc = JsonRpc {
+        child,
+        next_id: 1,
+        timeout: Duration::from_millis(CODEX_RPC_TIMEOUT_MS),
+        cancel: &ctx.cancel,
+        closed: None,
+    };
+    rpc.send(
+        "initialize",
+        Some(json!({ "clientInfo": { "name": "token-monitor", "title": "Token Monitor", "version": env!("CARGO_PKG_VERSION") } })),
+    )?;
+    rpc.notify("initialized", json!({}))?;
+    let mut rate_limits = rpc.send("account/rateLimits/read", None)?;
+    let (account, account_error) = match rpc.send("account/read", Some(json!({ "refreshToken": false }))) {
+        Ok(result) => (result.get("account").filter(|a| !a.is_null()).cloned().unwrap_or(Value::Null), None),
+        Err(error) if error.is_abort() => return Err(error),
+        Err(error) => (Value::Null, Some(error)),
+    };
+    let account_transport = account_error.as_ref().is_some_and(|e| e.code == CODEX_RPC_TRANSPORT);
+    let mut payload = codex_rpc_payload(&rate_limits, &account, command);
+    if account_transport && !has_quota_data(&payload) {
+        return Err(account_error.expect("transport error"));
+    }
+    if !account_transport && should_retry_empty_quota(&payload) {
+        let wake = Instant::now() + Duration::from_millis(CODEX_EMPTY_QUOTA_RETRY_DELAY_MS);
+        while Instant::now() < wake {
+            ctx.cancel.check()?;
+            std::thread::sleep(Duration::from_millis(25).min(wake.saturating_duration_since(Instant::now())));
+        }
+        match rpc.send("account/rateLimits/read", None) {
+            Ok(result) => {
+                rate_limits = result;
+                let retry = codex_rpc_payload(&rate_limits, &account, command);
+                let retry_credits = credits_snapshot(&retry);
+                let retry_has_quota = has_rate_limit_windows(&rate_limit_snapshot(&retry));
+                if retry_has_quota || retry_credits.is_some() {
+                    let credits = retry_credits.or_else(|| credits_snapshot(&payload));
+                    let reset = if truthy(&retry["rateLimitResetCredits"]) {
+                        retry["rateLimitResetCredits"].clone()
+                    } else {
+                        payload["rateLimitResetCredits"].clone()
+                    };
+                    let mut next = if retry_has_quota { retry } else { payload.clone() };
+                    next[RPC_RETRY_CREDITS] = credits.unwrap_or(Value::Null);
+                    next["rateLimitResetCredits"] = reset;
+                    payload = next;
+                }
+            }
+            Err(error) if error.is_abort() => return Err(error),
+            Err(error) => {
+                if error.code == CODEX_RPC_TRANSPORT && !has_quota_data(&payload) {
+                    return Err(error);
+                }
+            }
+        }
+    }
+    if account.is_null() && !has_quota_data(&payload) {
+        return Err(ProbeError::not_configured("Codex account not configured"));
+    }
+    ctx.cancel.check()?;
+    Ok(payload)
+}
+
+/// `readCodexRpc`: each installed Codex binary in turn while the failure
+/// is about the binary itself.
+fn read_codex_rpc(deps: &AccountDeps<'_>) -> Result<Value, ProbeError> {
+    let platform = helpers::platform();
+    let commands = existing_codex_candidates(codex_command_candidates(deps.env, platform), deps.env, platform);
+    if commands.is_empty() {
+        return Err(ProbeError::not_configured("Codex CLI not found"));
+    }
+    let mut last = None;
+    for command in &commands {
+        match read_codex_rpc_with_command(command, deps) {
+            Ok(payload) => return Ok(payload),
+            Err(error) => {
+                if error.is_abort() || !should_try_next_command(&error) {
+                    return Err(error);
+                }
+                last = Some(error);
+            }
+        }
+    }
+    Err(last.unwrap_or_else(|| ProbeError::not_configured("Codex CLI not found")))
 }
 
 struct UsageRead {
@@ -1369,7 +1854,76 @@ mod tests {
         let mut env = Env::new();
         env.insert("HOME".into(), dir.display().to_string());
         env.insert("CODEX_HOME".into(), dir.display().to_string());
+        // Never reach a Codex installed on the test machine.
+        env.insert("TOKEN_MONITOR_CODEX_COMMAND".into(), dir.join("missing-codex").display().to_string());
         env
+    }
+
+    /// A scripted `codex app-server`: answers JSON-RPC lines from a shell
+    /// script (no network, no real Codex).
+    #[cfg(unix)]
+    fn fake_app_server(dir: &Path, rate_limits: &[Value], account: &Value) -> Env {
+        use std::os::unix::fs::PermissionsExt;
+        let mut script = String::from("#!/bin/sh\nn=0\nwhile IFS= read -r line; do\n");
+        script.push_str("  id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\\([0-9]*\\).*/\\1/p')\n");
+        script.push_str("  [ -z \"$id\" ] && continue\n  case \"$line\" in\n");
+        script.push_str("    *initialize*) echo \"{\\\"id\\\":$id,\\\"result\\\":{}}\" ;;\n");
+        let account = account.to_string().replace('"', "\\\"");
+        script.push_str(&format!(
+            "    *account/read*) echo \"{{\\\"id\\\":$id,\\\"result\\\":{{\\\"account\\\":{account}}}}}\" ;;\n"
+        ));
+        script.push_str("    *rateLimits/read*) n=$((n+1))\n      case $n in\n");
+        for (i, body) in rate_limits.iter().enumerate() {
+            let body = body.to_string().replace('"', "\\\"");
+            script.push_str(&format!("        {}) echo \"{{\\\"id\\\":$id,\\\"result\\\":{body}}}\" ;;\n", i + 1));
+        }
+        script.push_str("      esac ;;\n  esac\ndone\n");
+        let path = dir.join("codex");
+        std::fs::write(&path, script).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut env = env_for(dir);
+        env.insert("TOKEN_MONITOR_CODEX_COMMAND".into(), path.display().to_string());
+        env.insert("PATH".into(), "/usr/bin:/bin".into());
+        env
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn app_server_fallback_reads_quota_and_retries_an_empty_reading() {
+        let dir = scratch("rpc");
+        let empty = json!({ "rateLimits": { "primary": null, "secondary": null } });
+        let full = json!({ "rateLimits": {
+            "primary": { "usedPercent": 25, "windowDurationMins": 300, "resetsAt": 1893456000 },
+            "secondary": { "usedPercent": 40, "windowDurationMins": 10080, "resetsAt": 1893800000 }
+        }, "credits": { "hasCredits": true, "unlimited": false, "balance": "12.5" } });
+        let account = json!({ "type": "chatgpt", "email": "rpc@example.com", "planType": "plus" });
+        let env = fake_app_server(&dir, &[empty, full], &account);
+        let ctx = ProbeContext::for_test(env, FixtureTransport::new());
+        let rows = CodexLimits::new().fetch(&ProbeOptions::default(), &ctx).unwrap();
+        let p = normalize_limit_provider(&rows[0]).unwrap();
+        assert_eq!((p.status, p.source.as_str(), p.source_detail.as_str()), (LimitStatus::Ok, "rpc", "cli"));
+        assert_eq!(p.account_email, "rpc@example.com");
+        let used: Vec<Option<f64>> = p.windows.iter().map(|w| w.used_percent).collect();
+        assert_eq!(&used[..2], &[Some(25.0), Some(40.0)]);
+        assert!(p.windows.iter().any(|w| w.remaining == Some(12.5)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rpc_helpers() {
+        assert_eq!(codex_command_source_detail("/Applications/ChatGPT.app/Contents/Resources/codex", "darwin"), "app");
+        assert_eq!(codex_command_source_detail("/opt/homebrew/bin/codex", "darwin"), "cli");
+        assert_eq!(codex_command_source_detail("C:\\Users\\a\\AppData\\Roaming\\npm\\codex.cmd", "win32"), "cli");
+        assert_eq!(codex_command_source_detail("weird", "darwin"), "unknown");
+        let (program, args) = codex_spawn_spec("C:\\npm dir\\codex.cmd", "win32");
+        assert_eq!(program, "cmd.exe");
+        assert_eq!(args[3], "\"C:\\npm dir\\codex.cmd\" -s read-only -a never app-server");
+        let mut names = vec!["OpenAI.Codex_1.2.0_x".to_string(), "OpenAI.Codex_1.10.0_x".into(), "Other".into()];
+        sort_codex_packages(&mut names);
+        assert_eq!(names[0], "OpenAI.Codex_1.10.0_x");
+        assert!(should_retry_empty_quota(&json!({ "account": { "email": "a@b.c" }, "rateLimits": {} })));
+        assert!(!should_retry_empty_quota(&json!({ "account": { "planType": "usage_based" }, "rateLimits": {} })));
+        assert!(!should_retry_empty_quota(&json!({ "rateLimits": {} })));
     }
 
     fn b64url(bytes: &[u8]) -> String {

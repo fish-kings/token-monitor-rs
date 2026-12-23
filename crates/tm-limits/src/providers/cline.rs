@@ -9,8 +9,8 @@
 //! contract guards, the profile read for a credential without an account
 //! id, the best-effort credit balance and month-to-date spend lanes, and
 //! the discovered Cline sign-in account.
-//!
-//! Not ported: the credential-probe (`deps.probe`) distinction.
+//! A credential probe (`ctx.credential_probe`, upstream `deps.probe`) never
+//! falls back to the stored sign-in.
 
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -420,13 +420,18 @@ fn failing(status: &str, now: i64, source: &str) -> Value {
 pub fn fetch_cline_limits(options: &ProbeOptions, ctx: &ProbeContext, now: i64) -> Result<Value, ProbeError> {
     ctx.cancel.check()?;
     let explicit = options.text("clineApiKey");
-    let discovered = ctx.fetch_deps.get("clineCredential").and_then(ClineCredential::from_value);
+    // A draft check never borrows the discovered sign-in.
+    let discovered = if ctx.credential_probe {
+        None
+    } else {
+        ctx.fetch_deps.get("clineCredential").and_then(ClineCredential::from_value)
+    };
     let saved_slot = ctx.slot.as_ref().is_some_and(|s| s.values.is_some());
     let credential = match discovered {
         Some(c) => c,
         None => {
             let api_lane = !cline_api_key(&ctx.env, &explicit).is_empty();
-            if saved_slot && !api_lane {
+            if (ctx.credential_probe || saved_slot) && !api_lane {
                 return Ok(failing("notConfigured", now, "oauth"));
             }
             match resolve_cline_credential(&explicit, &ctx.env) {
@@ -746,6 +751,18 @@ mod tests {
             t.respond(&url(USAGE_LIMITS_PATH), Ok(Response::new(429, vec![], b"{}".to_vec())));
         });
         assert_eq!(p.status.as_str(), "sourceRateLimited");
+    }
+
+    #[test]
+    fn credential_probe_never_uses_the_stored_sign_in() {
+        let (_d, env) = data_dir("probe", Some(json!({ "cline": cline_auth(json!({ "accessToken": "jwt" })) })));
+        let t = FixtureTransport::new();
+        let mut ctx = ProbeContext::for_test(env, t.clone());
+        ctx.credential_probe = true;
+        ctx.fetch_deps = json!({ "clineCredential": { "source": "oauth", "accessToken": "discovered" } });
+        let row = fetch_cline_limits(&ProbeOptions::default(), &ctx, 0).unwrap();
+        assert_eq!((row["status"].as_str(), row["source"].as_str()), (Some("notConfigured"), Some("oauth")));
+        assert!(t.requests.lock().unwrap().is_empty());
     }
 
     #[test]

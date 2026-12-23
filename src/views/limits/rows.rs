@@ -19,6 +19,7 @@ use tm_core::limits::display::mimo_product_label;
 use tm_core::limits::scope::{ActiveProbe, probe_covers_row};
 use tm_core::limits::usage_items::is_window_hidden;
 use tm_core::limits::{LimitStatus, RefreshScope, WindowMetric};
+use tm_limits::service::RefreshOutcome;
 
 use super::forecast::{ForecastView, forecast_node};
 use super::history::HistoryHooks;
@@ -41,9 +42,6 @@ use crate::ui::vendor_fill;
 const SPIN_DELAY: Duration = Duration::from_millis(400);
 const SPIN_MIN: Duration = Duration::from_millis(800);
 const FAILURE_HOLD: Duration = Duration::from_millis(4000);
-/// A click whose refresh never started a probe was deferred by the lane's
-/// backoff (`QueueResult::Deferred`, upstream's `cooldown`).
-const DEFERRED_AFTER: Duration = Duration::from_millis(1500);
 
 // ---------------------------------------------------------------------------
 // Models
@@ -683,21 +681,13 @@ struct Failure {
     until: Option<Instant>,
 }
 
-#[derive(Debug, Clone)]
-struct Click {
-    at: Instant,
-    provider: String,
-    saw_probe: bool,
-    retry: bool,
-}
-
 /// Refresh-button state on `LimitsState`.
 #[derive(Default)]
 pub(crate) struct RefreshState {
     /// The limits runtime's probes in flight.
     pub probes: Vec<ActiveProbe>,
     /// Rows whose own button is waiting (`pendingAccountRefreshes`).
-    pending: HashMap<String, Click>,
+    pending: std::collections::HashSet<String>,
     spins: HashMap<String, Spin>,
     failures: HashMap<String, Failure>,
     /// The earliest moment a button changes on its own (`scheduleButtonSync`).
@@ -719,16 +709,15 @@ impl RefreshState {
     }
 
     fn refreshing(&self, key: &str, row: &Account) -> bool {
-        self.pending.contains_key(key) || self.probes.iter().any(|p| probe_covers_row(p, row))
+        self.pending.contains(key) || self.probes.iter().any(|p| probe_covers_row(p, row))
     }
 
     /// `limitRowSpinning` + `limitRowFailure`, evaluated at paint time.
     pub(crate) fn button(&mut self, row: &Account) -> ButtonState {
         let key = provider_key(row);
         let now = Instant::now();
-        self.settle(&key, row, now);
         let busy = if self.refreshing(&key, row) {
-            let pending = self.pending.contains_key(&key);
+            let pending = self.pending.contains(&key);
             let spin = self.spins.entry(key.clone()).or_insert(Spin { since: now, shown_at: None });
             if spin.shown_at.is_none() && pending {
                 spin.shown_at = Some(now);
@@ -774,51 +763,31 @@ impl RefreshState {
         Some(reason)
     }
 
-    /// The outcome of a click (`limitRefreshOutcome`), read off the runtime:
-    /// a refresh that never started a probe was deferred; one whose probe
-    /// failed left a retry or a failed/stale row.
-    fn settle(&mut self, key: &str, row: &Account, now: Instant) {
-        let covered = self.probes.iter().any(|p| probe_covers_row(p, row));
-        let Some(click) = self.pending.get_mut(key) else { return };
-        if covered {
-            click.saw_probe = true;
-            return;
-        }
-        let outcome = if click.saw_probe {
-            let failed = click.retry || row.stale || row.status != LimitStatus::Ok;
-            Some(failed.then_some(RefreshFailure::Failed))
-        } else if now.duration_since(click.at) >= DEFERRED_AFTER {
-            Some(Some(RefreshFailure::Cooldown))
-        } else {
-            let at = click.at + DEFERRED_AFTER;
-            self.schedule(at);
-            None
-        };
-        if let Some(outcome) = outcome {
-            self.pending.remove(key);
-            if let Some(reason) = outcome {
-                self.failures.insert(key.to_string(), Failure { reason, settled_at: now, until: None });
-            }
-        }
-    }
-
-    /// A probe's retry was scheduled (the probe failed).
-    pub(crate) fn note_retry(&mut self, provider: &str) {
-        for click in self.pending.values_mut().filter(|c| c.provider == provider) {
-            click.retry = true;
-        }
-    }
-
-    /// Start a row's refresh; `false` while its spinner still shows.
-    pub(crate) fn begin(&mut self, row: &Account) -> bool {
+    /// Start a row's refresh (`limitRefreshControl`'s press handler):
+    /// the row key to settle later, or `None` while its spinner still shows.
+    pub(crate) fn begin(&mut self, row: &Account) -> Option<String> {
         let key = provider_key(row);
-        if self.pending.contains_key(&key) || self.button(row).busy {
-            return false;
+        if self.pending.contains(&key) || self.button(row).busy {
+            return None;
         }
         self.failures.remove(&key);
-        self.pending
-            .insert(key, Click { at: Instant::now(), provider: row.provider.clone(), saw_probe: false, retry: false });
-        true
+        self.pending.insert(key.clone());
+        Some(key)
+    }
+
+    /// The runtime's answer to a click (`limitRefreshOutcome`): `None` when
+    /// the request was lost (the service stopped) reads as `failed`, like
+    /// upstream's rejected promise.
+    pub(crate) fn settle(&mut self, key: &str, outcome: Option<&RefreshOutcome>) {
+        let reason = match outcome {
+            Some(RefreshOutcome::Ok) => None,
+            Some(RefreshOutcome::Cooldown { .. }) => Some(RefreshFailure::Cooldown),
+            Some(RefreshOutcome::Unavailable | RefreshOutcome::Failed { .. }) | None => Some(RefreshFailure::Failed),
+        };
+        if let Some(reason) = reason {
+            self.failures.insert(key.to_string(), Failure { reason, settled_at: Instant::now(), until: None });
+        }
+        self.pending.remove(key);
     }
 
     /// Whether a spinner turns (the view keeps painting).
@@ -1152,16 +1121,18 @@ mod tests {
     fn refresh_outcomes() {
         let row = account(json!({ "provider": "claude", "status": "ok", "accountKey": "k" }));
         let mut state = RefreshState::default();
-        assert!(state.begin(&row));
+        let key = state.begin(&row).expect("starts");
         assert!(state.button(&row).busy);
-        assert!(!state.begin(&row));
-        // The probe ran and the row came back healthy: no failure.
-        state.probes = vec![ActiveProbe { provider: "claude".into(), account: None }];
-        assert!(state.button(&row).busy);
-        state.probes.clear();
-        state.button(&row);
+        assert!(state.begin(&row).is_none());
+        // The probe ran: no failure, the spinner serves its minimum.
+        state.settle(&key, Some(&RefreshOutcome::Ok));
         assert!(state.pending.is_empty() && state.failures.is_empty());
-        // A retry was scheduled: the click failed.
-        assert!(state.begin(&row) || state.spinning());
+        // A deferred refresh reports the cooldown, a lost one fails.
+        state.settle(&key, Some(&RefreshOutcome::Cooldown { retry_at: String::new() }));
+        assert_eq!(state.failures[&key].reason, RefreshFailure::Cooldown);
+        state.settle(&key, None);
+        assert_eq!(state.failures[&key].reason, RefreshFailure::Failed);
+        state.settle(&key, Some(&RefreshOutcome::Unavailable));
+        assert_eq!(state.failures[&key].reason, RefreshFailure::Failed);
     }
 }

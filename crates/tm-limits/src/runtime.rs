@@ -260,6 +260,29 @@ pub enum Effect {
         defer_upload: bool,
     },
     Event(RuntimeEvent),
+    /// A queued refresh intent settled (upstream's per-intent promise
+    /// resolving with `finishIntent(intent, result)`).
+    Settled {
+        sequence: u64,
+        result: IntentResult,
+    },
+}
+
+/// How a queued refresh intent ended (`finishIntent`'s result).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct IntentResult {
+    /// A newer refresh, a clear or a fence replaced this one.
+    pub superseded: bool,
+    /// Why it was superseded (`superseded`, `disabled`, `stopped`, …).
+    pub reason: String,
+    /// The probe threw (message only, for the UI's failure tooltip).
+    pub error: Option<String>,
+}
+
+impl IntentResult {
+    fn superseded(reason: &str) -> Self {
+        IntentResult { superseded: true, reason: reason.to_string(), error: None }
+    }
 }
 
 /// What happened to a refresh request.
@@ -584,11 +607,18 @@ impl LimitsRuntime {
     // Intents and lanes
     // ---------------------------------------------------------------------
 
-    fn finish_intent(&mut self, intent: &Intent) {
+    fn finish_intent(&mut self, intent: &Intent, result: IntentResult) {
         if let Some(key) = &intent.burn_key {
             self.burn.in_flight.remove(key);
             self.schedule_urgency_timer();
         }
+        self.effects.push(Effect::Settled { sequence: intent.sequence, result });
+    }
+
+    /// The sequence number of the most recently queued intent; a refresh
+    /// that queued `n` intents numbered them `last_sequence() - n + 1 ..=`.
+    pub fn last_sequence(&self) -> u64 {
+        self.sequence
     }
 
     /// End the active dispatch of `provider` now (abort): its probe keeps
@@ -599,7 +629,7 @@ impl LimitsRuntime {
         active.cancel.cancel(reason);
         self.executor_active = self.executor_active.saturating_sub(1);
         let probe_reason = active.intent.reason.clone();
-        self.finish_intent(&active.intent);
+        self.finish_intent(&active.intent, IntentResult::superseded(reason));
         let probes = self.active_probes();
         self.emit(RuntimeEvent::ProbeFinish { provider: provider.into(), reason: probe_reason, probes });
         self.enqueue_provider(provider);
@@ -611,7 +641,7 @@ impl LimitsRuntime {
         let pending = std::mem::take(&mut lane.pending);
         self.abort_active(provider, reason);
         for intent in pending {
-            self.finish_intent(&intent);
+            self.finish_intent(&intent, IntentResult::superseded(reason));
         }
     }
 
@@ -768,23 +798,27 @@ impl LimitsRuntime {
         dispatch.http_statuses = outcome.observations.http_statuses;
         dispatch.network_codes = outcome.observations.network_codes;
         let retry_after = outcome.observations.retry_after_ms;
-        match outcome.rows {
+        let settled = match outcome.rows {
             Ok(rows) => {
-                if let Some(committed) = self.commit_rows(&provider, &mut dispatch, rows, None) {
+                let committed = self.commit_rows(&provider, &mut dispatch, rows, None);
+                if let Some(committed) = &committed {
                     let status =
                         committed.iter().map(|r| r.status.as_str()).find(|s| is_retryable_status(s)).unwrap_or("");
                     self.apply_retry_policy(&provider, &intent, status.to_string(), retry_after);
                 }
+                IntentResult { superseded: committed.is_none(), ..IntentResult::default() }
             }
             Err(error) => {
-                if self.commit_rows(&provider, &mut dispatch, Vec::new(), Some(&error)).is_some() {
+                let committed = self.commit_rows(&provider, &mut dispatch, Vec::new(), Some(&error)).is_some();
+                if committed {
                     let status = error.attempt_status();
                     let status = if is_retryable_status(&status) { status } else { String::new() };
                     self.apply_retry_policy(&provider, &intent, status, retry_after.or(error.retry_after_ms));
                 }
+                IntentResult { superseded: !committed, reason: String::new(), error: Some(error.message.clone()) }
             }
-        }
-        self.finish_intent(&intent);
+        };
+        self.finish_intent(&intent, settled);
         self.executor_active = self.executor_active.saturating_sub(1);
         let probes = self.active_probes();
         self.emit(RuntimeEvent::ProbeFinish { provider: provider.clone(), reason: intent.reason.clone(), probes });
@@ -1556,13 +1590,13 @@ impl LimitsRuntime {
             let pending = std::mem::take(&mut lane.pending);
             self.abort_active(&provider, "superseded");
             for intent in pending {
-                self.finish_intent(&intent);
+                self.finish_intent(&intent, IntentResult::superseded("provider-wide"));
             }
         }
         let lane = self.lanes.get_mut(&provider).expect("lane");
         if let Some(index) = lane.pending_index(&key) {
             let previous = lane.pending.remove(index);
-            self.finish_intent(&previous);
+            self.finish_intent(&previous, IntentResult::superseded("superseded"));
         }
         self.sequence += 1;
         let mut scope = scope.clone();
@@ -1634,7 +1668,7 @@ impl LimitsRuntime {
             }
             let abort = lane.active.as_ref().is_some_and(|a| keys.contains(&a.intent.identity_key));
             for intent in settled {
-                self.finish_intent(&intent);
+                self.finish_intent(&intent, IntentResult::superseded(reason));
             }
             if abort {
                 self.abort_active(&provider, reason);

@@ -87,6 +87,8 @@ pub struct GrokCredential {
     pub source: String,
     pub email: String,
     pub path: Option<PathBuf>,
+    /// Read from a WSL home (the local CLI cannot bill it).
+    pub wsl: bool,
 }
 
 /// `resolveGrokHome(env)`.
@@ -129,6 +131,7 @@ pub fn read_auth_json(home: &Path, required_scope: Option<&str>) -> Option<GrokC
         source,
         email: entry.get("email").and_then(Value::as_str).map(str::trim).unwrap_or("").to_string(),
         path: Some(path),
+        wsl: false,
     })
 }
 
@@ -144,10 +147,48 @@ fn explicit_credential(env: &Env, options: &ProbeOptions) -> Option<GrokCredenti
     })
 }
 
-/// `resolveGrokCredential`: explicit settings > env > auth.json. (Upstream's
-/// Windows WSL home ranking is not ported.)
+/// `wslGrokHomes`: `/home/<user>/.grok` and `/root/.grok` of each running
+/// WSL distribution (Windows only).
+fn wsl_grok_homes(cancel: &crate::probe::CancelToken) -> Vec<PathBuf> {
+    let mut homes = Vec::new();
+    for distro in crate::cli_env::list_running_wsl_distros(cancel) {
+        let root = format!("\\\\wsl$\\{distro}\\home");
+        if let Ok(users) = std::fs::read_dir(&root) {
+            for user in users.flatten() {
+                homes.push(PathBuf::from(format!("{root}\\{}\\.grok", user.file_name().to_string_lossy())));
+            }
+        }
+        homes.push(PathBuf::from(format!("\\\\wsl$\\{distro}\\root\\.grok")));
+    }
+    homes
+}
+
+/// `resolveGrokCredential`: explicit settings > env > a configured home's
+/// auth.json > (Windows) the newest auth.json of the native and WSL homes.
 pub fn resolve_grok_credential(env: &Env, options: &ProbeOptions) -> Option<GrokCredential> {
-    explicit_credential(env, options).or_else(|| read_auth_json(&resolve_grok_home(env)?, None))
+    if let Some(explicit) = explicit_credential(env, options) {
+        return Some(explicit);
+    }
+    let configured = setting_raw(&options.settings, "grokHome");
+    if !configured.trim().is_empty() || !env_get(env, "GROK_HOME").trim().is_empty() {
+        let home =
+            if configured.trim().is_empty() { resolve_grok_home(env)? } else { PathBuf::from(configured.trim()) };
+        return read_auth_json(&home, None);
+    }
+    if helpers::platform() != "win32" {
+        return read_auth_json(&resolve_grok_home(env)?, None);
+    }
+    let mut candidates: Vec<(PathBuf, bool)> = resolve_grok_home(env).into_iter().map(|h| (h, false)).collect();
+    candidates.extend(wsl_grok_homes(&crate::probe::CancelToken::new()).into_iter().map(|h| (h, true)));
+    let mut ranked: Vec<(std::time::SystemTime, PathBuf, bool)> = candidates
+        .into_iter()
+        .filter_map(|(home, wsl)| {
+            let modified = std::fs::metadata(home.join("auth.json")).ok()?.modified().unwrap_or(std::time::UNIX_EPOCH);
+            Some((modified, home, wsl))
+        })
+        .collect();
+    ranked.sort_by_key(|r| std::cmp::Reverse(r.0));
+    ranked.into_iter().find_map(|(_, home, wsl)| read_auth_json(&home, None).map(|c| GrokCredential { wsl, ..c }))
 }
 
 /// `grokAccountKey`: the OIDC issuer/subject pair when the token is a known
@@ -579,7 +620,8 @@ pub fn fetch_grok_rpc_billing(
 ) -> Result<Value, ProbeError> {
     ctx.cancel.check()?;
     let command = grok_rpc_command(&ctx.env, options);
-    let child_env = with_grok_path_hints(&ctx.env, options);
+    let routed = crate::cli_env::resolve_limits_cli_env(&ctx.env, &ctx.cancel)?;
+    let child_env = with_grok_path_hints(&routed, options);
     let args: Vec<String> = match options.settings.get("grokRpcArgs").and_then(Value::as_array) {
         Some(a) if !a.is_empty() => {
             a.iter().map(|v| v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string())).collect()
@@ -679,7 +721,8 @@ fn read_grok_cli_quota(
     let mut env = (*ctx.env).clone();
     env.insert("GROK_HOME".into(), home.to_string_lossy().into_owned());
     let command = grok_rpc_command(&env, options);
-    let child_env = with_grok_path_hints(&env, options);
+    let routed = crate::cli_env::resolve_limits_cli_env(&env, &ctx.cancel)?;
+    let child_env = with_grok_path_hints(&routed, options);
     let version = run_quota_command(&command, &["--version"], &child_env, 2000, ctx)?;
     let version = version.trim();
     let major = version.strip_prefix("grok ").and_then(|rest| {
@@ -809,7 +852,7 @@ pub fn fetch_grok_limits(options: &ProbeOptions, ctx: &ProbeContext) -> Result<V
     let updated_at = iso_from_ms(now_ms());
     let credential = resolve_grok_credential(&ctx.env, options);
     let try_rpc = clean_secret(env_value(&ctx.env, "GROK_AUTH").unwrap_or("")).is_empty()
-        && credential.as_ref().is_some_and(|c| c.source.starts_with("auth.json"));
+        && credential.as_ref().is_some_and(|c| !c.wsl && c.source.starts_with("auth.json"));
     if try_rpc && let Some(cred) = &credential {
         match fetch_grok_cli_billing(options, ctx, cred) {
             Ok(reading) => {
@@ -980,6 +1023,17 @@ mod tests {
         );
         let env: Env = [("GROK_BEARER_TOKEN".to_string(), "\"env-token\"".to_string())].into();
         assert_eq!(resolve_grok_credential(&env, &ProbeOptions::default()).unwrap().source, "env");
+    }
+
+    #[test]
+    fn configured_grok_home_wins_over_the_default() {
+        let dir = scratch("home-option");
+        std::fs::write(dir.join("auth.json"), json!({ "https://auth.x.ai::x": { "key": "from-option" } }).to_string())
+            .unwrap();
+        let mut options = ProbeOptions::default();
+        options.settings.insert("grokHome".into(), json!(dir.to_string_lossy()));
+        let credential = resolve_grok_credential(&Env::new(), &options).unwrap();
+        assert_eq!((credential.token.as_str(), credential.wsl), ("from-option", false));
     }
 
     #[test]

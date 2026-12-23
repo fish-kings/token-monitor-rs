@@ -391,6 +391,42 @@ fn credential_resolver(registry: std::sync::Arc<Registry>) -> tm_limits::service
     })
 }
 
+/// `persistClaudeWebCookieRenewal` / `persistStepfunTokenRenewal` /
+/// `accountSlotService.renew`: a credential a probe renewed is stored only
+/// while the store still holds the value that was renewed (a fresh paste
+/// landing mid-flight wins). Writes go to this app's own store only.
+fn credential_renewer() -> tm_limits::provider::CredentialRenewedHook {
+    std::sync::Arc::new(|renewal| {
+        let Some(store) = credential_store() else { return false };
+        let path = match &renewal.account_id {
+            Some(id) => {
+                let field = credential_path(&renewal.provider, &renewal.field)
+                    .and_then(|p| p.segments().last().cloned())
+                    .unwrap_or_default();
+                tm_limits::credentials::CredentialPath::account_field(&renewal.provider, id, &field)
+            }
+            None => credential_path(&renewal.provider, &renewal.field),
+        };
+        let Some(path) = path else { return false };
+        // A Sub2API pair lives inside the stored profile map.
+        if renewal.field == "thirdPartyProfiles" {
+            let Ok(Some(profiles)) = store.read_json(&path) else { return false };
+            let Some(updated) = tm_limits::providers::thirdparty::apply_third_party_renewal(profiles.expose(), renewal)
+            else {
+                return false;
+            };
+            return store.write_json(&path, &tm_limits::credentials::SecretJson::new(updated)).is_ok();
+        }
+        match store.read(&path) {
+            Ok(Some(current)) if current.expose() == renewal.value.expose() => true,
+            Ok(Some(current)) if current.expose() == renewal.previous.expose() => {
+                store.write(&path, &renewal.value).is_ok()
+            }
+            _ => false,
+        }
+    })
+}
+
 impl TokenMonitor {
     /// What the Limits surfaces show (`state.stats.limits`): the multi-device
     /// aggregate (`aggregateLimits`) in a shared sync mode, else this
@@ -452,6 +488,7 @@ impl TokenMonitor {
             env: tm_limits::process_env(),
             resolver: Some(credential_resolver(registry.clone())),
             on_slot_resolved: None,
+            on_credential_renewed: Some(credential_renewer()),
             snapshot_path: crate::settings::shared_data_dir().map(|d| d.join(SNAPSHOT_FILE)),
             initial_demand: Vec::new(),
         });
@@ -477,10 +514,7 @@ impl TokenMonitor {
                                         this.limits.probing = probes.len();
                                         this.limits.refresh.probes = probes;
                                     }
-                                    RuntimeEvent::RetryScheduled { provider, .. } => {
-                                        this.limits.refresh.note_retry(&provider);
-                                        return;
-                                    }
+                                    RuntimeEvent::RetryScheduled { .. } => return,
                                 }
                             }
                         }
@@ -667,11 +701,23 @@ impl TokenMonitor {
     /// A row's refresh button (`accountRefresh.refresh` →
     /// `limits:refresh` with the account scope).
     pub(crate) fn refresh_limit_row(&mut self, row: &present::Account, cx: &mut Context<Self>) {
-        if !self.limits.refresh.begin(row) {
-            return;
-        }
-        if let Some(service) = &self.limits.service {
-            service.refresh(rows::refresh_scope(row), "account-panel");
+        let Some(key) = self.limits.refresh.begin(row) else { return };
+        match &self.limits.service {
+            Some(service) => {
+                // The row repaints from the snapshot the probe publishes; the
+                // reply says whether one is coming (`limitRefreshOutcome`).
+                let reply = service.refresh(rows::refresh_scope(row), "account-panel");
+                cx.spawn(async move |this, cx| {
+                    let outcome = reply.recv().await.ok();
+                    let _ = this.update(cx, |this, cx| {
+                        this.limits.refresh.settle(&key, outcome.as_ref());
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            // `limits runtime is not ready`.
+            None => self.limits.refresh.settle(&key, Some(&tm_limits::service::RefreshOutcome::Unavailable)),
         }
         cx.notify();
     }

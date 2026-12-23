@@ -9,9 +9,8 @@
 //!   `MUSE_WEB_COOKIE`) calls the subscription server action, whose id is
 //!   discovered from the site's Next.js chunks and cached per runtime.
 //!
-//! Not ported: upstream's provider-owned `fetchAccountSlotSnapshot` (default
-//! web-slot key hand-over between the environment cookie and saved slots)
-//! and the Muse-specific source retention in `runtime.js`; saved slots are
+//! The provider-owned `fetchAccountSlotSnapshot` hands the default web-slot
+//! key over between the environment cookie and saved slots; saved slots are
 //! dispatched by the generic slot fetcher, web lane only. Web requests go
 //! out with `redirect: 'manual'`, so an `auth.muse.ai` login redirect reads
 //! as `unauthorized`.
@@ -97,8 +96,13 @@ impl LimitsProvider for MuseLimits {
     }
 
     fn fetch(&self, options: &ProbeOptions, ctx: &ProbeContext) -> Result<Vec<Value>, ProbeError> {
-        // A saved slot carries only a web cookie (`accountSlotWebOnly`).
-        if ctx.slot.as_ref().is_some_and(|s| s.values.is_some()) {
+        // A save-time check validates only the submitted cookie; a saved slot
+        // and a web-only snapshot dispatch carry only a web cookie
+        // (`accountSlotWebOnly`).
+        if ctx.credential_probe
+            || ctx.slot.as_ref().is_some_and(|s| s.values.is_some())
+            || ctx.fetch_deps.get("accountSlotWebOnly") == Some(&Value::Bool(true))
+        {
             return fetch_muse_web_limits(options, ctx).map(|row| vec![row]);
         }
         let has_web = !muse_web_cookie(&ctx.env, &raw_setting(&options.settings, "museWebCookie")).is_empty();
@@ -116,6 +120,96 @@ impl LimitsProvider for MuseLimits {
         };
         Ok(vec![code, web])
     }
+
+    /// `fetchAccountSlotSnapshot`: Muse Web reports no identity, so the
+    /// environment cookie and saved slots hand the default slot key over.
+    fn fetch_account_slot_snapshot(
+        &self,
+        options: &ProbeOptions,
+        ctx: &ProbeContext,
+        collect: &crate::provider::SlotCollect<'_>,
+    ) -> Option<Result<Vec<Value>, ProbeError>> {
+        Some(muse_account_slot_snapshot(options, ctx, collect, self.system_dirs))
+    }
+}
+
+/// `defaultWebSlotKey`: the provisional key of the environment cookie.
+fn default_web_slot_key() -> String {
+    tm_core::limits::util::hash_key(&["muse", "account-slot", "default"])
+}
+
+fn muse_account_slot_snapshot(
+    options: &ProbeOptions,
+    ctx: &ProbeContext,
+    collect: &crate::provider::SlotCollect<'_>,
+    system_dirs: bool,
+) -> Result<Vec<Value>, ProbeError> {
+    let previous_web: Vec<&tm_core::limits::LimitProvider> =
+        options.previous_limits.iter().filter(|r| r.provider == "muse" && r.source == "web").collect();
+    let scoped = options.refresh_scope.as_ref().is_some_and(|s| !s.account_key.is_empty());
+    let default_key = default_web_slot_key();
+    let web_only = || {
+        let mut c = ctx.clone();
+        c.fetch_deps = json!({ "accountSlotWebOnly": true });
+        c
+    };
+    let saved = options.settings.get("museAccountSlots").and_then(Value::as_array).is_some_and(|a| !a.is_empty());
+    if !saved {
+        let mut rows = if scoped { collect(options, &web_only())? } else { collect(options, ctx)? };
+        if scoped || ctx.cancel.is_cancelled() {
+            return Ok(rows);
+        }
+        let web_index = rows.iter().position(|r| r["source"] == "web");
+        let web_ok = web_index.is_some_and(|i| rows[i]["status"] == "ok");
+        let web_live = web_index.is_some_and(|i| rows[i]["removed"] != true);
+        for old in previous_web.iter().filter(|r| !r.account_key.is_empty()) {
+            if old.account_key == default_key && web_live && !web_ok {
+                // Keep the failure on the same identity so its last-good windows remain.
+                if let Some(i) = web_index {
+                    rows[i]["accountKey"] = json!(old.account_key);
+                }
+            } else {
+                let mut removal =
+                    json!({ "provider": "muse", "source": "web", "accountKey": old.account_key, "removed": true });
+                if old.account_key == default_key && web_ok {
+                    removal["replacementAccount"] = json!({ "source": "web" });
+                }
+                rows.push(removal);
+            }
+        }
+        return Ok(rows);
+    }
+    let cli = if scoped { None } else { Some(fetch_muse_code_limits(ctx, system_dirs)?) };
+    let mut web_options = options.clone();
+    web_options.previous_limits.retain(|r| r.source != "cli");
+    let mut web = collect(&web_options, &web_only())?;
+    if !scoped && !ctx.cancel.is_cancelled() && previous_web.iter().any(|r| r.account_key.is_empty()) {
+        match web.iter().position(|r| r["accountKey"] == default_key.as_str() && r["removed"] != true) {
+            Some(i) if web[i]["status"] == "ok" => {
+                web.push(json!({ "provider": "muse", "source": "web", "removed": true,
+                    "replacementAccount": { "accountKey": default_key } }));
+            }
+            // A successful saved cookie cannot replace the environment cookie's quota.
+            Some(i) => web[i]["accountKey"] = json!(""),
+            None => {
+                if muse_web_cookie(&ctx.env, &raw_setting(&options.settings, "museWebCookie")).is_empty() {
+                    web.push(json!({ "provider": "muse", "source": "web", "removed": true }));
+                }
+            }
+        }
+    }
+    let mut rows: Vec<Value> = cli
+        .map(|c| {
+            if c["status"] == "notConfigured" {
+                json!({ "provider": "muse", "source": "cli", "removed": true })
+            } else {
+                c
+            }
+        })
+        .into_iter()
+        .collect();
+    rows.extend(web);
+    Ok(rows)
 }
 
 // ---------------------------------------------------------------------------
@@ -212,7 +306,7 @@ pub fn parse_muse_usage(text: &str) -> Result<MuseUsage, ProbeError> {
 
 /// `runMuseUsageCli`.
 fn run_muse_usage_cli(command: &Path, ctx: &ProbeContext) -> Result<String, ProbeError> {
-    let mut env = (*ctx.env).clone();
+    let mut env = crate::cli_env::resolve_limits_cli_env(&ctx.env, &ctx.cancel)?;
     env.insert("MUSE_NO_AUTO_UPDATE".into(), "1".into());
     let command_text = command.to_string_lossy().into_owned();
     let tmp = std::env::temp_dir();
@@ -755,6 +849,42 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[test]
+    fn slot_snapshot_keeps_the_default_web_key_on_failure() {
+        let ctx = ProbeContext::for_test(Env::new(), FixtureTransport::new());
+        let previous = tm_core::limits::normalize_limit_provider(&json!({ "provider": "muse", "source": "web",
+            "accountKey": default_web_slot_key(), "status": "ok", "windows": [] }))
+        .unwrap();
+        let o = ProbeOptions { previous_limits: vec![previous], ..Default::default() };
+        let failing = |_: &ProbeOptions, _: &ProbeContext| {
+            Ok(vec![
+                json!({ "provider": "muse", "source": "cli", "status": "notConfigured", "windows": [] }),
+                json!({ "provider": "muse", "source": "web", "status": "unauthorized", "windows": [] }),
+            ])
+        };
+        let rows = MuseLimits::without_system_dirs().fetch_account_slot_snapshot(&o, &ctx, &failing).unwrap().unwrap();
+        assert_eq!(rows[1]["accountKey"], default_web_slot_key());
+        let healthy = |_: &ProbeOptions, _: &ProbeContext| {
+            Ok(vec![json!({ "provider": "muse", "source": "web", "status": "ok", "windows": [] })])
+        };
+        let rows = MuseLimits::without_system_dirs().fetch_account_slot_snapshot(&o, &ctx, &healthy).unwrap().unwrap();
+        assert_eq!(rows[1]["removed"], true);
+        assert_eq!(rows[1]["replacementAccount"], json!({ "source": "web" }));
+        // Saved slots: the slots read web only.
+        let mut o = ProbeOptions::default();
+        o.settings.insert("museAccountSlots".into(), json!([{ "id": "a" }]));
+        o.refresh_scope = Some(tm_core::limits::RefreshScope {
+            account_key: "k".into(),
+            ..tm_core::limits::RefreshScope::provider("muse")
+        });
+        let web_only = |_: &ProbeOptions, c: &ProbeContext| {
+            assert_eq!(c.fetch_deps["accountSlotWebOnly"], true);
+            Ok(vec![json!({ "provider": "muse", "source": "web", "accountKey": "k", "status": "ok", "windows": [] })])
+        };
+        let rows = MuseLimits::without_system_dirs().fetch_account_slot_snapshot(&o, &ctx, &web_only).unwrap().unwrap();
+        assert_eq!(rows.len(), 1);
+    }
+
     #[test]
     fn cli_lane_runs_the_launcher() {
         use std::os::unix::fs::PermissionsExt;

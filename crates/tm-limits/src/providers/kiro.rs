@@ -6,10 +6,8 @@
 //! plan-only summary, binary resolution (`TOKEN_MONITOR_KIRO_COMMAND`,
 //! `PATH`, known install locations), and the report parser (plan name,
 //! credits bar/ratio, reset date, bonus credits, overages, managed plans,
-//! signed-out markers).
-//!
-//! Not ported: the login-shell environment resolver
-//! (`resolveLimitsCliEnv`); the probe's own environment is used.
+//! signed-out markers). The child runs under `resolveLimitsCliEnv`
+//! ([`crate::cli_env`]: app / macOS system proxy).
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -67,7 +65,7 @@ impl LimitsProvider for KiroLimits {
         let Some(binary) = existing_kiro_cli(&ctx.env, platform(), &|p: &Path| p.exists()) else {
             return Ok(vec![status_only("notConfigured", now)]);
         };
-        let mut env = (*ctx.env).clone();
+        let mut env = crate::cli_env::resolve_limits_cli_env(&ctx.env, &ctx.cancel)?;
         env.insert("TERM".into(), "xterm-256color".into());
         let mut spawn = |args: &[&str]| {
             run_process(

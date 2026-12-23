@@ -18,6 +18,7 @@ use tm_core::limits::{LimitProvider, RefreshScope};
 use crate::Env;
 use crate::account_slots::{DiscoveredAccount, Values};
 use crate::accounts::AccountDeclaration;
+use crate::credentials::Secret;
 use crate::error::ProbeError;
 use crate::http::{HttpClient, ProbeHttp, Transport};
 use crate::probe::{CancelToken, ProbeObserver};
@@ -95,6 +96,33 @@ pub struct SlotIdentity {
 /// slot's resolved identity (the app writes it back to the slot record).
 pub type SlotResolvedHook = Arc<dyn Fn(&str, &str, &SlotIdentity, &Values) + Send + Sync>;
 
+/// A credential a probe renewed through the provider's own endpoint
+/// (upstream `onClaudeWebCookieRenewed`, `onStepfunTokenRenewed`,
+/// `renewAccountSlotCredential`, `onThirdPartyCredentialsRenewed`). Only
+/// credentials this app stores itself are ever renewed; other tools' files
+/// and keychain items are never written.
+#[derive(Debug, Clone)]
+pub struct CredentialRenewal {
+    pub provider: String,
+    /// The settings key of the credential (`claudeWebCookie`, `stepfunToken`,
+    /// `thirdPartyProfiles`).
+    pub field: String,
+    /// The saved account (managed account or slot) the credential belongs
+    /// to; `None` for the provider-level field.
+    pub account_id: Option<String>,
+    /// The value the probe read (compare-and-swap: a newer paste wins).
+    pub previous: Secret,
+    pub value: Secret,
+    /// Non-secret context (adapter, base URL, profile name).
+    pub context: Value,
+}
+
+/// Persist a [`CredentialRenewal`]; `true` once it is durably stored.
+pub type CredentialRenewedHook = Arc<dyn Fn(&CredentialRenewal) -> bool + Send + Sync>;
+
+/// The generic slot fetcher a provider's slot snapshot wraps (`collect`).
+pub type SlotCollect<'a> = dyn Fn(&ProbeOptions, &ProbeContext) -> Result<Vec<Value>, ProbeError> + 'a;
+
 /// The account a slot dispatch is for (`accountSlotSaved`,
 /// `accountSlotId`, `accountSlotValues`).
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -125,6 +153,13 @@ pub struct ProbeContext {
     /// Provider-owned dispatch dependencies of a discovered account.
     pub fetch_deps: Value,
     pub on_slot_resolved: Option<SlotResolvedHook>,
+    /// Where renewed credentials are persisted (`None`: renewals that need
+    /// persistence are not attempted, like upstream without the callback).
+    pub on_credential_renewed: Option<CredentialRenewedHook>,
+    /// `deps.probe`: a save-time credential check of a draft. Providers then
+    /// read only the drafted credential (never the environment or another
+    /// tool's files) and skip persistent bookkeeping.
+    pub credential_probe: bool,
     observer: Arc<ProbeObserver>,
     transport: Arc<dyn Transport>,
 }
@@ -150,6 +185,8 @@ impl ProbeContext {
             slot: None,
             fetch_deps: Value::Null,
             on_slot_resolved: None,
+            on_credential_renewed: None,
+            credential_probe: false,
             observer,
             transport,
         }
@@ -188,6 +225,23 @@ impl ProbeContext {
     /// into a row (one account of several, a fallback source).
     pub fn note_failure(&self, error: &ProbeError, source: &str, stage: &str) {
         self.observer.failure(error, source, stage);
+    }
+
+    /// Whether renewed credentials can be persisted at all.
+    pub fn can_persist_renewals(&self) -> bool {
+        self.on_credential_renewed.is_some()
+    }
+
+    /// Persist a renewed credential; `false` without a hook or when the
+    /// store refused it (the stored value changed meanwhile).
+    pub fn renew_credential(&self, renewal: &CredentialRenewal) -> bool {
+        self.on_credential_renewed.as_ref().is_some_and(|hook| hook(renewal))
+    }
+
+    /// The saved account id of a slot dispatch (`accountSlotSaved &&
+    /// accountSlotId !== 'environment'`).
+    pub fn saved_slot_id(&self) -> Option<&str> {
+        self.slot.as_ref().filter(|s| s.values.is_some() && s.id != "environment").map(|s| s.id.as_str())
     }
 
     /// A server Retry-After the provider read itself (non-HTTP transports).
@@ -245,6 +299,20 @@ pub trait LimitsProvider: Send + Sync + 'static {
     /// Runs on the runtime thread after a healthy row commits under its own
     /// identity (`commitAcceptedReading`), with the raw probe row.
     fn commit_accepted_reading(&self, _raw: &Value, _row: &LimitProvider, _state: &ProviderRuntimeState) {}
+
+    /// `limits.fetchAccountSlotSnapshot(options, deps, collect)`: a
+    /// provider-owned wrapper around the generic slot fetcher (`collect`) for
+    /// account-slot providers whose device-local lane must not be filed under
+    /// a saved slot (Alibaba and Volcengine CLIs, Muse's environment cookie).
+    /// `None` dispatches `collect` directly.
+    fn fetch_account_slot_snapshot(
+        &self,
+        _options: &ProbeOptions,
+        _ctx: &ProbeContext,
+        _collect: &SlotCollect<'_>,
+    ) -> Option<Result<Vec<Value>, ProbeError>> {
+        None
+    }
 
     /// Keep an identity's last known metadata (account key, names, region,
     /// source) on a transient keyless failure (upstream: WorkBuddy, Alibaba).

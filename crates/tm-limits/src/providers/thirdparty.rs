@@ -16,9 +16,10 @@ use super::group_d_util::{
 };
 use crate::Env;
 use crate::accounts::{AccountDeclaration, AccountField, AccountSource, FieldKind, SourceKind, SourceRelation};
+use crate::credentials::Secret;
 use crate::error::{ProbeError, status_for_http};
 use crate::http::Request;
-use crate::provider::{LimitsProvider, ProbeContext, ProbeOptions};
+use crate::provider::{CredentialRenewal, LimitsProvider, ProbeContext, ProbeOptions};
 
 pub const DEFAULT_QUOTA_PER_UNIT: f64 = 500_000.0;
 const PROVIDER: &str = "thirdparty";
@@ -34,6 +35,7 @@ const NEWAPI_DATA_PATH: &str = "/api/data/self";
 const NEWAPI_ENRICHMENT_DEADLINE_MS: u64 = 10_000;
 const NEWAPI_TOKEN_USAGE_PATH: &str = "/api/usage/token/";
 const SUB2API_ME_PATH: &str = "/api/v1/auth/me";
+const SUB2API_REFRESH_PATH: &str = "/api/v1/auth/refresh";
 const SUB2API_USAGE_STATS_PATH: &str = "/api/v1/usage/stats?period=month";
 const SUB2API_DASHBOARD_STATS_PATH: &str = "/api/v1/usage/dashboard/stats";
 const DEFAULT_CUSTOM_ENDPOINT_PATH: &str = "/user/balance";
@@ -734,13 +736,103 @@ fn enrichment_requests(
     }
 }
 
+/// Sub2API `renewCredentials`: one refresh-token exchange (single-use).
+fn renew_sub2api(account: &ThirdPartyAccount, ctx: &ProbeContext) -> Result<(String, String), ProbeError> {
+    let request = Request::post(format!("{}{SUB2API_REFRESH_PATH}", account.base_url))
+        .header("Accept", "application/json")
+        .header("Content-Type", "application/json")
+        .json_body(&json!({ "refresh_token": account.refresh_token }))
+        .error_on_redirect();
+    let response = ctx.http.send(request)?;
+    if !response.ok() {
+        return Err(ProbeError::new(
+            status_for_http(response.status),
+            format!("Third-party API request failed ({})", response.status),
+        )
+        .with_http_status(response.status));
+    }
+    let payload = response.json()?;
+    let data = sub2api_data(&payload);
+    let access = clean_value(data.and_then(|d| d.get("access_token")));
+    let refresh = clean_value(data.and_then(|d| d.get("refresh_token")));
+    if access.is_empty() || refresh.is_empty() {
+        return Err(ProbeError::unauthorized("Sub2API token refresh returned no usable credentials"));
+    }
+    Ok((access, refresh))
+}
+
+/// `fetchQuotaWithRenewal`: a Sub2API 401 spends the single-use refresh
+/// token only when the renewal can be persisted, and the new pair must be
+/// stored before the quota is retried with it.
+fn fetch_quota_with_renewal(
+    account: &ThirdPartyAccount,
+    ctx: &ProbeContext,
+) -> Result<(Value, Option<ThirdPartyAccount>), ProbeError> {
+    let attempt =
+        |a: &ThirdPartyAccount| request_json(ctx, &format!("{}{}", a.base_url, quota_path(a)), &auth_headers(a), None);
+    let error = match attempt(account) {
+        Ok(payload) => return Ok((payload, None)),
+        Err(error) => error,
+    };
+    let renewable = account.adapter == SUB2API_ADAPTER
+        && error.http_status == Some(401)
+        && !account.refresh_token.is_empty()
+        && ctx.can_persist_renewals();
+    if !renewable {
+        return Err(error);
+    }
+    let (access, refresh) = renew_sub2api(account, ctx)?;
+    let renewal = CredentialRenewal {
+        provider: PROVIDER.into(),
+        field: "thirdPartyProfiles".into(),
+        account_id: None,
+        previous: Secret::new(
+            json!({ "accessToken": account.access_token, "refreshToken": account.refresh_token }).to_string(),
+        ),
+        value: Secret::new(json!({ "accessToken": access, "refreshToken": refresh }).to_string()),
+        context: json!({ "adapter": account.adapter, "accountName": account.name, "baseUrl": account.base_url }),
+    };
+    if !ctx.renew_credential(&renewal) {
+        return Err(ProbeError::unavailable("Sub2API renewed credentials could not be persisted")
+            .with_code("credentialPersistenceFailed"));
+    }
+    let renewed = ThirdPartyAccount { access_token: access, refresh_token: refresh, ..account.clone() };
+    Ok((attempt(&renewed)?, Some(renewed)))
+}
+
+/// `persistThirdPartyCredentialsRenewal` against a stored profile map:
+/// the named profile of the same adapter still holding the renewed pair
+/// takes the new pair; `None` when anything changed meanwhile.
+pub fn apply_third_party_renewal(profiles: &Value, renewal: &CredentialRenewal) -> Option<Value> {
+    let name = renewal.context.get("accountName").and_then(Value::as_str).unwrap_or("").trim();
+    let adapter = renewal.context.get("adapter").and_then(Value::as_str).unwrap_or("");
+    let profile = profiles.get(name).filter(|_| !name.is_empty())?;
+    if profile.get("adapter").and_then(Value::as_str) != Some(adapter) {
+        return None;
+    }
+    let previous: Value = serde_json::from_str(renewal.previous.expose()).ok()?;
+    let next: Value = serde_json::from_str(renewal.value.expose()).ok()?;
+    let text = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+    if text(profile, "accessToken") != text(&previous, "accessToken")
+        || text(profile, "refreshToken") != text(&previous, "refreshToken")
+    {
+        return None;
+    }
+    let mut updated = profile.clone();
+    updated["accessToken"] = next["accessToken"].clone();
+    updated["refreshToken"] = next["refreshToken"].clone();
+    normalize_profile(&updated)?;
+    let mut out = profiles.clone();
+    out[name] = updated;
+    Some(out)
+}
+
 /// `fetchThirdPartyAccount(account, deps)`.
 pub fn fetch_third_party_account(account: &ThirdPartyAccount, ctx: &ProbeContext) -> Result<Value, ProbeError> {
     ctx.cancel.check()?;
     let now = now_ms();
     let updated_at = iso_from_ms(now);
-    let headers = auth_headers(account);
-    let quota_payload = request_json(ctx, &format!("{}{}", account.base_url, quota_path(account)), &headers, None);
+    let quota_payload = fetch_quota_with_renewal(account, ctx);
     let (fallback_key, _) = resolved_account_key(account, None);
     let common = |status: &str| {
         json!({
@@ -748,13 +840,14 @@ pub fn fetch_third_party_account(account: &ThirdPartyAccount, ctx: &ProbeContext
             "accountLabel": account.name, "source": "api", "updatedAt": updated_at, "status": status, "windows": []
         })
     };
-    // Sub2API renewal needs a persistence callback the rewrite does not have
-    // yet, so a 401 stays terminal (upstream without the callback).
-    let payload = match quota_payload {
+    let (payload, renewed) = match quota_payload {
         Ok(p) => p,
         Err(e) if e.is_abort() => return Err(e),
         Err(e) => return Ok(common(e.provider_status().as_str())),
     };
+    // Enrichment and identity use the pair that answered.
+    let account = renewed.as_ref().unwrap_or(account);
+    let headers = auth_headers(account);
     let is_newapi = account.adapter == NEWAPI_ACCOUNT_ADAPTER || account.adapter == NEWAPI_TOKEN_ADAPTER;
     let status_payload = if is_newapi {
         match request_json(ctx, &format!("{}{NEWAPI_STATUS_PATH}", account.base_url), &[], None) {
@@ -825,6 +918,7 @@ pub fn fetch_third_party_limits(options: &ProbeOptions, ctx: &ProbeContext) -> R
 mod tests {
     use super::*;
     use crate::http::{FixtureTransport, Response};
+    use std::sync::Arc;
 
     fn opts(profiles: Value) -> ProbeOptions {
         let mut o = ProbeOptions::default();
@@ -992,6 +1086,69 @@ mod tests {
                 .any(|r| r.url.starts_with("https://s.test/api/v1/usage/stats?period=month"))
         );
         assert_eq!(fetch_third_party_limits(&ProbeOptions::default(), &ctx).unwrap()[0]["status"], "notConfigured");
+    }
+
+    #[test]
+    fn sub2api_renewal_requires_durable_persistence() {
+        let profiles = json!({ "s": { "adapter": "sub2api", "baseUrl": "https://s.test", "accessToken": "old-a", "refreshToken": "old-r" } });
+        let me = "https://s.test/api/v1/auth/me";
+        let refresh = "https://s.test/api/v1/auth/refresh";
+        let fixture = || {
+            let fx = FixtureTransport::new();
+            fx.respond(me, Ok(Response::new(401, vec![], b"{}".to_vec())));
+            fx.respond_json(me, 200, &json!({ "code": 0, "data": { "id": 7, "balance": "1" } }));
+            fx.respond_json(
+                refresh,
+                200,
+                &json!({ "code": 0, "data": { "access_token": "new-a", "refresh_token": "new-r" } }),
+            );
+            fx
+        };
+        // Without a persistence hook a 401 stays terminal and nothing is spent.
+        let fx = fixture();
+        let ctx = ProbeContext::for_test(Env::new(), fx.clone());
+        assert_eq!(fetch_third_party_limits(&opts(profiles.clone()), &ctx).unwrap()[0]["status"], "unauthorized");
+        assert!(fx.requests.lock().unwrap().iter().all(|r| r.url != refresh));
+        // A refused persistence fails the account instead of using the pair.
+        let mut ctx = ProbeContext::for_test(Env::new(), fixture());
+        ctx.on_credential_renewed = Some(Arc::new(|_: &CredentialRenewal| false));
+        assert_eq!(fetch_third_party_limits(&opts(profiles.clone()), &ctx).unwrap()[0]["status"], "unavailable");
+        // A stored pair is swapped and the quota retried with it.
+        let fx = fixture();
+        let stored = Arc::new(std::sync::Mutex::new(profiles.clone()));
+        let sink = stored.clone();
+        let mut ctx = ProbeContext::for_test(Env::new(), fx.clone());
+        ctx.on_credential_renewed = Some(Arc::new(move |r: &CredentialRenewal| {
+            let mut guard = sink.lock().unwrap();
+            match apply_third_party_renewal(&guard, r) {
+                Some(next) => {
+                    *guard = next;
+                    true
+                }
+                None => false,
+            }
+        }));
+        let rows = fetch_third_party_limits(&opts(profiles), &ctx).unwrap();
+        assert_eq!(rows[0]["status"], "ok");
+        assert_eq!(stored.lock().unwrap()["s"]["accessToken"], "new-a");
+        let reqs = fx.requests.lock().unwrap();
+        let refresh_req = reqs.iter().find(|r| r.url == refresh).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(refresh_req.body.as_ref().unwrap()).unwrap(),
+            json!({ "refresh_token": "old-r" })
+        );
+        assert!(reqs.iter().rfind(|r| r.url == me).unwrap().headers.iter().any(|(_, v)| v == "Bearer new-a"));
+        // A pair changed meanwhile is not overwritten.
+        let changed = json!({ "s": { "adapter": "sub2api", "baseUrl": "https://s.test", "accessToken": "pasted", "refreshToken": "x" } });
+        let renewal = CredentialRenewal {
+            provider: PROVIDER.into(),
+            field: "thirdPartyProfiles".into(),
+            account_id: None,
+            previous: Secret::new(json!({ "accessToken": "old-a", "refreshToken": "old-r" }).to_string()),
+            value: Secret::new(json!({ "accessToken": "n", "refreshToken": "n" }).to_string()),
+            context: json!({ "adapter": "sub2api", "accountName": "s" }),
+        };
+        assert!(apply_third_party_renewal(&changed, &renewal).is_none());
     }
 
     #[test]

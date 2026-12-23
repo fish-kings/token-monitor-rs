@@ -6,8 +6,8 @@
 //! subscription-usage fallback, host fallback (`api.` then `app.`) with
 //! classified-error precedence, and the discovered Droid account.
 //!
-//! Not ported: the credential-probe (`deps.probe`) distinction, which only
-//! the settings panel's draft check uses.
+//! A credential probe (`ctx.credential_probe`, upstream `deps.probe`) reads
+//! only the drafted `factoryApiKey`.
 
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -468,7 +468,12 @@ pub fn fetch_factory_with_token(ctx: &ProbeContext, token: &str, source: &str, n
 
 /// `fetchFactoryLimits(options, deps)`.
 pub fn fetch_factory_limits(options: &ProbeOptions, ctx: &ProbeContext, now: i64) -> Result<Value, ProbeError> {
-    let key = factory_env_api_key(options, &ctx.env);
+    // A draft probe cannot be authenticated by the environment or Droid file.
+    let key = if ctx.credential_probe {
+        clean_secret_str(&options.text("factoryApiKey"))
+    } else {
+        factory_env_api_key(options, &ctx.env)
+    };
     if !key.is_empty() {
         return fetch_factory_with_token(ctx, &key, "api", now);
     }
@@ -603,6 +608,21 @@ mod tests {
         assert_eq!((p.status.as_str(), p.source.as_str(), p.plan_label.as_str()), ("ok", "api", "Team"));
         let windows: Vec<(&str, Option<f64>)> = p.windows.iter().map(|w| (w.label.as_str(), w.used_percent)).collect();
         assert_eq!(windows, vec![("Standard", Some(25.0)), ("Premium", Some(50.0))]);
+    }
+
+    #[test]
+    fn credential_probe_reads_only_the_draft_key() {
+        let (_dir, mut env) = home("probe", Some(b"FACTORY_API_KEY=file-key\n"));
+        env.insert("FACTORY_API_KEY".into(), "env-key".into());
+        let t = FixtureTransport::new();
+        let mut ctx = ProbeContext::for_test(env, t.clone());
+        ctx.credential_probe = true;
+        let row = fetch_factory_limits(&options(""), &ctx, 0).unwrap();
+        assert_eq!(row["status"], "notConfigured");
+        assert!(t.requests.lock().unwrap().is_empty());
+        let _ = fetch_factory_limits(&options(" 'draft-key' "), &ctx, 0);
+        let requests = t.requests.lock().unwrap();
+        assert!(requests[0].headers.iter().any(|(_, v)| v.contains("draft-key")));
     }
 
     #[test]

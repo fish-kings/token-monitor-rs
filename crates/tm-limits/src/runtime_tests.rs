@@ -66,6 +66,7 @@ impl Harness {
                 Effect::Dispatch(d) => self.dispatches.push(*d),
                 Effect::Update { snapshot, .. } => self.last = snapshot,
                 Effect::Event(ev) => self.events.push(ev),
+                Effect::Settled { .. } => {}
             }
         }
     }
@@ -570,6 +571,7 @@ fn service_publishes_snapshots_from_worker_threads() {
         env: Env::new(),
         resolver: None,
         on_slot_resolved: None,
+        on_credential_renewed: None,
         snapshot_path: None,
         initial_demand: vec!["test".into()],
     });

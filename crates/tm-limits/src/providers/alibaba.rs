@@ -154,7 +154,19 @@ impl LimitsProvider for AlibabaLimits {
     }
 
     fn fetch(&self, options: &ProbeOptions, ctx: &ProbeContext) -> Result<Vec<Value>, ProbeError> {
-        fetch_alibaba_limits(options, ctx, false)
+        fetch_alibaba_limits(options, ctx, ctx.credential_probe)
+    }
+
+    /// `fetchAccountSlotSnapshot`: the Bailian CLI login is read once for
+    /// the device, never under a saved Cookie slot; the slots read the web
+    /// lane.
+    fn fetch_account_slot_snapshot(
+        &self,
+        options: &ProbeOptions,
+        ctx: &ProbeContext,
+        collect: &crate::provider::SlotCollect<'_>,
+    ) -> Option<Result<Vec<Value>, ProbeError>> {
+        Some(alibaba_account_slot_snapshot(options, ctx, collect))
     }
 
     fn preserve_transient_metadata(&self) -> bool {
@@ -166,6 +178,62 @@ impl LimitsProvider for AlibabaLimits {
         let s = |k: &str| row.get(k).and_then(Value::as_str).unwrap_or("").to_string();
         Some(format!("{}:{}", s("accountKey"), s("region")))
     }
+}
+
+fn alibaba_account_slot_snapshot(
+    options: &ProbeOptions,
+    ctx: &ProbeContext,
+    collect: &crate::provider::SlotCollect<'_>,
+) -> Result<Vec<Value>, ProbeError> {
+    if ctx.credential_probe {
+        return collect(options, ctx);
+    }
+    let (cli_previous, other_previous): (Vec<tm_core::limits::LimitProvider>, Vec<tm_core::limits::LimitProvider>) =
+        options.previous_limits.iter().cloned().partition(|r| r.source == "cli");
+    let cli_previous: Vec<tm_core::limits::LimitProvider> =
+        cli_previous.into_iter().filter(|r| r.provider == "alibaba").collect();
+    let scope = options.refresh_scope.as_ref().filter(|s| s.provider == "alibaba");
+    let local_options = match scope.filter(|s| !s.region.is_empty()) {
+        Some(s) => with_setting(options, "alibabaVariant", &s.region, None),
+        None => options.clone(),
+    };
+    let unproven = scope.is_some_and(|s| {
+        !s.account_key.is_empty() && !cli_previous.iter().any(|r| tm_core::limits::scope::row_matches_scope(r, s))
+    });
+    if unproven {
+        return collect(&with_setting(options, "alibabaLane", "web", Some(other_previous)), ctx);
+    }
+    if !has_saved_slots(options, "alibabaAccountSlots") {
+        return collect(&local_options, ctx);
+    }
+    let local =
+        fetch_alibaba_limits(&with_setting(&local_options, "alibabaLane", "cli", Some(cli_previous)), ctx, false)?;
+    let mut rows: Vec<Value> = local
+        .into_iter()
+        .filter(|r| r["removed"] == true || (r["source"] == "cli" && r["status"] != "notConfigured"))
+        .collect();
+    rows.extend(collect(&with_setting(options, "alibabaLane", "web", Some(other_previous)), ctx)?);
+    Ok(rows)
+}
+
+/// `options.<id>AccountSlots?.length`.
+fn has_saved_slots(options: &ProbeOptions, key: &str) -> bool {
+    options.settings.get(key).and_then(Value::as_array).is_some_and(|a| !a.is_empty())
+}
+
+/// The options with `key` set and `previousLimits` replaced.
+fn with_setting(
+    options: &ProbeOptions,
+    key: &str,
+    value: &str,
+    previous: Option<Vec<tm_core::limits::LimitProvider>>,
+) -> ProbeOptions {
+    let mut next = options.clone();
+    next.settings.insert(key.into(), Value::String(value.into()));
+    if let Some(previous) = previous {
+        next.previous_limits = previous;
+    }
+    next
 }
 
 // ---------------------------------------------------------------------------
@@ -1045,7 +1113,8 @@ enum CliResult {
 
 fn fetch_bailian_cli(ctx: &ProbeContext, variant: &Variant) -> Result<Option<CliResult>, ProbeError> {
     let Some(command) = existing_bailian_cli(&ctx.env) else { return Ok(None) };
-    let mut env = cli_environment(&ctx.env, variant);
+    let routed = crate::cli_env::resolve_limits_cli_env(&ctx.env, &ctx.cancel)?;
+    let mut env = cli_environment(&routed, variant);
     let command_dir = command.parent().map(Path::to_path_buf).unwrap_or_default();
     let delimiter = if cfg!(windows) { ";" } else { ":" };
     let absolute: Vec<&str> = env
@@ -1548,6 +1617,47 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[test]
+    fn slot_snapshot_routes_lanes() {
+        let ctx = ProbeContext::for_test(Env::new(), FixtureTransport::new());
+        let seen = std::sync::Mutex::new(Vec::new());
+        let collect = |o: &ProbeOptions, _: &ProbeContext| {
+            seen.lock()
+                .unwrap()
+                .push((setting_raw(&o.settings, "alibabaLane"), setting_raw(&o.settings, "alibabaVariant")));
+            Ok(vec![
+                json!({ "provider": "alibaba", "source": "web", "accountKey": "w", "status": "ok", "windows": [] }),
+            ])
+        };
+        let provider = AlibabaLimits;
+        // A scope naming an account the CLI never proved reads only the web lane.
+        let o = ProbeOptions {
+            refresh_scope: Some(tm_core::limits::RefreshScope {
+                account_key: "w".into(),
+                region: "intl".into(),
+                ..tm_core::limits::RefreshScope::provider("alibaba")
+            }),
+            ..Default::default()
+        };
+        provider.fetch_account_slot_snapshot(&o, &ctx, &collect).unwrap().unwrap();
+        assert_eq!(seen.lock().unwrap().last().unwrap().0, "web");
+        // No saved slots: the local options (scope region as the variant).
+        let o = ProbeOptions {
+            refresh_scope: Some(tm_core::limits::RefreshScope {
+                region: "intl".into(),
+                ..tm_core::limits::RefreshScope::provider("alibaba")
+            }),
+            ..Default::default()
+        };
+        provider.fetch_account_slot_snapshot(&o, &ctx, &collect).unwrap().unwrap();
+        assert_eq!(seen.lock().unwrap().last().unwrap(), &(String::new(), "intl".to_string()));
+        // A credential probe goes straight to the generic fetcher.
+        let mut probe_ctx = ctx.clone();
+        probe_ctx.credential_probe = true;
+        provider.fetch_account_slot_snapshot(&ProbeOptions::default(), &probe_ctx, &collect).unwrap().unwrap();
+        assert_eq!(seen.lock().unwrap().len(), 3);
+    }
+
     #[test]
     fn cli_lane_sums_active_seats() {
         use std::os::unix::fs::PermissionsExt;

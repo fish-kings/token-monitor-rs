@@ -10,6 +10,7 @@
 
 pub mod account_slots;
 pub mod accounts;
+pub mod cli_env;
 pub mod codex_forecast;
 pub mod collector;
 pub mod credentials;

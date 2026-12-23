@@ -16,9 +16,12 @@ use crate::Env;
 use crate::collector::{PROVIDER_CLEANUP_GRACE_MS, probe_limit_provider, provider_physical_bound_ms};
 use crate::error::ProbeError;
 use crate::probe::ProbeObserver;
-use crate::provider::{ProbeContext, ProviderRuntimeState, SlotResolvedHook};
+use crate::provider::{CredentialRenewedHook, ProbeContext, ProviderRuntimeState, SlotResolvedHook};
 use crate::registry::Registry;
-use crate::runtime::{DispatchRequest, Effect, LimitsConfig, LimitsRuntime, ProbeOutcome, RuntimeDeps, RuntimeEvent};
+use crate::runtime::{
+    DispatchRequest, Effect, IntentResult, LimitsConfig, LimitsRuntime, ProbeOutcome, QueueResult, RuntimeDeps,
+    RuntimeEvent,
+};
 
 /// Resolves the config a dispatch reads (upstream `resolveConfigSnapshot`):
 /// called on the worker thread with the dispatch scope and the settings,
@@ -33,8 +36,65 @@ pub enum LimitsUpdate {
     Event(RuntimeEvent),
 }
 
+/// What a user-started refresh came to (upstream `limitRefreshOutcome`):
+/// whether a new reading is coming and, if not, why.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RefreshOutcome {
+    /// The probe ran (or a newer refresh of the row stands for it).
+    Ok,
+    /// The provider asked us to back off until `retry_at` (ISO).
+    Cooldown { retry_at: String },
+    /// The runtime is stopped, paused or the provider is off.
+    Unavailable,
+    /// The probe itself threw.
+    Failed { error: String },
+}
+
+impl RefreshOutcome {
+    /// `limitRefreshOutcome(result)` for one settled intent.
+    pub fn from_intent(result: &IntentResult) -> Self {
+        if result.superseded && result.reason == "disabled" {
+            return RefreshOutcome::Unavailable;
+        }
+        if result.superseded {
+            return RefreshOutcome::Ok;
+        }
+        match &result.error {
+            Some(error) => RefreshOutcome::Failed { error: error.clone() },
+            None => RefreshOutcome::Ok,
+        }
+    }
+
+    /// The immediate answer of a request that queued nothing.
+    fn from_queue(result: &QueueResult) -> Option<Self> {
+        match result {
+            QueueResult::Queued => None,
+            QueueResult::Deferred { retry_at, .. } => Some(RefreshOutcome::Cooldown { retry_at: retry_at.clone() }),
+            QueueResult::Disabled | QueueResult::Paused => Some(RefreshOutcome::Unavailable),
+        }
+    }
+
+    pub fn is_ok(&self) -> bool {
+        matches!(self, RefreshOutcome::Ok)
+    }
+}
+
+/// The reply half of [`LimitsService::refresh`].
+pub type RefreshReply = async_channel::Receiver<RefreshOutcome>;
+
+/// A refresh waiting for its queued intents to settle.
+struct PendingReply {
+    sequences: Vec<u64>,
+    /// Provider-scoped requests answer with their one intent's outcome; a
+    /// full refresh answers `Ok` once every provider settled (upstream
+    /// resolves it with the snapshot).
+    whole: bool,
+    outcome: Option<RefreshOutcome>,
+    tx: async_channel::Sender<RefreshOutcome>,
+}
+
 enum Command {
-    Refresh(RefreshScope, String),
+    Refresh(RefreshScope, String, Option<async_channel::Sender<RefreshOutcome>>),
     Clear(RefreshScope, String),
     Reconfigure(Box<LimitsConfig>),
     Demand(String, bool),
@@ -50,6 +110,8 @@ pub struct ServiceOptions {
     pub env: Env,
     pub resolver: Option<ConfigResolver>,
     pub on_slot_resolved: Option<SlotResolvedHook>,
+    /// Persists credentials a probe renewed (this app's own store only).
+    pub on_credential_renewed: Option<CredentialRenewedHook>,
     /// Where the last snapshot is kept between sessions (an `rs-` file in
     /// the data dir); it seeds retention on the next start.
     pub snapshot_path: Option<PathBuf>,
@@ -99,8 +161,13 @@ impl LimitsService {
     }
 
     /// `refresh(scope, reason)`; an empty provider refreshes everything.
-    pub fn refresh(&self, scope: RefreshScope, reason: &str) {
-        let _ = self.tx.send(Command::Refresh(scope, reason.to_string()));
+    /// The returned channel yields one [`RefreshOutcome`] once the request
+    /// settles (dropping it is fine); it closes without a value when the
+    /// service stops first.
+    pub fn refresh(&self, scope: RefreshScope, reason: &str) -> RefreshReply {
+        let (tx, rx) = async_channel::bounded(1);
+        let _ = self.tx.send(Command::Refresh(scope, reason.to_string(), Some(tx)));
+        rx
     }
 
     pub fn clear(&self, scope: RefreshScope, reason: &str) {
@@ -133,8 +200,16 @@ fn run(
     worker_tx: Sender<Command>,
     updates: async_channel::Sender<LimitsUpdate>,
 ) {
-    let ServiceOptions { registry, mut config, env, resolver, on_slot_resolved, snapshot_path, initial_demand } =
-        options;
+    let ServiceOptions {
+        registry,
+        mut config,
+        env,
+        resolver,
+        on_slot_resolved,
+        on_credential_renewed,
+        snapshot_path,
+        initial_demand,
+    } = options;
     if config.previous_limits.is_none() {
         config.previous_limits = snapshot_path.as_deref().and_then(load_snapshot);
     }
@@ -145,11 +220,14 @@ fn run(
     let mut demands: std::collections::BTreeSet<String> = initial_demand.into_iter().collect();
     runtime.set_demand(!demands.is_empty());
     runtime.start();
-    let worker = Worker { registry, env, resolver, on_slot_resolved, runtime_state, tx: worker_tx };
+    let worker =
+        Worker { registry, env, resolver, on_slot_resolved, on_credential_renewed, runtime_state, tx: worker_tx };
+    let mut replies: Vec<PendingReply> = Vec::new();
     loop {
         // Effects first, so the first snapshot goes out before any wait.
         for effect in runtime.take_effects() {
             match effect {
+                Effect::Settled { sequence, result } => settle_replies(&mut replies, sequence, &result),
                 Effect::Dispatch(request) => worker.spawn(*request),
                 Effect::Update { snapshot, .. } => {
                     if let Some(path) = &snapshot_path {
@@ -171,8 +249,27 @@ fn run(
                 runtime.stop();
                 break;
             }
-            Ok(Command::Refresh(scope, reason)) => {
-                runtime.refresh(&scope, &reason);
+            Ok(Command::Refresh(scope, reason, reply)) => {
+                let before = runtime.last_sequence();
+                let results = runtime.refresh(&scope, &reason);
+                if let Some(tx) = reply {
+                    let sequences: Vec<u64> = (before + 1..=runtime.last_sequence()).collect();
+                    let whole = scope.provider.trim().is_empty();
+                    let immediate = if whole {
+                        sequences.is_empty().then_some(RefreshOutcome::Ok)
+                    } else {
+                        results
+                            .first()
+                            .and_then(RefreshOutcome::from_queue)
+                            .or(sequences.is_empty().then_some(RefreshOutcome::Unavailable))
+                    };
+                    match immediate {
+                        Some(outcome) => {
+                            let _ = tx.try_send(outcome);
+                        }
+                        None => replies.push(PendingReply { sequences, whole, outcome: None, tx }),
+                    }
+                }
             }
             Ok(Command::Clear(scope, reason)) => runtime.clear(&scope, &reason),
             Ok(Command::Reconfigure(config)) => runtime.reconfigure(*config),
@@ -192,11 +289,30 @@ fn run(
     }
 }
 
+/// Record a settled intent; answer every request whose intents all settled.
+/// Settlements produced while the request was queued (a superseded
+/// predecessor) never match, since sequences are assigned on queueing.
+fn settle_replies(replies: &mut Vec<PendingReply>, sequence: u64, result: &IntentResult) {
+    replies.retain_mut(|reply| {
+        let Some(index) = reply.sequences.iter().position(|s| *s == sequence) else { return true };
+        reply.sequences.remove(index);
+        if !reply.whole {
+            reply.outcome = Some(RefreshOutcome::from_intent(result));
+        }
+        if !reply.sequences.is_empty() {
+            return true;
+        }
+        let _ = reply.tx.try_send(reply.outcome.take().unwrap_or(RefreshOutcome::Ok));
+        false
+    });
+}
+
 struct Worker {
     registry: Arc<Registry>,
     env: Arc<Env>,
     resolver: Option<ConfigResolver>,
     on_slot_resolved: Option<SlotResolvedHook>,
+    on_credential_renewed: Option<CredentialRenewedHook>,
     runtime_state: ProviderRuntimeState,
     tx: Sender<Command>,
 }
@@ -208,6 +324,7 @@ impl Worker {
         let env = self.env.clone();
         let resolver = self.resolver.clone();
         let on_slot_resolved = self.on_slot_resolved.clone();
+        let on_credential_renewed = self.on_credential_renewed.clone();
         let runtime_state = self.runtime_state.clone();
         let tx = self.tx.clone();
         let spawned = std::thread::Builder::new().name(format!("limits-{}", request.provider)).spawn(move || {
@@ -228,6 +345,7 @@ impl Worker {
                     ctx.scope = scope.clone();
                     ctx.runtime_state = runtime_state.clone();
                     ctx.on_slot_resolved = on_slot_resolved.clone();
+                    ctx.on_credential_renewed = on_credential_renewed.clone();
                     ctx
                 };
                 let mut ctx = build(deadline_ms);
@@ -250,5 +368,82 @@ impl Worker {
                 ProbeOutcome::error(ProbeError::unavailable("could not start a probe thread")),
             ));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::providers::fake::FakeProvider;
+
+    fn service(fake: Arc<FakeProvider>, resolver: Option<ConfigResolver>) -> LimitsService {
+        let registry = Arc::new(Registry::new(vec![fake]).unwrap());
+        LimitsService::start(ServiceOptions {
+            registry,
+            config: LimitsConfig::default(),
+            env: Env::new(),
+            resolver,
+            on_slot_resolved: None,
+            on_credential_renewed: None,
+            snapshot_path: None,
+            initial_demand: vec!["test".into()],
+        })
+    }
+
+    fn wait(reply: &RefreshReply) -> Option<RefreshOutcome> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            match reply.try_recv() {
+                Ok(outcome) => return Some(outcome),
+                Err(async_channel::TryRecvError::Closed) => return None,
+                Err(async_channel::TryRecvError::Empty) => std::thread::sleep(Duration::from_millis(10)),
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn refresh_reply_reports_each_outcome() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let failing = Arc::new(AtomicBool::new(false));
+        let flag = failing.clone();
+        // A thrown dispatch error (here the config snapshot) is `failed`; a
+        // provider error becomes a status row like upstream's collector.
+        let resolver: ConfigResolver =
+            Arc::new(
+                move |_, settings| {
+                    if flag.load(Ordering::SeqCst) { Err(ProbeError::unavailable("boom")) } else { Ok(settings) }
+                },
+            );
+        let fake = FakeProvider::new("deepseek").into_arc();
+        fake.push(Ok(vec![FakeProvider::ok_row("deepseek", "a", 10.0)]));
+        let service = service(fake, Some(resolver));
+        assert_eq!(
+            wait(&service.refresh(RefreshScope::provider("deepseek"), "account-panel")),
+            Some(RefreshOutcome::Ok)
+        );
+        failing.store(true, Ordering::SeqCst);
+        assert_eq!(
+            wait(&service.refresh(RefreshScope::provider("deepseek"), "account-panel")),
+            Some(RefreshOutcome::Failed { error: "boom".into() })
+        );
+        // The failure put the lane into backoff: a non-manual refresh is deferred.
+        match wait(&service.refresh(RefreshScope::provider("deepseek"), "interval")) {
+            Some(RefreshOutcome::Cooldown { retry_at }) => assert!(!retry_at.is_empty()),
+            other => panic!("expected cooldown, got {other:?}"),
+        }
+        assert_eq!(
+            wait(&service.refresh(RefreshScope::provider("kimi"), "account-panel")),
+            Some(RefreshOutcome::Unavailable)
+        );
+        assert_eq!(wait(&service.refresh(RefreshScope::default(), "manual")), Some(RefreshOutcome::Ok));
+    }
+
+    #[test]
+    fn outcome_mapping_follows_limit_refresh_outcome() {
+        let superseded = IntentResult { superseded: true, reason: "superseded".into(), error: Some("aborted".into()) };
+        assert_eq!(RefreshOutcome::from_intent(&superseded), RefreshOutcome::Ok);
+        let disabled = IntentResult { superseded: true, reason: "disabled".into(), error: None };
+        assert_eq!(RefreshOutcome::from_intent(&disabled), RefreshOutcome::Unavailable);
     }
 }

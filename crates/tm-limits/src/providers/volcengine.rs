@@ -153,6 +153,29 @@ impl LimitsProvider for VolcengineLimits {
         fetch_volcengine_limits(options, ctx, now_ms(), runner)
     }
 
+    /// `fetchAccountSlotSnapshot`: the arkcli login is read once for the
+    /// device; saved slots read the API lanes.
+    fn fetch_account_slot_snapshot(
+        &self,
+        options: &ProbeOptions,
+        ctx: &ProbeContext,
+        collect: &crate::provider::SlotCollect<'_>,
+    ) -> Option<Result<Vec<Value>, ProbeError>> {
+        if ctx.credential_probe || !has_saved_slots(options, "volcengineAccountSlots") {
+            return Some(collect(options, ctx));
+        }
+        let run = || -> Result<Vec<Value>, ProbeError> {
+            let local = self.fetch(&with_setting(options, "volcengineLane", "cli", None), ctx)?;
+            let previous: Vec<tm_core::limits::LimitProvider> =
+                options.previous_limits.iter().filter(|r| r.source != "cli").cloned().collect();
+            let mut rows: Vec<Value> =
+                local.into_iter().filter(|r| r["source"] == "cli" || r["removed"] == true).collect();
+            rows.extend(collect(&with_setting(options, "volcengineLane", "api", Some(previous)), ctx)?);
+            Ok(rows)
+        };
+        Some(run())
+    }
+
     fn account_slot_keys(&self, values: &Values) -> Vec<String> {
         account_slot_keys(values, &Env::new())
     }
@@ -166,6 +189,26 @@ impl LimitsProvider for VolcengineLimits {
             _ => false,
         }
     }
+}
+
+/// `options.<id>AccountSlots?.length`.
+fn has_saved_slots(options: &ProbeOptions, key: &str) -> bool {
+    options.settings.get(key).and_then(Value::as_array).is_some_and(|a| !a.is_empty())
+}
+
+/// The options with `key` set and `previousLimits` replaced.
+fn with_setting(
+    options: &ProbeOptions,
+    key: &str,
+    value: &str,
+    previous: Option<Vec<tm_core::limits::LimitProvider>>,
+) -> ProbeOptions {
+    let mut next = options.clone();
+    next.settings.insert(key.into(), Value::String(value.into()));
+    if let Some(previous) = previous {
+        next.previous_limits = previous;
+    }
+    next
 }
 
 // ---------------------------------------------------------------------------
@@ -1159,7 +1202,7 @@ pub fn resolve_arkcli_command(env: &Env) -> String {
 /// `runArkcli`: one shell-free, non-interactive CLI run; raw output never
 /// reaches logs or errors.
 pub fn run_arkcli(args: &[&str], ctx: &ProbeContext) -> Result<Value, ProbeError> {
-    let mut env = (*ctx.env).clone();
+    let mut env = crate::cli_env::resolve_limits_cli_env(&ctx.env, &ctx.cancel)?;
     env.insert("ARKCLI_NO_UPDATE_NOTIFIER".into(), "1".into());
     env.insert("ARKCLI_CALLER_TYPE".into(), "ai_agent".into());
     env.insert("ARKCLI_CALLER_NAME".into(), "token-monitor".into());
@@ -1588,6 +1631,31 @@ mod tests {
         );
         assert_eq!((rows[1].account_label.as_str(), rows[1].status.as_str()), ("Agent Plan", "unauthorized"));
         assert!(!fixtures.requests.lock().unwrap().iter().any(|r| r.url == VOLCENGINE_AGENT_PLAN_URL));
+    }
+
+    #[test]
+    fn slot_snapshot_reads_arkcli_once_and_slots_via_api() {
+        let provider = VolcengineLimits::with_arkcli(Box::new(|_, _| {
+            Err(ProbeError::not_configured("no arkcli").with_code("ENOENT"))
+        }));
+        let ctx = ProbeContext::for_test(Env::new(), FixtureTransport::new());
+        let seen = std::sync::Mutex::new(Vec::new());
+        let collect = |o: &ProbeOptions, _: &ProbeContext| {
+            seen.lock().unwrap().push(o.text("volcengineLane"));
+            Ok(vec![
+                json!({ "provider": "volcengine", "source": "api", "accountKey": "slot", "status": "ok", "windows": [] }),
+            ])
+        };
+        // No saved slots: the generic fetcher answers alone.
+        let rows = provider.fetch_account_slot_snapshot(&ProbeOptions::default(), &ctx, &collect).unwrap().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(seen.lock().unwrap().as_slice(), [""]);
+        let mut o = ProbeOptions::default();
+        o.settings.insert("volcengineAccountSlots".into(), json!([{ "id": "s1" }]));
+        let rows = provider.fetch_account_slot_snapshot(&o, &ctx, &collect).unwrap().unwrap();
+        assert_eq!(seen.lock().unwrap().last().map(String::as_str), Some("api"));
+        assert!(rows.iter().all(|r| r["source"] == "cli" || r["source"] == "api"));
+        assert_eq!(rows.last().unwrap()["accountKey"], "slot");
     }
 
     #[test]

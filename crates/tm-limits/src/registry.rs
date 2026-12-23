@@ -87,7 +87,8 @@ impl Registry {
         let provider = self.get(id)?;
         let decl = provider.declaration();
         Some(if decl.account_slots && !decl.account_slot_owner {
-            fetch_account_slots(provider.as_ref(), options, ctx)
+            let collect = |o: &ProbeOptions, c: &ProbeContext| fetch_account_slots(provider.as_ref(), o, c);
+            provider.fetch_account_slot_snapshot(options, ctx, &collect).unwrap_or_else(|| collect(options, ctx))
         } else {
             provider.fetch(options, ctx)
         })

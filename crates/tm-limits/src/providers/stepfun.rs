@@ -6,11 +6,10 @@
 //! half is spent on a new access half through the passport endpoint and the
 //! quota request is retried once, exactly as upstream does.
 //!
-//! Upstream persists a renewed token through `onStepfunTokenRenewed` (slot
-//! credential rotation). That hook is not in the Rust runtime yet, so the
-//! renewal is used for the current probe only; since StepFun does not rotate
-//! the refresh half, the next poll simply refreshes again (upstream's
-//! agent behaviour).
+//! A renewed token is persisted into this app's own credential store
+//! (`ctx.on_credential_renewed`, upstream `onStepfunTokenRenewed` /
+//! `renewAccountSlotCredential` for a saved slot) only while the store still
+//! holds the token that was refreshed.
 
 use std::sync::OnceLock;
 
@@ -20,9 +19,10 @@ use tm_core::limits::util::{hash_key, iso_from_ms, number_or_null};
 
 use super::group_a_util::{base64url_decode, first_raw, has_control, raw_setting, status_row};
 use crate::accounts::{AccountDeclaration, AccountField, AccountSource, FormField, SourceKind, SourceRelation};
+use crate::credentials::Secret;
 use crate::error::{ProbeError, status_for_http};
 use crate::http::{BROWSER_USER_AGENT, Request};
-use crate::provider::{LimitsProvider, ProbeContext, ProbeOptions};
+use crate::provider::{CredentialRenewal, LimitsProvider, ProbeContext, ProbeOptions};
 
 pub const RATE_URL: &str = "https://platform.stepfun.com/api/step.openapi.devcenter.Dashboard/QueryStepPlanRateLimit";
 pub const PLAN_URL: &str = "https://platform.stepfun.com/api/step.openapi.devcenter.Dashboard/GetStepPlanStatus";
@@ -274,14 +274,28 @@ fn request_json(ctx: &ProbeContext, url: &str, token: &str, timeout_ms: Option<u
     response.json().map_err(|_| ProbeError::unavailable("Invalid StepFun response"))
 }
 
-/// `queryRateLimit`: windows plus the token that worked.
-fn query_rate_limit(ctx: &ProbeContext, token: &str) -> Result<(Vec<Value>, String), ProbeError> {
+/// `queryRateLimit`: windows plus the token that worked. Only a successful
+/// retry reports the rotation (`onStepfunTokenRenewed` /
+/// `renewAccountSlotCredential`); a rotation that cannot be stored costs one
+/// extra refresh on the next poll.
+fn query_rate_limit(ctx: &ProbeContext, token: &str, raw: &str) -> Result<(Vec<Value>, String), ProbeError> {
     let attempt = |t: &str| request_json(ctx, RATE_URL, t, None).and_then(|body| parse_stepfun_usage(&body));
     match attempt(token) {
         Ok(windows) => Ok((windows, token.to_string())),
         Err(error) if error.status == LimitStatus::Unauthorized.as_str() => {
             let Some(renewed) = refresh_stepfun_token(token, ctx)? else { return Err(error) };
             let windows = attempt(&renewed)?;
+            // Stored values may be the pasted cookie header; the store
+            // compares against what it holds.
+            let previous = if !raw.is_empty() && stepfun_token(&crate::Env::new(), raw) == token { raw } else { token };
+            ctx.renew_credential(&CredentialRenewal {
+                provider: "stepfun".into(),
+                field: "stepfunToken".into(),
+                account_id: ctx.saved_slot_id().map(str::to_string),
+                previous: Secret::new(previous),
+                value: Secret::new(renewed.clone()),
+                context: Value::Null,
+            });
             Ok((windows, renewed))
         }
         Err(error) => Err(error),
@@ -291,11 +305,12 @@ fn query_rate_limit(ctx: &ProbeContext, token: &str) -> Result<(Vec<Value>, Stri
 /// `fetchStepfunLimits`.
 pub fn fetch_stepfun_limits(options: &ProbeOptions, ctx: &ProbeContext) -> Result<Value, ProbeError> {
     let base = json!({ "source": "web" });
-    let token = stepfun_token(&ctx.env, &raw_setting(&options.settings, "stepfunToken"));
+    let raw = raw_setting(&options.settings, "stepfunToken");
+    let token = stepfun_token(&ctx.env, &raw);
     if token.is_empty() {
         return Ok(status_row("stepfun", LimitStatus::NotConfigured, base));
     }
-    match query_rate_limit(ctx, &token) {
+    match query_rate_limit(ctx, &token, raw.trim()) {
         Ok((windows, effective)) => {
             let mut label = String::new();
             match request_json(ctx, PLAN_URL, &effective, Some(PLAN_TIMEOUT_MS)) {
@@ -446,6 +461,31 @@ mod tests {
         assert!(header(&reqs[3], "Cookie").contains(&fresh));
         // The identity follows the refresh half.
         assert_eq!(row.account_key, hash_key(&["stepfun", &jwt("device-id")]));
+        drop(reqs);
+
+        // The rotation is persisted (into this app's store) with the stored
+        // raw value as the compare-and-swap expectation.
+        let f = FixtureTransport::new();
+        f.respond(RATE_URL, fail(401));
+        f.respond_json(RATE_URL, 200, &quota());
+        f.respond_json(
+            REFRESH_URL,
+            200,
+            &json!({ "accessToken": { "raw": fresh_access }, "refreshToken": { "raw": jwt("device-id") } }),
+        );
+        let renewals: Arc<std::sync::Mutex<Vec<CredentialRenewal>>> = Arc::default();
+        let sink = renewals.clone();
+        let mut ctx = ProbeContext::for_test(Env::new(), f);
+        ctx.on_credential_renewed = Some(Arc::new(move |r: &CredentialRenewal| {
+            sink.lock().unwrap().push(r.clone());
+            true
+        }));
+        let raw = format!("Oasis-Token={stale}; Oasis-Webid=device");
+        fetch_stepfun_limits(&options(&raw), &ctx).unwrap();
+        let renewals = renewals.lock().unwrap();
+        assert_eq!(renewals.len(), 1);
+        assert_eq!((renewals[0].field.as_str(), renewals[0].account_id.as_deref()), ("stepfunToken", None));
+        assert_eq!((renewals[0].previous.expose(), renewals[0].value.expose()), (raw.as_str(), fresh.as_str()));
     }
 
     #[test]
