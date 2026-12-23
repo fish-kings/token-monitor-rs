@@ -9,6 +9,7 @@ pub mod models;
 pub mod projects;
 pub mod sessions;
 pub mod status;
+pub mod subscriptions;
 pub mod tools;
 pub mod trends;
 
@@ -88,8 +89,8 @@ impl View {
             | View::Devices
             | View::Limits
             | View::Trends
+            | View::Subscriptions
             | View::Status => None,
-            View::Subscriptions => Some("M8"),
         }
     }
 }
@@ -109,7 +110,7 @@ impl TokenMonitor {
             View::Devices => self.render_devices(cx),
             View::Trends => self.render_trends(cx),
             View::Limits => self.render_limits(cx),
-            View::Subscriptions => self.render_placeholder(self.view).into_any_element(),
+            View::Subscriptions => self.render_subscriptions(cx),
             View::Status => self.render_status(cx),
         }
     }

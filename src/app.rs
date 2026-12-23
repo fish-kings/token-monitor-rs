@@ -116,6 +116,8 @@ pub struct TokenMonitor {
     pub(crate) viewport_width: f32,
     /// The in-window Dashboard (M8a, `src/dashboard/`).
     pub(crate) dashboard: crate::dashboard::DashboardState,
+    /// M8c: manual subscription records (`src/subscriptions/`).
+    pub(crate) subscriptions: crate::subscriptions::SubscriptionsState,
 }
 
 /// `normalizePeriodTabOrder`: unique known ids, at least three (else the
@@ -217,6 +219,7 @@ impl TokenMonitor {
             update_card: Default::default(),
             viewport_width: 340.,
             dashboard: crate::dashboard::DashboardState::default(),
+            subscriptions: Default::default(),
         };
         this.sync_shell_settings();
         this.ensure_visible_period();
@@ -874,7 +877,11 @@ impl TokenMonitor {
             .h(px(30.))
             .flex()
             .items_center()
-            .when(!self.settings_open, |el| el.child(tabs_el))
+            // M8c: the Subscriptions view's MONTH / YEAR / TOTAL scope tabs.
+            .when(!self.settings_open && self.view == View::Subscriptions, |el| {
+                el.child(self.render_subscription_scope_tabs(cx))
+            })
+            .when(!self.settings_open && self.view != View::Subscriptions, |el| el.child(tabs_el))
             .when(self.period_menu_open && !self.settings_open && !custom_mode, |el| {
                 el.child(self.render_period_menu(cx))
             })
@@ -1099,19 +1106,6 @@ impl TokenMonitor {
                     )
                     .children(actions),
             )
-    }
-
-    pub(crate) fn render_placeholder(&self, view: View) -> impl IntoElement + use<> {
-        div()
-            .flex_1()
-            .pt(px(12.))
-            .flex()
-            .flex_col()
-            .gap(px(6.))
-            .text_size(ts(11.))
-            .text_color(theme::muted())
-            .child(format!("The {} view has not been ported yet.", view.label()))
-            .child(format!("Planned for milestone {} (see docs/PORTING_PLAN.md).", view.milestone().unwrap_or("")))
     }
 
     // ---------------------------------------------------------------- footer
@@ -1456,8 +1450,15 @@ impl Render for TokenMonitor {
         }
         let body: AnyElement =
             if self.settings_open { self.render_settings_panel(cx) } else { self.render_view_body(cx) };
-        let total =
-            (!self.settings_open && self.view_shows_total()).then(|| self.render_total(window, cx).into_any_element());
+        let total = (!self.settings_open && self.view_shows_total()).then(|| {
+            // M8c: the Subscriptions hero takes the TOTAL TOKENS panel's place.
+            if self.view == View::Subscriptions {
+                self.render_subscriptions_total(cx)
+            } else {
+                self.render_total(window, cx).into_any_element()
+            }
+        });
+        let subscription_sheet = self.render_subscription_sheet(window, cx);
         let back_row = (!self.settings_open && self.view != View::Home && self.home_return_visible)
             .then(|| self.render_back_row(cx).into_any_element());
         let titlebar = self.render_titlebar(window, cx).into_any_element();
@@ -1494,6 +1495,7 @@ impl Render for TokenMonitor {
             .children(back_row)
             .child(body)
             .child(footer)
+            .children(subscription_sheet)
             .child(
                 // `.actions-hotspot`: the top-right corner reveals the window buttons.
                 div().id("actions-hotspot").absolute().top_0().right_0().w(px(14.)).h(px(12.)).on_hover(cx.listener(

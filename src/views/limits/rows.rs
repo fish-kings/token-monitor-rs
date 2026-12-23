@@ -72,6 +72,8 @@ pub(crate) struct HeadModel {
     /// The ✓ on the account this device's Codex is signed into
     /// (`showActiveBadge`, `providers/codex/accountControl.js activeControl`).
     pub active: bool,
+    /// M8c `decoratePlanWithSubscription`: the plan label's subscription card.
+    pub subscription: Vec<super::nodes::Entry>,
 }
 
 /// `.limit-row` (or `.limit-account-row`).
@@ -155,6 +157,8 @@ pub(crate) struct Build<'a> {
     pub can_refresh: bool,
     /// The active Codex account key (read-only; `codexActiveAccount`).
     pub active_codex: Option<String>,
+    /// M8c: recorded subscriptions for the plan-cell hover card.
+    pub subscriptions: Option<&'a crate::subscriptions::limits_card::SubscriptionCards>,
 }
 
 fn rgba(hex: u32) -> Rgba {
@@ -274,7 +278,9 @@ impl Build<'_> {
         let meta =
             (!o.hide_meta && (p.status == LimitStatus::Ok || p.stale)).then(|| self.meta(p)).filter(|m| !m.is_empty());
         let refresh = (meta.is_some() && self.can_refresh && self.remote_device(p).is_none()).then(|| p.clone());
+        let subscription = self.subscriptions.map(|c| c.for_row(p, !o.account_row)).unwrap_or_default();
         HeadModel {
+            subscription,
             mark,
             title,
             meta,
@@ -343,7 +349,9 @@ impl Build<'_> {
         let mut row = RowModel::new(format!("group:{id}"), color);
         row.group = true;
         row.stale = providers.iter().any(|p| p.stale);
+        let drawn: Vec<&tm_core::limits::model::LimitProvider> = providers.iter().map(|p| &p.row).collect();
         row.head = Some(HeadModel {
+            subscription: self.subscriptions.map(|c| c.for_group_header(id, &drawn)).unwrap_or_default(),
             mark: Some(Mark { id: mark_id.unwrap_or_else(|| id.to_string()), color }),
             title: provider_label(id).to_string(),
             meta: None,
@@ -608,6 +616,7 @@ impl Build<'_> {
             Windows { items, single_column: false }
         };
         let head = |title: String, ghost_title: bool, meta: bool| HeadModel {
+            subscription: Vec::new(),
             mark: (!ghost_title).then(|| Mark { id: id.to_string(), color }),
             title,
             meta: None,
@@ -881,16 +890,27 @@ fn head_node(head: &HeadModel, id: &str, group: &SharedString, stale: bool, ctx:
             div().flex().flex_col().flex_1().min_w_0().gap(px(2.)).when(has_title, |el| el.child(name)).children(meta),
         )
         .when(!head.plan.is_empty(), |el| {
-            el.child(
-                div()
-                    .flex_none()
-                    .max_w(relative(0.42))
-                    .truncate()
-                    .text_size(theme::ts(10.))
-                    .line_height(theme::ts(12.))
-                    .text_color(theme::muted())
-                    .child(head.plan.clone()),
-            )
+            let plan = div()
+                .id(SharedString::from(format!("{id}-plan")))
+                .flex_none()
+                .max_w(relative(0.42))
+                .truncate()
+                .text_size(theme::ts(10.))
+                .line_height(theme::ts(12.))
+                .text_color(theme::muted())
+                .child(head.plan.clone());
+            // M8c `decoratePlanWithSubscription`: a recorded subscription's
+            // card opens over the plan label (`.subscription-plan-trigger`).
+            if head.subscription.is_empty() {
+                el.child(plan)
+            } else {
+                el.child(super::render::with_tooltip(
+                    plan.hover(|s| s.text_color(theme::text())),
+                    head.subscription.clone(),
+                    None,
+                    false,
+                ))
+            }
         })
         .into_any_element()
 }
@@ -1101,6 +1121,7 @@ mod tests {
             sync_active: false,
             can_refresh: true,
             active_codex: Some("b".into()),
+            subscriptions: None,
         };
         let a = account(json!({ "provider": "codex", "status": "ok", "accountKey": "a", "accountEmail": "a@x.co",
             "windows": [{ "kind": "weekly", "usedPercent": 40 }] }));

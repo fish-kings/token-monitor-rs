@@ -17,6 +17,7 @@ pub mod projects;
 pub mod ranges;
 pub mod session_live;
 pub mod sessions;
+pub mod subscription;
 pub mod theme_presets;
 pub mod usage;
 

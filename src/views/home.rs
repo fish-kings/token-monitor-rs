@@ -2,9 +2,10 @@
 //! functions in `renderer/app.js`, `homeOverview.js` and
 //! `homeModulePreferences.js`; styles under `.home-panel` / `.home-module`).
 //!
-//! Ported modules: Tools, Models, Sessions, Devices, Limits and Trends
-//! (`home_heatmap.rs`). Subscriptions (M8c) and plugin modules are skipped
-//! until their data exists; their place in the saved order is kept.
+//! Ported modules: Tools, Models, Sessions, Devices, Limits, Trends
+//! (`home_heatmap.rs`) and Subscriptions (M8c, `views/subscriptions.rs`).
+//! Plugin modules are skipped until their data exists; their place in the
+//! saved order is kept.
 
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -280,7 +281,10 @@ impl TokenMonitor {
                 "device" => Some(self.home_device_module(loading, cx)),
                 "limits" => Some(self.home_limits_module(loading, cx)),
                 "trends" => Some(self.home_trends_module(loading, cx)),
-                // Subscriptions (M8c) is not ported yet.
+                // M8c `renderHomeSubscriptionsModule`: nothing until a record exists.
+                "subscriptions" => self.render_home_subscriptions(3, cx).map(|(meta, body)| {
+                    self.home_module_shell("subscriptions", "home.subscriptions", View::Subscriptions, Some(meta), body, cx)
+                }),
                 _ => None,
             };
             modules.extend(module);

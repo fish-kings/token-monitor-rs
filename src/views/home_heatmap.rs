@@ -602,11 +602,7 @@ impl TokenMonitor {
                 .child(t("home.enableHistory"))
                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                     cx.stop_propagation();
-                    this.view_menu_open = false;
-                    this.settings_open = true;
-                    this.open_settings_panel(window, cx);
-                    this.settings_panel.expanded = Some(crate::settings_panel::Section::Collection);
-                    cx.notify();
+                    this.open_trend_collection_settings(window, cx);
                 }))
                 .into_any_element()
         });

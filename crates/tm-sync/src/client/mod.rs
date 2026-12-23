@@ -15,6 +15,7 @@ pub mod fixed_ranges;
 pub mod project_pages;
 pub mod scheduler;
 pub mod stream;
+pub mod subscriptions;
 pub mod title_negotiator;
 pub mod uploader;
 

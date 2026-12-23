@@ -7,7 +7,8 @@
 //! forecast `limits/forecast.rs`; account order `limits/order.rs`; the
 //! settings the view honours `limits/prefs.rs`.
 //!
-//! Left out: the subscription hover card on plan cells (B5, M8) and the
+//! The plan cells carry the subscription hover card (M8c,
+//! `subscriptions/limits_card.rs`). Left out: the
 //! Codex account switch control (C2; the active-account ✓ belongs to the
 //! Codex active-account work).
 
@@ -619,6 +620,8 @@ impl TokenMonitor {
         if ids.is_empty() {
             return empty_message(t(if self.limits.received { "home.noLimits" } else { "home.limitsInitializing" }));
         }
+        // M8c: the plan-cell subscription hover card's inputs.
+        let subscription_cards = self.subscription_cards();
         let build = rows::Build {
             cx: nodes::Ctx {
                 prefs: &prefs,
@@ -635,6 +638,7 @@ impl TokenMonitor {
                 &self.displayed_limits().providers,
             ),
             can_refresh: self.limits.service.is_some() || std::env::var_os("TOKEN_MONITOR_LIMITS_FIXTURE").is_some(),
+            subscriptions: subscription_cards.as_ref(),
         };
         let shapes = self.limits.shapes().clone();
         let models: Vec<(String, rows::RowModel)> = ids

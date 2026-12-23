@@ -21,6 +21,7 @@ mod overview;
 mod panel;
 pub mod settings;
 mod skyline;
+pub(crate) mod subscriptions;
 mod topology;
 mod trends;
 mod ui;
@@ -416,10 +417,9 @@ impl TokenMonitor {
         self.dashboard_live_velocity(self.token_rate_burn())
     }
 
-    /// The Subscriptions tab (`subscriptionsView.js`, M8c). Empty until that
-    /// package fills it in.
-    pub(crate) fn render_dashboard_subscriptions(&mut self, _cx: &mut Context<Self>) -> Option<AnyElement> {
-        None
+    /// The Subscriptions tab (`subscriptionsView.js`, M8c: `subscriptions.rs`).
+    pub(crate) fn render_dashboard_subscriptions(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        Some(self.render_dashboard_subscriptions_tab(window, cx))
     }
 
     /// `#dashShell`
@@ -431,7 +431,7 @@ impl TokenMonitor {
             Tab::Activity => self.render_dashboard_overview(window, cx),
             Tab::Trends => self.render_dashboard_trends(window, cx),
             Tab::Subscriptions => {
-                self.render_dashboard_subscriptions(cx).unwrap_or_else(|| div().flex_1().into_any_element())
+                self.render_dashboard_subscriptions(window, cx).unwrap_or_else(|| div().flex_1().into_any_element())
             }
         };
         let background = crate::shell::background_layer(
@@ -479,6 +479,8 @@ impl TokenMonitor {
                 ),
             )
             .children(self.render_dashboard_overlays(window, cx))
+            // M8c `subscriptionsDrawer.js`: the shared editor as a drawer.
+            .children(self.render_subscription_sheet(window, cx))
             .into_any_element()
     }
 

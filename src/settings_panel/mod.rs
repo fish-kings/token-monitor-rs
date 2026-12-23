@@ -3,7 +3,7 @@
 //!
 //! Collapsible section cards, one open at a time (`setSettingsSectionExpanded`),
 //! each with its icon, title and a summary on the right. Sections whose
-//! features arrive in later milestones (Window, Subscriptions) and Plugins
+//! features arrive in later milestones and Plugins
 //! (not ported) are not rendered.
 
 pub mod appearance;
@@ -34,18 +34,21 @@ pub enum Section {
     Appearance,
     Collection,
     Limits,
+    /// M8c (`src/subscriptions/settings_section.rs`).
+    Subscriptions,
     Sync,
 }
 
 impl Section {
     /// Upstream order (`SETTINGS_SECTION_IDS`, rendered sections only).
-    const ALL: [Section; 7] = [
+    const ALL: [Section; 8] = [
         Section::General,
         Section::Main,
         Section::Window,
         Section::Appearance,
         Section::Collection,
         Section::Limits,
+        Section::Subscriptions,
         Section::Sync,
     ];
 
@@ -58,6 +61,7 @@ impl Section {
             Section::Appearance => "appearance",
             Section::Collection => "tools",
             Section::Limits => "limits",
+            Section::Subscriptions => "subscriptions",
             Section::Sync => "sync",
         }
     }
@@ -70,6 +74,7 @@ impl Section {
             Section::Appearance => "settings.appearance.title",
             Section::Collection => "settings.sections.collection",
             Section::Limits => "settings.limits.title",
+            Section::Subscriptions => "settings.subscriptions.title",
             Section::Sync => "settings.sync.title",
         }
     }
@@ -83,6 +88,7 @@ impl Section {
             Section::Appearance => "appearance",
             Section::Collection => "collection",
             Section::Limits => "limits",
+            Section::Subscriptions => "subscriptions",
             Section::Sync => "sync",
         }
     }
@@ -222,6 +228,7 @@ impl TokenMonitor {
                 )
             }
             Section::Limits => self.limits_settings_summary(),
+            Section::Subscriptions => self.subscriptions_settings_summary().into(),
             Section::Sync => self.sync_settings_summary(),
         }
     }
@@ -328,6 +335,7 @@ impl TokenMonitor {
                 Section::Appearance => div().child(self.render_appearance_section(cx)),
                 Section::Collection => self.render_collection_section(cx),
                 Section::Limits => self.render_limits_section(cx),
+                Section::Subscriptions => div().child(self.render_subscriptions_settings_section(cx)),
                 Section::Sync => self.render_sync_section(cx),
             };
             // `.settings-section-details-inner`

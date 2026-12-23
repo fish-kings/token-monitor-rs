@@ -356,6 +356,17 @@ impl TokenMonitor {
     }
 
     /// (Re)start the runtime for the saved mode (`applyHubMode`).
+    /// M8c: the transport the shared subscription list uses right now.
+    pub(crate) fn subscription_source(&self) -> crate::subscriptions::store::Source {
+        use crate::subscriptions::store::Source;
+        match &self.sync.runtime {
+            Some(Runtime::Client { endpoint, .. }) => Source::Remote(endpoint.clone()),
+            Some(Runtime::Host { handle, demo_path: None, .. }) => Source::Embedded(handle.clone()),
+            Some(Runtime::Icloud(started)) if started.temp_root.is_none() => Source::Icloud(started.runtime.clone()),
+            _ => Source::Unavailable,
+        }
+    }
+
     pub(crate) fn start_sync(&mut self, cx: &mut Context<Self>) {
         if let Some(runtime) = self.sync.runtime.take() {
             runtime.shutdown();
@@ -488,6 +499,8 @@ impl TokenMonitor {
             }
             SyncEvent::Stats(stats) => {
                 self.notify_sync_content_stats(&stats, cx);
+                // M8c `maybeAdoptSharedSubscriptionRevision`.
+                self.subscriptions_on_stats(&stats, cx);
                 self.sync.hub_stats = Some(stats);
                 crate::diagnostics::note_hub_stats();
                 self.recompose_sync_stats();
@@ -530,6 +543,7 @@ impl TokenMonitor {
                 crate::diagnostics::note_hub_stats();
                 self.publish_local_device(false);
                 self.recompose_sync_stats();
+                self.refresh_subscriptions(true, cx);
             }
             SyncEvent::HostFailed { code, message } => {
                 self.sync.host.starting = false;
@@ -541,6 +555,7 @@ impl TokenMonitor {
                 let ctx = content::context("client", &endpoint.url, endpoint.secret.as_deref(), &device);
                 self.set_sync_content_context(ctx, cx);
                 self.start_client(endpoint, cx);
+                self.refresh_subscriptions(true, cx);
             }
             SyncEvent::HostSecret(secret) => self.sync.host_secret = Some(secret),
             SyncEvent::ContentStatus { status, message } => {
@@ -565,10 +580,13 @@ impl TokenMonitor {
                     crate::diagnostics::note_hub_stats();
                 }
                 self.publish_local_device(false);
+                self.refresh_subscriptions(true, cx);
             }
             SyncEvent::IcloudStatus(status) => {
                 self.sync.stream_connected = status.state == "available";
                 self.sync.icloud = Some(*status);
+                // M8c `receiveCloud`: a reconciliation may have found a newer list.
+                self.subscriptions_on_icloud(cx);
             }
             SyncEvent::RetiredPublished(retired) => {
                 let before = self.settings.sync.icloud_retired_device_ids.len();

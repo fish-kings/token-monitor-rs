@@ -16,6 +16,7 @@ mod service_status;
 mod settings;
 mod settings_panel;
 mod shell;
+mod subscriptions;
 mod sync;
 mod theme;
 mod ui;

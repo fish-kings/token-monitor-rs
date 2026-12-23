@@ -367,20 +367,13 @@ pub fn valid_deletion_document(
 }
 
 /// Normalizes one subscription entry (`normalizeSubscription`); `None`
-/// rejects the snapshot. The full subscription model arrives with M8.
+/// rejects the snapshot.
 pub type SubscriptionNormalizer = fn(&Value) -> Option<Value>;
 
-/// The default normalizer: an object with a clean `id`, credential-shaped
-/// keys removed, otherwise kept verbatim.
+/// The default normalizer: upstream `icloudSync.js` calls the shared
+/// `normalizeSubscription(entry)` without a currency API.
 pub fn default_subscription_normalizer(entry: &Value) -> Option<Value> {
-    entry.as_object()?;
-    let id = clean_id(entry.get("id"), 512);
-    if id.is_empty() {
-        return None;
-    }
-    let mut out = strip_sensitive(entry);
-    out["id"] = json!(id);
-    Some(out)
+    tm_core::subscription::normalize_subscription(entry, tm_core::subscription::Fx::Bare)
 }
 
 /// A validated subscription snapshot (`validSubscriptionDocument`).
