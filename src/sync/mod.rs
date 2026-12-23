@@ -1309,7 +1309,10 @@ impl TokenMonitor {
         let paged = if kind.is_range() {
             has_revisions
         } else {
-            stats.pointer(&format!("/sessionDetailsOmitted/{}", kind.id())).and_then(Value::as_f64).is_some_and(|n| n > 0.0)
+            stats
+                .pointer(&format!("/sessionDetailsOmitted/{}", kind.id()))
+                .and_then(Value::as_f64)
+                .is_some_and(|n| n > 0.0)
                 && has_revisions
         };
         paged && !matches!(&self.sync.range_resolution, Some((_, Some(_))))

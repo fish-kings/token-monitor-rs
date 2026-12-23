@@ -343,7 +343,7 @@ impl TokenMonitor {
     /// `#dashVelocity` (`renderVelocity`).
     fn render_dashboard_velocity(&mut self, o: &Overview, cx: &mut Context<Self>) -> AnyElement {
         let vel = self.dashboard_live_rate().unwrap_or_default();
-        let burn = self.dashboard.rate_burn;
+        let burn = self.token_rate_burn();
         let live = vel.has_sample && !vel.idle;
         let unit = |b: bool| t(if b { "edgeDock.rate.burnUnit" } else { "edgeDock.rate.speedUnit" });
         let running = o.running;
@@ -448,10 +448,11 @@ impl TokenMonitor {
                                     .cursor_pointer()
                                     .hover(|s| s.bg(alpha(theme::overlay_rgb(), 0.07)))
                                     .when(!live, |el| el.opacity(0.68))
-                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                        this.dashboard.rate_burn = !this.dashboard.rate_burn;
-                                        cx.notify();
-                                    }))
+                                    // `els.velocityFigure` click saves `tokenRateMode`
+                                    // (dashboard.js:5655), shared with every surface.
+                                    .on_click(
+                                        cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_token_rate_mode(cx)),
+                                    )
                                     .child(
                                         div()
                                             .font_family(theme::display_font())
@@ -633,8 +634,7 @@ impl TokenMonitor {
         let span = weeks.saturating_sub(1).max(1) as f32;
         let column_alpha: Vec<f32> =
             (0..weeks).map(|col| super::motion::heat_cell(&col.to_string(), col as f32 / span)).collect();
-        let entry_alpha: Vec<f32> =
-            cells.iter().map(|c| column_alpha.get(c.col).copied().unwrap_or(1.)).collect();
+        let entry_alpha: Vec<f32> = cells.iter().map(|c| column_alpha.get(c.col).copied().unwrap_or(1.)).collect();
         let months = heat.month_labels.clone();
         let gap = 3f32;
         let hovered = self.dashboard.hover.as_ref().and_then(|(k, _)| k.strip_prefix("heat:").map(str::to_string));

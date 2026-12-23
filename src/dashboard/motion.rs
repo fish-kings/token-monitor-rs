@@ -204,8 +204,14 @@ pub fn list(list_key: &str, keys: &[String]) -> Vec<RowMotion> {
         .map(|(i, key)| {
             let id = format!("{list_key}/{key}");
             let slot = old_tops.get(i).copied().unwrap_or_else(|| old_tops.last().copied().unwrap_or(0.) + pitch);
-            let known = old_keys.iter().any(|k| k == key);
-            if known {
+            let old_index = old_keys.iter().position(|k| k == key);
+            if let Some(old) = old_index {
+                // Seed a row's first slide at its recorded old top.
+                if let Some(old_top) = old_tops.get(old).copied() {
+                    TWEENS.with(|t| {
+                        t.borrow_mut().entry(format!("slide:{id}")).or_insert_with(|| Tween::settled(old_top));
+                    });
+                }
                 RowMotion { offset: slide(&id, slot), opacity: 1. }
             } else {
                 // A new row has no old top: it settles where it lands.

@@ -125,8 +125,6 @@ pub struct DashboardState {
     pub kline: bool,
     pub trend_metric: Metric,
     pub heatmap_metric: Metric,
-    /// `state.rateMode`: `speed` (tok/s) or `burn` (TPM).
-    pub rate_burn: bool,
     /// `state.breakdownMode`: `both` | `client` | `model`.
     pub breakdown_mode: &'static str,
     pub breakdown_metric: Metric,
@@ -191,7 +189,6 @@ impl Default for DashboardState {
             kline: false,
             trend_metric: Metric::Tokens,
             heatmap_metric: Metric::Cost,
-            rate_burn: false,
             breakdown_mode: "both",
             breakdown_metric: Metric::Tokens,
             work_mode: "sessions",
@@ -411,11 +408,11 @@ impl TokenMonitor {
         self.range_fallback.get(&kind)
     }
 
-    /// Live Velocity input (`desktopLiveRates`). The live token rate is M8d;
-    /// until it lands there is no sample and the card shows its waiting
-    /// state like upstream before the first sample.
+    /// Live Velocity input (`desktopLiveRates`): the shared live token rate
+    /// (`dashboard_live_velocity`) in the saved `tokenRateMode`
+    /// (`state.rateMode`, dashboard.js:5366).
     pub(crate) fn dashboard_live_rate(&self) -> Option<model_velocity::Velocity> {
-        self.dashboard_live_velocity(self.dashboard.rate_burn)
+        self.dashboard_live_velocity(self.token_rate_burn())
     }
 
     /// The 3D stage view (`activitySkyline3d.js`, M8b). Empty until that
