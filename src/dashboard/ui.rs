@@ -13,6 +13,8 @@ pub enum SegSize {
     Md,
     /// `.seg--sm`: 10px, `3px 8px`.
     Sm,
+    /// `.seg--sm.seg--xs`: 9.5px, `2px 7px`.
+    Xs,
 }
 
 type ClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
@@ -48,6 +50,7 @@ pub fn seg(id: impl Into<ElementId>, items: Vec<SegItem>, size: SegSize) -> Stat
     let (font, py, px_) = match size {
         SegSize::Md => (11., 4., 10.),
         SegSize::Sm => (10., 3., 8.),
+        SegSize::Xs => (9.5, 2., 7.),
     };
     let id: ElementId = id.into();
     let key = format!("{id:?}");

@@ -2,9 +2,9 @@
 //! functions in `renderer/app.js`, `homeOverview.js` and
 //! `homeModulePreferences.js`; styles under `.home-panel` / `.home-module`).
 //!
-//! Ported modules: Tools, Models, Sessions, Devices. Limits (M5), Trends'
-//! activity heatmap, Subscriptions (M8) and plugin modules are skipped until
-//! their data exists; their place in the saved order is kept.
+//! Ported modules: Tools, Models, Sessions, Devices, Limits and Trends
+//! (`home_heatmap.rs`). Subscriptions (M8c) and plugin modules are skipped
+//! until their data exists; their place in the saved order is kept.
 
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -24,6 +24,8 @@ use crate::views::devices::{local_device, now_ms, you_badge};
 
 #[path = "home_limits.rs"]
 mod home_limits;
+#[path = "home_heatmap.rs"]
+mod home_heatmap;
 
 const KNOWN_MODULES: [&str; 7] = ["limits", "tool", "model", "session", "device", "trends", "subscriptions"];
 /// `HOME_GHOST_ROWS`.
@@ -277,8 +279,8 @@ impl TokenMonitor {
                 "session" => Some(self.home_session_module(loading, cx)),
                 "device" => Some(self.home_device_module(loading, cx)),
                 "limits" => Some(self.home_limits_module(loading, cx)),
-                // Limits (M5), Trends' heatmap and Subscriptions (M8) are not
-                // ported yet.
+                "trends" => Some(self.home_trends_module(loading, cx)),
+                // Subscriptions (M8c) is not ported yet.
                 _ => None,
             };
             modules.extend(module);
@@ -317,6 +319,22 @@ impl TokenMonitor {
         title: &'static str,
         view: View,
         meta: Option<String>,
+        body: impl IntoElement,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        self.home_module_shell_with(kind, title, view, meta, None, body, cx)
+    }
+
+    /// `homeModuleShell` with an action after the meta (the Trends module's
+    /// `.home-module-empty-action`).
+    #[allow(clippy::too_many_arguments)]
+    fn home_module_shell_with(
+        &self,
+        kind: &'static str,
+        title: &'static str,
+        view: View,
+        meta: Option<String>,
+        action: Option<AnyElement>,
         body: impl IntoElement,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -374,6 +392,7 @@ impl TokenMonitor {
                                         .child(meta),
                                 )
                             })
+                            .children(action)
                             .child(
                                 svg()
                                     .path(view.icon())

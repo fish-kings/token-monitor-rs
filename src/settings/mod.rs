@@ -59,6 +59,12 @@ pub struct Settings {
     pub hidden_home_modules: String,
     /// `homeModuleCounts`, already normalized (`normalizeHomeModuleCounts`).
     pub home_module_counts: [(&'static str, usize); 4],
+    /// `heatmapMetric`: the Home activity heatmap colours by `cost` or `tokens`.
+    pub heatmap_metric: String,
+    /// `homeActiveDaysWindow`: `all` | `year`.
+    pub home_active_days_window: String,
+    /// `showExactHomeTrendTokens`: exact tokens in the Home trend tooltip.
+    pub show_exact_home_trend_tokens: bool,
     /// `language`: `auto` or a locale code.
     pub language: String,
     /// `currency`: a `tm_core::currency` code.
@@ -204,6 +210,9 @@ impl Default for Settings {
             home_module_order: DEFAULT_HOME_MODULE_ORDER.into(),
             hidden_home_modules: DEFAULT_HIDDEN_HOME_MODULES.into(),
             home_module_counts: HOME_MODULE_COUNT_DEFAULTS,
+            heatmap_metric: "cost".into(),
+            home_active_days_window: "all".into(),
+            show_exact_home_trend_tokens: false,
             language: defaults::LANGUAGE.into(),
             currency: defaults::CURRENCY.into(),
             currency_rates: Map::new(),
@@ -357,6 +366,18 @@ impl Settings {
             settings.hidden_home_modules = hidden;
         }
         settings.home_module_counts = normalize_home_module_counts(saved.get("homeModuleCounts"));
+        // `normalizeHeatmapMetric` / `activeDaysWindow` / `parseBoolean`.
+        if let Some(metric) = saved.get("heatmapMetric").and_then(Value::as_str).map(str::trim)
+            && (metric == "cost" || metric == "tokens")
+        {
+            settings.heatmap_metric = metric.into();
+        }
+        if let Some(window) = saved.get("homeActiveDaysWindow").and_then(Value::as_str).map(str::trim)
+            && (window == "all" || window == "year")
+        {
+            settings.home_active_days_window = window.into();
+        }
+        settings.show_exact_home_trend_tokens = bool_of("showExactHomeTrendTokens") == Some(true);
         settings.language = crate::i18n::normalize_language(str_of("language").unwrap_or("auto")).to_string();
         settings.currency = tm_core::currency::normalize(str_of("currency").unwrap_or("USD")).to_string();
         settings.currency_rates = saved
@@ -524,6 +545,9 @@ impl Settings {
         out.insert("showToolIcons".into(), json!(self.show_tool_icons));
         out.insert("homeModuleOrder".into(), json!(self.home_module_order));
         out.insert("hiddenHomeModules".into(), json!(self.hidden_home_modules));
+        out.insert("heatmapMetric".into(), json!(self.heatmap_metric));
+        out.insert("homeActiveDaysWindow".into(), json!(self.home_active_days_window));
+        out.insert("showExactHomeTrendTokens".into(), json!(self.show_exact_home_trend_tokens));
         let counts: Map<String, Value> =
             self.home_module_counts.iter().map(|(id, n)| (id.to_string(), json!(n))).collect();
         out.insert("homeModuleCounts".into(), Value::Object(counts));

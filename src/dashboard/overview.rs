@@ -582,7 +582,7 @@ impl TokenMonitor {
         let meta = (!is_flow && peak > 0).then(|| format!("{}: {}", t("trends.peakDay"), compact(peak as f64)));
         let body: AnyElement = match view.as_str() {
             "flow" => self.render_dashboard_topology(o, window, cx),
-            "3d" => self.render_dashboard_skyline(cx).unwrap_or_else(|| self.render_dashboard_heatmap(o, cx)),
+            "3d" => self.render_dashboard_skyline(o, window, cx).unwrap_or_else(|| self.render_dashboard_heatmap(o, cx)),
             _ => self.render_dashboard_heatmap(o, cx),
         };
         ui::glass_card()

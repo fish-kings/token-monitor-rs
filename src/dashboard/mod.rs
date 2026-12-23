@@ -8,10 +8,9 @@
 //! (`dashboardWindowBounds`, default 1180×760) and swaps the widget for the
 //! Dashboard; its × button returns to the widget at its previous size.
 //!
-//! Slots left for the other M8 packages: the 3D stage view
-//! (`activitySkyline3d.js`, M8b) and the Subscriptions tab
-//! (`subscriptionsView.js`, M8c) call [`TokenMonitor::render_dashboard_skyline`]
-//! and [`TokenMonitor::render_dashboard_subscriptions`]; the Live Velocity
+//! The 3D stage view (`activitySkyline3d.js`) lives in `skyline.rs`. Slot
+//! left for M8c: the Subscriptions tab (`subscriptionsView.js`) calls
+//! [`TokenMonitor::render_dashboard_subscriptions`]; the Live Velocity
 //! card reads [`TokenMonitor::dashboard_live_rate`] (M8d live rate).
 
 mod drawer;
@@ -21,6 +20,7 @@ mod sweep;
 mod overview;
 mod panel;
 pub mod settings;
+mod skyline;
 mod topology;
 mod trends;
 mod ui;
@@ -414,12 +414,6 @@ impl TokenMonitor {
     /// (`state.rateMode`, dashboard.js:5366).
     pub(crate) fn dashboard_live_rate(&self) -> Option<model_velocity::Velocity> {
         self.dashboard_live_velocity(self.token_rate_burn())
-    }
-
-    /// The 3D stage view (`activitySkyline3d.js`, M8b). Empty until that
-    /// package fills it in.
-    pub(crate) fn render_dashboard_skyline(&mut self, _cx: &mut Context<Self>) -> Option<AnyElement> {
-        None
     }
 
     /// The Subscriptions tab (`subscriptionsView.js`, M8c). Empty until that
