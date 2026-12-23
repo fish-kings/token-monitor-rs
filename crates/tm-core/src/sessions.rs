@@ -72,6 +72,15 @@ pub struct SessionMeta {
     /// `contextTokens` / `contextWindow` from such a provider (0 = none).
     pub context_tokens: u64,
     pub context_window: u64,
+    /// A native display row with no accounting entry (`native: true`,
+    /// Reasonix's `listReasonixSessions`).
+    pub native_row: bool,
+    /// `sessionDetailAvailable` (Reasonix: the transcript has messages).
+    pub detail_available: bool,
+    /// `reasonixSessionRef`: the opaque handle Session Details reads by.
+    pub session_ref: String,
+    /// `tokenDataUnavailable`: no usage telemetry for the session.
+    pub token_data_unavailable: bool,
 }
 
 impl SessionMeta {
@@ -329,13 +338,20 @@ pub struct SessionRow {
     /// A member's role in a subagent group (`main` / `subagent`).
     pub group_role: Option<&'static str>,
     pub group_rows: Vec<SessionRow>,
+    /// `sessionDetailAvailable` (Reasonix native rows).
+    pub session_detail_available: bool,
+    /// `tokenDataUnavailable`
+    pub token_data_unavailable: bool,
+    /// `reasonixSessionRef`
+    pub session_ref: String,
 }
 
 impl SessionRow {
     /// `sessionRowDetailAvailable`: clients whose transcripts Session Details
     /// can read.
     pub fn detail_available(&self) -> bool {
-        self.kind == RowKind::Session && detail_available(&self.client)
+        self.kind == RowKind::Session
+            && (detail_available(&self.client) || (self.client == "reasonix" && self.session_detail_available))
     }
 
     /// Whether the row opens a page: Session Details or a group page.
@@ -454,6 +470,8 @@ pub struct ListOptions<'a> {
     pub history: Vec<&'a Period>,
     /// `sessionTitlesEnabled`
     pub titles_enabled: bool,
+    /// `reasonixSessions`: native rows for this period (`nativeSessionRow`).
+    pub native_sessions: Option<&'a BTreeMap<String, Session>>,
 }
 
 static NO_LIVE: OnceLock<LiveFactsMap> = OnceLock::new();
@@ -466,6 +484,7 @@ impl<'a> ListOptions<'a> {
             live: NO_LIVE.get_or_init(LiveFactsMap::new),
             history: Vec::new(),
             titles_enabled: true,
+            native_sessions: None,
         }
     }
 }
@@ -592,6 +611,15 @@ fn session_rows(period: &Period, options: &ListOptions<'_>) -> Vec<SessionRow> {
     let bots = grok_bot_ids(period, &options.history);
     let mut rows: Vec<SessionRow> =
         period.sessions.iter().filter_map(|(key, session)| session_row(key, session, options, &bots)).collect();
+    // `nativeSessionRow`: native rows the accounting does not list.
+    for (key, session) in options.native_sessions.into_iter().flatten() {
+        if rows.iter().any(|r| r.key == *key) {
+            continue;
+        }
+        if let Some(row) = native_session_row(key, session, options) {
+            rows.push(row);
+        }
+    }
     rows.sort_by(|a, b| {
         b.sort_time
             .cmp(&a.sort_time)
@@ -697,6 +725,92 @@ fn session_row(key: &str, session: &Session, options: &ListOptions<'_>, bots: &B
         parent_key: subagent.then(|| format!("{parent_client}:{parent_id}")),
         background_review,
         grok_bot,
+        ..Default::default()
+    })
+}
+
+/// `nativeSessionRow` (`sessionRows.js:403`): a display row for a session
+/// with no accounting entry. Reasonix rows lead with their own title.
+fn native_session_row(key: &str, session: &Session, options: &ListOptions<'_>) -> Option<SessionRow> {
+    let unavailable = session.meta.token_data_unavailable;
+    let value = if unavailable { 0 } else { session.totals.tokens };
+    let client = session.client.trim().to_string();
+    let reasonix_detail = client == "reasonix" && session.meta.detail_available;
+    if (value == 0 && !unavailable && !reasonix_detail) || client.is_empty() {
+        return None;
+    }
+    let clock = options.clock;
+    let client_label = catalog::client_label(&client);
+    let model_label = model_label(session);
+    let effort = if is_reasoning_effort_client(&client) {
+        session_live::normalize_reasoning_effort(session.meta.reasoning_effort.as_deref())
+    } else {
+        None
+    };
+    let title_parts = join(&[&client_label, &model_label, effort.as_deref().unwrap_or("")]);
+    let usage = if unavailable {
+        UsageMetrics { message_count: session.message_count, ..Default::default() }
+    } else {
+        UsageMetrics::of(session)
+    };
+    let activity_time = sort_time_label(session, clock);
+    let message = message_label(usage.message_count);
+    let cache = if unavailable { String::new() } else { usage.cache_hit_label() };
+    let rate = usage.token_rate_label();
+    let parts = join(&[&activity_time, &message, &cache, &rate]);
+    let session_title = if client == "reasonix" { title_for_display(&client, &session.title) } else { String::new() };
+    let titled = !session_title.is_empty();
+    let session_id = if session.session_id.is_empty() { key } else { &session.session_id };
+    let models: Vec<&str> = session.models.iter().filter(|(_, t)| t.tokens > 0).map(|(m, _)| m.as_str()).collect();
+    let mut reference = session_ref(session, &models);
+    reference.native = true;
+    let facts = merged_facts(options.live.get(key).copied(), session);
+    let activity_state = session_live::activity_state(&reference, &facts, clock.now_ms);
+    let parent_id = session.meta.parent_session_id.trim();
+    let parent_client =
+        if session.meta.parent_client.trim().is_empty() { client.as_str() } else { session.meta.parent_client.trim() };
+    let background_review = is_background_review(session);
+    let subagent = !parent_id.is_empty() && (parent_client != client || parent_id != session_id) && !background_review;
+    let detail = session_id_label(session_id);
+    Some(SessionRow {
+        key: key.to_string(),
+        kind: RowKind::Session,
+        name: if titled { session_title.clone() } else { title_parts.clone() },
+        subtitle: if titled { title_parts } else { parts.clone() },
+        activity: if titled { parts.clone() } else { String::new() },
+        activity_summary: parts,
+        activity_time,
+        title: format!("{client_label} session {detail}"),
+        detail,
+        session_title,
+        titled,
+        model_tooltip: model_tooltip_entries(&model_tokens(session), value, session.meta.latest_model.as_deref()),
+        model_tokens: model_tokens(session),
+        model_label,
+        latest_model: session.meta.latest_model.clone(),
+        reasoning_effort: effort,
+        usage,
+        value,
+        cost: if unavailable { 0.0 } else { session.totals.cost_usd },
+        sort_time: session.last_active_ms.or(session.first_active_ms).unwrap_or(0),
+        activity_state,
+        context: session_live::context_for_row(&reference, &facts, clock.now_ms),
+        client: client.clone(),
+        client_label,
+        source_device: session.meta.source_device.clone(),
+        native_session_id: session.meta.native_session_id.clone(),
+        t3_thread_id: session.meta.t3_thread_id.clone(),
+        subagent,
+        subagent_label: if subagent {
+            crate::l10n::tr("sessions.subagent", "Subagent", &[]).to_string()
+        } else {
+            String::new()
+        },
+        parent_key: subagent.then(|| format!("{parent_client}:{parent_id}")),
+        background_review,
+        session_detail_available: session.meta.detail_available,
+        token_data_unavailable: unavailable,
+        session_ref: session.meta.session_ref.clone(),
         ..Default::default()
     })
 }
@@ -1790,6 +1904,28 @@ mod tests {
         // …a newer observation is never filled.
         let newer = session("codex", "x", 10, NOW + 1);
         assert!(crate::archive::with_retained_settings(&newer, Some(&back)).is_none());
+    }
+
+    #[test]
+    fn native_reasonix_rows_join_the_list() {
+        let mut native = session("reasonix", "reasonix:br-1", 120, NOW);
+        native.title = "Refactor".into();
+        native.meta.native_row = true;
+        native.meta.detail_available = true;
+        native.message_count = 2;
+        let mut natives = BTreeMap::new();
+        natives.insert("reasonix:br-1".to_string(), native);
+        let p = period(vec![session("claude", "c", 50, NOW - HOUR)]);
+        let mut options = ListOptions::new(clock(), SortOrder::Newest);
+        options.native_sessions = Some(&natives);
+        let rows = list_rows(&p, &options);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].name, "Refactor");
+        assert_eq!(rows[0].activity, "19:55 · 2 calls");
+        assert!(rows[0].detail_available(), "a Reasonix row with a transcript opens Details");
+        let mut closed = rows[0].clone();
+        closed.session_detail_available = false;
+        assert!(!closed.detail_available());
     }
 
     #[test]

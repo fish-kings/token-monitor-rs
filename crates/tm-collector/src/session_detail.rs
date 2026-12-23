@@ -13,11 +13,8 @@
 //! (`providers/antigravity|dsh/sessionDetail.js`), with the Windows WSL home
 //! fallback of `sessionDetailResolver.js` (`resolveSessionDetailForPlatform`).
 //!
-//! Not ported: `providers/reasonix/sessionDetail.js`. Its only entry point is
-//! a Reasonix native session row (`sessionRowDetailAvailable` needs the
-//! per-session `sessionDetailAvailable` flag and `reasonixSessionRef` from
-//! `listReasonixSessions`, `renderer/app.js:3650`), which the rewrite does
-//! not collect, so no row can open it.
+//! Reasonix branches (`providers/reasonix/sessionDetail.js`) open from the
+//! native rows `session_metadata::reasonix` lists, by their session ref.
 
 // Per-file caches keyed by fingerprint use nested tuple maps.
 #![allow(clippy::type_complexity)]
@@ -745,6 +742,10 @@ pub struct DetailEnv<'a> {
     pub data_dir: Option<&'a Path>,
     /// Per-model rates for Codex Dots requests (`priceLocalSessionDetail`).
     pub price: Option<&'a dyn Fn(&str) -> Option<crate::codex_dots::Rates>>,
+    /// The custom Antigravity scan roots (`customScanPaths.antigravity`).
+    pub antigravity_roots: &'a [PathBuf],
+    /// A Reasonix row's `reasonixSessionRef`.
+    pub reasonix_ref: Option<&'a str>,
 }
 
 /// `readSessionDetail`
@@ -756,7 +757,7 @@ pub fn read_session_detail(
     period: &DetailPeriod,
     session_cost: f64,
 ) -> SessionDetail {
-    let env = DetailEnv { roots, home, data_dir: None, price: None };
+    let env = DetailEnv { roots, home, data_dir: None, price: None, antigravity_roots: &[], reasonix_ref: None };
     read_session_detail_with(&env, client, session_id, period, session_cost)
 }
 
@@ -796,7 +797,14 @@ fn wsl_fallback(
         }
         let roots =
             Roots { codex_home: home.join(".codex"), claude_config: home.join(".claude"), t3_home: home.join(".t3") };
-        let scoped = DetailEnv { roots: &roots, home: &home, data_dir: None, price: None };
+        let scoped = DetailEnv {
+            roots: &roots,
+            home: &home,
+            data_dir: None,
+            price: None,
+            antigravity_roots: &[],
+            reasonix_ref: None,
+        };
         let detail = read_one(&scoped, client, id, period, cost);
         if detail.found || detail.error.is_some() {
             return Some(detail);
@@ -842,6 +850,7 @@ fn read_one(env: &DetailEnv<'_>, client: &str, id: &str, period: &DetailPeriod, 
         "opencode" => return read_opencode(env.home, id, period),
         "antigravity" => return read_antigravity(env, id, period, session_cost),
         "dsh" => return read_dsh(env.home, id, period, session_cost),
+        "reasonix" => return read_reasonix(env, id, period),
         _ => {}
     }
     if !is_safe_session_id(id) {
@@ -963,6 +972,29 @@ fn parse_codebuddy(lines: &[Value]) -> Vec<Event> {
     events
 }
 
+/// `readReasonixSessionDetail`: the replayed branch; Reasonix's session cost
+/// belongs to its sidecar, so the exchanges carry none.
+fn read_reasonix(env: &DetailEnv<'_>, id: &str, period: &DetailPeriod) -> SessionDetail {
+    use crate::session_metadata::reasonix::{RxEvent, read_session_events};
+    let Some(events) = read_session_events(env.home, id, env.reasonix_ref) else { return SessionDetail::default() };
+    let events = events
+        .into_iter()
+        .map(|e| match e {
+            RxEvent::Prompt { timestamp, text } => Event::Prompt { timestamp, text },
+            RxEvent::Turn { timestamp, tokens: [i, o, cr, cw, r], available, tools } => Event::Turn(Turn {
+                timestamp,
+                tokens: Tokens::new(i, o, cr, cw, r),
+                tokens_available: available,
+                tools,
+                ..Default::default()
+            }),
+        })
+        .collect();
+    let mut detail = finish(events, period, 0.0, true);
+    detail.token_data_unavailable = !detail.exchanges.iter().all(|e| e.tokens_available);
+    detail
+}
+
 /// `readOpenCodeSessionDetail`: OpenCode's real per-message costs.
 fn read_opencode(home: &Path, id: &str, period: &DetailPeriod) -> SessionDetail {
     use crate::session_metadata::opencode::{OpenCodeEvent, read_session_events};
@@ -1000,7 +1032,7 @@ fn read_opencode(home: &Path, id: &str, period: &DetailPeriod) -> SessionDetail 
 /// tokens; no token data at all reads as unavailable.
 fn read_antigravity(env: &DetailEnv<'_>, id: &str, period: &DetailPeriod, session_cost: f64) -> SessionDetail {
     use crate::session_metadata::antigravity::{AgEvent, read_session_events};
-    let events = match read_session_events(env.home, &env.roots.t3_home, id) {
+    let events = match read_session_events(env.home, &env.roots.t3_home, id, env.antigravity_roots) {
         Ok(Some(events)) => events,
         Ok(None) => return SessionDetail::default(),
         Err(error) => return SessionDetail { error: Some(error), ..Default::default() },

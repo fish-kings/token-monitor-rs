@@ -271,9 +271,23 @@ pub struct Fact {
     pub parent_thread_id: String,
     pub parent_client: String,
     pub parent_native_id: String,
-    /// Antigravity only: the thread title (`None` = not read).
+    /// Antigravity only: the thread title (`None` = not read; `Some("")` =
+    /// read, unusable) and the store it came from (`titleStore`).
     pub title: Option<String>,
+    pub title_store: Option<String>,
     pub context: Option<(u64, u64)>,
+}
+
+/// `readT3SessionRelationResult`
+#[derive(Debug, Clone, Default)]
+pub struct RelationResult {
+    pub facts: HashMap<String, Fact>,
+    pub ambiguous: HashSet<String>,
+    /// Stores whose antigravity titles and historical ownership were read.
+    pub completed_stores: HashSet<String>,
+    pub ownership_complete: bool,
+    /// A locked / busy store (`status: 'retryable'`): facts are withheld.
+    pub retryable: bool,
 }
 
 /// `readT3IdentityBindings`: ACP registry instance → accounting client.
@@ -303,13 +317,23 @@ fn identity_bindings(db: &Path) -> HashMap<String, &'static str> {
     out
 }
 
-/// `readT3SessionRelationResult` (facts only): `client:nativeId` → thread,
-/// parent thread and parent native session, conflicts dropped.
+/// `readT3SessionRelations`: the facts alone.
 pub fn read_t3_relations(roots: &Roots, native_ids: &HashSet<String>, antigravity: bool) -> HashMap<String, Fact> {
+    read_t3_relation_result(roots, native_ids, antigravity).facts
+}
+
+/// `readT3SessionRelationResult`: `client:nativeId` → thread, parent thread
+/// and parent native session (current provider threads and historical run
+/// attempts), conflicts dropped, with the store status.
+pub fn read_t3_relation_result(roots: &Roots, native_ids: &HashSet<String>, antigravity: bool) -> RelationResult {
     let mut out: HashMap<String, Fact> = HashMap::new();
     let mut ambiguous: HashSet<String> = HashSet::new();
+    let mut completed_stores: HashSet<String> = HashSet::new();
+    let mut ownership_read = false;
+    let mut ownership_incomplete = false;
+    let mut retryable = false;
     if native_ids.is_empty() {
-        return out;
+        return RelationResult { ownership_complete: true, ..Default::default() };
     }
     let ids: Vec<&String> = native_ids.iter().collect();
     let uuids: Vec<String> = {
@@ -327,13 +351,24 @@ pub fn read_t3_relations(roots: &Roots, native_ids: &HashSet<String>, antigravit
     );
     let json = |a: &str| format!("CASE WHEN json_valid({a}.payload_json) THEN {a}.payload_json ELSE '{{}}' END");
     let native = |a: &str, f: &str| format!("json_extract({}, '$.nativeThreadRef.{f}')", json(a));
+    let na = "orchestration_v2_projection_run_attempts";
     for db in db_paths(&roots.t3_home) {
-        let Some(conn) = open_ro(&db) else { continue };
+        let store = db.to_string_lossy().into_owned();
+        let Some(conn) = open_ro(&db) else {
+            ownership_incomplete = true;
+            retryable = true;
+            continue;
+        };
         let tcols = table_columns(&conn, nt);
         let pcols = table_columns(&conn, np);
         if !["thread_id", "deleted_at", "payload_json"].iter().all(|c| tcols.contains(*c))
             || !["provider_thread_id", "thread_id", "driver", "payload_json"].iter().all(|c| pcols.contains(*c))
         {
+            let any_table =
+                conn.query_row("SELECT 1 FROM sqlite_master WHERE type = 'table' LIMIT 1", [], |_| Ok(())).is_ok();
+            if any_table {
+                ownership_incomplete = true;
+            }
             continue;
         }
         let bindings = identity_bindings(&db);
@@ -376,55 +411,125 @@ pub fn read_t3_relations(roots: &Roots, native_ids: &HashSet<String>, antigravit
         );
         let mut facts: HashMap<String, Fact> = HashMap::new();
         let mut conflicts: HashSet<String> = HashSet::new();
-        let Ok(mut stmt) = conn.prepare(&sql) else { continue };
+        type Row = (String, String, String, String, String, Option<f64>, Option<f64>, bool);
+        let add = |row: Row, facts: &mut HashMap<String, Fact>, conflicts: &mut HashSet<String>| {
+            let (driver, inst, nid, thread, title, used, max, historical) = row;
+            let Some(client) = client_of(&driver, &inst) else { return };
+            let id = native_accounting_id(client, &nid);
+            // A historical Codex / Claude identity must be a UUID.
+            if historical && matches!(client, "codex" | "claude") && !is_uuid(&id) {
+                return;
+            }
+            let thread = clean_text(&thread);
+            if id.is_empty()
+                || thread.is_empty()
+                || !(native_ids.contains(&id) || (matches!(client, "codex" | "claude") && uuid_set.contains(&id)))
+            {
+                return;
+            }
+            let key = format!("{client}:{id}");
+            if conflicts.contains(&key) {
+                return;
+            }
+            match facts.get(&key) {
+                Some(f) if f.thread_id != thread => {
+                    facts.remove(&key);
+                    conflicts.insert(key);
+                }
+                Some(_) => {}
+                None => {
+                    let title = (client == "antigravity" && read_title).then(|| {
+                        let t = clean_t3_title(&title);
+                        if DEFAULT_TITLES.contains(&t.to_lowercase().as_str()) { String::new() } else { t }
+                    });
+                    let context = (driver == "antigravity" && !historical && antigravity).then(|| {
+                        super::common::normalize_context(used.unwrap_or(0.0), max.unwrap_or(0.0)).unwrap_or((0, 0))
+                    });
+                    let title_store = title.as_ref().map(|_| store.clone());
+                    facts.insert(key, Fact { thread_id: thread, title, title_store, context, ..Default::default() });
+                }
+            }
+        };
         let args = [serde_json::to_string(&ids).unwrap_or_default(), serde_json::to_string(&uuids).unwrap_or_default()];
-        if let Ok(rows) = stmt.query_map(rusqlite::params_from_iter(args.iter()), |r| {
-            Ok((
-                row_text(r, 0),
-                row_text(r, 1),
-                row_text(r, 2),
-                row_text(r, 3),
-                row_text(r, 4),
-                row_f64(r, 5),
-                row_f64(r, 6),
-            ))
-        }) {
-            for (driver, inst, nid, thread, title, used, max) in rows.flatten() {
-                let Some(client) = client_of(&driver, &inst) else { continue };
-                let id = native_accounting_id(client, &nid);
-                let thread = clean_text(&thread);
-                if id.is_empty()
-                    || thread.is_empty()
-                    || !(native_ids.contains(&id) || (matches!(client, "codex" | "claude") && uuid_set.contains(&id)))
-                {
-                    continue;
-                }
-                let key = format!("{client}:{id}");
-                if conflicts.contains(&key) {
-                    continue;
-                }
-                match facts.get(&key) {
-                    Some(f) if f.thread_id != thread => {
-                        facts.remove(&key);
-                        conflicts.insert(key);
-                    }
-                    Some(_) => {}
-                    None => {
-                        let title = (client == "antigravity" && read_title).then(|| {
-                            let t = clean_t3_title(&title);
-                            if DEFAULT_TITLES.contains(&t.to_lowercase().as_str()) { String::new() } else { t }
-                        });
-                        let context = (driver == "antigravity" && antigravity)
-                            .then(|| super::common::normalize_context(used.unwrap_or(0.0), max.unwrap_or(0.0)))
-                            .flatten();
-                        facts.insert(key, Fact { thread_id: thread, title, context, ..Default::default() });
+        match conn.prepare(&sql) {
+            Ok(mut stmt) => {
+                if let Ok(rows) = stmt.query_map(rusqlite::params_from_iter(args.iter()), |r| {
+                    Ok((
+                        row_text(r, 0),
+                        row_text(r, 1),
+                        row_text(r, 2),
+                        row_text(r, 3),
+                        row_text(r, 4),
+                        row_f64(r, 5),
+                        row_f64(r, 6),
+                        false,
+                    ))
+                }) {
+                    for row in rows.flatten() {
+                        add(row, &mut facts, &mut conflicts);
                     }
                 }
             }
+            Err(e) => {
+                ownership_incomplete = true;
+                if e.to_string().contains("locked") || e.to_string().contains("busy") {
+                    retryable = true;
+                }
+                continue;
+            }
+        }
+        let ncols = table_columns(&conn, nn);
+        let acols = table_columns(&conn, na);
+        let has_nodes =
+            ["node_id", "thread_id", "root_node_id", "kind", "provider_thread_id"].iter().all(|c| ncols.contains(*c));
+        let has_attempts = ["thread_id", "provider_thread_id", "root_node_id", "status", "payload_json"]
+            .iter()
+            .all(|c| acols.contains(*c));
+        let historical_ownership = has_nodes && (acols.is_empty() || has_attempts);
+        if !historical_ownership {
+            ownership_incomplete = true;
+        }
+        if has_attempts && has_nodes {
+            // Historical rollouts of a thread (`orchestration_v2_projection_run_attempts`).
+            let aj = json("a");
+            let history = format!(
+                "SELECT p.driver, {}, json_extract({aj}, '$.nativeThreadId'), p.thread_id{title_col}, NULL, NULL
+                 FROM {na} a
+                 CROSS JOIN {np} p ON p.provider_thread_id = a.provider_thread_id AND p.thread_id = a.thread_id
+                 CROSS JOIN {nt} t ON t.thread_id = p.thread_id
+                 CROSS JOIN {nn} root ON root.node_id = a.root_node_id
+                   AND root.thread_id = a.thread_id AND root.provider_thread_id = a.provider_thread_id AND root.kind = 'root_turn'
+                 WHERE a.status IN ('running', 'completed', 'failed', 'interrupted', 'cancelled', 'superseded')
+                   AND (json_extract({aj}, '$.nativeThreadId') IN (SELECT value FROM json_each(?))
+                     OR lower(json_extract({aj}, '$.nativeThreadId')) IN (SELECT value FROM json_each(?)))
+                   AND t.deleted_at IS NULL AND {strong}",
+                instance("p")
+            );
+            if let Ok(mut stmt) = conn.prepare(&history)
+                && let Ok(rows) = stmt.query_map(rusqlite::params_from_iter(args.iter()), |r| {
+                    Ok((
+                        row_text(r, 0),
+                        row_text(r, 1),
+                        row_text(r, 2),
+                        row_text(r, 3),
+                        row_text(r, 4),
+                        None,
+                        None,
+                        true,
+                    ))
+                })
+            {
+                for row in rows.flatten() {
+                    add(row, &mut facts, &mut conflicts);
+                }
+            }
+        }
+        ownership_read = true;
+        if antigravity && historical_ownership {
+            completed_stores.insert(store.clone());
         }
         // Lineage: child thread forked from a parent's `subagent` node.
-        let ncols = table_columns(&conn, nn);
-        if ["node_id", "thread_id", "root_node_id", "kind", "provider_thread_id"].iter().all(|c| ncols.contains(*c)) {
+        if has_nodes {
             let scols = table_columns(&conn, ns);
             let has_tasks =
                 ["subagent_id", "thread_id", "child_thread_id", "origin"].iter().all(|c| scols.contains(*c));
@@ -522,11 +627,12 @@ pub fn read_t3_relations(roots: &Roots, native_ids: &HashSet<String>, antigravit
                     ambiguous.insert(key);
                 }
                 Some(prev) => {
-                    let merged = Fact {
-                        title: prev.title.clone().or(fact.title.clone()),
-                        context: prev.context.or(fact.context),
-                        ..fact
+                    let (title, title_store) = if prev.title_store.is_some() {
+                        (prev.title.clone(), prev.title_store.clone())
+                    } else {
+                        (fact.title.clone(), fact.title_store.clone())
                     };
+                    let merged = Fact { title, title_store, context: prev.context.or(fact.context), ..fact };
                     out.insert(key, merged);
                 }
                 None => {
@@ -535,7 +641,13 @@ pub fn read_t3_relations(roots: &Roots, native_ids: &HashSet<String>, antigravit
             }
         }
     }
-    out
+    RelationResult {
+        facts: if retryable { HashMap::new() } else { out },
+        ambiguous,
+        completed_stores,
+        ownership_complete: ownership_read && !ownership_incomplete,
+        retryable,
+    }
 }
 
 /// The native ids a session can be known by in T3 (`candidates`).

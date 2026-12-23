@@ -96,6 +96,15 @@ pub struct SessionsState {
     detail_by_tokens: bool,
     /// Expanded exchanges on the open Details page.
     expanded: HashSet<String>,
+    /// `reasonixSessionList` (`app.js:3649`): native Reasonix rows.
+    reasonix: Option<ReasonixList>,
+}
+
+/// One `listReasonixSessions` read, keyed by All Time start and local day.
+struct ReasonixList {
+    key: String,
+    sessions: Option<Rc<tm_collector::session_metadata::reasonix::NativeSessions>>,
+    _task: Option<Task<()>>,
 }
 
 /// The local UTC offset for clock labels.
@@ -234,9 +243,75 @@ impl TokenMonitor {
     }
 
     /// `renderRows` for the session breakdown.
+    /// Whether Reasonix is a tracked client (`clientRowTracked('reasonix')`).
+    fn reasonix_tracked(&self) -> bool {
+        self.settings.collect.clients.iter().any(|c| c == "reasonix")
+    }
+
+    /// `loadReasonixSessionList`: read Reasonix's native sessions once per
+    /// All Time start and local day, while Sessions shows an accounting period.
+    fn load_reasonix_list(&mut self, cx: &mut Context<Self>) {
+        if !self.reasonix_tracked() || self.tokscale.is_none() {
+            self.sessions.reasonix = None;
+            return;
+        }
+        if self.period.is_range() || self.sessions.open_session.is_some() {
+            return;
+        }
+        let since = self.settings.collect.all_time_since.clone();
+        let key = format!("{since}|{}", chrono::Local::now().date_naive());
+        if self.sessions.reasonix.as_ref().is_some_and(|r| r.key == key) {
+            return;
+        }
+        let Some(home) =
+            std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(std::path::PathBuf::from)
+        else {
+            return;
+        };
+        let now = now_ms();
+        let task = cx
+            .background_executor()
+            .spawn(async move { tm_collector::session_metadata::reasonix::read_native_sessions(&home, &since, now) });
+        let key_owned = key.clone();
+        let wait = cx.spawn(async move |this, cx| {
+            let sessions = task.await;
+            this.update(cx, |this, cx| {
+                if let Some(list) = this.sessions.reasonix.as_mut()
+                    && list.key == key_owned
+                {
+                    list.sessions = Some(Rc::new(sessions));
+                    cx.notify();
+                }
+            })
+            .ok();
+        });
+        self.sessions.reasonix = Some(ReasonixList { key, sessions: None, _task: Some(wait) });
+    }
+
+    /// The current period's native Reasonix rows.
+    fn reasonix_sessions(&self) -> Option<Rc<tm_collector::session_metadata::reasonix::NativeSessions>> {
+        self.reasonix_tracked().then(|| self.sessions.reasonix.as_ref()?.sessions.clone()).flatten()
+    }
+
+    fn native_for_period(
+        natives: &tm_collector::session_metadata::reasonix::NativeSessions,
+        period: PeriodKind,
+    ) -> Option<&std::collections::BTreeMap<String, Session>> {
+        match period {
+            PeriodKind::Today => Some(&natives.today),
+            PeriodKind::Month => Some(&natives.month),
+            PeriodKind::AllTime => Some(&natives.all_time),
+            _ => None,
+        }
+    }
+
     fn sessions_list_model(&mut self) -> ListModel {
         let period = self.aliased_period().into_owned();
-        let rows = rules::list_rows(&period, &self.session_list_options());
+        let natives = self.reasonix_sessions();
+        let mut options = self.session_list_options();
+        options.native_sessions = natives.as_deref().and_then(|n| Self::native_for_period(n, self.period));
+        let rows = rules::list_rows(&period, &options);
+        drop(options);
         let tools = rules::tool_filter_clients(&rows);
         // `sessionToolFilter.render`: a filter whose tool left the list resets.
         if let Some(filter) = &self.sessions.tool_filter
@@ -253,6 +328,7 @@ impl TokenMonitor {
 
     pub(crate) fn render_sessions(&mut self, cx: &mut Context<Self>) -> AnyElement {
         self.refresh_session_live(cx);
+        self.load_reasonix_list(cx);
         let next = rules::next_status_change_at(self.current_period(), &self.sessions.live, now_ms());
         self.schedule_session_status(next, cx);
         if let Some(open) = self.sessions.open_session.clone() {
@@ -333,7 +409,17 @@ impl TokenMonitor {
 
     /// `openSessionDetail` → `readSessionDetailForPlatform` off the UI thread.
     fn load_session_detail(&mut self, key: &str, period: PeriodKind, cx: &mut Context<Self>) {
-        let session = self.current_period().sessions.get(key).cloned();
+        let session = self.current_period().sessions.get(key).cloned().or_else(|| {
+            let natives = self.reasonix_sessions()?;
+            Self::native_for_period(&natives, period)?.get(key).cloned()
+        });
+        let reasonix_ref = session.as_ref().map(|s| s.meta.session_ref.clone()).filter(|r| !r.is_empty());
+        let antigravity_roots: Vec<std::path::PathBuf> =
+            tm_collector::scan_paths::normalize_custom_scan_paths(&self.settings.custom_scan_paths)
+                .into_iter()
+                .filter(|(client, _)| client == "antigravity")
+                .flat_map(|(_, dirs)| dirs.into_iter().map(std::path::PathBuf::from))
+                .collect();
         let (client, id) = match &session {
             Some(s) => (s.client.clone(), s.session_id.clone()),
             None => {
@@ -380,6 +466,8 @@ impl TokenMonitor {
                         home: &home,
                         data_dir: data_dir.as_deref(),
                         price: Some(&price),
+                        antigravity_roots: &antigravity_roots,
+                        reasonix_ref: reasonix_ref.as_deref(),
                     };
                     detail_api::read_session_detail_with(&env, &client, &id, &detail_period, cost)
                 }

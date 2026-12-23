@@ -44,6 +44,7 @@ pub mod common;
 pub mod dsh;
 pub mod opencode;
 pub mod providers;
+pub mod reasonix;
 pub mod t3;
 
 use common::{CONTEXT_READ_WINDOW_MS, should_read_context};
@@ -75,6 +76,15 @@ pub struct ResolvedMeta {
     pub turn_ended: Option<bool>,
     /// The context pair; `Some((0, 0))` clears an earlier reading.
     pub context: Option<(u64, u64)>,
+    /// `catalogTitle`: `Some(None)` is an explicit "the catalog has none".
+    pub catalog_title: Option<Option<String>>,
+    /// `catalogTitleSource` (`{ native, t3 }`).
+    pub catalog_source_native: Option<PathBuf>,
+    pub catalog_source_t3: Option<String>,
+    /// `catalogProjectResolved`
+    pub catalog_project_resolved: bool,
+    /// `t3ThreadRevoked`: T3 no longer owns the conversation.
+    pub t3_thread_revoked: bool,
 }
 
 /// What a resolver reads beside the ids.
@@ -84,6 +94,8 @@ pub struct Ctx<'a> {
     pub now_ms: i64,
     /// Every session's latest use by key (`periods`), for recency gates.
     pub last_used: &'a HashMap<String, i64>,
+    /// The previous resolution of each session (`context.metadata`).
+    pub previous: &'a HashMap<String, ResolvedMeta>,
 }
 
 impl Ctx<'_> {
@@ -139,7 +151,9 @@ impl SessionMetadataHook {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let refs = session_refs(summary);
         let last_used: HashMap<String, i64> = refs.iter().map(|(k, (_, _, last))| (k.clone(), *last)).collect();
-        let ctx = Ctx { roots, home, now_ms, last_used: &last_used };
+        let previous: HashMap<String, ResolvedMeta> =
+            state.cache.iter().filter_map(|(k, c)| c.meta.clone().map(|m| (k.clone(), m))).collect();
+        let ctx = Ctx { roots, home, now_ms, last_used: &last_used, previous: &previous };
         let mut due: BTreeMap<String, Vec<Due>> = BTreeMap::new();
         for (key, (client, id, last)) in &refs {
             let recent = *last > 0 && now_ms - *last <= CONTEXT_READ_WINDOW_MS;
@@ -397,6 +411,14 @@ pub fn apply_to_period(period: &mut Period, metadata: &HashMap<&str, &ResolvedMe
                 if !meta.catalog_only || should_read_context(last, now_ms) { (tokens, window) } else { (0, 0) };
             session.meta.context_tokens = tokens;
             session.meta.context_window = window;
+        }
+        if meta.t3_thread_revoked {
+            session.meta.t3_thread_id.clear();
+            if session.meta.t3_parent_link {
+                session.meta.parent_session_id.clear();
+                session.meta.parent_client.clear();
+                session.meta.t3_parent_link = false;
+            }
         }
         if meta.catalog_only {
             if meta.turn_ended.is_some() {

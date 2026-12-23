@@ -850,7 +850,7 @@ mod tests {
     }
 
     fn ctx<'a>(roots: &'a Roots, home: &'a Path, last: &'a HashMap<String, i64>) -> Ctx<'a> {
-        Ctx { roots, home, now_ms: 1_800_000_000_000, last_used: last }
+        Ctx { roots, home, now_ms: 1_800_000_000_000, last_used: last, previous: Box::leak(Box::default()) }
     }
 
     fn roots(home: &Path) -> Roots {
