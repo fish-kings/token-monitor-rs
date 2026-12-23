@@ -7,7 +7,8 @@
 //! snapshot helpers), managed accounts (`codexManagedAccounts`) and the
 //! scoped live/managed account union of `fetchCodexLimits`.
 //!
-//! The `codex app-server` JSON-RPC lane (`-s read-only -a never`,
+//! The `codex app-server` JSON-RPC lane (opt-in via this app's own
+//! `rsAllowCodexAppServerFallback`, default off) (`-s read-only -a never`,
 //! `account/read` with `refreshToken: false`) is the fallback for a missing
 //! or rejected OAuth read, with the one empty-quota retry. The login flow
 //! (`runCodexLogin`, which writes Codex's own login) is deliberately not
@@ -861,6 +862,16 @@ struct AccountDeps<'a> {
     account_id: String,
     /// `codexRpcStoredAccountId`.
     rpc_stored_account_id: String,
+    /// `rsAllowCodexAppServerFallback` (this app's own setting, default off):
+    /// the app-server may renew Codex's own login while it runs.
+    allow_rpc: bool,
+}
+
+/// `rsAllowCodexAppServerFallback`: the user opted into the app-server lane.
+pub const ALLOW_APP_SERVER_SETTING: &str = "rsAllowCodexAppServerFallback";
+
+fn app_server_allowed(options: &ProbeOptions) -> bool {
+    options.settings.get(ALLOW_APP_SERVER_SETTING) == Some(&Value::Bool(true))
 }
 
 fn fetch_codex_usage(deps: &AccountDeps<'_>, auth: &Value) -> Result<Value, ProbeError> {
@@ -1456,6 +1467,9 @@ fn read_codex_rpc_with_command(command: &str, deps: &AccountDeps<'_>) -> Result<
 /// `readCodexRpc`: each installed Codex binary in turn while the failure
 /// is about the binary itself.
 fn read_codex_rpc(deps: &AccountDeps<'_>) -> Result<Value, ProbeError> {
+    if !deps.allow_rpc {
+        return Err(ProbeError::not_configured("Codex app-server fallback is off").with_code("CODEX_RPC_DISABLED"));
+    }
     let platform = helpers::platform();
     let commands = existing_codex_candidates(codex_command_candidates(deps.env, platform), deps.env, platform);
     if commands.is_empty() {
@@ -1624,7 +1638,7 @@ fn managed_account_key(account: &ManagedAccount, identity: &CodexAuthIdentity, r
 }
 
 /// `fetchManagedCodexAccountLimits`: never fails; errors become status rows.
-fn fetch_managed_account(account: &ManagedAccount, ctx: &ProbeContext) -> Value {
+fn fetch_managed_account(account: &ManagedAccount, ctx: &ProbeContext, allow_rpc: bool) -> Value {
     let now = now_ms();
     let mut env = (*ctx.env).clone();
     env.insert("CODEX_HOME".into(), account.home_path.clone());
@@ -1641,6 +1655,7 @@ fn fetch_managed_account(account: &ManagedAccount, ctx: &ProbeContext) -> Value 
         auth_path: Some(auth_path),
         account_id: account.workspace_account_id.clone(),
         rpc_stored_account_id: initial_auth.as_ref().map(codex_stored_account_id).unwrap_or_default(),
+        allow_rpc,
     };
     match read_usage_or_rpc(&deps) {
         Ok(read) => {
@@ -1697,7 +1712,7 @@ fn live_identity(env: &Env) -> CodexAuthIdentity {
 }
 
 /// `fetchLiveCodexAccount`.
-fn fetch_live_account(ctx: &ProbeContext, managed: &[ManagedAccount]) -> Result<Value, ProbeError> {
+fn fetch_live_account(ctx: &ProbeContext, managed: &[ManagedAccount], allow_rpc: bool) -> Result<Value, ProbeError> {
     let now = now_ms();
     let auth_path = codex_auth_path(&ctx.env);
     let deps = AccountDeps {
@@ -1706,6 +1721,7 @@ fn fetch_live_account(ctx: &ProbeContext, managed: &[ManagedAccount]) -> Result<
         auth_path: auth_path.clone(),
         account_id: String::new(),
         rpc_stored_account_id: String::new(),
+        allow_rpc,
     };
     let read = read_usage_or_rpc(&deps)?;
     let payload = with_oauth_reset_credits(read.payload, &deps, read.auth.as_ref());
@@ -1789,7 +1805,7 @@ fn fetch_codex_limits(options: &ProbeOptions, ctx: &ProbeContext) -> Result<Vec<
         if !include_live {
             return Ok(Vec::new());
         }
-        let live = fetch_live_account(ctx, &[])?;
+        let live = fetch_live_account(ctx, &[], app_server_allowed(options))?;
         return Ok(if live_in_scope(&live) { vec![live] } else { Vec::new() });
     }
     let identity_keys = |row: &Value| -> Vec<String> {
@@ -1803,7 +1819,7 @@ fn fetch_codex_limits(options: &ProbeOptions, ctx: &ProbeContext) -> Result<Vec<
     let mut seen: Vec<String> = Vec::new();
     let mut providers = Vec::new();
     if include_live {
-        match fetch_live_account(ctx, &managed) {
+        match fetch_live_account(ctx, &managed, app_server_allowed(options)) {
             Ok(live) if live_in_scope(&live) => {
                 seen.extend(identity_keys(&live));
                 providers.push(live);
@@ -1815,7 +1831,7 @@ fn fetch_codex_limits(options: &ProbeOptions, ctx: &ProbeContext) -> Result<Vec<
     }
     for account in &managed {
         ctx.cancel.check()?;
-        let provider = fetch_managed_account(account, ctx);
+        let provider = fetch_managed_account(account, ctx, app_server_allowed(options));
         let keys = identity_keys(&provider);
         if keys.iter().any(|k| seen.contains(k)) {
             continue;
@@ -1899,7 +1915,12 @@ mod tests {
         let account = json!({ "type": "chatgpt", "email": "rpc@example.com", "planType": "plus" });
         let env = fake_app_server(&dir, &[empty, full], &account);
         let ctx = ProbeContext::for_test(env, FixtureTransport::new());
-        let rows = CodexLimits::new().fetch(&ProbeOptions::default(), &ctx).unwrap();
+        // Off by default: the app-server is never started.
+        let err = CodexLimits::new().fetch(&ProbeOptions::default(), &ctx).unwrap_err();
+        assert_eq!((err.status.as_str(), err.code.as_str()), ("notConfigured", "CODEX_RPC_DISABLED"));
+        let mut options = ProbeOptions::default();
+        options.settings.insert(ALLOW_APP_SERVER_SETTING.into(), json!(true));
+        let rows = CodexLimits::new().fetch(&options, &ctx).unwrap();
         let p = normalize_limit_provider(&rows[0]).unwrap();
         assert_eq!((p.status, p.source.as_str(), p.source_detail.as_str()), (LimitStatus::Ok, "rpc", "cli"));
         assert_eq!(p.account_email, "rpc@example.com");

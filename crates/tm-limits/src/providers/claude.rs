@@ -62,6 +62,8 @@ const CLAUDE_IDENTITY_CACHE_MAX_ENTRIES: usize = 16;
 const CLAUDE_IDENTITY_CACHE_STATE_KEY: &str = "claude.identity-cache";
 const CLAUDE_SESSION_WINDOW_MINUTES: u64 = 5 * 60;
 const CLAUDE_WEEKLY_WINDOW_MINUTES: u64 = 7 * 24 * 60;
+/// `rsAllowClaudeCliFallback`: the user opted into the CLI `/usage` lane.
+pub const ALLOW_CLI_FALLBACK_SETTING: &str = "rsAllowClaudeCliFallback";
 /// `claudeIdentityUnavailable().code`.
 pub const CLAUDE_IDENTITY_UNAVAILABLE: &str = "CLAUDE_IDENTITY_UNAVAILABLE";
 
@@ -823,7 +825,11 @@ fn fetch_claude_local_limits(
     if error.code == CLAUDE_IDENTITY_UNAVAILABLE || error.is_abort() {
         return Err(error);
     }
-    let enabled = options.settings.get("claudeCliFallbackEnabled") != Some(&Value::Bool(false));
+    // Opt-in (`rsAllowClaudeCliFallback`, this app's own setting, default
+    // off): the PTY probe answers Claude's workspace-trust prompt (an entry in
+    // `~/.claude.json`) and Claude Code may renew its own login while running.
+    let enabled = options.settings.get("claudeCliFallbackEnabled") != Some(&Value::Bool(false))
+        && options.settings.get(ALLOW_CLI_FALLBACK_SETTING) == Some(&Value::Bool(true));
     let Some(cli) = provider.cli.as_ref().filter(|_| enabled && should_try_cli_fallback(&error)) else {
         return Err(error);
     };
@@ -3743,8 +3749,12 @@ mod tests {
         let ctx = ProbeContext::for_test(env_with_config(&dir), FixtureTransport::new());
         let text = "Current session\n95% left\nResets 6pm\nCurrent week\n80% left\nResets Jul 22";
         let cli = Arc::new(FakeCli { authenticated: true, text, calls: Mutex::new(0) });
-        let rows =
-            ClaudeLimits::without_keychain().with_cli(cli.clone()).fetch(&ProbeOptions::default(), &ctx).unwrap();
+        // Off by default: the CLI is never run.
+        assert!(ClaudeLimits::without_keychain().with_cli(cli.clone()).fetch(&ProbeOptions::default(), &ctx).is_err());
+        assert_eq!(*cli.calls.lock().unwrap(), 0);
+        let mut allowed = ProbeOptions::default();
+        allowed.settings.insert(ALLOW_CLI_FALLBACK_SETTING.into(), json!(true));
+        let rows = ClaudeLimits::without_keychain().with_cli(cli.clone()).fetch(&allowed, &ctx).unwrap();
         let p = normalized(&rows[0]);
         assert_eq!(
             (p.source.as_str(), p.windows[0].used_percent, p.windows[1].used_percent),
@@ -3753,13 +3763,12 @@ mod tests {
         assert_eq!(*cli.calls.lock().unwrap(), 1);
         // Not positively logged in: the OAuth error stands, no /usage run.
         let cli = Arc::new(FakeCli { authenticated: false, text, calls: Mutex::new(0) });
-        let err =
-            ClaudeLimits::without_keychain().with_cli(cli.clone()).fetch(&ProbeOptions::default(), &ctx).unwrap_err();
+        let err = ClaudeLimits::without_keychain().with_cli(cli.clone()).fetch(&allowed, &ctx).unwrap_err();
         assert_eq!(err.status, "notConfigured");
         assert_eq!(*cli.calls.lock().unwrap(), 0);
         // The fallback can be switched off.
         let cli = Arc::new(FakeCli { authenticated: true, text, calls: Mutex::new(0) });
-        let mut options = ProbeOptions::default();
+        let mut options = allowed.clone();
         options.settings.insert("claudeCliFallbackEnabled".into(), json!(false));
         assert!(ClaudeLimits::without_keychain().with_cli(cli.clone()).fetch(&options, &ctx).is_err());
         assert_eq!(*cli.calls.lock().unwrap(), 0);
@@ -3770,11 +3779,7 @@ mod tests {
         let ctx = ProbeContext::for_test(env_with_config(&dir), fixtures);
         let cli = Arc::new(FakeCli { authenticated: true, text, calls: Mutex::new(0) });
         assert_eq!(
-            ClaudeLimits::without_keychain()
-                .with_cli(cli.clone())
-                .fetch(&ProbeOptions::default(), &ctx)
-                .unwrap_err()
-                .status,
+            ClaudeLimits::without_keychain().with_cli(cli.clone()).fetch(&allowed, &ctx).unwrap_err().status,
             "unauthorized"
         );
         assert_eq!(*cli.calls.lock().unwrap(), 0);

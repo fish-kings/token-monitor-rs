@@ -442,6 +442,11 @@ impl Settings {
                 }
             }
         }
+        // This app's own opt-ins for lanes that run another tool's CLI.
+        for key in RS_LIMIT_OPT_INS {
+            let on = saved.get(key).and_then(Value::as_bool).unwrap_or(false);
+            settings.limits_provider_settings.insert(key.into(), json!(on));
+        }
         settings
     }
 
@@ -511,6 +516,10 @@ impl Settings {
         out.insert("showLimitUsed".into(), json!(self.show_limit_used));
         out.insert("homeLimitDisplayMode".into(), json!(self.home_limit_display_mode));
         out.insert("homeLimitDisplayModeDefaulted".into(), json!(true));
+        for key in RS_LIMIT_OPT_INS {
+            let on = self.limits_provider_settings.get(key).and_then(Value::as_bool).unwrap_or(false);
+            out.insert(key.into(), json!(on));
+        }
         self.sync.write_json(out);
         self.window.write_json(out);
         self.edge_dock.write_json(out);
@@ -539,6 +548,12 @@ impl Settings {
         self.currency_rates.get(code).and_then(Value::as_f64).filter(|r| tm_core::currency::is_valid_rate(*r))
     }
 }
+
+/// Rewrite-only limits opt-ins (default off; `rs` prefix never collides
+/// with upstream keys): the Claude CLI `/usage` PTY fallback and the Codex
+/// app-server fallback, which touch those tools' own state.
+pub const RS_LIMIT_OPT_INS: [&str; 2] =
+    [tm_limits::providers::claude::ALLOW_CLI_FALLBACK_SETTING, tm_limits::providers::codex::ALLOW_APP_SERVER_SETTING];
 
 /// The cached live exchange rates: `rs-exchange-rates.json` (refreshed by
 /// the app), else the installed app's `exchange-rates.json` (read only).

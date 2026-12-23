@@ -598,7 +598,8 @@ pub fn clean_title(value: &str) -> String {
 
 /// `applyLatestModel`
 fn claude_apply_latest_model(index: &mut ClaudeIndex, entry: &Value) {
-    if entry.get("isSidechain") == Some(&Value::Bool(true)) || entry.get("isApiErrorMessage") == Some(&Value::Bool(true))
+    if entry.get("isSidechain") == Some(&Value::Bool(true))
+        || entry.get("isApiErrorMessage") == Some(&Value::Bool(true))
     {
         return;
     }
@@ -612,7 +613,8 @@ fn claude_apply_latest_model(index: &mut ClaudeIndex, entry: &Value) {
 
 /// `applyReasoningEffort`: a per-turn override wins over the session setting.
 fn claude_apply_effort(index: &mut ClaudeIndex, entry: &Value) {
-    if entry.get("isSidechain") == Some(&Value::Bool(true)) || entry.get("isApiErrorMessage") == Some(&Value::Bool(true))
+    if entry.get("isSidechain") == Some(&Value::Bool(true))
+        || entry.get("isApiErrorMessage") == Some(&Value::Bool(true))
     {
         return;
     }
@@ -767,9 +769,8 @@ fn claude_apply_fragments(index: &mut ClaudeIndex, terminated: bool) {
             // `assistantMetadataFromTail` + the closed head prefix: the root
             // flags and the response model, never the content itself.
             let flags = format!("{head}\n{tail}");
-            let flag = |name: &str| {
-                regex::Regex::new(&format!(r#""{name}"\s*:\s*true"#)).is_ok_and(|r| r.is_match(&flags))
-            };
+            let flag =
+                |name: &str| regex::Regex::new(&format!(r#""{name}"\s*:\s*true"#)).is_ok_and(|r| r.is_match(&flags));
             let string_field = |name: &str| {
                 regex::Regex::new(&format!(r#""{name}"\s*:\s*"([^"]*)""#))
                     .ok()
@@ -1005,6 +1006,81 @@ pub fn subagent_working_after(path: &Path, session_id: &str, main_written_at: f6
 }
 
 /// `findSessionFiles(roots.projects | roots.transcripts, ids)`.
+/// The private directories Token Monitor runs Claude Code's `/usage` probe
+/// in (`claudeProbeDir`): this app's `rs-claude-probe`, the installed app's
+/// `claude-probe`, and the legacy shared temp directory. Their sessions are
+/// the probe's own, never the user's.
+pub fn claude_probe_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let shared = std::env::var_os("TOKEN_MONITOR_SHARED_DIR").map(PathBuf::from).or_else(|| {
+        let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from)?;
+        Some(if cfg!(target_os = "macos") {
+            home.join("Library/Application Support/Token Monitor")
+        } else if cfg!(windows) {
+            std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or(home.join("AppData/Roaming")).join("Token Monitor")
+        } else {
+            std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or(home.join(".config")).join("Token Monitor")
+        })
+    });
+    if let Some(shared) = shared {
+        dirs.push(shared.join("rs-claude-probe"));
+        dirs.push(shared.join("claude-probe"));
+    }
+    if cfg!(windows)
+        && let Some(home) = std::env::var_os("USERPROFILE").map(PathBuf::from)
+    {
+        dirs.push(home.join("AppData/Local/Token Monitor/rs-claude-probe"));
+        dirs.push(home.join("AppData/Local/Token Monitor/claude-probe"));
+    }
+    dirs.push(std::env::temp_dir().join("token-monitor-claude-probe"));
+    dirs
+}
+
+/// `/var` and `/tmp` are `/private/...` on macOS (`macAlias`).
+fn mac_alias(path: &str) -> String {
+    for prefix in ["/var", "/tmp"] {
+        if path == prefix || path.starts_with(&format!("{prefix}/")) {
+            return format!("/private{path}");
+        }
+    }
+    path.to_string()
+}
+
+fn canonical_text(path: &Path) -> String {
+    std::fs::canonicalize(path)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| mac_alias(&path.to_string_lossy()))
+}
+
+/// `isClaudeProbeCwd`: a session that ran in a probe directory.
+pub fn is_claude_probe_cwd(cwd: &str, probe_dirs: &[PathBuf]) -> bool {
+    if cwd.is_empty() {
+        return false;
+    }
+    let cwd = canonical_text(Path::new(cwd));
+    probe_dirs.iter().any(|d| canonical_text(d) == cwd || mac_alias(&d.to_string_lossy()) == cwd)
+}
+
+/// Claude Code's project directory name for a cwd (every character outside
+/// `[A-Za-z0-9]` becomes `-`).
+fn claude_project_dir_name(path: &str) -> String {
+    path.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect()
+}
+
+/// Whether a `~/.claude/projects/<name>` directory holds probe sessions.
+pub fn is_claude_probe_project(name: &str, probe_dirs: &[PathBuf]) -> bool {
+    probe_dirs.iter().any(|d| {
+        let raw = d.to_string_lossy();
+        [
+            claude_project_dir_name(&raw),
+            claude_project_dir_name(&mac_alias(&raw)),
+            claude_project_dir_name(&canonical_text(d)),
+        ]
+        .iter()
+        .any(|n| n == name)
+    })
+}
+
 pub fn claude_session_files(roots: &Roots, ids: &HashSet<String>) -> HashMap<String, PathBuf> {
     let mut found = HashMap::new();
     let wanted: HashSet<String> = ids.iter().filter(|i| is_safe_session_id(i)).map(|i| format!("{i}.jsonl")).collect();
@@ -1041,9 +1117,18 @@ pub fn claude_session_files(roots: &Roots, ids: &HashSet<String>) -> HashMap<Str
             }
         }
     }
-    for root in [roots.claude_config.join("projects"), roots.claude_config.join("transcripts")] {
-        walk(&root, 0, &wanted, &mut found, &mut budget);
+    // Probe sessions (Token Monitor's own `/usage` runs) are never the user's.
+    let probes = claude_probe_dirs();
+    let projects = roots.claude_config.join("projects");
+    if let Ok(entries) = std::fs::read_dir(&projects) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if entry.file_type().is_ok_and(|t| t.is_dir()) && !is_claude_probe_project(&name, &probes) {
+                walk(&entry.path(), 1, &wanted, &mut found, &mut budget);
+            }
+        }
     }
+    walk(&roots.claude_config.join("transcripts"), 0, &wanted, &mut found, &mut budget);
     found
 }
 
@@ -1115,6 +1200,7 @@ pub fn read_claude_registry(roots: &Roots, ids: &HashSet<String>, now_ms: i64) -
         .collect();
     names.sort();
     names.truncate(MAX_SESSIONS);
+    let probes = claude_probe_dirs();
     let mut candidates = Vec::new();
     for name in names {
         let path = root.join(&name);
@@ -1124,6 +1210,9 @@ pub fn read_claude_registry(roots: &Roots, ids: &HashSet<String>, now_ms: i64) -
         }
         let Ok(record) = std::fs::read_to_string(&path).map(|t| serde_json::from_str::<Value>(&t)) else { continue };
         let Ok(record) = record else { continue };
+        if is_claude_probe_cwd(record.get("cwd").and_then(Value::as_str).unwrap_or(""), &probes) {
+            continue;
+        }
         let Some(pid) = record.get("pid").and_then(Value::as_i64).filter(|p| *p > 0 && *p <= 2_147_483_647) else {
             continue;
         };
@@ -1426,6 +1515,20 @@ pub fn read_live_facts(roots: &Roots, sessions: &[SessionQuery], now_ms: i64) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn probe_sessions_are_excluded() {
+        let base = std::env::temp_dir().join(format!("tm-probe-excl-{}", std::process::id()));
+        let probe = base.join("Token Monitor").join("rs-claude-probe");
+        std::fs::create_dir_all(&probe).unwrap();
+        let dirs = vec![probe.clone()];
+        assert!(is_claude_probe_cwd(&probe.to_string_lossy(), &dirs));
+        assert!(!is_claude_probe_cwd(&base.to_string_lossy(), &dirs));
+        let canonical = std::fs::canonicalize(&probe).unwrap();
+        assert!(is_claude_probe_project(&claude_project_dir_name(&canonical.to_string_lossy()), &dirs));
+        assert!(!is_claude_probe_project("-Users-me-project", &dirs));
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     fn temp_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("tm-activity-{name}-{}", std::process::id()));

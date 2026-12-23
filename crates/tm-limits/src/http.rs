@@ -110,6 +110,229 @@ pub fn resolve_proxy_config(env: &Env) -> ProxyConfig {
 }
 
 // ---------------------------------------------------------------------------
+// App-scoped proxy setting (`electron/networkProxy.js`)
+// ---------------------------------------------------------------------------
+
+/// `BLOCKING_PROXY_URL`: RFC 6761 `.invalid` never resolves, so an unusable
+/// proxy setting blocks requests instead of going direct.
+pub const BLOCKING_PROXY_URL: &str = "http://proxy.invalid:1";
+/// `MAX_NO_PROXY_LENGTH`
+pub const MAX_NO_PROXY_LENGTH: usize = 2000;
+/// Chromium's implicit bypass rules (`isImplicitBypassHost`): local hosts
+/// never go through the app proxy.
+const IMPLICIT_BYPASS: &str = "localhost,127.0.0.0/8,169.254.0.0/16,::1,fe80::/10";
+
+/// `effectiveAppProxy(settings)`: the single effective app proxy.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct AppProxy {
+    pub url: String,
+    pub invalid: bool,
+    /// The supported bypass entries, canonical (`entry.key`).
+    pub bypass: Vec<String>,
+}
+
+/// `parseProxyUrl`: `Ok(origin)` (empty for an empty setting) or the error
+/// code the settings form shows.
+pub fn parse_proxy_url(value: &str) -> Result<String, &'static str> {
+    let raw = clean_proxy_url(value);
+    if raw.is_empty() {
+        return Ok(String::new());
+    }
+    // `127.0.0.1:7897` / `localhost:7897` are what proxy clients show.
+    let has_scheme = raw.find("://").is_some_and(|i| {
+        let scheme = &raw[..i];
+        scheme.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+            && scheme.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-'))
+    });
+    let with_scheme = if has_scheme { raw.clone() } else { format!("http://{raw}") };
+    let parsed = reqwest::Url::parse(&with_scheme).map_err(|_| "proxy_invalid_url")?;
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        return Err("proxy_unsupported_scheme");
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("proxy_credentials_unsupported");
+    }
+    let host = parsed.host_str().unwrap_or("");
+    if host.is_empty() || (parsed.path() != "/" && !parsed.path().is_empty()) || parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err("proxy_invalid_url");
+    }
+    let port = parsed.port().map(|p| format!(":{p}")).unwrap_or_default();
+    Ok(format!("{}://{host}{port}", parsed.scheme()))
+}
+
+/// `proxyUrlError`
+pub fn proxy_url_error(value: &str) -> &'static str {
+    parse_proxy_url(value).err().unwrap_or("")
+}
+
+/// `normalizeProxyUrl`
+pub fn normalize_proxy_url(value: &str) -> String {
+    parse_proxy_url(value).unwrap_or_default()
+}
+
+fn canonical_ipv6(address: &str) -> Option<String> {
+    let ip: std::net::Ipv6Addr = address.parse().ok()?;
+    reqwest::Url::parse(&format!("http://[{ip}]/")).ok().and_then(|u| u.host_str().map(str::to_string))
+}
+
+fn host_name_ok(name: &str) -> bool {
+    !name.is_empty()
+        && name.split('.').all(|label| {
+            !label.is_empty() && label.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
+        })
+}
+
+/// A name the URL parser turns into an IP (`10.0.0`, `0xc0000201`).
+fn url_host_is_ip(name: &str) -> bool {
+    match reqwest::Url::parse(&format!("http://{name}/")) {
+        Ok(url) => url.host_str().is_some_and(|h| h.starts_with('[') || h.parse::<std::net::Ipv4Addr>().is_ok()),
+        Err(_) => true,
+    }
+}
+
+/// `parseNoProxyEntry`: `None` for an empty part, `Some(Err)` unsupported,
+/// `Some(Ok((host, port, ip)))`.
+fn parse_no_proxy_entry(raw: &str) -> Option<Result<(String, String, bool), ()>> {
+    let value = raw.trim().to_lowercase();
+    if value.is_empty() {
+        return None;
+    }
+    if value == "*" {
+        return Some(Ok(("*".into(), String::new(), false)));
+    }
+    if value.parse::<std::net::Ipv6Addr>().is_ok() {
+        return Some(canonical_ipv6(&value).map(|h| (h, String::new(), true)).ok_or(()));
+    }
+    let mut port = String::new();
+    let rest: String;
+    if let Some(inner) = value.strip_prefix('[') {
+        let Some(close) = inner.find(']') else { return Some(Err(())) };
+        let Some(host) = canonical_ipv6(&inner[..close]) else { return Some(Err(())) };
+        let tail = &inner[close + 1..];
+        if let Some(p) = tail.strip_prefix(':') {
+            if p.is_empty() || !p.chars().all(|c| c.is_ascii_digit()) {
+                return Some(Err(()));
+            }
+            port = p.to_string();
+        } else if !tail.is_empty() {
+            return Some(Err(()));
+        }
+        rest = host;
+    } else {
+        let mut host = value.as_str();
+        if let Some(i) = host.rfind(':') {
+            let p = &host[i + 1..];
+            if !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) && i > 0 {
+                port = p.to_string();
+                host = &host[..i];
+            }
+        }
+        let host = host.strip_prefix("*.").or_else(|| host.strip_prefix('.')).unwrap_or(host);
+        let ipv4 = host.parse::<std::net::Ipv4Addr>().is_ok();
+        if !ipv4 && (!host_name_ok(host) || url_host_is_ip(host)) {
+            return Some(Err(()));
+        }
+        rest = host.to_string();
+    }
+    if !port.is_empty() && !port.parse::<u32>().is_ok_and(|p| (1..=65535).contains(&p)) {
+        return Some(Err(()));
+    }
+    let ip = rest.starts_with('[') || rest.parse::<std::net::Ipv4Addr>().is_ok();
+    Some(Ok((rest, port, ip)))
+}
+
+/// `parsedNoProxyEntries`: canonical keys and whether any part was refused.
+pub fn parsed_no_proxy_entries(value: &str) -> (Vec<String>, bool) {
+    let mut keys: Vec<String> = Vec::new();
+    let mut invalid = false;
+    for part in value.split(|c: char| c.is_whitespace() || c == ',' || c == ';') {
+        match parse_no_proxy_entry(part) {
+            None => {}
+            Some(Err(())) => invalid = true,
+            Some(Ok((host, port, _))) => {
+                let key = if port.is_empty() { host } else { format!("{host}:{port}") };
+                if !keys.contains(&key) {
+                    keys.push(key);
+                }
+            }
+        }
+    }
+    // undici honors `*` only as the entire value.
+    if keys.iter().any(|k| k == "*") {
+        keys = vec!["*".into()];
+    }
+    (keys, invalid)
+}
+
+/// `noProxyError`
+pub fn no_proxy_error(value: &str) -> &'static str {
+    let (keys, invalid) = parsed_no_proxy_entries(value);
+    if invalid {
+        "proxy_bypass_unsupported"
+    } else if keys.join(",").len() > MAX_NO_PROXY_LENGTH {
+        "proxy_bypass_too_long"
+    } else {
+        ""
+    }
+}
+
+/// `normalizeNoProxy`: the supported entries in canonical form.
+pub fn normalize_no_proxy(value: &str) -> Result<String, &'static str> {
+    let joined = parsed_no_proxy_entries(value).0.join(",");
+    if joined.len() > MAX_NO_PROXY_LENGTH { Err("proxy_bypass_too_long") } else { Ok(joined) }
+}
+
+/// `effectiveAppProxy(settings)`: `None` when the setting is empty (the
+/// env/OS route applies unchanged); an unusable URL becomes the blocking proxy.
+pub fn effective_app_proxy(proxy_url: &str, no_proxy: &str) -> Option<AppProxy> {
+    let raw = clean_proxy_url(proxy_url);
+    if raw.is_empty() {
+        return None;
+    }
+    let (url, invalid) = match parse_proxy_url(&raw) {
+        Ok(url) => (url, false),
+        Err(_) => (BLOCKING_PROXY_URL.to_string(), true),
+    };
+    Some(AppProxy { url, invalid, bypass: parsed_no_proxy_entries(no_proxy).0 })
+}
+
+/// `networkProxySource(settings, env)`: `setting` | `invalid` |
+/// `environment` | `system`.
+pub fn network_proxy_source(proxy_url: &str, no_proxy: &str, env: &Env) -> &'static str {
+    match effective_app_proxy(proxy_url, no_proxy) {
+        Some(p) if p.invalid => "invalid",
+        Some(_) => "setting",
+        None if resolve_proxy_config(env).is_configured() => "environment",
+        None => "system",
+    }
+}
+
+static APP_PROXY: std::sync::RwLock<Option<AppProxy>> = std::sync::RwLock::new(None);
+
+/// Apply the `proxyUrl` / `noProxy` settings to every [`HttpClient`] made by
+/// [`HttpClient::for_env`] (read per request, like upstream's
+/// `networkProxyRoute()`). Returns whether the route changed, so the caller
+/// can re-poll limits over the new route (`queueLimitInvalidation`).
+pub fn set_app_proxy(proxy_url: &str, no_proxy: &str) -> bool {
+    let next = effective_app_proxy(proxy_url, no_proxy);
+    let mut current = APP_PROXY.write().unwrap_or_else(|e| e.into_inner());
+    let changed = *current != next;
+    *current = next;
+    changed
+}
+
+/// The route the app proxy setting imposes, if any.
+fn app_route() -> Option<Route> {
+    let proxy = APP_PROXY.read().unwrap_or_else(|e| e.into_inner()).clone()?;
+    // `outboundRouteForSettings`: an env carrying only the setting.
+    Some(Route::App(ProxyConfig {
+        http_proxy: proxy.url.clone(),
+        https_proxy: proxy.url,
+        no_proxy: proxy.bypass.join(","),
+    }))
+}
+
+// ---------------------------------------------------------------------------
 // Client
 // ---------------------------------------------------------------------------
 
@@ -122,6 +345,9 @@ enum Route {
     System,
     /// No proxy at all (tests, loopback).
     Direct,
+    /// The `proxyUrl` setting (`AppProxyAgent`): env proxy variables ignored,
+    /// local hosts direct.
+    App(ProxyConfig),
 }
 
 type BuiltClient = Result<reqwest::blocking::Client, String>;
@@ -154,9 +380,14 @@ fn build(route: &Route, follow: bool) -> BuiltClient {
     match route {
         Route::Direct => builder = builder.no_proxy(),
         Route::System => {}
-        Route::Env(cfg) => {
+        Route::Env(cfg) | Route::App(cfg) => {
             builder = builder.no_proxy();
-            let no_proxy = reqwest::NoProxy::from_string(&cfg.no_proxy);
+            let rules = match route {
+                Route::App(_) if cfg.no_proxy.is_empty() => IMPLICIT_BYPASS.to_string(),
+                Route::App(_) => format!("{IMPLICIT_BYPASS},{}", cfg.no_proxy),
+                _ => cfg.no_proxy.clone(),
+            };
+            let no_proxy = reqwest::NoProxy::from_string(&rules);
             if !cfg.http_proxy.is_empty() {
                 let proxy = reqwest::Proxy::http(&cfg.http_proxy).map_err(|_| "invalid HTTP proxy".to_string())?;
                 builder = builder.proxy(proxy.no_proxy(no_proxy.clone()));
@@ -351,6 +582,13 @@ pub trait Transport: Send + Sync {
 
 impl Transport for HttpClient {
     fn execute(&self, request: &Request, timeout: Duration) -> Result<Response, ProbeError> {
+        // The app proxy setting overrides the env / OS route per request.
+        if self.route != Route::Direct
+            && let Some(app) = app_route()
+            && app != self.route
+        {
+            return cached(app).execute(request, timeout);
+        }
         let client = self
             .client_for(request.redirect)
             .as_ref()
@@ -589,6 +827,28 @@ mod tests {
         let all = resolve_proxy_config(&env(&[("ALL_PROXY", "socks5://all:3"), ("HTTPS_PROXY", "http://s:4")]));
         assert_eq!((all.http_proxy.as_str(), all.https_proxy.as_str()), ("socks5://all:3", "http://s:4"));
         assert!(!resolve_proxy_config(&Env::new()).is_configured());
+    }
+
+    #[test]
+    fn app_proxy_setting_parsing() {
+        assert_eq!(parse_proxy_url("127.0.0.1:7897"), Ok("http://127.0.0.1:7897".into()));
+        assert_eq!(parse_proxy_url(" 'https://proxy.example:8443/' "), Ok("https://proxy.example:8443".into()));
+        assert_eq!(parse_proxy_url("socks5://h:1"), Err("proxy_unsupported_scheme"));
+        assert_eq!(parse_proxy_url("http://u:p@h:1"), Err("proxy_credentials_unsupported"));
+        assert_eq!(parse_proxy_url("http://h:1/path"), Err("proxy_invalid_url"));
+        assert_eq!(parse_proxy_url(""), Ok(String::new()));
+        let (keys, invalid) = parsed_no_proxy_entries("*.Example.com, .corp:8080; 10.0.0.1 [2001:0db8::0:1] example.com");
+        assert_eq!(keys, vec!["example.com", "corp:8080", "10.0.0.1", "[2001:db8::1]"]);
+        assert!(!invalid);
+        assert!(parsed_no_proxy_entries("10.0.0.0/8").1, "CIDR is refused");
+        assert!(parsed_no_proxy_entries("10.0.0").1, "a name that parses as an IP is refused");
+        assert_eq!(parsed_no_proxy_entries("a.com,*").0, vec!["*"]);
+        assert_eq!(no_proxy_error("<local>"), "proxy_bypass_unsupported");
+        assert!(effective_app_proxy("", "x").is_none());
+        let bad = effective_app_proxy("ftp://x", "").unwrap();
+        assert!(bad.invalid && bad.url == BLOCKING_PROXY_URL);
+        assert_eq!(network_proxy_source("", "", &env(&[("HTTPS_PROXY", "http://e:1")])), "environment");
+        assert_eq!(network_proxy_source("h:1", "", &Env::new()), "setting");
     }
 
     #[test]

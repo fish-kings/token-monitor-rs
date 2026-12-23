@@ -236,6 +236,47 @@ impl TokenMonitor {
             .child(self.render_limit_provider_list(cx))
             .child(self.render_limits_updates(cx).mt(px(10.)))
             .child(self.render_limits_display(cx).mt(px(10.)))
+            .child(self.render_limit_cli_fallbacks(cx).mt(px(10.)))
+    }
+
+    /// This app's own opt-ins (default off) for the lanes that run another
+    /// tool's CLI: Claude Code's `/usage` PTY probe and `codex app-server`.
+    fn render_limit_cli_fallbacks(&mut self, cx: &mut Context<Self>) -> Div {
+        let rows = [
+            (
+                tm_limits::providers::claude::ALLOW_CLI_FALLBACK_SETTING,
+                "settings.limits.claudeCliFallback",
+                "settings.limits.rsClaudeCliFallbackNote",
+            ),
+            (
+                tm_limits::providers::codex::ALLOW_APP_SERVER_SETTING,
+                "settings.limits.rsCodexAppServerFallback",
+                "settings.limits.rsCodexAppServerFallbackNote",
+            ),
+        ];
+        let mut card = page_card().child(group_header(t("settings.limits.rsCliFallbackGroup")));
+        for (index, (key, title, warning)) in rows.into_iter().enumerate() {
+            let on =
+                self.settings.limits_provider_settings.get(key).and_then(serde_json::Value::as_bool).unwrap_or(false);
+            let control = switch(SharedString::from(format!("limit-cli-fallback-{key}")), on, false)
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.set_limit_cli_fallback(key, !on, cx)));
+            card = card.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .mt(px(4.))
+                    .child(settings_item(item_title(t(title), None, cx), control, index > 0))
+                    .child(note(t(warning)).pb(px(4.))),
+            );
+        }
+        card
+    }
+
+    fn set_limit_cli_fallback(&mut self, key: &'static str, on: bool, cx: &mut Context<Self>) {
+        self.settings.limits_provider_settings.insert(key.into(), serde_json::Value::Bool(on));
+        self.save_settings();
+        self.reconfigure_limits();
+        cx.notify();
     }
 
     /// `.settings-list-search`
