@@ -103,6 +103,16 @@ token-monitor-rs/
   - **iCloud**：只写 iCloud Drive `Token Monitor/rs-sync-v1/`，上游 `sync-v1/` 只读；墓碑、账本、锁、订阅快照。`TOKEN_MONITOR_ICLOUD_ROOT` 可覆盖容器目录。
   - **界面**：设置 → 多设备同步（本地 / 连接 Hub（多个 Hub 配置）/ 本机托管 Hub / iCloud、密钥只存凭据库、状态与版本比较、设备列表与移除、图标选择、附加同步）；Devices 与 Home 显示远端设备；共享模式下 Limits 使用汇总额度。同步设置只读 `rs-settings.json`，不会沿用上游的 Hub 配置。
   - 顺延 / 未移植：Hub 端固定区间接口（`/api/fixed-ranges`、compact ingest，表现同旧版 Hub）、`clientHealth` 完整校验、OpenCode/Qoder/MiniMax 的 Hub 额度特殊规则、附加同步里的模型别名与自定义定价（重写版尚无这两个功能）、`limitRefreshOutcome`、History 内 per-client/model 键按字母序（上游为插入序）、iCloud 监听改为 2 秒轮询、订阅条目完整校验（随 M8）。Cloudflare Worker Hub 不移植（只作为客户端对接）。
+- **M7：已完成。** 原生界面全部按上游原样复刻（独立窗口保持独立）：
+  - **托盘/菜单栏**：文本、进度条模板图、自定义组合/实时速率/全部额度图像（`tray_layout`/`tray_compose`），托盘菜单（Codex 当前账号只读显示，不做切换——用户决定），组合编辑器。
+  - **窗口行为**：置顶、失焦隐藏、穿透、Dock 图标、位置记忆、全局快捷键、开机自启、单实例锁、Space/锁屏行为、设置代理（含 CLI 子进程代理）、首次启动引导窗口、更新提示条（只检查 GitHub Release，不安装——打包见 M7.5）。
+  - **边缘停靠**（三个独立窗口：把手/竖栏/卡片）：几何与意图状态机、组合器、卡片（含额度历史）、尺寸滑块、全屏自动隐藏（私有 API）、触控板反馈。
+  - **刘海面板**：几何检测、悬停/展开弹簧、摘要（含自定义组合、窄体文字）、主页/额度/会话/明细页、渐变模糊、手势、数字滚动、波纹、历史。
+  - **悬浮球**：主窗口缩成药丸（与上游一致）。**macOS 小组件**：Rust 写 schema v10 快照，Swift 扩展改用 rs Bundle ID/App Group（构建需 Xcode，见 M7.5）。
+  - **材质**：`src/native/glass.rs`（Liquid Glass/形状裁切/vibrancy 回退/Windows Mica·Acrylic），修复 GPUI Kit 根视图的不透明底色。
+  - **补漏（GAP_AUDIT.md，M1–M7 共 68 项 A 类）**：Limits 视图各 provider 布局/余额/额度点数/单行刷新等；会话元数据（14 个 provider）、子 agent 分组、等待/结束、上下文与缓存、明细；采集器客户端健康、每日归档、模型别名、Qoder 分组、汇率、Codex Dots；provider 运行时（Claude 网页/CLI、Codex app-server、OpenCode 网页、Antigravity LS 等；CLI 兜底默认关闭——用户决定）；Hub 固定区间、按天会话区间、clientHealth 校验、Hub 额度策略。
+  - 验证：`cargo fmt` / clippy 0 警告 / 1085 个测试通过；驱动截图与只读 CGWindowList 核对。
+  - 未验证 / 顺延：Liquid Glass 需 macOS 26；Windows/Linux 代码只做类型检查（A7.2）；托盘点击在本机被刘海遮挡只有单测；邮箱遮罩等设置项 → M11；TPM 与实时速率 → M8；打包与小组件构建 → M7.5。
 - 工具链：GPUI 0.3 依赖 Rust 1.100 才稳定的标准库 API，项目通过 `rust-toolchain.toml` 固定在 1.100，并带上 rustfmt / clippy 组件（`rustfmt.toml` 设定行宽 120）；`cargo clippy --workspace --all-targets --features driver` 无警告。
 
 ## 5. 无法“像素级一致”的地方（提前说明）
