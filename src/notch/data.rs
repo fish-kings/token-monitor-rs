@@ -968,12 +968,14 @@ mod tests {
         use crate::native::tray_layout::create_item;
         let usage = UsageSummary::default();
         let limits = tm_core::limits::demo::demo_limits_summary(1_700_000_000_000);
-        let mut settings = NotchSettings::default();
-        settings.summary_mode = "custom".into();
-        settings.custom_layout = serde_json::json!({ "version": 3, "items": [
-            create_item("appIcon", "a"), create_item("separatorDot", "d"), create_item("doublePercent", "p"),
-            create_item("singleBar", "b"), create_item("customText", "t"),
-        ]});
+        let settings = NotchSettings {
+            summary_mode: "custom".into(),
+            custom_layout: serde_json::json!({ "version": 3, "items": [
+                create_item("appIcon", "a"), create_item("separatorDot", "d"), create_item("doublePercent", "p"),
+                create_item("singleBar", "b"), create_item("customText", "t"),
+            ]}),
+            ..NotchSettings::default()
+        };
         let live = LiveFactsMap::new();
         let tray_layout = serde_json::Value::Null;
         let input = NotchInputs {

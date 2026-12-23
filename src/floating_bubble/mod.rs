@@ -66,6 +66,9 @@ impl Global for FloatingBubbleGlobal {}
 /// Start the controller beside the main window (hook in `main.rs`, inside
 /// the main window's `open_window` callback).
 pub fn install(monitor: &Entity<TokenMonitor>, window: &mut Window, cx: &mut App) {
+    // The pill is the main window: its root (created right after this build
+    // closure) and every later window's must stay clear around the shapes.
+    crate::native::glass::install_transparent_roots(cx);
     let bubble = cx.new(|cx| FloatingBubble::new(monitor, window, cx));
     let view = cx.new(|cx| view::BubbleView::new(bubble.clone(), cx));
     cx.set_global(FloatingBubbleGlobal { bubble, view });

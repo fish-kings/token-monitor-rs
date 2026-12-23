@@ -59,6 +59,8 @@ impl Global for EdgeDockGlobal {}
 
 /// Start the dock beside the main window (hook in `main.rs`).
 pub fn install(monitor: &Entity<TokenMonitor>, cx: &mut App) {
+    // Only the shaped surface paints; the rest of the window stays clear.
+    crate::native::glass::install_transparent_roots(cx);
     let dock = cx.new(|cx| EdgeDock::new(monitor, cx));
     cx.set_global(EdgeDockGlobal(dock));
 }

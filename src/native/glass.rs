@@ -432,6 +432,30 @@ pub fn liquid_glass_supported() -> bool {
     cfg!(target_os = "macos") && os_release().split('.').next().and_then(|m| m.parse::<u32>().ok()).unwrap_or(0) >= 25
 }
 
+/// Every window's root surface stays clear, as upstream's transparent
+/// `BrowserWindow`s (`transparent: true`, `backgroundColor: '#00000000'`).
+///
+/// GPUI Kit's component root paints the library theme's opaque background
+/// (white in light mode, neutral-950 in dark) over the whole window, which
+/// covered the shaped surfaces' transparent surroundings (the notch canvas,
+/// the dock's shoulders, the pill) and the native material below them. Each
+/// surface paints and rounds its own fill. Install it before the first
+/// window's root is created (from that window's build closure); idempotent.
+pub fn install_transparent_roots(cx: &mut gpui_kit::App) {
+    struct Installed;
+    impl gpui_kit::Global for Installed {}
+    if cx.has_global::<Installed>() {
+        return;
+    }
+    cx.set_global(Installed);
+    cx.observe_new::<gpui_kit::base::Root>(|root, _, _| clear_root_background(root)).detach();
+}
+
+fn clear_root_background(root: &mut gpui_kit::base::Root) {
+    use gpui_kit::Styled as _;
+    root.style().background = Some(gpui_kit::transparent_black().into());
+}
+
 #[cfg(target_os = "macos")]
 pub use mac::{ShapedMaterial, high_contrast, reduce_transparency, set_window_shape, sync_window_material};
 
