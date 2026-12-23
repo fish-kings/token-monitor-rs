@@ -964,7 +964,13 @@ impl TokenMonitor {
             .child(group_header(t("settings.collection.usageCollection")))
             .child(settings_item(cadence_title, cadence_select, false).mt(px(4.)).min_h(px(34.)).py(px(3.)))
             .child(
-                settings_item(t("settings.collection.collectTrends"), trends_switch, false).min_h(px(34.)).py(px(3.)),
+                settings_item(
+                    t("settings.collection.collectTrends"),
+                    self.trend_switch_anchor(trends_switch, cx),
+                    false,
+                )
+                .min_h(px(34.))
+                .py(px(3.)),
             )
             .children(interval_row)
             .child(
@@ -1035,6 +1041,66 @@ fn list_icon(vendor: &Vendor, size: f32, color: Rgba) -> AnyElement {
             .into_any_element();
     }
     svg().path(brand_icon(vendor.icon)).size(px(size)).flex_none().text_color(color).into_any_element()
+}
+
+/// `SETTINGS_SCROLL_ANCHOR_MS`
+const SCROLL_ANCHOR_MS: u64 = 360;
+
+impl TokenMonitor {
+    /// `openTrendCollectionSettings()`: open Settings with the Tools
+    /// (Collection) section expanded, pin the trend-collection switch 14px
+    /// below the panel top while the layout settles (`anchorSettingsScroll`)
+    /// and focus it (its `:focus-visible` ring).
+    pub(crate) fn open_trend_collection_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.settings_open {
+            self.view_menu_open = false;
+            self.settings_open = true;
+            self.open_settings_panel(window, cx);
+        }
+        self.settings_panel.expanded = Some(super::Section::Collection);
+        self.settings_panel.trend_anchor =
+            Some(std::time::Instant::now() + std::time::Duration::from_millis(SCROLL_ANCHOR_MS));
+        let focus = self.settings_panel.trend_focus.get_or_insert_with(|| cx.focus_handle()).clone();
+        window.focus(&focus, cx);
+        cx.notify();
+    }
+
+    /// The trend-collection switch wrapped with its focus ring and the
+    /// scroll anchor.
+    fn trend_switch_anchor(&mut self, switch: impl IntoElement, cx: &mut Context<Self>) -> Stateful<Div> {
+        let focus = self.settings_panel.trend_focus.get_or_insert_with(|| cx.focus_handle()).clone();
+        let scroll = self.settings_panel.scroll.clone();
+        let deadline = self.settings_panel.trend_anchor;
+        div()
+            .on_children_prepainted(move |bounds, window, _| {
+                let Some(deadline) = deadline else { return };
+                let Some(anchor) = bounds.first() else { return };
+                let panel = scroll.bounds();
+                let drift = anchor.top() - panel.top() - px(14.);
+                if f32::from(drift).abs() > 0.5 {
+                    let offset = scroll.offset();
+                    // `panel.scrollTop += drift`, kept inside the content.
+                    let max = scroll.max_offset().y;
+                    scroll.set_offset(point(offset.x, (offset.y - drift).max(-max).min(px(0.))));
+                }
+                if !crate::theme::reduce_motion() && std::time::Instant::now() < deadline {
+                    window.request_animation_frame();
+                } else if f32::from(drift).abs() > 0.5 {
+                    // One more frame so the last correction lands.
+                    window.request_animation_frame();
+                }
+            })
+            .id("trend-collection-anchor")
+            .track_focus(&focus)
+            // `outline: 1px solid rgba(115, 189, 245, 0.72); outline-offset: 2px`
+            .m(px(-3.))
+            .p(px(2.))
+            .border_1()
+            .rounded_full()
+            .border_color(gpui_kit::transparent_black())
+            .focus(|s| s.border_color(gpui_kit::rgba(0x73bdf5b8)))
+            .child(switch)
+    }
 }
 
 #[cfg(test)]

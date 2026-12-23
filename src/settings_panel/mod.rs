@@ -129,6 +129,11 @@ pub struct SettingsPanelState {
     pub sync: sync::SyncPanelState,
     /// The Window section's shortcut recorder.
     pub shortcut: window::ShortcutRecorder,
+    /// `.settings-panel` scroll, and `anchorSettingsScroll`'s pin of the
+    /// trend-collection switch (until the deadline) with its focus ring.
+    pub scroll: ScrollHandle,
+    pub trend_anchor: Option<std::time::Instant>,
+    pub trend_focus: Option<FocusHandle>,
     pub(crate) _subscriptions: Vec<Subscription>,
 }
 
@@ -235,6 +240,7 @@ impl TokenMonitor {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
+            .track_scroll(&self.settings_panel.scroll)
             .pt(px(2.))
             .pb(px(4.))
             .flex()
