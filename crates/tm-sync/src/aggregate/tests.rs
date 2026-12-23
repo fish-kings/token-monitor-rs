@@ -290,3 +290,19 @@ fn device_record_normalization_fields() {
     assert_eq!(n["allTimeTokensUnavailable"], true);
     assert_eq!(n["receivedAt"], "2026-06-21T12:00:00.000Z");
 }
+
+#[test]
+fn all_time_sessions_merge_month_then_local() {
+    let periods = json!({
+        "month": { "sessions": {
+            "codex:a": { "client": "codex", "sessionId": "a", "totalTokens": 5 },
+            "reasonix:x": { "client": "reasonix", "sessionId": "x", "totalTokens": 1 } } },
+        "allTime": { "sessions": { "codex:b": { "client": "codex", "sessionId": "b", "totalTokens": 7 } } }
+    });
+    let local = json!({ "codex:a": { "client": "codex", "sessionId": "a", "totalTokens": 50 } });
+    let merged = merged_local_all_time_sessions(&periods, Some(&local));
+    let keys: Vec<&String> = merged.as_object().unwrap().keys().collect();
+    assert_eq!(keys, ["codex:a", "codex:b"]);
+    assert_eq!(merged["codex:a"]["totalTokens"], 50);
+    assert_eq!(merged_local_all_time_sessions(&periods, None)["codex:a"]["totalTokens"], 5);
+}

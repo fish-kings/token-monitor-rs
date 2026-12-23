@@ -832,8 +832,8 @@ impl TokenMonitor {
                 let server_titles = flag("serverTitlesEnabled");
                 for (index, kind) in kinds.into_iter().enumerate() {
                     let on = enabled(kind);
-                    // The rewrite has no model aliases or custom pricing to share yet.
-                    let supported_here = kind == "sessionTitles";
+                    // Custom pricing has no setting in the rewrite yet (B17, M11).
+                    let supported_here = kind != "customPricing";
                     let disabled = busy
                         || identity.is_empty()
                         || (!on

@@ -132,6 +132,8 @@ fn session_from_json(key: &str, s: &Value) -> Session {
             turn_ended: s.get("turnEnded").and_then(Value::as_bool),
             context_tokens: count(s.get("contextTokens")),
             context_window: count(s.get("contextWindow")),
+            token_data_unavailable: s.get("tokenDataUnavailable") == Some(&Value::Bool(true)),
+            ..Default::default()
         },
     }
 }

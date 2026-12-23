@@ -27,6 +27,7 @@
 //! - [`content`]: shared sync settings and title policy (`syncContent.js`).
 //! - [`interval`]: upload interval / staleness rules (`syncUploadInterval.js`).
 //! - [`build_info`]: hub build identity and comparison.
+//! - [`client_health`]: the receiving-side `clientHealth` validator.
 //!
 //! The desktop client runtime ([`client`]: uploader with side channels,
 //! scheduler, SSE stream, build probe, sync-content runtime and credentials,
@@ -34,6 +35,7 @@
 
 pub mod aggregate;
 pub mod build_info;
+pub mod client_health;
 pub mod content;
 pub mod delta;
 pub mod fixed_range;

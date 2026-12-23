@@ -382,7 +382,30 @@ impl TokenMonitor {
             HubMode::Host => self.start_host(generation, sender, demo, cx),
         }
         self.publish_local_device(false);
+        self.await_local_device(generation, cx);
         cx.notify();
+    }
+
+    /// The local device is detected on a background thread; until it is
+    /// known no local record exists, so the aggregate would hold only the
+    /// remote devices (and none of this machine's sessions). Publish the
+    /// record as soon as detection finishes, whichever view is open.
+    fn await_local_device(&mut self, generation: u64, cx: &mut Context<Self>) {
+        if local_device().is_some() || !self.sync.running.is_shared() && !crate::app::demo_mode_requested() {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            while local_device().is_none() {
+                cx.background_executor().timer(std::time::Duration::from_millis(100)).await;
+            }
+            let _ = this.update(cx, |this, cx| {
+                if this.sync.generation == generation {
+                    this.ensure_local_sync_record();
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn ensure_sync_channel(&mut self, cx: &mut Context<Self>) {
@@ -414,6 +437,7 @@ impl TokenMonitor {
     fn handle_sync_event(&mut self, event: SyncEvent, cx: &mut Context<Self>) {
         match event {
             SyncEvent::Stats(stats) => {
+                self.notify_sync_content_stats(&stats, cx);
                 self.sync.hub_stats = Some(stats);
                 self.recompose_sync_stats();
             }
@@ -467,6 +491,7 @@ impl TokenMonitor {
                 self.sync.content_busy = false;
                 self.sync.content_message = message;
                 self.sync.content_status = Some(status);
+                self.apply_shared_sync_values(cx);
             }
             SyncEvent::IcloudStarted(started) => {
                 if self.settings.sync.icloud_writer_id.is_empty() {
@@ -908,12 +933,40 @@ impl TokenMonitor {
             }
         }
         // `projectSessionDeviceStats` (WP2 A2.7): each synced session's source device.
-        self.sync.summary = Some(period::summary_from_stats(&tm_sync::aggregate::project_session_device_stats(&stats)));
+        let mut projected = tm_sync::aggregate::project_session_device_stats(&stats);
+        self.overlay_all_time_sessions(&mut projected);
+        self.sync.summary = Some(period::summary_from_stats(&projected));
         self.sync.limits = stats.get("limits").filter(|l| l.is_object()).map(LimitsSummary::from_value);
         let ranges = self.synced_history_ranges(&stats, now);
         self.sync.ranges = ranges.iter().map(|(k, rows)| (*k, coordinator::merged_fallback_period(rows))).collect();
         self.sync.range_devices = ranges;
         self.sync.stats = Some(stats);
+    }
+
+    /// `rendererAllTimeSessions`: uploads carry no all-time session detail,
+    /// so the synced TOTAL list is the Hub's month sessions plus this
+    /// machine's full all-time list (`mergedLocalAllTimeSessions`), each
+    /// labeled with its single source device over Month and All Time.
+    fn overlay_all_time_sessions(&self, stats: &mut Value) {
+        let local_id = self.local_device_id().unwrap_or_default();
+        let local_sessions: serde_json::Map<String, Value> = self
+            .summary
+            .all_time
+            .sessions
+            .iter()
+            .map(|(key, session)| (key.clone(), tm_sync::record::session_json(session)))
+            .collect();
+        let local_sessions = Value::Object(local_sessions);
+        let merged = tm_sync::aggregate::merged_local_all_time_sessions(&stats["periods"], Some(&local_sessions));
+        let mut devices: Vec<Value> = stats["devices"].as_array().cloned().unwrap_or_default();
+        if let Some(local) = devices.iter_mut().find(|d| d["deviceId"].as_str() == Some(local_id.as_str())) {
+            local["periods"]["allTime"]["sessions"] = local_sessions;
+        }
+        let sourced =
+            tm_sync::aggregate::project_session_device_sessions(&merged, &devices, &["month", "allTime"], true);
+        if stats["periods"]["allTime"].is_object() {
+            stats["periods"]["allTime"]["sessions"] = sourced;
+        }
     }
 
     /// `historyFallbackForDevices` for every range: the local device's own
@@ -968,7 +1021,55 @@ impl TokenMonitor {
 
     /// The Additional sync runtime (one per app run).
     pub(crate) fn sync_content(&mut self) -> &content::Content {
-        self.sync.content.get_or_insert_with(|| content::Content::new(crate::app::demo_mode_requested()))
+        let content = self.sync.content.get_or_insert_with(|| content::Content::new(crate::app::demo_mode_requested()));
+        // `getLocalValue('modelAliases')` reads the current settings.
+        content.set_local_aliases(&self.settings.model_aliases, &self.settings.model_alias_grouping);
+        content
+    }
+
+    /// `applyLocalValue`: shared documents the runtime adopted from the Hub
+    /// become this device's settings.
+    fn apply_shared_sync_values(&mut self, cx: &mut Context<Self>) {
+        let Some(content) = self.sync.content.as_ref() else { return };
+        let applied = content.take_applied();
+        if applied.is_empty() {
+            return;
+        }
+        for (kind, value) in applied {
+            if kind != "modelAliases" {
+                continue;
+            }
+            if let Some(aliases) = value.get("modelAliases").filter(|v| v.is_object()) {
+                self.settings.model_aliases = aliases.clone();
+            }
+            let grouping = value.get("modelAliasGrouping").and_then(Value::as_str).unwrap_or("");
+            self.settings.model_alias_grouping = tm_core::model_alias::normalize_grouping(grouping).to_string();
+        }
+        if !crate::app::demo_mode_requested() {
+            self.save_settings();
+        }
+        cx.notify();
+    }
+
+    /// `notifyStats`: a Hub snapshot whose shared-document revisions moved
+    /// makes the sync-content runtime catch up (off the UI thread).
+    fn notify_sync_content_stats(&mut self, stats: &Value, cx: &mut Context<Self>) {
+        if self.sync.content.is_none() || stats.get("syncSettingsRevisions").is_none() {
+            return;
+        }
+        let content = self.sync_content().clone();
+        let generation = self.sync.generation;
+        let Some(sender) = self.sync.sender.clone() else { return };
+        let stats = json!({ "syncSettingsRevisions": stats["syncSettingsRevisions"].clone() });
+        cx.background_executor()
+            .spawn(async move {
+                if content.notify_stats(&stats, false, false) {
+                    let status = content.status(false);
+                    let _ =
+                        sender.send((generation, SyncEvent::ContentStatus { status, message: String::new() })).await;
+                }
+            })
+            .detach();
     }
 
     /// `syncContentContext()` changed: rebind and refresh the status.

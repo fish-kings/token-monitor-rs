@@ -2,22 +2,24 @@
 //! (`aggregateLimits`, `projectLimitPlanLabels`) and `usage.js`
 //! (`mergeDeviceLimits`), on top of tm-core's typed limits model
 //! (`normalizeLimitsSummary`, `isProviderStale`, `pickBetterProvider` and the
-//! per-provider [`policy`] hooks).
+//! per-provider window policy).
 //!
 //! Shared by the Hub server and every client-side aggregation. Pure: no HTTP.
-//! Provider-specific aggregation policies that tm-core has not ported yet
-//! (OpenCode component merge, `suppressCandidates`) use the defaults.
+//! The provider-specific aggregation hooks (`providerPolicies.js`: keys,
+//! collapse, freshness lanes, carried observations, `suppressCandidates`
+//! and OpenCode's component merge) live in [`policies`].
 
 use std::collections::HashSet;
 
 use indexmap::IndexMap;
 use serde_json::Value;
-use tm_core::limits::catalog;
 use tm_core::limits::model::{
     DEFAULT_LIMITS_REFRESH_MS, DeviceLimits, LimitProvider, LimitStatus, LimitsSummary, is_provider_stale,
-    normalize_limits_summary, pick_better_provider,
+    normalize_limits_summary,
 };
-use tm_core::limits::policy;
+
+pub mod policies;
+use policies::{aggregate_key, collapse_key, configured, freshness_key, freshness_lane, pick_better_provider};
 
 use crate::delta::js_string;
 
@@ -104,36 +106,10 @@ pub fn merge_device_limits(existing_record: &Value, incoming_record: &Value) -> 
     normalize_limits_summary(&incoming.to_value())
 }
 
-/// `providerAggregateKey`.
-fn aggregate_key(p: &LimitProvider) -> String {
-    let id = if p.account_key.is_empty() { p.status.as_str() } else { p.account_key.as_str() };
-    format!("{}:{}", p.provider, id)
-}
-
-/// `providerCollapseKey`.
-fn collapse_key(p: &LimitProvider, multi_account: bool) -> String {
-    if !p.account_key.is_empty() && (multi_account || policy::preserve_account(&p.provider)) {
-        return aggregate_key(p);
-    }
-    let portable = catalog::catalog_entry(&p.provider).is_some_and(|e| e.portable_account_key);
-    if portable && p.is_configured() {
-        return aggregate_key(p);
-    }
-    p.provider.clone()
-}
-
-/// `providerFreshnessLane`: the freshness key without its account part.
-fn freshness_lane(p: &LimitProvider) -> String {
-    if p.account_key.is_empty() {
-        return policy::freshness_key(p);
-    }
-    let mut keyless = p.clone();
-    keyless.account_key.clear();
-    policy::freshness_key(&keyless)
-}
-
 /// `aggregateLimits(devices, staleAfterMs, nowMs)`: per-account best
-/// observation, then a per-provider collapse of device-local identities.
+/// observation (OpenCode accounts merged per Go/Zen component), then a
+/// per-provider collapse of device-local identities with each provider's
+/// `suppressCandidates`.
 ///
 /// A setup-only row (`notConfigured`/`disabled` without a reading) belongs to
 /// its reporting device: while another device holds a stale quota reading in
@@ -162,6 +138,7 @@ pub fn aggregate_limits(devices: &[DeviceLimits], stale_after_ms: u64, now_ms: i
     let mut fresh_observed: HashSet<String> = HashSet::new();
     let mut configured_lanes: HashSet<String> = HashSet::new();
     let mut candidates_by_key: IndexMap<String, Vec<LimitProvider>> = IndexMap::new();
+    let mut opencode: Vec<LimitProvider> = Vec::new();
     for candidate in observations {
         let lane = freshness_lane(&candidate);
         let setup_only = matches!(candidate.status, LimitStatus::NotConfigured | LimitStatus::Disabled)
@@ -186,47 +163,76 @@ pub fn aggregate_limits(devices: &[DeviceLimits], stale_after_ms: u64, now_ms: i
                 continue;
             }
         }
-        let freshness = policy::freshness_key(&candidate);
-        let configured = candidate.is_configured();
-        if configured {
+        let freshness = freshness_key(&candidate);
+        let is_configured = configured(&candidate);
+        if is_configured {
             configured_providers.insert(freshness.clone());
             configured_lanes.insert(lane);
         }
         if !candidate.stale && other_quota.is_empty() {
             fresh_observed.insert(freshness.clone());
-            if configured {
+            if is_configured {
                 fresh_configured.insert(freshness);
             }
         }
+        if candidate.provider == "opencode" && is_configured {
+            opencode.push(candidate);
+            continue;
+        }
         candidates_by_key.entry(key).or_default().push(candidate);
     }
-    let by_key = candidates_by_key.into_values().filter_map(|candidates| {
-        candidates.into_iter().fold(None, |best, candidate| {
+    let mut by_key: IndexMap<String, LimitProvider> = IndexMap::new();
+    for (key, candidates) in candidates_by_key {
+        let best = candidates.into_iter().fold(None, |best, candidate| {
             let multi_account = multi.contains(&candidate.provider);
             Some(pick_better_provider(best, candidate, multi_account))
-        })
-    });
+        });
+        if let Some(best) = best {
+            by_key.insert(key, best);
+        }
+    }
+    for group in policies::group_opencode_candidates(opencode) {
+        if let Some(merged) = policies::merge_opencode_components(&group) {
+            by_key.insert(aggregate_key(&merged), merged);
+        }
+    }
+    // `suppressCandidates` per provider, over the first pass's rows.
+    let rows: Vec<LimitProvider> = by_key.into_values().collect();
+    let mut suppressed = vec![false; rows.len()];
+    let mut seen_providers: Vec<&str> = Vec::new();
+    for row in &rows {
+        if seen_providers.contains(&row.provider.as_str()) {
+            continue;
+        }
+        seen_providers.push(&row.provider);
+        let indexes: Vec<usize> = (0..rows.len()).filter(|i| rows[*i].provider == row.provider).collect();
+        let group: Vec<&LimitProvider> = indexes.iter().map(|i| &rows[*i]).collect();
+        for hit in policies::suppress_candidates(&row.provider, &group, multi.contains(&row.provider)) {
+            suppressed[indexes[hit]] = true;
+        }
+    }
     let mut by_provider: IndexMap<String, LimitProvider> = IndexMap::new();
-    for candidate in by_key {
+    for (candidate, _) in rows.into_iter().zip(suppressed).filter(|(_, s)| !s) {
         let multi_account = multi.contains(&candidate.provider);
         let known_account =
-            !candidate.account_key.is_empty() && (multi_account || policy::preserve_account(&candidate.provider));
+            !candidate.account_key.is_empty() && (multi_account || policies::preserve_stale_account(&candidate));
         // A keyless row says nothing once its lane has a configured account.
         if multi_account && candidate.account_key.is_empty() && configured_lanes.contains(&freshness_lane(&candidate)) {
             continue;
         }
-        let freshness = policy::freshness_key(&candidate);
+        let freshness = freshness_key(&candidate);
         let has_fresh = fresh_observed.contains(&freshness);
         if !known_account && candidate.stale && has_fresh {
             continue;
         }
         let configured_set = if has_fresh { &fresh_configured } else { &configured_providers };
-        if !known_account && !candidate.is_configured() && configured_set.contains(&freshness) {
+        if !known_account && !configured(&candidate) && configured_set.contains(&freshness) {
             continue;
         }
         let ck = collapse_key(&candidate, multi_account);
-        let current = by_provider.shift_remove(&ck);
-        by_provider.insert(ck, pick_better_provider(current, candidate, multi_account));
+        let current = by_provider.get(&ck).cloned();
+        let best = pick_better_provider(current, candidate, multi_account);
+        by_provider.insert(ck, best);
     }
     let label = |p: &LimitProvider| {
         [&p.account_email, &p.account_name, &p.account_label, &p.account_key]
@@ -365,5 +371,142 @@ mod tests {
         project_limit_plan_labels(&mut snapshot, Some(&json!({"antigravity": {"planLabels": {"a": "Pro"}}})));
         assert_eq!(snapshot["limits"]["providers"][0]["planLabel"], "Pro");
         assert!(snapshot["devices"][0]["limits"]["providers"][0].get("planLabel").is_none());
+    }
+
+    fn keys_of(rows: &[Value], now: &str) -> Vec<String> {
+        let devices: Vec<DeviceLimits> =
+            rows.iter().enumerate().map(|(i, row)| device(&i.to_string(), json!([row]))).collect();
+        let mut keys: Vec<String> =
+            aggregate_limits(&devices, 0, at(now)).providers.into_iter().map(|p| p.account_key).collect();
+        keys.sort();
+        keys
+    }
+
+    #[test]
+    fn minimax_drops_a_keyless_sentinel_once_a_keyed_identity_exists() {
+        let api_key = format!("sha256:{}", "c".repeat(64));
+        let rows = [
+            json!({"provider": "minimax", "source": "api", "accountKey": api_key, "status": "ok", "region": "cn", "windows": []}),
+            json!({"provider": "minimax", "status": "unavailable", "windows": []}),
+        ];
+        assert_eq!(keys_of(&rows, "2026-07-24T10:00:00Z"), [api_key]);
+    }
+
+    #[test]
+    fn qoder_hides_only_a_uniquely_matched_cookie_alias() {
+        let now = "2026-11-20T10:00:00.000Z";
+        let base = json!({"provider": "qoder", "source": "web", "region": "global", "status": "ok", "updatedAt": now, "windows": []});
+        let with = |extra: Value| {
+            let mut row = base.clone();
+            for (k, v) in extra.as_object().unwrap() {
+                row[k] = v.clone();
+            }
+            row
+        };
+        let fallback = with(json!({"accountKey": "cookie"}));
+        let portable =
+            with(json!({"accountKey": "portable", "accountKeyPortable": true, "accountKeyAliases": ["cookie"]}));
+        assert_eq!(keys_of(&[fallback.clone(), fallback.clone()], now), ["cookie"]);
+        let cn = with(json!({"accountKey": "cookie", "region": "cn"}));
+        assert_eq!(keys_of(&[fallback.clone(), cn], now), ["cookie", "cookie"]);
+        assert_eq!(keys_of(&[fallback.clone(), portable.clone()], now), ["portable"]);
+        let mut portable_cn = portable.clone();
+        portable_cn["region"] = json!("cn");
+        assert_eq!(keys_of(&[fallback.clone(), portable_cn], now), ["cookie", "portable"]);
+        let mut another = portable.clone();
+        another["accountKey"] = json!("another");
+        assert_eq!(keys_of(&[fallback.clone(), portable.clone(), another], now), ["another", "cookie", "portable"]);
+        let slot = "sha256:c325fbf2f2b9a182e7edbdf6f2163efde2b6b8c460a7c93bcc607c8cf31a5b52";
+        let unresolved = with(json!({"accountKey": slot}));
+        assert_eq!(keys_of(&[unresolved.clone(), unresolved.clone()], now), [slot, slot]);
+        let mut claims = portable.clone();
+        claims["accountKeyAliases"] = json!([slot]);
+        assert_eq!(keys_of(&[unresolved, claims], now), ["portable", slot]);
+    }
+
+    #[test]
+    fn qoder_retains_aliases_across_readings_of_one_account() {
+        let now = "2026-11-20T10:00:00.000Z";
+        let older = "2026-11-20T09:00:00.000Z";
+        let row = |key: &str, extra: Value, at: &str| {
+            let mut r = json!({"provider": "qoder", "source": "web", "region": "global", "status": "ok",
+                "updatedAt": at, "windows": [], "accountKey": key});
+            for (k, v) in extra.as_object().unwrap() {
+                r[k] = v.clone();
+            }
+            r
+        };
+        let devices: Vec<DeviceLimits> = [
+            row("portable", json!({"accountKeyPortable": true, "accountKeyAliases": ["cookie-1"]}), older),
+            row("portable", json!({"accountKeyPortable": true, "accountKeyAliases": ["cookie-2"]}), now),
+            row("cookie-1", json!({}), older),
+        ]
+        .iter()
+        .enumerate()
+        .map(|(i, r)| device(&i.to_string(), json!([r])))
+        .collect();
+        let providers = aggregate_limits(&devices, 0, at(now)).providers;
+        assert_eq!(providers.len(), 1);
+        assert_eq!(providers[0].account_key, "portable");
+        assert_eq!(providers[0].account_key_aliases, ["cookie-1", "cookie-2"]);
+        assert_eq!(providers[0].source_device_id, "1");
+    }
+
+    #[test]
+    fn opencode_merges_complementary_components_for_one_account() {
+        let remote = device(
+            "remote-device",
+            json!([{"provider": "opencode", "accountKey": "sha256:shared", "webAccountKey": "sha256:shared",
+                "status": "ok", "source": "web", "updatedAt": "2026-08-09T08:01:00.000Z",
+                "windows": [{"kind": "session", "source": "local", "usedPercent": 40},
+                    {"kind": "weekly", "source": "web", "usedPercent": 20}], "balanceUsd": 4}]),
+        );
+        let local = device(
+            "local-device",
+            json!([{"provider": "opencode", "accountKey": "sha256:shared", "webAccountKey": "sha256:shared",
+                "status": "ok", "source": "web", "updatedAt": "2026-08-09T08:02:00.000Z",
+                "windows": [{"kind": "weekly", "source": "web", "usedPercent": 10}], "balanceUsd": 5}]),
+        );
+        let agg = aggregate_limits(&[remote, local], 0, at("2026-08-09T08:03:00.000Z"));
+        assert_eq!(agg.providers.len(), 1);
+        let p = &agg.providers[0];
+        assert_eq!(p.balance_usd, Some(5.0));
+        let remaining = |kind: &str| {
+            p.windows.iter().find(|w| w.kind.as_str() == kind).and_then(|w| w.remaining_percent).unwrap_or(-1.0)
+        };
+        assert_eq!(remaining("session"), 60.0);
+        assert_eq!(remaining("weekly"), 90.0);
+        assert_eq!(p.source, "local");
+    }
+
+    #[test]
+    fn opencode_components_resolve_independently_of_device_order() {
+        let newer = device(
+            "newer-device",
+            json!([{"provider": "opencode", "accountKey": "sha256:shared", "status": "ok", "source": "web",
+                "updatedAt": "2026-08-09T08:02:00.000Z",
+                "windows": [{"kind": "session", "source": "web", "usedPercent": 30},
+                    {"kind": "weekly", "source": "web", "usedPercent": 40}]}]),
+        );
+        let older = device(
+            "older-device",
+            json!([{"provider": "opencode", "accountKey": "sha256:shared", "status": "ok", "source": "web",
+                "updatedAt": "2026-08-09T08:01:00.000Z",
+                "windows": [{"kind": "session", "source": "web", "usedPercent": 10},
+                    {"kind": "weekly", "source": "web", "usedPercent": 20},
+                    {"kind": "monthly", "source": "web", "usedPercent": 50}]}]),
+        );
+        let now = at("2026-08-09T08:03:00.000Z");
+        let forward = aggregate_limits_value(&[newer.clone(), older.clone()], 0, now);
+        let reverse = aggregate_limits_value(&[older, newer], 0, now);
+        let used: Vec<(String, f64)> = forward["providers"][0]["windows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|w| (w["kind"].as_str().unwrap().to_string(), w["usedPercent"].as_f64().unwrap()))
+            .collect();
+        assert_eq!(used, [("session".into(), 30.0), ("weekly".into(), 40.0), ("billing".into(), 50.0)]);
+        assert_eq!(forward["providers"][0]["sourceDeviceId"], "newer-device");
+        assert_eq!(forward, reverse);
     }
 }

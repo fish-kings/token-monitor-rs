@@ -22,6 +22,7 @@ chrono-tz = "0.10"
 indexmap = "2"
 unicode-normalization = "0.1"
 uuid = { version = "1", features = ["v4"] }
+notify = "9"
 tm-core.workspace = true
 tm-limits = { workspace = true, optional = true }
 tokio = { version = "1", optional = true, features = ["rt", "time"] }

@@ -6,8 +6,12 @@
 //! (client Hub or the hosted Hub); its persisted preferences (random ids
 //! only) live in the rewrite's `rs-sync-content.json`, and the cleanup
 //! journals (which hold the Hub URL and secret) in the rewrite's credential
-//! store. The rewrite has no model aliases or custom pricing yet, so only
-//! session titles can be enabled; the other two shared kinds stay off.
+//! store. Model aliases (`modelAliases` + `modelAliasGrouping`) are shared
+//! like upstream's `getLocalValue`/`applyLocalValue`: the app mirrors its
+//! settings into [`Content::set_local_aliases`], and a Hub document the
+//! runtime applies is queued for the UI thread ([`Content::take_applied`]).
+//! Custom pricing has no setting in the rewrite yet (the pricing form is
+//! GAP_AUDIT B17, milestone M11), so that kind reports itself unavailable.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -44,6 +48,10 @@ pub struct AppHost {
     state_path: Option<PathBuf>,
     memory: Mutex<Value>,
     transport: SharedTransport,
+    /// `{modelAliases, modelAliasGrouping}` as the settings hold them.
+    aliases: Arc<Mutex<Value>>,
+    /// Shared documents applied by the runtime, for the UI thread.
+    applied: Arc<Mutex<Vec<(String, Value)>>>,
 }
 
 impl SyncContentHost for AppHost {
@@ -77,12 +85,21 @@ impl SyncContentHost for AppHost {
         }
     }
 
-    fn local_value(&self, _kind: &str) -> Value {
-        Value::Null
+    fn local_value(&self, kind: &str) -> Value {
+        match kind {
+            "modelAliases" => self.aliases.lock().map(|a| a.clone()).unwrap_or(Value::Null),
+            // No custom pricing setting yet (B17, M11).
+            _ => Value::Null,
+        }
     }
 
-    fn apply_local_value(&self, kind: &str, _value: Value) -> anyhow::Result<()> {
-        anyhow::bail!("{kind} is not available in this build")
+    fn apply_local_value(&self, kind: &str, value: Value) -> anyhow::Result<()> {
+        if kind != "modelAliases" || !value.is_object() {
+            anyhow::bail!("{kind} is not available in this build");
+        }
+        *self.aliases.lock().map_err(|_| anyhow::anyhow!("poisoned"))? = value.clone();
+        self.applied.lock().map_err(|_| anyhow::anyhow!("poisoned"))?.push((kind.to_string(), value));
+        Ok(())
     }
 
     fn request(&self, context: &Value, path: &str, method: &str, body: Option<&Value>) -> Option<(u16, Value)> {
@@ -112,21 +129,46 @@ pub type Runtime = SyncContentRuntime<AppHost, SyncContentCredentialQueue<Static
 pub struct Content {
     pub runtime: Arc<Mutex<Runtime>>,
     context: Arc<Mutex<Value>>,
+    aliases: Arc<Mutex<Value>>,
+    applied: Arc<Mutex<Vec<(String, Value)>>>,
 }
 
 impl Content {
     /// Demo mode never touches the credential store or preferences on disk.
     pub fn new(demo: bool) -> Self {
         let context = Arc::new(Mutex::new(Value::Null));
+        let aliases = Arc::new(Mutex::new(json!({ "modelAliases": {}, "modelAliasGrouping": "off" })));
+        let applied = Arc::new(Mutex::new(Vec::new()));
         let host = AppHost {
             context: context.clone(),
             state_path: (!demo).then(crate::settings::shared_data_dir).flatten().map(|d| d.join(STATE_FILE)),
             memory: Mutex::new(Value::Null),
             transport: tm_sync::client::default_transport(),
+            aliases: aliases.clone(),
+            applied: applied.clone(),
         };
         let store = (!demo).then(crate::views::limits::credential_store).flatten();
         let runtime = SyncContentRuntime::new(host, store.map(|s| SyncContentCredentialQueue::new(StaticStore(s))));
-        Content { runtime: Arc::new(Mutex::new(runtime)), context }
+        Content { runtime: Arc::new(Mutex::new(runtime)), context, aliases, applied }
+    }
+
+    /// `getLocalValue('modelAliases')`: mirror the settings.
+    pub fn set_local_aliases(&self, aliases: &Value, grouping: &str) {
+        if let Ok(mut a) = self.aliases.lock() {
+            *a = json!({ "modelAliases": aliases, "modelAliasGrouping": grouping });
+        }
+    }
+
+    /// Shared documents the runtime applied since the last call
+    /// (`applyLocalValue`), oldest first.
+    pub fn take_applied(&self) -> Vec<(String, Value)> {
+        self.applied.lock().map(|mut a| std::mem::take(&mut *a)).unwrap_or_default()
+    }
+
+    /// `notifyStats(stats, {cached, localOverlay})`: catch up when the Hub's
+    /// shared-document revisions moved. Blocking; true when it refreshed.
+    pub fn notify_stats(&self, stats: &Value, cached: bool, local_overlay: bool) -> bool {
+        self.lock().notify_stats(stats, cached, local_overlay)
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Runtime> {
@@ -182,4 +224,27 @@ impl Content {
 /// `syncContentContext()` for a destination.
 pub fn context(mode: &str, url: &str, secret: Option<&str>, device_id: &str) -> Value {
     json!({ "mode": mode, "url": url, "secret": secret.unwrap_or(""), "deviceId": device_id })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tm_sync::client::content_runtime::SyncContentHost;
+
+    #[::core::prelude::v1::test]
+    fn model_aliases_mirror_settings_and_queue_applied_documents() {
+        let content = Content::new(true);
+        content.set_local_aliases(&json!({ "gpt5": "gpt-5" }), "prefix");
+        let runtime = content.lock();
+        let host = runtime.host();
+        assert_eq!(host.local_value("modelAliases")["modelAliasGrouping"], "prefix");
+        assert_eq!(host.local_value("customPricing"), Value::Null);
+        assert!(host.apply_local_value("customPricing", json!([])).is_err());
+        let remote = json!({ "modelAliases": { "c4": "claude-4" }, "modelAliasGrouping": "off" });
+        host.apply_local_value("modelAliases", remote.clone()).unwrap();
+        assert_eq!(host.local_value("modelAliases"), remote);
+        drop(runtime);
+        assert_eq!(content.take_applied(), vec![("modelAliases".to_string(), remote)]);
+        assert!(content.take_applied().is_empty());
+    }
 }

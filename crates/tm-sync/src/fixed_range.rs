@@ -104,6 +104,99 @@ pub fn removed_paged_clients(existing: Option<&Value>, incoming: &Value) -> Vec<
     tracked.iter().filter(|c| !active.contains(c)).filter_map(|c| c.as_str().map(String::from)).collect()
 }
 
+/// A stored page (`[[range, kind, key, row], …]`) back as rows.
+pub fn page_rows(page: &Value) -> Option<Vec<DetailRow>> {
+    page.as_array()?
+        .iter()
+        .map(|row| {
+            let a = row.as_array().filter(|a| a.len() == 4)?;
+            Some((a[0].as_str()?.into(), a[1].as_str()?.into(), a[2].as_str()?.into(), a[3].clone()))
+        })
+        .collect()
+}
+
+/// Every stored page of a snapshot as rows.
+pub fn snapshot_pages(snapshot: &Value) -> Option<Vec<Vec<DetailRow>>> {
+    snapshot.get("pages")?.as_array()?.iter().map(page_rows).collect()
+}
+
+/// `restorePagedClientSessions(existing, index, pages, removed)`: lift the
+/// removed clients' paged Today/Month sessions back into the stored record
+/// so the normal ingest keeps them as untracked usage.
+pub fn restore_paged_client_sessions(
+    existing: &Value,
+    index: &Map<String, Value>,
+    pages: &[Vec<DetailRow>],
+    removed: &[String],
+) -> Value {
+    let today = existing.pointer("/periodWindows/today/key").and_then(Value::as_str).unwrap_or("");
+    if today.is_empty() || !index.contains_key(today) {
+        return existing.clone();
+    }
+    let mut out = existing.clone();
+    for name in ["today", "month"] {
+        if !existing.get("sessionDetailsOmitted").and_then(|o| o.get(name)).is_some_and(crate::delta::truthy) {
+            continue;
+        }
+        let start = if name == "month" { format!("{}-01", today.get(..7).unwrap_or("")) } else { today.to_string() };
+        let mut slices = Vec::new();
+        for key in daily_range_keys(&start, today) {
+            let Some(meta) = index.get(&key) else { continue };
+            if let Some(period) = decode_fixed_range_period(index, range_pages(meta, pages), &key) {
+                let sessions: Map<String, Value> = period["sessions"]
+                    .as_object()
+                    .into_iter()
+                    .flatten()
+                    .filter(|(_, s)| {
+                        s.get("client").and_then(Value::as_str).is_some_and(|c| removed.iter().any(|r| r == c))
+                    })
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                slices.push(json!({ "sessions": sessions }));
+            }
+        }
+        let retained = merge_periods(slices.iter())["sessions"].clone();
+        if !out["periods"].is_object() {
+            out["periods"] = json!({});
+        }
+        if !out["periods"][name].is_object() {
+            out["periods"][name] = json!({});
+        }
+        let period = &mut out["periods"][name];
+        if !period["sessions"].is_object() {
+            period["sessions"] = json!({});
+        }
+        for (key, session) in retained.as_object().into_iter().flatten() {
+            period["sessions"][key] = session.clone();
+        }
+    }
+    out
+}
+
+/// `redactDailyRangeSnapshot(snapshot, day)`: keep the accounted rows while
+/// dropping cached titles and retiring the old revision; `None` when the
+/// snapshot is not a daily publication for `day`.
+pub fn redact_daily_range_snapshot(snapshot: &Value, day: Option<&str>) -> Option<Value> {
+    let day = day.filter(|d| !d.is_empty())?;
+    if !snapshot.get("ranges").and_then(Value::as_object).is_some_and(|r| r.contains_key(day)) {
+        return None;
+    }
+    let pages: Vec<Value> = snapshot
+        .get("pages")?
+        .as_array()?
+        .iter()
+        .map(|page| admit_fixed_range_page(page, false, true).map(|rows| page_json(&rows)))
+        .collect::<Option<_>>()?;
+    let mut out = snapshot.as_object()?.clone();
+    out.shift_remove("titleGeneration");
+    let mut retired = snapshot.get("retiredRevisions").and_then(Value::as_array).cloned().unwrap_or_default();
+    retired.push(snapshot.get("revision").cloned().unwrap_or(Value::Null));
+    out.insert("pages".into(), Value::Array(pages));
+    out.insert("revision".into(), json!(uuid::Uuid::new_v4().to_string()));
+    out.insert("retiredRevisions".into(), Value::Array(retired));
+    Some(Value::Object(out))
+}
+
 fn row_json(row: &DetailRow) -> Value {
     json!([row.0, row.1, row.2, row.3])
 }

@@ -1,5 +1,6 @@
 //! `createIcloudSyncRuntime`: drives an [`IcloudSyncStore`] — watching (a
-//! cheap directory poll standing in for `fs.watch`), debounced and periodic
+//! native recursive watcher, upstream's `fs.watch(root, {recursive})`, with
+//! a directory poll for roots that do not exist yet), debounced and periodic
 //! reconciliation, throttled device publication, identity handoff, manual
 //! deletion and subscription saves — and reduces the discovered records with
 //! [`aggregate_devices`] into the stats the UI shows.
@@ -30,7 +31,8 @@ pub const DISCOVERY_WAIT_MS: u64 = 15_000;
 pub const DEFAULT_DEBOUNCE_MS: u64 = 1_000;
 /// `ICLOUD_DEVICE_PUBLISH_INTERVAL_MS`.
 pub const ICLOUD_DEVICE_PUBLISH_INTERVAL_MS: u64 = 60_000;
-/// How often the default watcher polls the sync directories.
+/// How often the runtime checks its watcher; a native change event wakes
+/// it immediately, so this only paces the poll of roots created later.
 pub const DEFAULT_WATCH_POLL_MS: u64 = 2_000;
 
 type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
@@ -43,10 +45,15 @@ pub type Callback<T> = Arc<dyn Fn(&T) + Send + Sync>;
 /// disabled.
 pub type HistoryStats = Arc<dyn Fn(&[Value]) -> Map<String, Value> + Send + Sync>;
 
-/// A change detector over the sync directories (`fs.watch` stand-in).
+/// A change detector over the sync directories (`fs.watch`).
 pub trait SyncWatcher: Send {
     /// `Ok(true)` when something changed since the previous poll.
     fn poll(&mut self) -> io::Result<bool>;
+    /// Called once with a callback that wakes the runtime to poll now (a
+    /// native watcher calls it on every change event).
+    fn set_wake(&mut self, wake: Arc<dyn Fn() + Send + Sync>) {
+        let _ = wake;
+    }
 }
 
 /// Creates a watcher over the given sync roots.
@@ -101,8 +108,87 @@ impl SyncWatcher for PollWatcher {
     }
 }
 
-/// The default [`WatchFactory`].
+/// The default watcher: `fs.watch(root, {recursive: true})` over every sync
+/// root that exists (native FSEvents / inotify / ReadDirectoryChangesW via
+/// `notify`); roots that do not exist yet are polled until they appear.
+/// A watch error (descriptor budget exhausted, watcher failure) surfaces
+/// from the next [`SyncWatcher::poll`], which retires the watcher like
+/// upstream's `onWatcherError`.
+pub struct NativeWatcher {
+    _watcher: notify::RecommendedWatcher,
+    shared: Arc<NativeShared>,
+    missing: Option<PollWatcher>,
+}
+
+#[derive(Default)]
+struct NativeShared {
+    dirty: std::sync::atomic::AtomicBool,
+    error: Mutex<Option<io::Error>>,
+    wake: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+}
+
+fn notify_io_error(error: notify::Error) -> io::Error {
+    match error.kind {
+        notify::ErrorKind::Io(io) => io,
+        notify::ErrorKind::MaxFilesWatch => io::Error::from_raw_os_error(28),
+        other => io::Error::other(format!("{other:?}")),
+    }
+}
+
+impl NativeWatcher {
+    pub fn new(roots: &[PathBuf]) -> io::Result<Self> {
+        use notify::Watcher as _;
+        let shared = Arc::new(NativeShared::default());
+        let sink = shared.clone();
+        let mut watcher = notify::recommended_watcher(move |result: notify::Result<notify::Event>| {
+            match result {
+                Ok(event) if matches!(event.kind, notify::EventKind::Access(_)) => return,
+                Ok(_) => sink.dirty.store(true, std::sync::atomic::Ordering::SeqCst),
+                Err(error) => *lock(&sink.error) = Some(notify_io_error(error)),
+            }
+            let wake = lock(&sink.wake).clone();
+            if let Some(wake) = wake {
+                wake();
+            }
+        })
+        .map_err(notify_io_error)?;
+        let mut missing = Vec::new();
+        for root in roots {
+            if root.is_dir() {
+                watcher.watch(root, notify::RecursiveMode::Recursive).map_err(notify_io_error)?;
+            } else {
+                missing.push(root.clone());
+            }
+        }
+        let missing = (!missing.is_empty()).then(|| PollWatcher::new(&missing));
+        Ok(Self { _watcher: watcher, shared, missing })
+    }
+}
+
+impl SyncWatcher for NativeWatcher {
+    fn poll(&mut self) -> io::Result<bool> {
+        if let Some(error) = lock(&self.shared.error).take() {
+            return Err(error);
+        }
+        let mut changed = self.shared.dirty.swap(false, std::sync::atomic::Ordering::SeqCst);
+        if let Some(missing) = self.missing.as_mut() {
+            changed |= missing.poll()?;
+        }
+        Ok(changed)
+    }
+
+    fn set_wake(&mut self, wake: Arc<dyn Fn() + Send + Sync>) {
+        *lock(&self.shared.wake) = Some(wake);
+    }
+}
+
+/// The default [`WatchFactory`]: [`NativeWatcher`].
 pub fn default_watch_factory() -> WatchFactory {
+    Arc::new(|roots| Ok(Box::new(NativeWatcher::new(roots)?) as Box<dyn SyncWatcher>))
+}
+
+/// A [`WatchFactory`] that only polls ([`PollWatcher`]).
+pub fn poll_watch_factory() -> WatchFactory {
     Arc::new(|roots| Ok(Box::new(PollWatcher::new(roots)) as Box<dyn SyncWatcher>))
 }
 
@@ -248,6 +334,8 @@ struct Inner {
     options: RuntimeOptions,
     state: Mutex<State>,
     cv: Condvar,
+    /// A native watch event arrived: poll the watcher now.
+    watch_signal: std::sync::atomic::AtomicBool,
 }
 
 /// The iCloud sync runtime.
@@ -331,7 +419,14 @@ impl IcloudSyncRuntime {
             last_subscription_reconcile_error_category: String::new(),
             reconcile_state: "idle",
         };
-        Self { inner: Arc::new(Inner { options, state: Mutex::new(state), cv: Condvar::new() }) }
+        Self {
+            inner: Arc::new(Inner {
+                options,
+                state: Mutex::new(state),
+                cv: Condvar::new(),
+                watch_signal: std::sync::atomic::AtomicBool::new(false),
+            }),
+        }
     }
 
     fn store(&self) -> &IcloudSyncStore {
@@ -487,7 +582,16 @@ impl IcloudSyncRuntime {
         let paths = self.store().paths();
         let roots = vec![paths.rs.sync_root, paths.upstream.sync_root];
         match (self.inner.options.watch_factory)(&roots) {
-            Ok(watcher) => {
+            Ok(mut watcher) => {
+                // Never takes the state lock: the watcher is dropped under
+                // it, and dropping a native watcher joins its event thread.
+                let weak = Arc::downgrade(&self.inner);
+                watcher.set_wake(Arc::new(move || {
+                    if let Some(inner) = weak.upgrade() {
+                        inner.watch_signal.store(true, std::sync::atomic::Ordering::SeqCst);
+                        inner.cv.notify_all();
+                    }
+                }));
                 state.watcher = Some(watcher);
                 state.watcher_state = "active";
                 state.next_watch_poll = Some(Instant::now());
@@ -699,6 +803,11 @@ impl IcloudSyncRuntime {
                 }
                 // Keep the first deadline during continuous activity.
                 state.device_write_deadline.get_or_insert(due);
+            }
+            if self.inner.watch_signal.swap(false, std::sync::atomic::Ordering::SeqCst)
+                && state.next_watch_poll.is_some()
+            {
+                state.next_watch_poll = Some(now);
             }
             if state.next_watch_poll.is_some_and(|at| at <= now)
                 && let Some(mut watcher) = state.watcher.take()

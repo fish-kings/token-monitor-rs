@@ -6,9 +6,8 @@
 //! [`crate::normalize`] (`normalizePeriod`, `addPeriodInto`) and
 //! [`crate::limits::aggregate_limits`]. Also `sessionDeviceSources.js`.
 //!
-//! `clientHealth` keeps the record shape and drops unusable client entries
-//! (upstream's full `clientHealth.js` validator is not ported yet); `history`
-//! follows [`crate::history::coerce_history`]. Pure: no HTTP, shared with the
+//! `clientHealth` goes through [`crate::client_health`] (the full
+//! `clientHealth.js` validator); `history` follows [`crate::history::coerce_history`]. Pure: no HTTP, shared with the
 //! Hub server.
 
 use serde_json::{Map, Value, json};
@@ -122,30 +121,6 @@ pub fn normalize_tracked_clients(value: Option<&Value>) -> Value {
     Value::Array(out)
 }
 
-/// `normalizeClientHealth` (shape only): a plain object whose `clients` is a
-/// plain object of per-client objects, keyed by canonical client id; `None`
-/// when no usable client entry remains.
-fn normalize_client_health(value: &Value) -> Option<Value> {
-    let clients = value.as_object()?.get("clients")?.as_object()?;
-    let mut filtered = Map::new();
-    for (raw, entry) in clients {
-        if raw.chars().count() > 64 || raw == "__proto__" || !entry.is_object() {
-            continue;
-        }
-        if let Some(id) = normalize_client_name(Some(&json!(raw)))
-            && !filtered.contains_key(&id)
-        {
-            filtered.insert(id, entry.clone());
-        }
-    }
-    if filtered.is_empty() {
-        return None;
-    }
-    let mut out = value.clone();
-    out["clients"] = Value::Object(filtered);
-    Some(out)
-}
-
 /// `normalizeDeviceRecord(record)`.
 pub fn normalize_device_record(record: &Value, now_ms: i64) -> Value {
     let get = |k: &str| record.get(k);
@@ -191,7 +166,7 @@ pub fn normalize_device_record(record: &Value, now_ms: i64) -> Value {
             .collect();
         n.insert("clientStatus".into(), Value::Object(status));
     }
-    if let Some(h) = get("clientHealth").and_then(normalize_client_health) {
+    if let Some(h) = get("clientHealth").and_then(crate::client_health::normalize_client_health) {
         n.insert("clientHealth".into(), h);
     }
     if let Some(v) = get("wslStatus") {
@@ -477,6 +452,27 @@ pub fn project_session_device_sessions(
             (key.clone(), s)
         })
         .collect();
+    Value::Object(out)
+}
+
+/// `mergedLocalAllTimeSessions(periods, localDevice)` (`localSessions.js`):
+/// uploads drop `allTime.sessions`, so the synced all-time list is the
+/// aggregate's month sessions, then its all-time sessions, then this
+/// device's own full all-time list (later sources win per key).
+pub fn merged_local_all_time_sessions(periods: &Value, local_all_time_sessions: Option<&Value>) -> Value {
+    let mut out = Map::new();
+    let sources = [
+        periods.get("month").and_then(|p| p.get("sessions")),
+        periods.get("allTime").and_then(|p| p.get("sessions")),
+        local_all_time_sessions,
+    ];
+    for map in sources.into_iter().flatten().filter_map(Value::as_object) {
+        for (key, session) in map {
+            if !crate::payload::is_reasonix_synthetic_session(session, key) {
+                out.insert(key.clone(), session.clone());
+            }
+        }
+    }
     Value::Object(out)
 }
 

@@ -1104,3 +1104,19 @@ fn merge_by_device_id_prefers_the_local_record() {
     );
     assert_eq!(merged, vec![json!({ "deviceId": "a", "v": 2 }), json!({ "id": "b" })]);
 }
+
+#[test]
+fn native_watch_events_wake_the_runtime_without_waiting_for_a_poll() {
+    let root = Root::new();
+    let store = Arc::new(store_for(&root, "mac-a"));
+    // A poll interval far beyond the wait below: only a native change event
+    // (`fs.watch`) can deliver the remote device in time.
+    let runtime = IcloudSyncRuntime::new(RuntimeOptions { watch_poll_ms: 600_000, ..runtime_options(store.clone()) });
+    runtime.start();
+    assert!(runtime.write_device(&live_record("mac-a", 10), &[]).wait());
+    wait_for("watcher", || runtime.status().watcher == "active");
+    std::thread::sleep(Duration::from_millis(300));
+    store_for(&root, "mac-b").write_device(&live_record("mac-b", 5), &[]).unwrap();
+    wait_for("natively watched remote device", || total(&runtime.stats()) == 15);
+    runtime.stop();
+}

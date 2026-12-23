@@ -28,6 +28,15 @@ use tm_sync::content::{
     sync_content_capability,
 };
 use tm_sync::delta::{UploadBaselines, UploadError};
+use tm_sync::fixed_range::{
+    DetailRow, daily_range_keys, decode_fixed_range_period, legacy_fixed_range_view, page_json, page_rows,
+    ranges_match_device_day, redact_daily_range_snapshot, removed_paged_clients, restore_paged_client_sessions,
+    snapshot_pages,
+};
+use tm_sync::fixed_range_uploads::{
+    FixedRangeUploads, PublishedSnapshot, fixed_range_request_pages, has_current_fixed_range_observation,
+    remember_fixed_range_observation, retire_fixed_range_snapshot, staged_page_json, without_fixed_range_observation,
+};
 use tm_sync::history::{aggregate_history, device_history_revision, history_preview, history_revision};
 use tm_sync::limits::project_limit_plan_labels;
 use tm_sync::merge::{has_session_titles, merge_sync_device_record, restore_device_history, strip_record_titles};
@@ -176,8 +185,13 @@ pub(crate) struct State {
     title_policies: IndexMap<String, Value>,
     /// Published rollups: `{revision, pageCount, pages}`.
     project_pages: IndexMap<String, Value>,
-    /// Retained unknown sections (fixed ranges are not ported).
+    /// Published fixed-range snapshots:
+    /// `{observedAt, revision, ranges, pages, titleGeneration, retiredRevisions}`.
     fixed_ranges: IndexMap<String, Value>,
+    fixed_range_uploads: FixedRangeUploads,
+    /// `legacyRangeViews`: the four-name view of a daily publication, per
+    /// `(device, revision)`.
+    legacy_range_views: IndexMap<(String, String), Value>,
     store: Option<Store>,
     pending: IndexMap<DocName, ()>,
     persist_armed: bool,
@@ -231,6 +245,8 @@ impl Hub {
             title_policies: IndexMap::new(),
             project_pages: IndexMap::new(),
             fixed_ranges: IndexMap::new(),
+            fixed_range_uploads: FixedRangeUploads::new(),
+            legacy_range_views: IndexMap::new(),
             store: Some(store),
             pending: IndexMap::new(),
             persist_armed: false,
@@ -300,7 +316,12 @@ impl Hub {
             .map(|(id, snapshot)| (id.clone(), snapshot["revision"].clone()))
             .collect();
         stats["allTimeProjectRevisions"] = Value::Object(revisions);
-        stats["fixedRangeRevisions"] = json!({});
+        let revisions: Map<String, Value> = state
+            .fixed_ranges
+            .keys()
+            .filter_map(|id| fixed_ranges_for(state, id).map(|s| (id.clone(), s["revision"].clone())))
+            .collect();
+        stats["fixedRangeRevisions"] = Value::Object(revisions);
         stats["subscriptionsUpdatedAt"] =
             state.subscriptions.get("updatedAt").filter(|v| truthy(Some(v))).cloned().unwrap_or_else(|| json!(""));
         let mut markers = Map::new();
@@ -321,7 +342,8 @@ impl Hub {
     /// `getDevices()` with shared plan labels projected (`GET /api/devices`).
     pub fn get_devices(&self) -> Value {
         let state = self.lock();
-        let mut out = json!({"devices": state.devices.values().collect::<Vec<_>>()});
+        let devices: Vec<Value> = state.devices.values().map(without_fixed_range_observation).collect();
+        let mut out = json!({ "devices": devices });
         project_limit_plan_labels(&mut out, settings_doc(&state, "limitAccountPresentation").get("value"));
         out
     }
@@ -350,6 +372,171 @@ impl Hub {
     pub fn get_project_pages(&self, device_id: &str) -> Option<Value> {
         let state = self.lock();
         project_pages_for(&state, device_id).cloned()
+    }
+
+    pub(crate) fn fixed_ranges_locked<'a>(&self, state: &'a State, device_id: &str) -> Option<&'a Value> {
+        fixed_ranges_for(state, device_id)
+    }
+
+    /// `getFixedRanges(id)`: the device's current fixed-range publication.
+    pub fn get_fixed_ranges(&self, device_id: &str) -> Option<Value> {
+        fixed_ranges_for(&self.lock(), device_id).cloned()
+    }
+
+    /// `GET /api/fixed-ranges?deviceId=…[&daily=1][&revision=…&page=n]`:
+    /// the index (no `page`) or one page's rows. A daily publication is
+    /// projected into the four legacy names unless `daily=1`.
+    pub fn fixed_range_response(
+        &self,
+        device_id: &str,
+        daily: bool,
+        revision: Option<&str>,
+        page: Option<&str>,
+    ) -> (u16, Value) {
+        let mut state = self.lock();
+        let Some(snapshot) = fixed_ranges_for(&state, device_id).cloned() else {
+            return (404, json!({"error": "not_found"}));
+        };
+        let day =
+            state.devices.get(device_id).and_then(|d| d.pointer("/periodWindows/today/key")).and_then(Value::as_str);
+        let mut view = snapshot.clone();
+        if !daily
+            && let Some(day) = day.map(str::to_string)
+            && snapshot["ranges"].as_object().is_some_and(|r| r.contains_key(&day))
+        {
+            let key = (device_id.to_string(), snapshot["revision"].as_str().unwrap_or("").to_string());
+            let legacy = match state.legacy_range_views.get(&key) {
+                Some(legacy) => Some(legacy.clone()),
+                None => {
+                    let ranges = snapshot["ranges"].as_object().cloned().unwrap_or_default();
+                    let pages = snapshot_pages(&snapshot).unwrap_or_default();
+                    legacy_fixed_range_view(&ranges, &pages, &day).ok().map(|legacy| {
+                        let pages: Vec<Value> = legacy.pages.iter().map(|p| page_json(p)).collect();
+                        let value = json!({ "ranges": legacy.ranges, "pages": pages });
+                        state.legacy_range_views.retain(|(id, _), _| id != device_id);
+                        state.legacy_range_views.insert(key, value.clone());
+                        value
+                    })
+                }
+            };
+            if let Some(legacy) = legacy {
+                view["ranges"] = legacy["ranges"].clone();
+                view["pages"] = legacy["pages"].clone();
+            }
+        }
+        let Some(page) = page else {
+            if let Some(index) = view.as_object_mut() {
+                index.shift_remove("pages");
+                index.shift_remove("retiredRevisions");
+            }
+            return (200, view);
+        };
+        if revision != snapshot["revision"].as_str() {
+            return (409, json!({"error": "fixed_range_revision_mismatch"}));
+        }
+        let digits =
+            !page.is_empty() && page.bytes().all(|b| b.is_ascii_digit()) && (page == "0" || !page.starts_with('0'));
+        let rows = digits.then(|| page.parse::<usize>().ok()).flatten().and_then(|n| view["pages"].get(n));
+        match rows {
+            Some(rows) => (200, json!({ "rows": rows })),
+            None => (404, json!({"error": "not_found"})),
+        }
+    }
+
+    /// `readFixedRange(id, name, window, revision)`: one decoded range (a
+    /// legacy name, or the merged days of a daily publication).
+    pub fn read_fixed_range(
+        &self,
+        device_id: &str,
+        name: &str,
+        start: &str,
+        end: &str,
+        revision: &str,
+    ) -> Option<Value> {
+        let state = self.lock();
+        let snapshot = fixed_ranges_for(&state, device_id)?;
+        if snapshot["revision"].as_str() != Some(revision) {
+            return None;
+        }
+        let ranges = snapshot["ranges"].as_object()?;
+        let pages = snapshot_pages(snapshot)?;
+        let daily = !ranges.contains_key(name);
+        let names = if daily { daily_range_keys(start, end) } else { vec![name.to_string()] };
+        if names.is_empty() {
+            return None;
+        }
+        let mut periods = Vec::new();
+        for key in &names {
+            let range = ranges.get(key)?;
+            let (want_start, want_end) = if daily { (key.as_str(), key.as_str()) } else { (start, end) };
+            if range["start"].as_str() != Some(want_start) || range["end"].as_str() != Some(want_end) {
+                return None;
+            }
+            let first = range["firstPage"].as_u64()? as usize;
+            let count = range["pageCount"].as_u64()? as usize;
+            let slice = pages.get(first..first + count)?;
+            periods.push(decode_fixed_range_period(ranges, slice, key)?);
+        }
+        if daily { Some(tm_sync::normalize::merge_periods(periods.iter())) } else { periods.pop() }
+    }
+
+    /// `acceptFixedRange(deviceId, payload)` → `(status, complete)`.
+    pub fn accept_fixed_range(&self, device_id: &str, payload: &Value) -> Result<(u16, Option<bool>), HubError> {
+        let Some(pages) = fixed_range_request_pages(payload) else { return Ok((400, None)) };
+        let mut state = self.lock();
+        let preserve = accepts_session_titles(
+            self.inner.server_titles,
+            state.title_policies.get(device_id),
+            crate::json::safe_integer(pages.first().and_then(|p| p.get("sessionTitleSyncGeneration"))),
+        );
+        let previous = state.fixed_ranges.get(device_id).cloned();
+        let device = state.devices.get(device_id).cloned();
+        let now = now_ms();
+        let mut outcome = None;
+        for page in &pages {
+            let published = previous.as_ref().map(|p| published_snapshot(p, page));
+            let result =
+                state.fixed_range_uploads.accept(device_id, page, device.as_ref(), preserve, published.as_ref(), now);
+            if result.status != 200 {
+                return Ok((result.status, result.complete));
+            }
+            outcome = Some(result);
+        }
+        let Some(outcome) = outcome else { return Ok((400, None)) };
+        if let Some(snapshot) = &outcome.snapshot {
+            let value = json!({
+                "observedAt": snapshot.observed_at,
+                "revision": snapshot.revision,
+                "ranges": snapshot.ranges,
+                "pages": snapshot.pages.iter().map(staged_page_json).collect::<Vec<_>>(),
+                "titleGeneration": snapshot.title_generation,
+                "retiredRevisions": snapshot.retired_revisions,
+            });
+            self.publish_fixed_ranges(state, device_id, value)?;
+        }
+        Ok((outcome.status, outcome.complete))
+    }
+
+    /// `publishFixedRanges(id, snapshot)`
+    fn publish_fixed_ranges(
+        &self,
+        state: MutexGuard<'_, State>,
+        device_id: &str,
+        snapshot: Value,
+    ) -> Result<(), HubError> {
+        let mut state = state;
+        let previous = state.fixed_ranges.insert(device_id.into(), snapshot.clone());
+        let docs = vec![(DocName::Section("fixedRanges", device_id.into()), Some(snapshot))];
+        if let Err(error) = self.queue_persist(&mut state, docs) {
+            match previous {
+                Some(p) => state.fixed_ranges.insert(device_id.into(), p),
+                None => state.fixed_ranges.shift_remove(device_id),
+            };
+            return Err(HubError::Storage(error));
+        }
+        self.queue_stats_broadcast(&mut state);
+        self.notify(state, "fixed-ranges", None);
+        Ok(())
     }
 
     // -- listeners ---------------------------------------------------------
@@ -425,10 +612,23 @@ impl Hub {
             state.uploads.forget(&device_id);
         }
         let previous = state.devices.get(&device_id).cloned();
-        let record = if history_only {
+        let mut record = if history_only {
             restore_device_history(previous.as_ref(), payload)
                 .ok_or_else(|| HubError::BadRequest("device not found".into()))?
         } else {
+            // A removed tracked client keeps its paged sessions as untracked
+            // usage (`restorePagedClientSessions`).
+            let removed = removed_paged_clients(previous.as_ref(), payload);
+            let published = (!removed.is_empty()).then(|| fixed_ranges_for(state, &device_id).cloned()).flatten();
+            let previous_with_sessions = match (&previous, &published) {
+                (Some(prev), Some(snapshot)) => Some(restore_paged_client_sessions(
+                    prev,
+                    snapshot["ranges"].as_object().unwrap_or(&Map::new()),
+                    &snapshot_pages(snapshot).unwrap_or_default(),
+                    &removed,
+                )),
+                _ => previous.clone(),
+            };
             let mut incoming = payload.as_object().cloned().unwrap_or_default();
             incoming.insert("receivedAt".into(), json!(now_iso()));
             let preserve = accepts_session_titles(
@@ -436,11 +636,22 @@ impl Hub {
                 state.title_policies.get(&device_id),
                 crate::json::safe_integer(payload.get("sessionTitleSyncGeneration")),
             );
-            merge_sync_device_record(previous.as_ref(), &Value::Object(incoming), preserve, now_ms())
+            merge_sync_device_record(previous_with_sessions.as_ref(), &Value::Object(incoming), preserve, now_ms())
         };
+        remember_fixed_range_observation(&mut record, previous.as_ref());
+        let projects_on = |r: Option<&Value>| r.and_then(|r| r.get("projectsEnabled")) != Some(&Value::Bool(false));
+        let projects_changed = projects_on(previous.as_ref()) != projects_on(Some(&record));
+        let day = |r: Option<&Value>| r.and_then(|r| r.pointer("/periodWindows/today/key")).cloned();
+        let day_changed = day(previous.as_ref()) != day(Some(&record));
+        let previous_ranges = state.fixed_ranges.get(&device_id).cloned();
         let previous_pages = state.project_pages.get(&device_id).cloned();
         let key = record.get("deviceId").and_then(Value::as_str).unwrap_or("unknown").to_string();
         let mut docs = vec![(device_docs(&key), Some(record.clone()))];
+        if projects_changed && let Some(snapshot) = previous_ranges.as_ref().filter(|s| truthy(s.get("revision"))) {
+            let retired = retire_fixed_range_snapshot(snapshot);
+            state.fixed_ranges.insert(device_id.clone(), retired.clone());
+            docs.push((DocName::Section("fixedRanges", device_id.clone()), Some(retired)));
+        }
         if record.get("projectsEnabled") == Some(&Value::Bool(false))
             && state.project_pages.shift_remove(&device_id).is_some()
         {
@@ -456,16 +667,25 @@ impl Hub {
                     state.devices.shift_remove(&device_id);
                 }
             }
+            if let Some(ranges) = previous_ranges {
+                state.fixed_ranges.insert(device_id.clone(), ranges);
+            }
             if let Some(pages) = previous_pages {
                 state.project_pages.insert(device_id.clone(), pages);
             }
             return Err(HubError::Storage(error));
         }
+        if previous.as_ref().and_then(|p| p.get("updatedAt")) != record.get("updatedAt")
+            || day_changed
+            || projects_changed
+        {
+            state.fixed_range_uploads.discard(&device_id);
+        }
         let old_revision = previous.as_ref().and_then(|p| p.get("allTimeProjectsRevision")).cloned();
         if old_revision.as_ref() != record.get("allTimeProjectsRevision") {
             state.project_uploads.discard(&device_id);
         }
-        Ok(record)
+        Ok(without_fixed_range_observation(&record))
     }
 
     /// `deleteDevice(id)`: commits deletion with a disabled title-policy
@@ -476,6 +696,7 @@ impl Hub {
         let previous_policy = state.title_policies.get(device_id).cloned();
         let previous_device = state.devices.get(device_id).cloned();
         let previous_pages = state.project_pages.get(device_id).cloned();
+        let previous_ranges = state.fixed_ranges.get(device_id).cloned();
         let tombstone = next_title_policy(previous_policy.as_ref(), false)?;
         state.title_policies.insert(device_id.into(), tombstone.clone());
         state.devices.shift_remove(device_id);
@@ -498,8 +719,12 @@ impl Hub {
             if let Some(p) = previous_pages {
                 state.project_pages.insert(device_id.into(), p);
             }
+            if let Some(r) = previous_ranges {
+                state.fixed_ranges.insert(device_id.into(), r);
+            }
             return Err(HubError::Storage(error));
         }
+        state.fixed_range_uploads.discard(device_id);
         state.project_uploads.discard(device_id);
         self.broadcast_stats(state, "delete");
         Ok(())
@@ -547,6 +772,14 @@ impl Hub {
             strip_record_titles(device);
             docs.push((device_docs(device_id), Some(device.clone())));
         }
+        let previous_ranges = state.fixed_ranges.get(device_id).cloned();
+        if scrub && let Some(ranges) = previous_ranges.as_ref().filter(|r| truthy(r.get("titleGeneration"))) {
+            let day =
+                previous_device.as_ref().and_then(|d| d.pointer("/periodWindows/today/key")).and_then(Value::as_str);
+            let next = redact_daily_range_snapshot(ranges, day).unwrap_or_else(|| retire_fixed_range_snapshot(ranges));
+            state.fixed_ranges.insert(device_id.into(), next.clone());
+            docs.push((DocName::Section("fixedRanges", device_id.into()), Some(next)));
+        }
         if let Err(error) = self.persist_now(&mut state, docs) {
             match previous {
                 Some(p) => state.title_policies.insert(device_id.into(), p),
@@ -555,8 +788,12 @@ impl Hub {
             if let Some(d) = previous_device {
                 state.devices.insert(device_id.into(), d);
             }
+            if let Some(r) = previous_ranges {
+                state.fixed_ranges.insert(device_id.into(), r);
+            }
             return Err(HubError::Storage(error));
         }
+        state.fixed_range_uploads.discard(device_id);
         self.broadcast_stats(state, "sync-titles");
         Ok(next)
     }
@@ -962,6 +1199,56 @@ fn project_pages_for<'a>(state: &'a State, device_id: &str) -> Option<&'a Value>
     project_snapshot_matches(state.devices.get(device_id), Some(snapshot)).then_some(snapshot)
 }
 
+/// `getFixedRanges(id)`: a publication is readable only while it matches the
+/// device's current observation and day.
+fn fixed_ranges_for<'a>(state: &'a State, device_id: &str) -> Option<&'a Value> {
+    let snapshot = state.fixed_ranges.get(device_id)?;
+    let device = state.devices.get(device_id);
+    let day = device.and_then(|d| d.pointer("/periodWindows/today/key")).and_then(Value::as_str).unwrap_or("");
+    let ranges = snapshot.get("ranges").and_then(Value::as_object)?;
+    (snapshot.get("revision").is_some_and(|r| truthy(Some(r)))
+        && has_current_fixed_range_observation(device)
+        && device.and_then(|d| d.get("updatedAt")).is_some_and(|u| snapshot.get("observedAt") == Some(u))
+        && ranges_match_device_day(ranges, day))
+    .then_some(snapshot)
+}
+
+/// The published snapshot as `accept` sees it for one request page
+/// (`{...previous, pageCount, rows}` for a same-revision replay).
+fn published_snapshot(previous: &Value, page: &Value) -> PublishedSnapshot {
+    let pages: Option<Vec<Vec<DetailRow>>> = snapshot_pages(previous);
+    let revision = previous.get("revision").and_then(Value::as_str).map(str::to_string);
+    let same = revision.is_some() && revision.as_deref() == page.get("revision").and_then(Value::as_str);
+    let page_no = page.get("page").and_then(Value::as_u64).map(|p| p as usize);
+    let rows = same
+        .then(|| {
+            let all = previous.get("pages").and_then(Value::as_array)?;
+            if all.is_empty() && page_no == Some(0) {
+                return Some(Vec::new());
+            }
+            page_rows(all.get(page_no?)?)
+        })
+        .flatten();
+    PublishedSnapshot {
+        observed_at: previous.get("observedAt").and_then(Value::as_str).map(str::to_string),
+        revision,
+        ranges: previous.get("ranges").and_then(Value::as_object).cloned().unwrap_or_default(),
+        page_count: pages.as_ref().map(Vec::len),
+        pages,
+        base_rows: None,
+        rows,
+        page_hashes: Vec::new(),
+        title_generation: previous.get("titleGeneration").cloned().unwrap_or(Value::Null),
+        retired_revisions: previous
+            .get("retiredRevisions")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|r| r.as_str().map(str::to_string))
+            .collect(),
+    }
+}
+
 fn doc_value(state: &State, name: &DocName) -> Option<Value> {
     match name {
         DocName::Root => Some(root_doc()),
@@ -997,6 +1284,9 @@ fn prepare_store(state: &mut State, loaded: Loaded, server_titles: bool) -> Vec<
     let now = now_ms();
     for (id, value) in sections.remove("devices").unwrap_or_default() {
         let mut record = normalize_device_record(&value, now);
+        if let Some(observed) = value.get("fixedRangeObservedAt").filter(|v| truthy(Some(v))) {
+            record["fixedRangeObservedAt"] = observed.clone();
+        }
         let keep_titles = server_titles && normalize_title_policy(state.title_policies.get(&id))["enabled"] == true;
         if !keep_titles && has_session_titles(&record) {
             strip_record_titles(&mut record);
@@ -1018,7 +1308,25 @@ fn prepare_store(state: &mut State, loaded: Loaded, server_titles: bool) -> Vec<
         let pages: Vec<Value> = pages.iter().map(|p| Value::Array(p.as_array().cloned().unwrap_or_default())).collect();
         state.project_pages.insert(id, json!({"revision": revision, "pageCount": pages.len(), "pages": pages}));
     }
-    state.fixed_ranges = sections.remove("fixedRanges").unwrap_or_default();
+    for (id, snapshot) in sections.remove("fixedRanges").unwrap_or_default() {
+        let title_generation = snapshot.get("titleGeneration").filter(|g| truthy(Some(g)));
+        let snapshot = match title_generation {
+            Some(generation)
+                if !accepts_session_titles(
+                    server_titles,
+                    state.title_policies.get(&id),
+                    crate::json::safe_integer(Some(generation)),
+                ) =>
+            {
+                changed.push(DocName::Section("fixedRanges", id.clone()));
+                let day =
+                    state.devices.get(&id).and_then(|d| d.pointer("/periodWindows/today/key")).and_then(Value::as_str);
+                redact_daily_range_snapshot(&snapshot, day).unwrap_or_else(|| retire_fixed_range_snapshot(&snapshot))
+            }
+            _ => snapshot,
+        };
+        state.fixed_ranges.insert(id, snapshot);
+    }
     changed
 }
 

@@ -23,6 +23,7 @@ use crate::hub::{Hub, HubConfig, HubError, current_hub_build, normalize_hub_host
 use crate::json::{js_normalize, now_iso, truthy};
 use tm_sync::content::TitlePolicyRequest;
 use tm_sync::delta::{MAX_JSON_BODY_BYTES, UPLOAD_HEADER, UPLOAD_VERSION};
+use tm_sync::fixed_range::{FIXED_RANGE_HEADER, FIXED_RANGE_VERSION};
 use tm_sync::project_pages::project_page_response;
 use tm_sync::protocol::{
     HUB_RESPONSE_HEADER, HUB_STREAM_HEADER, accepts_encoding, wants_delta_events, wants_freshness_events,
@@ -255,6 +256,39 @@ async fn handle(State(hub): State<Hub>, request: Request) -> Response {
         }
     }
 
+    if path == "/api/fixed-ranges" {
+        let device_id = query_param(&query, "deviceId").unwrap_or_default();
+        if device_id.is_empty() {
+            return send_json(&headers, 400, &json!({"error": "deviceId_required"}), false);
+        }
+        if method == Method::PUT {
+            let payload = match read_json_body(body).await {
+                Ok(p) => p,
+                Err(BodyError::TooLarge) => {
+                    return send_json(&headers, 413, &json!({"error": "payload_too_large"}), false);
+                }
+                Err(BodyError::Invalid(_)) => {
+                    return send_json(&headers, 400, &json!({"error": "bad_fixed_range_page"}), false);
+                }
+            };
+            return match hub.accept_fixed_range(&device_id, &payload) {
+                Ok((200, complete)) => send_json(&headers, 200, &json!({"complete": complete}), false),
+                Ok((status, _)) => {
+                    let error = if status == 409 { "fixed_range_revision_mismatch" } else { "bad_fixed_range_page" };
+                    send_json(&headers, status, &json!({ "error": error }), false)
+                }
+                Err(_) => send_json(&headers, 400, &json!({"error": "bad_fixed_range_page"}), false),
+            };
+        }
+        if method == Method::GET {
+            let daily = query_param(&query, "daily").as_deref() == Some("1");
+            let revision = query_param(&query, "revision");
+            let page = query_param(&query, "page");
+            let (status, body) = hub.fixed_range_response(&device_id, daily, revision.as_deref(), page.as_deref());
+            return send_json(&headers, status, &body, false);
+        }
+    }
+
     if method == Method::GET && path == "/api/sync/content" {
         return send_json(&headers, 200, &hub.get_sync_content(), false);
     }
@@ -371,19 +405,34 @@ async fn ingest_response(hub: &Hub, headers: &HeaderMap, path: &str, body: Body)
         incoming
     };
     if compact {
-        // Daily session ranges are not published by this Hub, so a History
-        // restore has no matching revision (the Node Hub's 409 path).
-        return send_json(headers, 409, &json!({"error": "fixed_range_revision_mismatch"}), false);
+        // A History-only restore needs this device's current daily
+        // publication (`/api/ingest/compact`).
+        let device_id = payload.get("deviceId").map(tm_sync::delta::js_string).unwrap_or_default();
+        let day = payload.pointer("/periodWindows/today/key").and_then(Value::as_str).unwrap_or("");
+        let published = hub.fixed_ranges_locked(&state, &device_id);
+        if !published.is_some_and(|p| {
+            p.get("observedAt") == payload.get("updatedAt")
+                && p["ranges"].as_object().is_some_and(|r| r.contains_key(day))
+        }) {
+            return send_json(headers, 409, &json!({"error": "fixed_range_revision_mismatch"}), false);
+        }
     }
-    let record = match hub.ingest_record(&mut state, &payload, false) {
+    let record = match hub.ingest_record(&mut state, &payload, compact) {
         Ok(record) => record,
         Err(error) => return error_response(headers, error),
     };
     let device_id = record.get("deviceId").and_then(Value::as_str).unwrap_or("unknown").to_string();
-    let upload = (delta || header_str(headers, UPLOAD_HEADER) == UPLOAD_VERSION)
+    let upload = (!compact && (delta || header_str(headers, UPLOAD_HEADER) == UPLOAD_VERSION))
         .then(|| hub.commit_upload(&mut state, &device_id, &payload))
         .flatten();
     let mut response = json!({"ok": true, "deviceId": device_id});
+    if header_str(headers, FIXED_RANGE_HEADER) == FIXED_RANGE_VERSION {
+        for key in ["fixedRanges", "fixedRangeDelta", "fixedRangeBatch", "fixedRangeIndexDelta", "dailySessionRanges"] {
+            response[key] = json!(1);
+        }
+        response["fixedRangeRevision"] =
+            hub.fixed_ranges_locked(&state, &device_id).map_or(Value::Null, |s| s["revision"].clone());
+    }
     if record.get("allTimeProjectsRevision").is_some_and(|v| truthy(Some(v))) {
         response["allTimeProjectPages"] = json!(1);
         response["allTimeProjectsRevision"] = hub.project_revision_for(&state, &device_id);
@@ -392,7 +441,8 @@ async fn ingest_response(hub: &Hub, headers: &HeaderMap, path: &str, body: Body)
         response["upload"] = upload;
     }
     let history = payload.get("history");
-    if history.and_then(|h| h.get("dailyTotalsOmitted")).and_then(Value::as_f64).is_some_and(|n| n > 0.0)
+    if !compact
+        && history.and_then(|h| h.get("dailyTotalsOmitted")).and_then(Value::as_f64).is_some_and(|n| n > 0.0)
         && history.and_then(|h| h.get("dailyTotalsRevision")).is_some_and(|v| truthy(Some(v)))
         && history.and_then(|h| h.get("dailyTotalsRevision"))
             == record.get("history").and_then(|h| h.get("dailyTotalsRevision"))
