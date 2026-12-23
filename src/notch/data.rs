@@ -393,9 +393,19 @@ pub struct Panel {
     pub sessions: Vec<SessionModel>,
     pub columns: Vec<LimitColumn>,
     pub fuel: Vec<FuelItem>,
-    /// Live token rate (tok/s); `None` without a sample.
-    pub live_rate: Option<f64>,
+    /// The `stat:liveRate` cell (the status reading).
+    pub live_rate: PanelRate,
     pub pages: Vec<String>,
+}
+
+/// The panel's live-rate reading (`statCell('liveRate')`).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct PanelRate {
+    /// The reading in the active mode; `None` without a sample.
+    pub rate: Option<f64>,
+    pub idle: bool,
+    /// `rateMode === 'burn'` (TPM).
+    pub burn: bool,
 }
 
 /// The notch's whole input (`notchController.setData`).
@@ -417,7 +427,10 @@ pub struct NotchInputs<'a> {
     /// `trayCustomLayout`
     pub tray_custom_layout: &'a serde_json::Value,
     pub history: Option<HistoryDays<'a>>,
-    pub live_rate: Option<f64>,
+    /// The desktop reading (`desktopLiveRate`) for the panel.
+    pub live_rate: PanelRate,
+    /// The notch summary trackers' samples (`liveTokenRates`).
+    pub summary_rates: crate::native::tray_layout::LiveRates,
     pub now_ms: i64,
     pub utc_offset_secs: i32,
     pub today_key: String,
@@ -802,6 +815,25 @@ fn static_font_style(style: &str) -> &'static str {
     }
 }
 
+/// The live-rate items the summary requests (`notchDataFor`'s `rateItems`):
+/// only an explicit tray or custom layout can.
+pub fn summary_rate_items(
+    settings: &NotchSettings,
+    tray_content: &str,
+    tray_custom_layout: &serde_json::Value,
+) -> Vec<serde_json::Value> {
+    use crate::native::tray_layout as tl;
+    if !settings.summary_enabled {
+        return Vec::new();
+    }
+    match settings.summary_mode.as_str() {
+        "custom" => tl::live_token_rate_items(Some(&settings.custom_layout)),
+        "tray" if tray_content == "custom" => tl::live_token_rate_items(Some(tray_custom_layout)),
+        "tray" if tray_content == "liveTokenRate" => tl::live_token_rate_items(Some(&tl::live_token_rate_layout())),
+        _ => Vec::new(),
+    }
+}
+
 /// `resolveTrayLayout(layout, stats)` → summary items (custom layouts).
 fn custom_summary(input: &NotchInputs, layout: &serde_json::Value) -> Option<Summary> {
     use crate::native::tray_layout::{self as tl, Resolved};
@@ -816,12 +848,11 @@ fn custom_summary(input: &NotchInputs, layout: &serde_json::Value) -> Option<Sum
     if let Some(key) = tl::active_codex_key(&input.limits.providers, &input.limits.providers) {
         keys.insert("codex".to_string(), key);
     }
-    let live = input.live_rate.map(|r| tl::RateSample { speed: Some(r), burn: None, idle: false });
     let options = tl::ResolveOptions {
         now_ms: input.now_ms,
         active_account_keys: keys,
         has_mark: &has_mark,
-        live_rates: tl::LiveRates { all: live, device: live },
+        live_rates: input.summary_rates,
         recent_provider: tl::pick_recent_usage_provider(
             &[&input.usage.today, &input.usage.month, &input.usage.all_time],
             &crate::native::native_sessions::latest(),
@@ -889,6 +920,10 @@ pub fn build_notch_data(input: &NotchInputs) -> NotchData {
                 .or_else(|| Some(idle_summary(input.usage))),
             // `summaryLayout`: the tray's own custom layout in tray mode.
             "tray" if input.tray_content == "custom" => custom_summary(input, input.tray_custom_layout),
+            // `summaryLayout`: the app icon and the live token rate.
+            "tray" if input.tray_content == "liveTokenRate" => {
+                custom_summary(input, &crate::native::tray_layout::live_token_rate_layout())
+            }
             "tray" => Some(tray_summary(input)),
             // An explicitly empty custom layout reuses the idle shell.
             _ => custom_summary(input, &s.custom_layout),
@@ -988,7 +1023,8 @@ mod tests {
             tray_content: "tokens",
             tray_custom_layout: &tray_layout,
             history: None,
-            live_rate: None,
+            live_rate: PanelRate::default(),
+            summary_rates: Default::default(),
             now_ms: 1_700_000_000_000,
             utc_offset_secs: 0,
             today_key: "2023-11-14".into(),

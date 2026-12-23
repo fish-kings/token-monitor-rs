@@ -49,8 +49,20 @@ pub fn seg(id: impl Into<ElementId>, items: Vec<SegItem>, size: SegSize) -> Stat
         SegSize::Md => (11., 4., 10.),
         SegSize::Sm => (10., 3., 8.),
     };
+    let id: ElementId = id.into();
+    let key = format!("{id:?}");
+    let count = items.len();
+    let active = items.iter().position(|i| i.active);
+    // `syncSegIndicator`: the pill slides under the active button once the
+    // buttons are measured; until then the button carries it.
+    let pill = active.and_then(|i| super::motion::seg_indicator(&key, i));
+    let bounds_key = key.clone();
     div()
-        .id(id.into())
+        .on_children_prepainted(move |bounds, _, _| {
+            super::motion::set_seg_bounds(&bounds_key, bounds.into_iter().skip(1).take(count).collect());
+        })
+        .id(id)
+        .relative()
         .flex()
         .flex_none()
         .flex_wrap()
@@ -61,6 +73,20 @@ pub fn seg(id: impl Into<ElementId>, items: Vec<SegItem>, size: SegSize) -> Stat
         .bg(alpha(theme::overlay_rgb(), 0.045))
         .border_1()
         .border_color(alpha(theme::line_rgb(), 0.085))
+        .child(match pill {
+            // `.seg-indicator`, under the buttons.
+            Some((left, width)) => div()
+                .absolute()
+                .top(px(2.))
+                .bottom(px(2.))
+                .left(px(2. + left))
+                .w(px(width))
+                .rounded(px(6.))
+                .border_1()
+                .border_color(alpha(theme::line_rgb(), 0.13))
+                .bg(alpha(theme::overlay_rgb(), 0.11)),
+            None => div().absolute().size_0(),
+        })
         .children(items.into_iter().map(move |item| {
             let (py, px_) = if item.tab { (4.5, 12.) } else { (py, px_) };
             let mut button = div()
@@ -78,11 +104,11 @@ pub fn seg(id: impl Into<ElementId>, items: Vec<SegItem>, size: SegSize) -> Stat
                 .cursor_pointer()
                 .child(item.label.clone());
             if item.active {
-                // `.seg-indicator` under the active button.
-                button = button
-                    .text_color(theme::accent())
-                    .bg(alpha(theme::overlay_rgb(), 0.11))
-                    .border_color(alpha(theme::line_rgb(), 0.13));
+                button = button.text_color(theme::accent());
+                if pill.is_none() {
+                    // `.seg-indicator` under the active button.
+                    button = button.bg(alpha(theme::overlay_rgb(), 0.11)).border_color(alpha(theme::line_rgb(), 0.13));
+                }
             } else {
                 button = button.opacity(0.62).hover(|s| s.opacity(0.92));
             }

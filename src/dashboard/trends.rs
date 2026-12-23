@@ -110,7 +110,13 @@ impl TokenMonitor {
                     "bars",
                     t("dashboard.mode.bars").to_string(),
                     !kline,
-                    Box::new(|this: &mut TokenMonitor| this.dashboard.kline = false),
+                    Box::new(|this: &mut TokenMonitor| {
+                        // `previousKind !== 'bars'`: the bars grow from zero.
+                        if this.dashboard.kline {
+                            super::motion::reset("trend-");
+                        }
+                        this.dashboard.kline = false
+                    }),
                 ),
                 (
                     "kline",
@@ -447,7 +453,11 @@ impl TokenMonitor {
         // Entry / update motion (`animateBarGeometry`, `animateCandles`).
         let progress = match self.dashboard.motion_started {
             Some(s) if !theme::reduce_motion() => {
-                let p = crate::shell::bar_progress(s, 0., if kline { 560. } else { 800. });
+                let p = crate::shell::bar_progress(
+                    s,
+                    0.,
+                    if kline { super::motion::KLINE_MS } else { super::motion::DATA_MS },
+                );
                 if p < 1. {
                     super::request_frame(cx);
                 }
@@ -668,10 +678,24 @@ impl TokenMonitor {
                                 );
                             }
                             let top = bar.segments.len().saturating_sub(1);
+                            // `animateBarGeometry`: a stack that stays morphs from
+                            // its old place and height; a new one grows from the
+                            // baseline, staggered 12ms per bar (max 18).
+                            let stack_h: f32 = bar.segments.iter().map(|s| s.height).sum();
+                            let anim_h =
+                                super::motion::grow(&format!("trend-h/{}", bar.label), stack_h, i.min(18) as f32 * 12.);
+                            let k = if stack_h > 0. { anim_h / stack_h } else { 1. };
+                            let bar_x =
+                                super::motion::follow(&format!("trend-x/{}", bar.label), bar.x, super::motion::DATA_MS);
+                            let bar_w = super::motion::follow(
+                                &format!("trend-w/{}", bar.label),
+                                bar.width,
+                                super::motion::DATA_MS,
+                            );
+                            let bar = &model::Bar { x: bar_x, width: bar_w, ..bar.clone() };
                             for (j, s) in bar.segments.iter().enumerate() {
-                                // `scaleY` from the baseline.
-                                let y = base_y - (base_y - s.y) * progress;
-                                let h = s.height * progress;
+                                let y = base_y - (base_y - s.y) * k;
+                                let h = s.height * k;
                                 let mut c = color_for(&s.key, axis);
                                 if solo.as_ref().is_some_and(|k| k != &s.key) {
                                     c.a *= 0.16;

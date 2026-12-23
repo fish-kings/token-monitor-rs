@@ -74,6 +74,18 @@ pub struct Settings {
     /// `historyIntervalMs` (5–60 minutes).
     pub history_interval_ms: u64,
     /// `viewDisplayOrder`: comma-separated view ids; empty = default order.
+    /// M8d `serviceProviderDisplayOrder` / `hiddenServiceProviders`: the
+    /// Status view's provider order and hidden set (comma lists).
+    pub service_provider_display_order: String,
+    pub hidden_service_providers: String,
+    /// `serviceStatusRefreshMs` (0 = Manual).
+    pub service_status_refresh_ms: u64,
+    /// M8d `discordRpcEnabled` (Discord Rich Presence).
+    pub discord_rpc_enabled: bool,
+    /// M8d `exportAutoEnabled` / `exportDir` / `exportIntervalMs`.
+    pub export_auto_enabled: bool,
+    pub export_dir: String,
+    pub export_interval_ms: u64,
     pub view_display_order: String,
     /// `hiddenViews`: comma-separated view ids kept out of the switcher.
     pub hidden_views: String,
@@ -199,6 +211,13 @@ impl Default for Settings {
             collection_interval_ms: COLLECTION_INTERVALS_MS[0],
             history_enabled: true,
             history_interval_ms: defaults::HISTORY_INTERVAL_MS,
+            service_provider_display_order: String::new(),
+            hidden_service_providers: String::new(),
+            service_status_refresh_ms: 60_000,
+            discord_rpc_enabled: false,
+            export_auto_enabled: false,
+            export_dir: String::new(),
+            export_interval_ms: crate::export::DEFAULT_INTERVAL_MS,
             view_display_order: String::new(),
             hidden_views: DEFAULT_HIDDEN_VIEWS.into(),
             project_breakdown_mode: "tool".into(),
@@ -365,6 +384,25 @@ impl Settings {
         settings.history_enabled = bool_of("historyEnabled") != Some(false);
         settings.history_interval_ms =
             normalize_history_interval_ms(saved.get("historyIntervalMs").and_then(Value::as_u64));
+        if let Some(v) = saved.get("serviceProviderDisplayOrder") {
+            settings.service_provider_display_order = v.as_str().unwrap_or("").into();
+        }
+        if let Some(v) = saved.get("hiddenServiceProviders") {
+            settings.hidden_service_providers = v.as_str().unwrap_or("").into();
+        }
+        // `normalizeServiceStatusRefreshMs`
+        settings.service_status_refresh_ms = saved
+            .get("serviceStatusRefreshMs")
+            .and_then(Value::as_f64)
+            .map(|v| v as u64)
+            .filter(|v| crate::service_status::REFRESH_VALUES.contains(v))
+            .unwrap_or(60_000);
+        settings.discord_rpc_enabled = bool_of("discordRpcEnabled") == Some(true);
+        settings.export_auto_enabled = bool_of("exportAutoEnabled") == Some(true);
+        settings.export_dir = str_of("exportDir").unwrap_or("").into();
+        if let Some(ms) = saved.get("exportIntervalMs").and_then(Value::as_f64).filter(|v| v.is_finite() && *v >= 0.0) {
+            settings.export_interval_ms = ms as u64;
+        }
         if let Some(order) = saved.get("viewDisplayOrder").and_then(id_list) {
             settings.view_display_order = order;
         }
@@ -496,6 +534,13 @@ impl Settings {
         out.insert("collectionIntervalMs".into(), json!(self.collection_interval_ms));
         out.insert("historyEnabled".into(), json!(self.history_enabled));
         out.insert("historyIntervalMs".into(), json!(self.history_interval_ms));
+        out.insert("serviceProviderDisplayOrder".into(), json!(self.service_provider_display_order));
+        out.insert("hiddenServiceProviders".into(), json!(self.hidden_service_providers));
+        out.insert("serviceStatusRefreshMs".into(), json!(self.service_status_refresh_ms));
+        out.insert("discordRpcEnabled".into(), json!(self.discord_rpc_enabled));
+        out.insert("exportAutoEnabled".into(), json!(self.export_auto_enabled));
+        out.insert("exportDir".into(), json!(self.export_dir));
+        out.insert("exportIntervalMs".into(), json!(self.export_interval_ms));
         out.insert("viewDisplayOrder".into(), json!(self.view_display_order));
         out.insert("hiddenViews".into(), json!(self.hidden_views));
         out.insert("projectBreakdownMode".into(), json!(self.project_breakdown_mode));

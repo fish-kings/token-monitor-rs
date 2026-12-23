@@ -706,22 +706,33 @@ impl TokenMonitor {
                     .font_weight(FontWeight::BOLD)
                     .line_height(size)
                     .text_color(theme::text())
-                    .child(if icon_only {
-                        div().flex_none().child("Σ")
-                    } else {
-                        // `.app-title-text`
-                        div().min_w_0().truncate().child("Token Monitor")
-                    })
-                    .when(appearance.show_live_dot, |el| {
-                        el.child(
-                            // `.live-dot`
-                            div().flex_none().ml(px(5.)).mb(px(2.)).size(px(4.)).rounded_full().bg(if live {
-                                theme::accent()
-                            } else {
-                                rgb(0x5b6471)
-                            }),
-                        )
-                    }),
+                    .child(
+                        // M8d: the Σ mark + live dot reveal the rate (`.app-title-mark`).
+                        self.title_mark_input(
+                            div()
+                                .flex()
+                                .items_end()
+                                .min_w_0()
+                                .child(if icon_only {
+                                    div().flex_none().child("Σ")
+                                } else {
+                                    // `.app-title-text`
+                                    div().min_w_0().truncate().child("Token Monitor")
+                                })
+                                .when(appearance.show_live_dot, |el| {
+                                    el.child(
+                                        // `.live-dot`
+                                        div().flex_none().ml(px(5.)).mb(px(2.)).size(px(4.)).rounded_full().bg(
+                                            if live { theme::accent() } else { rgb(0x5b6471) },
+                                        ),
+                                    )
+                                }),
+                            icon_only,
+                            cx,
+                        ),
+                    )
+                    // `#tokenRateReveal`
+                    .children(self.render_token_rate_reveal(icon_only, window)),
             )
             .when_some(self.error.clone(), |el, error| {
                 // `.status.error`
@@ -1106,6 +1117,15 @@ impl TokenMonitor {
     /// `.footer`
     fn render_footer(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let view_footer = if self.settings_open { None } else { self.render_view_footer(cx) };
+        let update_pill = self.render_update_pill(cx);
+        // M8d `syncLiveTokenRateFooterState`: tool detail / project breakdown
+        // footers, the update pill, a hovered utility row or a refresh in
+        // flight hide the centred reading.
+        let obscured = (view_footer.is_some() && matches!(self.view, crate::views::View::Tools | crate::views::View::Projects))
+            || update_pill.is_some()
+            || self.native_utility_hovered()
+            || self.limits.probing > 0;
+        let live_rate = self.render_live_token_rate(obscured, cx);
         div()
             .relative()
             .flex()
@@ -1122,9 +1142,10 @@ impl TokenMonitor {
                     .flex_none()
                     .items_center()
                     .gap(px(6.))
-                    .children(self.render_update_pill(cx))
+                    .children(update_pill)
                     .child(self.render_utility_actions(cx)),
             )
+            .children(live_rate)
     }
 
     /// `.view-switcher`: current view plus a disclosure that opens the menu.
@@ -1264,7 +1285,13 @@ impl TokenMonitor {
             .flex()
             .items_center()
             .min_w_0()
-            .max_w(px(150.))
+            // `--view-switcher-max-width`; `.live-token-rate-enabled` leaves
+            // the centre to the live-rate reading.
+            .max_w(px(if self.settings.appearance.show_live_token_rate {
+                ((self.viewport_width - 28.) / 2. - 66.).clamp(0., 112.)
+            } else {
+                150.
+            }))
             .mr_auto()
             // `pointerenter` / `pointerleave` on the switcher (and its menu).
             .on_hover(cx.listener(|this, hovered: &bool, _, cx| this.view_switcher_hovered(*hovered, cx)))

@@ -60,8 +60,8 @@ pub enum CardBody {
     Usage { total: String, cost: String, rows: Vec<(String, String)> },
     /// The sessions timeline.
     Sessions,
-    /// Live rate: the reading and its state.
-    LiveRate { reading: String, live: bool },
+    /// Live rate: `liveRateCard.describe()` plus the five-minute history.
+    LiveRate { details: crate::live_rate::Details, history: Vec<crate::live_rate::tracker::HistoryPoint> },
     /// Cache hit: rate, hit and miss.
     CacheHit { rate: String, detail: String },
 }
@@ -81,6 +81,11 @@ pub struct DockCell {
     pub value: String,
     /// Stat cost line, or the sessions cell's rate line.
     pub sub: String,
+    /// The sessions cell's rate unit (`.edge-dock-cell-rate-unit`); empty
+    /// for every other line.
+    pub sub_unit: String,
+    /// The sessions cell's rate line is idle (`.edge-dock-cell-rate.is-idle`).
+    pub sub_idle: bool,
     /// Ring fill (remaining share, 0–100), limit cells only.
     pub remaining: Option<f64>,
     /// `remainingSeverity`: `ok`, `low`, `critical`, `unknown`.
@@ -111,7 +116,8 @@ impl DockCell {
             }
             CardBody::Usage { rows, .. } => 56.0 + rows.len() as f64 * 22.0 + 10.0,
             CardBody::Sessions => sessions.max(40.0),
-            CardBody::LiveRate { .. } => 64.0,
+            // Header, overview + chart, then one row per device/model.
+            CardBody::LiveRate { details, .. } => 104.0 + details.entries.len() as f64 * 22.0,
             CardBody::CacheHit { .. } => 84.0,
         };
         head + body + 10.0
@@ -159,8 +165,12 @@ pub struct CellInputs<'a> {
     pub show_used: bool,
     pub now_ms: i64,
     pub utc_offset_secs: i32,
-    /// The live token rate (tok/s); `None` while idle.
-    pub live_rate: Option<f64>,
+    /// The desktop live-rate sample (`desktopLiveRate.sample`).
+    pub live_rate: Option<&'a crate::live_rate::tracker::Sample>,
+    /// `tokenRateMode === 'burn'` (TPM).
+    pub rate_burn: bool,
+    /// `desktopLiveRate.history`
+    pub rate_history: &'a [crate::live_rate::tracker::HistoryPoint],
 }
 
 impl CellInputs<'_> {
@@ -335,6 +345,8 @@ fn limit_cell(item: &Value, input: &CellInputs, sessions: &[(SessionLine, i64)])
         short: String::new(),
         value: shown.map_or("--".into(), |s| format!("{}%", s.round() as i64)),
         sub: String::new(),
+        sub_unit: String::new(),
+        sub_idle: false,
         remaining,
         severity: remaining_severity(remaining),
         dim: !entries.is_empty() && entries.iter().all(|p| p.stale),
@@ -359,12 +371,14 @@ fn stat_cell(item: &Value, input: &CellInputs, sessions: &[(SessionLine, i64)]) 
             m => t(&format!("edgeDock.period.{m}")).to_string(),
         },
         short: match metric {
-            "liveRate" => t("edgeDock.rate.speedUnit").to_string(),
+            "liveRate" => rate_unit(input.rate_burn),
             "sessions" => t("edgeDock.statGlyph.sessions").to_string(),
             m => t(&format!("edgeDock.periodShort.{m}")).to_string(),
         },
         value: "—".into(),
         sub: String::new(),
+        sub_unit: String::new(),
+        sub_idle: false,
         remaining: None,
         severity: "ok",
         dim: false,
@@ -377,11 +391,12 @@ fn stat_cell(item: &Value, input: &CellInputs, sessions: &[(SessionLine, i64)]) 
     };
     match metric {
         "liveRate" => {
-            cell.dim = input.live_rate.is_none();
-            cell.value = input.live_rate.map_or("—".into(), |r| input.rate(r));
+            let sample = input.live_rate;
+            cell.dim = sample.is_none_or(|s| s.idle);
+            cell.value = sample.map_or("—".into(), |s| input.rate(s.value(input.rate_burn)));
             cell.body = CardBody::LiveRate {
-                reading: format!("{} {}", cell.value, t("edgeDock.rate.speedUnit")),
-                live: input.live_rate.is_some(),
+                details: crate::live_rate::describe(sample, input.rate_burn),
+                history: input.rate_history.to_vec(),
             };
         }
         "sessions" => {
@@ -392,11 +407,10 @@ fn stat_cell(item: &Value, input: &CellInputs, sessions: &[(SessionLine, i64)]) 
             cell.dim = cell.running == 0;
             cell.value = cell.running.to_string();
             if item.get("cellDetail").and_then(Value::as_str) == Some("rate") {
-                cell.sub = format!(
-                    "{} {}",
-                    input.live_rate.map_or("—".into(), |r| input.rate(r)),
-                    t("edgeDock.rate.speedUnit")
-                );
+                let sample = input.live_rate;
+                cell.sub_idle = sample.is_none_or(|s| s.idle);
+                cell.sub = sample.map_or("—".into(), |s| input.rate(s.value(input.rate_burn)));
+                cell.sub_unit = rate_unit(input.rate_burn);
             }
             let mut list = recent(rows, SESSIONS_RECENT_COUNT, running_only);
             // `groupBy: client`: the same rows, gathered by tool.
@@ -510,37 +524,9 @@ pub fn build_cells(input: &CellInputs) -> Vec<DockCell> {
         .collect()
 }
 
-/// Live token rate (`createLiveTokenRateTracker`, device scope, speed only):
-/// a sample is the delta of today's timed output over its timed duration
-/// between two snapshots; it stays live for `ACTIVE_MS`.
-#[derive(Debug, Default)]
-pub struct LiveRate {
-    baseline: Option<(u64, u64)>,
-    sample: Option<(f64, i64)>,
-}
-
-impl LiveRate {
-    const ACTIVE_MS: i64 = 8000;
-
-    pub fn observe(&mut self, usage: &UsageSummary, now_ms: i64) {
-        let today = usage.period(PeriodKind::Today);
-        let next = (today.timed_output_tokens, today.timed_duration_ms);
-        match self.baseline {
-            Some((out, dur)) if next.0 >= out && next.1 >= dur => {
-                let (d_out, d_dur) = (next.0 - out, next.1 - dur);
-                if d_out > 0 && d_dur > 0 {
-                    self.sample = Some((d_out as f64 * 1000.0 / d_dur as f64, now_ms));
-                }
-            }
-            // A regression (midnight, reconfiguration) is a new baseline.
-            _ => self.sample = None,
-        }
-        self.baseline = Some(next);
-    }
-
-    pub fn reading(&self, now_ms: i64) -> Option<f64> {
-        self.sample.filter(|(_, at)| now_ms < at + Self::ACTIVE_MS).map(|(r, _)| r)
-    }
+/// `edgeDock.rate.burnUnit` / `edgeDock.rate.speedUnit`
+fn rate_unit(burn: bool) -> String {
+    t(if burn { "edgeDock.rate.burnUnit" } else { "edgeDock.rate.speedUnit" }).to_string()
 }
 
 #[cfg(test)]
@@ -570,6 +556,8 @@ mod tests {
             now_ms: 0,
             utc_offset_secs: 0,
             live_rate: None,
+            rate_burn: false,
+            rate_history: &[],
         }
     }
 
@@ -613,14 +601,26 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
-    fn live_rate_samples_deltas_and_goes_idle() {
-        let mut usage = UsageSummary::default();
-        let mut rate = LiveRate::default();
-        rate.observe(&usage, 0);
-        usage.today.timed_output_tokens = 500;
-        usage.today.timed_duration_ms = 5000;
-        rate.observe(&usage, 1000);
-        assert_eq!(rate.reading(1000), Some(100.0));
-        assert_eq!(rate.reading(9000), None);
+    fn live_rate_cell_follows_mode_and_idle() {
+        let (l, u) = (limits(), UsageSummary::default());
+        let items = [serde_json::json!({ "type": "stat", "metric": "liveRate" })];
+        let sample = crate::live_rate::tracker::Sample {
+            speed: 42.0,
+            burn: 9000.0,
+            sampled_at: 0,
+            devices: vec![],
+            device_count: 1,
+            revision: 1,
+            expires_at: 0,
+            idle: false,
+        };
+        let mut i = input(&l, &u, Some(&items));
+        assert!(build_cells(&i)[0].dim, "no sample reads idle");
+        i.live_rate = Some(&sample);
+        assert_eq!(build_cells(&i)[0].value, "42");
+        i.rate_burn = true;
+        let cell = &build_cells(&i)[0];
+        assert!(!cell.dim);
+        assert_eq!(cell.short, t("edgeDock.rate.burnUnit"));
     }
 }

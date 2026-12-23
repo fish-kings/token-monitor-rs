@@ -8,13 +8,12 @@
 
 use std::sync::Arc;
 
-use tm_core::UsageSummary;
 use tm_core::limits::model::WindowKind;
 
 use crate::app::TokenMonitor;
 use crate::native::tray_compose::{self, ComposeOptions};
 use crate::native::tray_image::{self, MarkStyle, TrayColors};
-use crate::native::tray_layout::{self, LayoutStats, LiveRates, RateSample, ResolveOptions};
+use crate::native::tray_layout::{self, LayoutStats, LiveRates, ResolveOptions};
 use crate::native::tray_text;
 
 /// `BUBBLE_CONTENT_MIN_W`
@@ -25,9 +24,6 @@ pub const HEIGHT: f64 = 34.0;
 pub const PAD_X: f64 = 10.0;
 /// `BUBBLE_GENERATED_IMAGE_CSS_HEIGHT`
 pub const IMAGE_HEIGHT: f64 = 24.0;
-/// `LIVE_TOKEN_RATE_ACTIVE_MS` / `LIVE_TOKEN_RATE_CLEAR_MS`
-const LIVE_ACTIVE_MS: i64 = 8000;
-const LIVE_CLEAR_MS: i64 = 180_000;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum BubbleContent {
@@ -81,41 +77,6 @@ pub fn generated_colors() -> TrayColors {
 fn bubble_mark() -> MarkStyle {
     let halo = if crate::theme::is_light() { (0, 0, 0, 0.58) } else { (255, 255, 255, 0.82) };
     MarkStyle { ink: None, halo: Some(halo) }
-}
-
-/// The display live rate (`displayLiveTokenRateSamples`): the matched
-/// output-token delta over model time, live for 8s, then shown idle (dimmed)
-/// until 180s after its sample.
-#[derive(Default)]
-pub struct DisplayLiveRate {
-    rate: crate::edge_dock::cells::LiveRate,
-    last: Option<(f64, i64)>,
-}
-
-impl DisplayLiveRate {
-    pub fn observe(&mut self, usage: &UsageSummary, now_ms: i64) {
-        let had = self.rate.reading(now_ms);
-        self.rate.observe(usage, now_ms);
-        match self.rate.reading(now_ms) {
-            Some(r) if had != Some(r) => self.last = Some((r, now_ms)),
-            Some(_) => {}
-            // Live before, gone right after observing: a regression (a new
-            // baseline) invalidates the retained reading too.
-            None if had.is_some() => self.last = None,
-            None => {}
-        }
-    }
-
-    pub fn samples(&self, now_ms: i64) -> LiveRates {
-        let sample = match (self.rate.reading(now_ms), self.last) {
-            (Some(r), _) => Some(RateSample { speed: Some(r), burn: None, idle: false }),
-            (None, Some((r, at))) if now_ms < at + LIVE_CLEAR_MS && now_ms >= at + LIVE_ACTIVE_MS => {
-                Some(RateSample { speed: Some(r), burn: None, idle: true })
-            }
-            _ => None,
-        };
-        LiveRates { all: sample, device: sample }
-    }
 }
 
 /// Whether the current content changes with the clock alone (live-rate

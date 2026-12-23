@@ -1,0 +1,316 @@
+//! Dashboard motion (`dashboard.js`): keyed tweens that stand in for the
+//! Web Animations upstream runs on re-render.
+//!
+//! - `animateListSnapshot` (dashboard.js:1290): rows slide from their old
+//!   place (300ms), new rows fade in (160ms, staggered 8ms), bar fills grow
+//!   from their old width (or 0 on entry) over `DATA_MOTION_MS`.
+//! - `animateBarGeometry` (dashboard.js:292): a bar that stays morphs from its
+//!   old geometry; a new one grows from the baseline.
+//! - `animateHeatmapEntry` (dashboard.js:356): heatmap cells fade in by column.
+//! - `animateSectionReveal` (dashboard.js:443): a tab's sections from 0.72
+//!   opacity over 160ms.
+//! - `syncSegIndicator` (dashboard.js:467): the pill slides between buttons
+//!   (`--segment-motion: 220ms cubic-bezier(0.32, 1.18, 0.48, 1)`).
+//!
+//! Every tween follows Reduce Motion and asks for frames while it moves.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::time::Instant;
+
+use gpui_kit::{Bounds, Pixels};
+
+/// `DATA_MOTION_MS`
+pub const DATA_MS: f32 = 800.;
+/// `KLINE_MOTION_MS`
+pub const KLINE_MS: f32 = 560.;
+/// `HEATMAP_MOTION_MS` / `HEAT_CELL_MOTION_MS`
+pub const HEATMAP_MS: f32 = 720.;
+pub const HEAT_CELL_MS: f32 = 280.;
+/// Row slide and enter fade (`animateListSnapshot`).
+pub const SLIDE_MS: f32 = 300.;
+pub const ENTER_MS: f32 = 160.;
+/// `--segment-motion`
+pub const SEGMENT_MS: f32 = 220.;
+
+/// `cubic-bezier(0.22, 1, 0.36, 1)`
+pub fn ease_out(t: f32) -> f32 {
+    crate::shell::cubic_bezier(0.22, 1.0, 0.36, 1.0, t)
+}
+
+/// `cubic-bezier(0.32, 1.18, 0.48, 1)`
+fn ease_segment(t: f32) -> f32 {
+    crate::shell::cubic_bezier(0.32, 1.18, 0.48, 1.0, t)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Tween {
+    from: f32,
+    to: f32,
+    start: Instant,
+    delay_ms: f32,
+    duration_ms: f32,
+    segment: bool,
+    touched: Instant,
+}
+
+impl Tween {
+    fn settled(value: f32) -> Self {
+        let now = Instant::now();
+        Tween { from: value, to: value, start: now, delay_ms: 0., duration_ms: 0., segment: false, touched: now }
+    }
+
+    fn progress(&self) -> f32 {
+        if self.duration_ms <= 0. {
+            return 1.;
+        }
+        let elapsed = self.start.elapsed().as_secs_f32() * 1000. - self.delay_ms;
+        (elapsed / self.duration_ms).clamp(0., 1.)
+    }
+
+    fn value(&self) -> f32 {
+        let t = self.progress();
+        let eased = if self.segment { ease_segment(t) } else { ease_out(t) };
+        self.from + (self.to - self.from) * eased
+    }
+}
+
+/// A list's keys and row tops of the last frame.
+type ListTops = (Vec<String>, Vec<f32>);
+
+thread_local! {
+    static TWEENS: RefCell<HashMap<String, Tween>> = RefCell::new(HashMap::new());
+    /// `syncSegIndicator`: each seg's button bounds of the last frame.
+    static SEG_BOUNDS: RefCell<HashMap<String, Vec<Bounds<Pixels>>>> = RefCell::new(HashMap::new());
+    /// Each animated list's row tops of the last frame (relative to the
+    /// first row) and the keys drawn there.
+    static LIST_TOPS: RefCell<HashMap<String, ListTops>> = RefCell::new(HashMap::new());
+}
+
+fn reduced() -> bool {
+    crate::theme::reduce_motion()
+}
+
+/// The animated value for `key` heading to `to`. A key seen for the first
+/// time starts at `first` (`None`: no motion). A new target starts from the
+/// current value. Settled when `to` is reached.
+fn tween(key: &str, to: f32, first: Option<f32>, duration_ms: f32, delay_ms: f32, segment: bool) -> f32 {
+    if reduced() {
+        TWEENS.with(|t| t.borrow_mut().insert(key.to_string(), Tween::settled(to)));
+        return to;
+    }
+    TWEENS.with(|t| {
+        let mut map = t.borrow_mut();
+        let now = Instant::now();
+        let entry = map.entry(key.to_string()).or_insert_with(|| match first {
+            Some(from) if (from - to).abs() > f32::EPSILON => {
+                Tween { from, to, start: now, delay_ms, duration_ms, segment, touched: now }
+            }
+            _ => Tween::settled(to),
+        });
+        entry.touched = now;
+        if (entry.to - to).abs() > 1e-4 {
+            let current = entry.value();
+            *entry = Tween { from: current, to, start: now, delay_ms: 0., duration_ms, segment, touched: now };
+        }
+        let progress = entry.progress();
+        if progress < 1. {
+            crate::shell::request_frame();
+        }
+        entry.value()
+    })
+}
+
+/// A bar fill's share (`.dash-bd-bar-fill` / `.dash-project-bar-fill`):
+/// from its old share, or 0 the first time it is drawn.
+pub fn bar(key: &str, share: f32) -> f32 {
+    tween(&format!("bar:{key}"), share, Some(0.), DATA_MS, 0., false)
+}
+
+/// A value that grows from 0 the first time (after `delay_ms`) and morphs
+/// from its old value after that (`animateBarGeometry`).
+pub fn grow(key: &str, value: f32, delay_ms: f32) -> f32 {
+    tween(&format!("grow:{key}"), value, Some(0.), DATA_MS, delay_ms, false)
+}
+
+/// A value that eases from its previous one with no entry motion.
+pub fn follow(key: &str, value: f32, duration_ms: f32) -> f32 {
+    tween(&format!("follow:{key}"), value, None, duration_ms, 0., false)
+}
+
+/// A row's vertical offset while it slides from its old place
+/// (`translateY(oldTop - newTop)` → `none`): add it to the row's top.
+pub fn slide(key: &str, top: f32) -> f32 {
+    tween(&format!("slide:{key}"), top, None, SLIDE_MS, 0., false) - top
+}
+
+/// A new row's opacity (`[{ opacity: 0 }]`, 160ms, `min(index, 6) * 8ms`
+/// stagger). `index` counts the rows entering this frame.
+pub fn enter(key: &str, index: usize) -> f32 {
+    tween(&format!("enter:{key}"), 1., Some(0.), ENTER_MS, index.min(6) as f32 * 8., false)
+}
+
+/// A heatmap cell's opacity on entry: columns fade in left to right.
+pub fn heat_cell(key: &str, position: f32) -> f32 {
+    tween(
+        &format!("heat:{key}"),
+        1.,
+        Some(0.),
+        HEAT_CELL_MS,
+        position.clamp(0., 1.) * (HEATMAP_MS - HEAT_CELL_MS),
+        false,
+    )
+}
+
+/// A section's opacity after a tab switch (`animateSectionReveal`).
+pub fn reveal(key: &str) -> f32 {
+    tween(&format!("reveal:{key}"), 1., Some(0.72), ENTER_MS, 0., false)
+}
+
+/// Forgets every tween under `prefix`, so the next frame plays entry
+/// motion again (`state.motion = 'entry'`).
+pub fn reset(prefix: &str) {
+    TWEENS.with(|t| t.borrow_mut().retain(|k, _| !k.contains(prefix)));
+}
+
+/// Forgets everything (the Dashboard opens with entry motion).
+pub fn reset_all() {
+    TWEENS.with(|t| t.borrow_mut().clear());
+    SEG_BOUNDS.with(|b| b.borrow_mut().clear());
+    LIST_TOPS.with(|l| l.borrow_mut().clear());
+}
+
+/// Drops tweens not drawn for a while (rows that left).
+pub fn prune() {
+    TWEENS.with(|t| t.borrow_mut().retain(|_, tw| tw.touched.elapsed().as_secs_f32() < 2.));
+}
+
+/// One row's motion this frame: a vertical offset and an opacity.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RowMotion {
+    pub offset: f32,
+    pub opacity: f32,
+}
+
+/// `animateListSnapshot` for a list drawn in `keys` order: rows that were
+/// there slide from their old top to the slot they now take; new rows fade
+/// in. Pair it with [`record_list`] on the list's container.
+pub fn list(list_key: &str, keys: &[String]) -> Vec<RowMotion> {
+    let (old_keys, old_tops) = LIST_TOPS.with(|l| l.borrow().get(list_key).cloned()).unwrap_or_default();
+    let pitch = if old_tops.len() > 1 { old_tops[old_tops.len() - 1] / (old_tops.len() - 1) as f32 } else { 0. };
+    let mut entering = 0;
+    keys.iter()
+        .enumerate()
+        .map(|(i, key)| {
+            let id = format!("{list_key}/{key}");
+            let slot = old_tops.get(i).copied().unwrap_or_else(|| old_tops.last().copied().unwrap_or(0.) + pitch);
+            let known = old_keys.iter().any(|k| k == key);
+            if known {
+                RowMotion { offset: slide(&id, slot), opacity: 1. }
+            } else {
+                // A new row has no old top: it settles where it lands.
+                TWEENS.with(|t| t.borrow_mut().remove(&format!("slide:{id}")));
+                let opacity = enter(&id, entering);
+                entering += 1;
+                RowMotion { offset: 0., opacity }
+            }
+        })
+        .collect()
+}
+
+/// Records a list's row tops (from `on_children_prepainted`).
+pub fn record_list(list_key: &str, keys: Vec<String>, bounds: &[Bounds<Pixels>]) {
+    let Some(first) = bounds.first() else { return };
+    let base = f32::from(first.origin.y);
+    let tops: Vec<f32> = bounds.iter().take(keys.len()).map(|b| f32::from(b.origin.y) - base).collect();
+    LIST_TOPS.with(|l| {
+        l.borrow_mut().insert(list_key.to_string(), (keys, tops));
+    });
+}
+
+/// Records a laid-out list's row tops directly (absolute layouts).
+pub fn record_tops(list_key: &str, keys: Vec<String>, tops: Vec<f32>) {
+    LIST_TOPS.with(|l| {
+        l.borrow_mut().insert(list_key.to_string(), (keys, tops));
+    });
+}
+
+/// Records a seg's button bounds (from `on_children_prepainted`).
+pub fn set_seg_bounds(key: &str, bounds: Vec<Bounds<Pixels>>) {
+    SEG_BOUNDS.with(|b| {
+        let mut map = b.borrow_mut();
+        if map.get(key) != Some(&bounds) {
+            map.insert(key.to_string(), bounds);
+            crate::shell::request_frame();
+        }
+    });
+}
+
+/// The seg pill's `(left, width)` relative to the first button, sliding
+/// to the active button; `None` until the buttons are measured.
+pub fn seg_indicator(key: &str, active: usize) -> Option<(f32, f32)> {
+    let bounds = SEG_BOUNDS.with(|b| b.borrow().get(key).cloned())?;
+    let first = bounds.first()?;
+    let target = bounds.get(active)?;
+    // Only a single-row track slides; wrapped buttons jump.
+    if (f32::from(target.origin.y) - f32::from(first.origin.y)).abs() > 1. {
+        return None;
+    }
+    let left = f32::from(target.origin.x) - f32::from(first.origin.x);
+    let width = f32::from(target.size.width);
+    let l = tween(&format!("seg-l:{key}"), left, None, SEGMENT_MS, 0., true);
+    let w = tween(&format!("seg-w:{key}"), width, None, SEGMENT_MS, 0., true);
+    Some((l, w))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn first_sight_and_retarget() {
+        reset_all();
+        // No entry motion: settled at once.
+        assert_eq!(follow("a", 5., 300.), 5.);
+        // A bar grows from 0 on first sight.
+        let v = bar("b", 0.5);
+        assert!(v < 0.5);
+        // Retargeting starts from the current value, not from 0.
+        let w = bar("b", 0.8);
+        assert!(w >= v - 1e-3 && w < 0.8);
+        assert_eq!(slide("row", 40.), 0.);
+        let off = slide("row", 10.);
+        assert!(off > 0. && off <= 30.);
+        reset("row");
+        assert_eq!(slide("row", 10.), 0.);
+    }
+
+    #[::core::prelude::v1::test]
+    fn list_rows_slide_and_enter() {
+        reset_all();
+        let keys = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let first = list("l", &keys(&["a", "b"]));
+        assert!(first.iter().all(|m| m.offset == 0.));
+        assert!(first[0].opacity < 1.);
+        record_list("l", keys(&["a", "b"]), &[bounds(0.), bounds(30.)]);
+        // `b` moves up into `a`'s slot: it starts 30px lower.
+        let next = list("l", &keys(&["b", "a", "c"]));
+        assert!(next[0].offset > 0. && next[0].offset <= 30.);
+        assert!(next[1].offset < 0.);
+        assert!(next[2].opacity < 1.);
+    }
+
+    fn bounds(y: f32) -> Bounds<Pixels> {
+        Bounds {
+            origin: gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(y)),
+            size: gpui_kit::size(gpui_kit::px(10.), gpui_kit::px(20.)),
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn eases_end_at_one() {
+        assert!((ease_out(1.) - 1.).abs() < 1e-4);
+        assert!((ease_segment(1.) - 1.).abs() < 1e-4);
+        assert!(ease_out(0.) < 1e-4);
+    }
+}

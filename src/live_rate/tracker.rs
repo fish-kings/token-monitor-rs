@@ -332,8 +332,7 @@ impl LiveTokenRateTracker {
                 // A renamed/retroactively attributed model may appear with
                 // historical counters. All model deltas together must stay
                 // within this snapshot's delta.
-                let out_of_range =
-                    change.fields().iter().zip(step.fields()).any(|(c, s)| *c < 0.0 || *c > s);
+                let out_of_range = change.fields().iter().zip(step.fields()).any(|(c, s)| *c < 0.0 || *c > s);
                 if out_of_range {
                     consistent = false;
                     break;
@@ -389,6 +388,7 @@ impl LiveTokenRateTracker {
     }
 
     /// `value(mode)`
+    #[cfg(test)]
     pub fn value(&self, burn: bool) -> Option<f64> {
         self.sample.as_ref().map(|s| if burn { s.burn } else { s.speed })
     }
@@ -718,9 +718,8 @@ pub fn select_periods(stats: &Value, device_id: &str, hub_mode: &str, all_scope:
                 .collect(),
         };
     }
-    let local = (!device_id.is_empty())
-        .then(|| devices.iter().find(|d| id_string(d.get("deviceId")) == device_id))
-        .flatten();
+    let local =
+        (!device_id.is_empty()).then(|| devices.iter().find(|d| id_string(d.get("deviceId")) == device_id)).flatten();
     // Local mode owns the aggregate snapshot, so it remains a valid
     // same-device source while `devices` is empty. Sync mode stays strict.
     let local_period = local
@@ -728,7 +727,8 @@ pub fn select_periods(stats: &Value, device_id: &str, hub_mode: &str, all_scope:
         .filter(|p| js_truthy(p))
         .or_else(|| (!sync).then(|| stats.pointer("/periods/today")).flatten().filter(|p| js_truthy(p)));
     if let Some(period) = local_period.filter(|p| p.is_object()) {
-        let name = local.map(device_label).unwrap_or_else(|| device_label(&serde_json::json!({ "deviceId": device_id })));
+        let name =
+            local.map(device_label).unwrap_or_else(|| device_label(&serde_json::json!({ "deviceId": device_id })));
         return Selection {
             source: format!("device:{device_id}"),
             entries: vec![Entry { id: format!("device:{device_id}"), name, period: RatePeriod::from_value(period) }],
@@ -766,9 +766,10 @@ pub fn tooltip_entries(sample: Option<&Sample>, burn: bool, format: impl Fn(f64)
             let (x, y) = if burn { (b.burn, a.burn) } else { (b.speed, a.speed) };
             x.partial_cmp(&y).unwrap_or(std::cmp::Ordering::Equal).then_with(|| a.model.cmp(&b.model))
         });
-        entries.extend(
-            models.into_iter().map(|m| TooltipEntry::Model(m.model, format!("{} {unit}", format(m.value(burn))))),
-        );
+        entries.extend(models.into_iter().map(|m| {
+            let reading = format!("{} {unit}", format(m.value(burn)));
+            TooltipEntry::Model(m.model, reading)
+        }));
     }
     entries
 }
@@ -820,7 +821,9 @@ impl BoostController {
         let s = self.state?;
         let elapsed = (now - s.started_at).max(0.0);
         let display_rate = match s.phase {
-            BoostPhase::Settling => token_rate_settle_value(s.settle_from, s.settle_to, now - s.settled_at, s.settle_duration),
+            BoostPhase::Settling => {
+                token_rate_settle_value(s.settle_from, s.settle_to, now - s.settled_at, s.settle_duration)
+            }
             BoostPhase::Boosting => token_rate_boost_value(s.base_rate, elapsed, TOKEN_RATE_MAX_DISPLAY_RATE),
         };
         Some(BoostSnapshot { phase: s.phase, burn: s.burn, display_rate, elapsed_ms: elapsed })
@@ -834,10 +837,6 @@ impl BoostController {
             return false;
         }
         true
-    }
-
-    pub fn animating(&self) -> bool {
-        self.state.is_some()
     }
 
     /// `refresh()`: retarget settling to the latest real rate.
@@ -968,13 +967,20 @@ mod tests {
     #[::core::prelude::v1::test]
     fn live_rate_from_one_snapshot_delta() {
         let mut t = LiveTokenRateTracker::new(8000);
-        assert!(t.observe(&p(json!({ "timedTokens": 1000, "timedOutputTokens": 100, "timedDurationMs": 2000 })), 1000).is_none());
-        let s = t.observe(&p(json!({ "timedTokens": 1600, "timedOutputTokens": 148, "timedDurationMs": 3200 })), 2500).unwrap();
+        assert!(
+            t.observe(&p(json!({ "timedTokens": 1000, "timedOutputTokens": 100, "timedDurationMs": 2000 })), 1000)
+                .is_none()
+        );
+        let s = t
+            .observe(&p(json!({ "timedTokens": 1600, "timedOutputTokens": 148, "timedDurationMs": 3200 })), 2500)
+            .unwrap();
         assert_eq!((s.speed, s.burn, s.sampled_at), (40.0, 30000.0, 2500));
         assert_eq!(s.delta, Counters::new(600.0, 48.0, 1200.0));
         assert_eq!(t.value(true), Some(30000.0));
         // Duplicate snapshot keeps the sample.
-        let d = t.observe(&p(json!({ "timedTokens": 1600, "timedOutputTokens": 148, "timedDurationMs": 3200 })), 5000).unwrap();
+        let d = t
+            .observe(&p(json!({ "timedTokens": 1600, "timedOutputTokens": 148, "timedDurationMs": 3200 })), 5000)
+            .unwrap();
         assert_eq!((d.sampled_at, d.revision), (2500, 1));
     }
 
@@ -982,17 +988,28 @@ mod tests {
     fn regression_and_incomplete_snapshots_reset() {
         let mut t = LiveTokenRateTracker::new(8000);
         t.observe(&p(json!({ "timedTokens": 100, "timedOutputTokens": 20, "timedDurationMs": 1000 })), 100);
-        assert!(t.observe(&p(json!({ "timedTokens": 200, "timedOutputTokens": 40, "timedDurationMs": 1500 })), 100).is_some());
-        assert!(t.observe(&p(json!({ "timedTokens": 5, "timedOutputTokens": 1, "timedDurationMs": 20 })), 100).is_none());
+        assert!(
+            t.observe(&p(json!({ "timedTokens": 200, "timedOutputTokens": 40, "timedDurationMs": 1500 })), 100)
+                .is_some()
+        );
+        assert!(
+            t.observe(&p(json!({ "timedTokens": 5, "timedOutputTokens": 1, "timedDurationMs": 20 })), 100).is_none()
+        );
         assert!(t.sample().is_none());
-        assert!(t.observe(&p(json!({ "timedTokens": 5, "timedOutputTokens": 1, "timedDurationMs": 20 })), 100).is_none());
-        let r = t.observe(&p(json!({ "timedTokens": 65, "timedOutputTokens": 13, "timedDurationMs": 620 })), 100).unwrap();
+        assert!(
+            t.observe(&p(json!({ "timedTokens": 5, "timedOutputTokens": 1, "timedDurationMs": 20 })), 100).is_none()
+        );
+        let r =
+            t.observe(&p(json!({ "timedTokens": 65, "timedOutputTokens": 13, "timedDurationMs": 620 })), 100).unwrap();
         assert_eq!((r.speed, r.burn), (20.0, 6000.0));
         // Legacy (throughput: false) never seeds a baseline.
         let mut t = LiveTokenRateTracker::new(8000);
         let legacy = json!({ "capabilities": { "throughput": false }, "timedTokens": 0, "timedOutputTokens": 0, "timedDurationMs": 0 });
         assert!(t.observe(&p(legacy), 100).is_none());
-        assert!(t.observe(&p(json!({ "timedTokens": 5000, "timedOutputTokens": 500, "timedDurationMs": 5000 })), 100).is_none());
+        assert!(
+            t.observe(&p(json!({ "timedTokens": 5000, "timedOutputTokens": 500, "timedDurationMs": 5000 })), 100)
+                .is_none()
+        );
         assert!(t.observe(&p(json!({ "totalTokens": 1000 })), 100).is_none());
     }
 
@@ -1009,7 +1026,10 @@ mod tests {
         let first = g.observe(&[entry("device:a", "", a1.clone()), entry("device:b", "", b)], 100);
         assert!(first.changed);
         let s = first.sample.unwrap();
-        assert_eq!((s.speed, s.burn, s.sampled_at, s.expires_at, s.device_count, s.revision), (20.0, 6000.0, 100, 8100, 1, 1));
+        assert_eq!(
+            (s.speed, s.burn, s.sampled_at, s.expires_at, s.device_count, s.revision),
+            (20.0, 6000.0, 100, 8100, 1, 1)
+        );
         let b1 = p(json!({ "timedTokens": 320, "timedOutputTokens": 50, "timedDurationMs": 2000 }));
         let s = g.observe(&[entry("device:a", "", a1), entry("device:b", "", b1)], 200).sample.unwrap();
         assert_eq!((s.speed, s.burn, s.expires_at, s.device_count, s.revision), (50.0, 13200.0, 8100, 2, 2));
@@ -1025,8 +1045,15 @@ mod tests {
     #[::core::prelude::v1::test]
     fn removed_device_keeps_the_aggregate_dimmed() {
         let mut g = GroupTracker::default();
-        g.reset(&[entry("device:a", "", p(json!({ "timedTokens": 10, "timedOutputTokens": 2, "timedDurationMs": 100 })))]);
-        g.observe(&[entry("device:a", "", p(json!({ "timedTokens": 70, "timedOutputTokens": 14, "timedDurationMs": 700 })))], 100);
+        g.reset(&[entry(
+            "device:a",
+            "",
+            p(json!({ "timedTokens": 10, "timedOutputTokens": 2, "timedDurationMs": 100 })),
+        )]);
+        g.observe(
+            &[entry("device:a", "", p(json!({ "timedTokens": 70, "timedOutputTokens": 14, "timedDurationMs": 700 })))],
+            100,
+        );
         let o = g.observe(&[], 200);
         assert!(o.changed);
         let s = o.sample.unwrap();
@@ -1037,12 +1064,16 @@ mod tests {
     fn model_rates_follow_device_expiry() {
         let mut g = GroupTracker::default();
         let base = model_period(json!({}));
-        let a = model_period(json!({ "alpha": { "timedTokens": 100, "timedOutputTokens": 40, "timedDurationMs": 1000 }, "beta": { "timedTokens": 200, "timedOutputTokens": 20, "timedDurationMs": 2000 } }));
-        let b = model_period(json!({ "alpha": { "timedTokens": 50, "timedOutputTokens": 30, "timedDurationMs": 1000 } }));
+        let a = model_period(
+            json!({ "alpha": { "timedTokens": 100, "timedOutputTokens": 40, "timedDurationMs": 1000 }, "beta": { "timedTokens": 200, "timedOutputTokens": 20, "timedDurationMs": 2000 } }),
+        );
+        let b =
+            model_period(json!({ "alpha": { "timedTokens": 50, "timedOutputTokens": 30, "timedDurationMs": 1000 } }));
         g.reset(&[entry("a", "", base.clone()), entry("b", "", base.clone())]);
         g.observe(&[entry("a", "", a.clone()), entry("b", "", base)], 100);
         let s = g.sample(100).unwrap();
-        let rates: Vec<(String, f64, f64)> = s.devices[0].models.iter().map(|m| (m.model.clone(), m.speed, m.burn)).collect();
+        let rates: Vec<(String, f64, f64)> =
+            s.devices[0].models.iter().map(|m| (m.model.clone(), m.speed, m.burn)).collect();
         assert_eq!(rates, [("alpha".into(), 40.0, 6000.0), ("beta".into(), 10.0, 6000.0)]);
         assert_eq!(s.speed, 20.0);
         g.observe(&[entry("a", "", a.clone()), entry("b", "", b.clone())], 200);
@@ -1071,7 +1102,10 @@ mod tests {
         let entries = tooltip_entries(Some(&s), false, |v| v.to_string());
         assert_eq!(
             entries,
-            [TooltipEntry::Model("gpt-5".into(), "40 tok/s".into()), TooltipEntry::Model("gemini-3-flash".into(), "10 tok/s".into())]
+            [
+                TooltipEntry::Model("gpt-5".into(), "40 tok/s".into()),
+                TooltipEntry::Model("gemini-3-flash".into(), "10 tok/s".into())
+            ]
         );
         let s = g.sample(8100).unwrap();
         assert_eq!((s.speed, s.idle), (10.0, false));
@@ -1083,8 +1117,10 @@ mod tests {
     fn grouped_tooltips_separate_devices() {
         let mut g = GroupTracker::default();
         let base = model_period(json!({}));
-        let a = model_period(json!({ "alpha": { "timedTokens": 100, "timedOutputTokens": 40, "timedDurationMs": 1000 } }));
-        let b = model_period(json!({ "alpha": { "timedTokens": 100, "timedOutputTokens": 30, "timedDurationMs": 1000 } }));
+        let a =
+            model_period(json!({ "alpha": { "timedTokens": 100, "timedOutputTokens": 40, "timedDurationMs": 1000 } }));
+        let b =
+            model_period(json!({ "alpha": { "timedTokens": 100, "timedOutputTokens": 30, "timedDurationMs": 1000 } }));
         g.reset(&[entry("a", "MacBook", base.clone()), entry("b", "Desktop", base.clone())]);
         g.observe(&[entry("a", "MacBook", a.clone()), entry("b", "Desktop", base)], 100);
         g.observe(&[entry("a", "MacBook", a), entry("b", "Desktop", b)], 200);
@@ -1106,7 +1142,12 @@ mod tests {
         let mut g = GroupTracker::default();
         let e = |period: RatePeriod| [entry("local", "", period)];
         g.reset(&e(model_period(json!({}))));
-        g.observe(&e(p(json!({ "timedTokens": 100, "timedOutputTokens": 80, "timedDurationMs": 1000, "modelThroughput": {} }))), 100);
+        g.observe(
+            &e(p(
+                json!({ "timedTokens": 100, "timedOutputTokens": 80, "timedDurationMs": 1000, "modelThroughput": {} }),
+            )),
+            100,
+        );
         assert_eq!(g.sample(100).unwrap().speed, 80.0);
         let known = p(json!({ "timedTokens": 300, "timedOutputTokens": 100, "timedDurationMs": 3000,
             "modelThroughput": { "beta": { "timedTokens": 200, "timedOutputTokens": 20, "timedDurationMs": 2000 } } }));
@@ -1123,9 +1164,11 @@ mod tests {
     fn legacy_model_attribution_establishes_a_baseline() {
         let mut t = LiveTokenRateTracker::new(8000);
         t.reset(Some(&p(json!({ "timedTokens": 0, "timedOutputTokens": 0, "timedDurationMs": 0 }))));
-        let first = model_period(json!({ "alpha": { "timedTokens": 100, "timedOutputTokens": 40, "timedDurationMs": 1000 } }));
+        let first =
+            model_period(json!({ "alpha": { "timedTokens": 100, "timedOutputTokens": 40, "timedDurationMs": 1000 } }));
         assert!(t.observe(&first, 100).unwrap().models.is_empty());
-        let second = model_period(json!({ "alpha": { "timedTokens": 200, "timedOutputTokens": 60, "timedDurationMs": 2000 } }));
+        let second =
+            model_period(json!({ "alpha": { "timedTokens": 200, "timedOutputTokens": 60, "timedDurationMs": 2000 } }));
         assert_eq!(t.observe(&second, 100).unwrap().models[0].speed, 20.0);
         assert!(t.observe(&first, 100).is_none());
     }
@@ -1133,7 +1176,16 @@ mod tests {
     #[::core::prelude::v1::test]
     fn history_records_fresh_samples_only() {
         let mut h = History::default();
-        let s = Sample { speed: 32.0, burn: 600_000.0, sampled_at: 1000, devices: vec![], device_count: 1, revision: 1, expires_at: 0, idle: false };
+        let s = Sample {
+            speed: 32.0,
+            burn: 600_000.0,
+            sampled_at: 1000,
+            devices: vec![],
+            device_count: 1,
+            revision: 1,
+            expires_at: 0,
+            idle: false,
+        };
         h.observe(Some(&s), 1000);
         h.observe(Some(&s), 2000);
         h.observe(Some(&Sample { idle: true, ..s.clone() }), 2000);
@@ -1179,12 +1231,17 @@ mod tests {
         });
         let all = select_periods(&stats, "a", "client", true);
         assert_eq!(all.source, "devices:all");
-        assert_eq!(all.entries.iter().map(|e| (e.id.as_str(), e.name.as_str())).collect::<Vec<_>>(), [("device:a", "Mac"), ("device:b", "b")]);
+        assert_eq!(
+            all.entries.iter().map(|e| (e.id.as_str(), e.name.as_str())).collect::<Vec<_>>(),
+            [("device:a", "Mac"), ("device:b", "b")]
+        );
         let me = select_periods(&stats, "a", "icloud", false);
         assert_eq!((me.source.as_str(), me.entries.len()), ("device:a", 1));
         let local = select_periods(&json!({ "periods": stats["periods"].clone() }), "x", "local", true);
         assert_eq!((local.source.as_str(), local.entries[0].name.as_str()), ("device:x", "x"));
-        assert!(select_periods(&json!({ "periods": stats["periods"].clone() }), "x", "client", false).entries.is_empty());
+        assert!(
+            select_periods(&json!({ "periods": stats["periods"].clone() }), "x", "client", false).entries.is_empty()
+        );
         assert_eq!(select_periods(&json!({}), "", "local", false).source, "device:unavailable");
     }
 

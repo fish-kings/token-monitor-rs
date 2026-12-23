@@ -202,7 +202,15 @@ impl TokenMonitor {
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(theme::number())
                                             .font_features(tabular_nums())
-                                            .child(tokens),
+                                            // `updateHeroTokens`: the total rolls to its new value.
+                                            .child(crate::shell::rolled_number(
+                                                "dash-hero-tokens",
+                                                &tokens,
+                                                (!o.unavailable).then_some(o.tokens as f64),
+                                                1000.,
+                                                px(figure),
+                                                &|v| exact(v.max(0.).round() as u64),
+                                            )),
                                     )
                                     .children(approx.map(|a| {
                                         div()
@@ -217,7 +225,15 @@ impl TokenMonitor {
                                     .text_size(ts(12.))
                                     .text_color(theme::readable_muted())
                                     .font_features(tabular_nums())
-                                    .child(cost_text),
+                                    // `animateMetricText(els.heroCost, …)`
+                                    .child(crate::shell::rolled_number(
+                                        "dash-hero-cost",
+                                        &cost_text,
+                                        None,
+                                        1000.,
+                                        ts(12.),
+                                        &|_| String::new(),
+                                    )),
                             ),
                     )
                     .child(
@@ -444,7 +460,15 @@ impl TokenMonitor {
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(theme::number())
                                             .font_features(tabular_nums())
-                                            .child(value),
+                                            // `animateMetricText(els.velocityValue, …)`
+                                            .child(crate::shell::rolled_number(
+                                                "dash-velocity",
+                                                &value,
+                                                None,
+                                                1000.,
+                                                ts(30.),
+                                                &|_| String::new(),
+                                            )),
                                     )
                                     .child(
                                         div()
@@ -605,6 +629,12 @@ impl TokenMonitor {
         };
         let weeks = heat.weeks;
         let cells = heat.cells.clone();
+        // `animateHeatmapEntry`: on entry the cells fade in column by column.
+        let span = weeks.saturating_sub(1).max(1) as f32;
+        let column_alpha: Vec<f32> =
+            (0..weeks).map(|col| super::motion::heat_cell(&col.to_string(), col as f32 / span)).collect();
+        let entry_alpha: Vec<f32> =
+            cells.iter().map(|c| column_alpha.get(c.col).copied().unwrap_or(1.)).collect();
         let months = heat.month_labels.clone();
         let gap = 3f32;
         let hovered = self.dashboard.hover.as_ref().and_then(|(k, _)| k.strip_prefix("heat:").map(str::to_string));
@@ -620,7 +650,7 @@ impl TokenMonitor {
                 let ox = bounds.origin.x + px(((f32::from(bounds.size.width) - grid_w) / 2.).max(0.));
                 let oy = bounds.origin.y + px(6.);
                 paint_geometry.set((point(ox, oy), pitch, cell));
-                for c in &cells {
+                for (c, entry) in cells.iter().zip(&entry_alpha) {
                     let color = match c.intensity {
                         0 => alpha(theme::overlay_rgb(), 0.03),
                         1 => alpha(theme::chart_heat_rgb(1), 0.18),
@@ -629,6 +659,8 @@ impl TokenMonitor {
                         _ => alpha(theme::chart_heat_rgb(4), 1.),
                     };
                     let origin = point(ox + px(c.col as f32 * pitch), oy + px(c.row as f32 * pitch));
+                    let mut color = color;
+                    color.a *= *entry;
                     let mut q = fill(Bounds::new(origin, size(px(cell), px(cell))), color);
                     q.corner_radii = Corners::all(px(2.5));
                     if hovered.as_deref() == Some(c.date.as_str()) {
@@ -948,7 +980,15 @@ fn render_stat_cards(o: &Overview, window: &Window, width: std::rc::Rc<std::cell
                         .line_height(relative(1.15))
                         .font_weight(FontWeight(650.))
                         .font_features(tabular_nums())
-                        .child(value),
+                        // `animateMetricText(valText, formatStatCard(c))`
+                        .child(crate::shell::rolled_number(
+                            &format!("dash-card-{i}"),
+                            &value,
+                            None,
+                            1000.,
+                            ts(17.),
+                            &|_| String::new(),
+                        )),
                 )
                 .child(
                     div()

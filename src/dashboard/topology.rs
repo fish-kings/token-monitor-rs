@@ -88,6 +88,8 @@ struct Edge {
 
 #[derive(Debug, Clone, Default)]
 struct Graph {
+    /// `mode: 'tools'`: Devices -> Tools -> Models (no session data).
+    tools: bool,
     devices: Vec<DeviceNode>,
     hubs: Vec<HubNode>,
     ends: Vec<EndNode>,
@@ -138,6 +140,9 @@ fn build_graph(o: &Overview, local_id: &str) -> Graph {
     // `deviceCardProject`: the latest session's workspace.
     for d in devices.iter_mut() {
         d.sub = o.workspaces.first().map(|w| w.name.clone()).unwrap_or_default();
+    }
+    if o.sessions.is_empty() && o.workspaces.is_empty() {
+        return tools_graph(o, devices);
     }
     let single_local = devices.len() == 1;
     let ids: Vec<String> = devices.iter().map(|d| d.id.clone()).collect();
@@ -300,16 +305,117 @@ fn build_graph(o: &Overview, local_id: &str) -> Graph {
             share: (e.tokens as f32 / hub_tokens as f32).min(1.),
         });
     }
-    Graph { devices, hubs, ends, edges }
+    Graph { tools: false, devices, hubs, ends, edges }
 }
 
-/// A rail: curve, colour, width, live, hop, dimmed, phase offset.
-type Link = ([(f32, f32); 4], Rgba, f32, bool, usize, bool, f32);
+/// `buildTopologyGraph`'s fallback without workspace or session data:
+/// Devices -> Tools -> Models (dashboardModel.js:2737).
+fn tools_graph(o: &Overview, devices: Vec<DeviceNode>) -> Graph {
+    let hubs: Vec<HubNode> = o
+        .tools
+        .iter()
+        .filter(|r| r.tokens > 0)
+        .take(32)
+        .map(|r| HubNode {
+            id: format!("tool:{}", r.id),
+            name: r.label.clone(),
+            general: false,
+            tokens: r.tokens,
+            cost: r.cost,
+            unpriced: r.unpriced,
+            active: 0,
+            marks: vec![(r.id.clone(), None)],
+            tool_colors: vec![ui::display_color(ui::client_color(&r.id))],
+            key: r.id.clone(),
+        })
+        .collect();
+    let ends: Vec<EndNode> = o
+        .models
+        .iter()
+        .filter(|m| m.tokens > 0)
+        .take(40)
+        .map(|m| EndNode {
+            id: m.id.clone(),
+            hub: String::new(),
+            title: m.label.clone(),
+            client: m.vendor.unwrap_or_default().to_string(),
+            state: ActivityState::Idle,
+            tokens: m.tokens,
+            cost: m.cost,
+            unpriced: m.unpriced,
+            sub: String::new(),
+            context: None,
+        })
+        .collect();
+    let mut edges = Vec::new();
+    // `devToHub`: each device's top three tools; a device without its own
+    // record links to every tool.
+    let mut d2h: Vec<(usize, usize, u64)> = Vec::new();
+    for (d, dev) in devices.iter().enumerate() {
+        let machine = o.machines.iter().find(|m| m.device_id == dev.id);
+        let mut top: Vec<(String, u64)> = machine
+            .map(|m| {
+                let mut clients: BTreeMap<String, u64> = BTreeMap::new();
+                for (c, t) in &m.period.clients {
+                    *clients.entry(super::model::canonical_client(c).to_string()).or_default() += t;
+                }
+                clients.into_iter().filter(|(_, t)| *t > 0).collect()
+            })
+            .unwrap_or_default();
+        top.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        top.truncate(3);
+        let matched: Vec<(usize, u64)> =
+            top.iter().filter_map(|(c, t)| hubs.iter().position(|h| &h.key == c).map(|h| (h, *t))).collect();
+        let list = if !matched.is_empty() {
+            matched
+        } else if machine.is_none() {
+            hubs.iter().enumerate().map(|(h, hub)| (h, hub.tokens)).collect()
+        } else {
+            Vec::new()
+        };
+        d2h.extend(list.into_iter().map(|(h, t)| (d, h, t)));
+    }
+    let max = d2h.iter().map(|e| e.2).max().unwrap_or(1).max(1);
+    for (d, h, t) in d2h {
+        edges.push(Edge {
+            from: d,
+            to: h,
+            hop: 1,
+            active: false,
+            color: hubs[h].tool_colors[0],
+            share: t as f32 / max as f32,
+        });
+    }
+    // `hubToEnd`: each tool's models.
+    for (h, tool) in o.tools.iter().filter(|r| r.tokens > 0).take(32).enumerate() {
+        for (model, tokens) in &tool.models {
+            let Some(e) = ends.iter().position(|e| &e.id == model) else { continue };
+            let total = ends[e].tokens.max(1);
+            edges.push(Edge {
+                from: h,
+                to: e,
+                hop: 2,
+                active: false,
+                color: ui::display_color(ui::model_color(model)),
+                share: (*tokens as f32 / total as f32).min(1.),
+            });
+        }
+    }
+    Graph { tools: true, devices, hubs, ends, edges }
+}
 
-/// Column geometry: x, width of each column and the node tops.
+/// A rail: curve, colour, width, live, hop, dimmed, phase offset, port
+/// visibility, lit by the hover focus.
+type Link = ([(f32, f32); 4], Rgba, f32, bool, usize, bool, f32, f32, bool);
+
+/// Column geometry: x and width of each column, each card's top inside its
+/// scroller's content, and the scroller window (top, height) in the canvas.
 struct Layout {
     cols: [(f32, f32); 3],
     tops: [Vec<f32>; 3],
+    windows: [(f32, f32); 3],
+    /// Content height of each scroller (cards plus its 6px padding).
+    content: [f32; 3],
     height: f32,
 }
 
@@ -322,30 +428,56 @@ fn layout(width: f32, viewport: f32, counts: [usize; 3]) -> Layout {
     let w: Vec<f32> = fr.iter().map(|f| inner * f / total).collect();
     let cols = [(0., w[0]), (w[0] + gap, w[1]), (w[0] + w[1] + 2. * gap, w[2])];
     let heights = [NODE_H, NODE_H, END_H];
-    let mut col_h = [0f32; 3];
-    let mut fitted = [0usize; 3];
-    for i in 0..3 {
-        // `.dash-topo-col-scroll { max-height: 292px }`: cards past it are
-        // scrolled off; here they are not drawn.
-        let mut h = 0.;
-        let mut n = 0;
-        while n < counts[i] {
-            let next = h + if n > 0 { NODE_GAP } else { 0. } + heights[i];
-            if next > COL_MAX - 12. && n > 0 {
-                break;
-            }
-            h = next;
-            n += 1;
-        }
-        col_h[i] = h + 12.;
-        fitted[i] = n;
-    }
-    let height = col_h.iter().copied().fold(214f32, f32::max) + HEAD_H;
-    let tops = std::array::from_fn(|i| {
-        let start = HEAD_H + ((height - HEAD_H) - col_h[i]) / 2. + 6.;
-        (0..fitted[i]).map(|n| start + n as f32 * (heights[i] + NODE_GAP)).collect()
+    // `.dash-topo-col-scroll { max-height: 292px; padding: 6px 8px;
+    // overflow-y: auto }`: every card is laid out; the window scrolls.
+    let content: [f32; 3] = std::array::from_fn(|i| {
+        let n = counts[i] as f32;
+        n * heights[i] + (n - 1.).max(0.) * NODE_GAP + 12.
     });
-    Layout { cols, tops, height }
+    let view: [f32; 3] = std::array::from_fn(|i| content[i].min(COL_MAX));
+    // `.dash-topo-canvas { min-height: 214px; align-items: center }`
+    let height = view.iter().copied().fold(214f32 - HEAD_H, f32::max) + HEAD_H;
+    let windows = std::array::from_fn(|i| (HEAD_H + ((height - HEAD_H) - view[i]) / 2., view[i]));
+    let tops = std::array::from_fn(|i| (0..counts[i]).map(|n| 6. + n as f32 * (heights[i] + NODE_GAP)).collect());
+    Layout { cols, tops, windows, content, height }
+}
+
+impl Layout {
+    /// The furthest a column scrolls.
+    fn max_scroll(&self, col: usize) -> f32 {
+        (self.content[col] - self.windows[col].1).max(0.)
+    }
+}
+
+/// A port's visibility at canvas `y` against its scroller window
+/// (`layoutTopologyLinks`: hidden 16px past an edge, ramping in over 30px).
+fn port_vis(y: f32, top: f32, bottom: f32) -> f32 {
+    if bottom <= top {
+        1.
+    } else if y < top - 16. || y > bottom + 16. {
+        0.
+    } else if y < top + 14. {
+        ((y - (top - 16.)) / 30.).clamp(0., 1.)
+    } else if y > bottom - 14. {
+        (((bottom + 16.) - y) / 30.).clamp(0., 1.)
+    } else {
+        1.
+    }
+}
+
+/// The scroller's 18px edge fade (`.has-top-fade` / `.has-bottom-fade`
+/// masks) as a card opacity: the share of the card outside the faded band.
+fn edge_fade(top: f32, h: f32, scroll: f32, view: f32, content: f32) -> f32 {
+    let overflow = content > view + 2.;
+    let mut fade = 1f32;
+    if overflow && scroll > 3. {
+        let bottom = top + h;
+        fade = fade.min(((bottom - 0.) / (h + 18.)).clamp(0., 1.).max(if top >= 18. { 1. } else { 0. }));
+    }
+    if overflow && scroll + view < content - 3. {
+        fade = fade.min((((view) - top) / (h + 18.)).clamp(0., 1.).max(if top + h <= view - 18. { 1. } else { 0. }));
+    }
+    fade
 }
 
 /// A point on the cubic link at `t`.
@@ -369,8 +501,28 @@ impl TokenMonitor {
         let local = self.local_device_id().unwrap_or_default();
         let graph = build_graph(o, &local);
         let width = self.dashboard.topology_width.get().max(400.);
-        let l = layout(width, self.viewport_width, [graph.devices.len(), graph.hubs.len(), graph.ends.len()]);
+        let mut l = layout(width, self.viewport_width, [graph.devices.len(), graph.hubs.len(), graph.ends.len()]);
+        // `animateListSnapshot(els.topology, …)` (dashboard.js:2986): cards
+        // slide to their new places and the rails follow the moving ports
+        // (dashboard.js:2974); new cards fade in.
+        let col_keys: [Vec<String>; 3] = [
+            graph.devices.iter().map(|d| format!("device:{}", d.id)).collect(),
+            graph.hubs.iter().map(|h| format!("hub:{}", h.id)).collect(),
+            graph.ends.iter().map(|e| format!("endpoint:{}", e.id)).collect(),
+        ];
+        let col_motion: [Vec<super::motion::RowMotion>; 3] =
+            std::array::from_fn(|c| super::motion::list(&format!("topo-{c}"), &col_keys[c]));
+        for c in 0..3 {
+            super::motion::record_tops(&format!("topo-{c}"), col_keys[c].clone(), l.tops[c].clone());
+            for (top, m) in l.tops[c].iter_mut().zip(&col_motion[c]) {
+                *top += m.offset;
+            }
+        }
+        let scroll: [f32; 3] = std::array::from_fn(|i| self.dashboard.topology_scroll[i].clamp(0., l.max_scroll(i)));
+        self.dashboard.topology_scroll = scroll;
         let icons = self.settings.show_tool_icons;
+        let tools_mode = graph.tools;
+        let fleet = o.fleet_mode;
         let reduced = theme::reduce_motion();
         let stagger = self.settings.dashboard.flow_mode == "stagger";
         let tooltips = self.settings.dashboard.show_flow_tooltips;
@@ -381,6 +533,31 @@ impl TokenMonitor {
             // Keep the light moving (`requestAnimationFrame`).
             super::request_frame(cx);
         }
+
+        // `--topo-flow-phase` per node: a hub's own phase; a device or
+        // endpoint takes its hubs' phase, none when they differ
+        // (`.has-split-flow`: no node animation).
+        let hub_count = graph.hubs.len().max(1) as f32;
+        let hub_phase = |h: usize| if stagger { h as f32 / hub_count } else { 0. };
+        let node_phase = |col: usize, idx: usize| -> Option<f32> {
+            if col == 1 {
+                return Some(hub_phase(idx));
+            }
+            let mut phases = graph.edges.iter().filter_map(|e| match (col, e.hop) {
+                (0, 1) if e.from == idx => Some(hub_phase(e.to)),
+                (2, 2) if e.to == idx => Some(hub_phase(e.from)),
+                _ => None,
+            });
+            let first = phases.next().unwrap_or(0.);
+            phases.all(|p| (p - first).abs() < 1e-4).then_some(first)
+        };
+        // Position in the `--topo-dur` cycle, or `None` without motion.
+        let cycle = |phase: Option<f32>| -> Option<f32> {
+            if reduced {
+                return None;
+            }
+            phase.map(|p| (elapsed / FLOW_MS - p).rem_euclid(1.))
+        };
 
         // Related nodes for the hover focus (`topologyLineage`).
         let related: Option<BTreeSet<String>> = focus.as_ref().map(|f| {
@@ -400,16 +577,19 @@ impl TokenMonitor {
         });
 
         // Ports: device out (right edge), hub in/out, endpoint in.
-        let port = |col: usize, idx: usize, out: bool| -> Option<(f32, f32)> {
+        // Ports follow their scrolled card and fade out past the window.
+        let port = |col: usize, idx: usize, out: bool| -> Option<(f32, f32, f32)> {
             let top = *l.tops[col].get(idx)?;
             let h = if col == 2 { END_H } else { NODE_H };
             let (x, w) = l.cols[col];
-            Some((if out { x + w } else { x }, top + h / 2.))
+            let (win_top, win_h) = l.windows[col];
+            let y = win_top + top - scroll[col] + h / 2.;
+            Some((if out { x + w } else { x }, y, port_vis(y, win_top, win_top + win_h)))
         };
         let mut links: Vec<Link> = Vec::new();
         // `assignTopologyFlowPhases`: staggered mode offsets each workspace's
         // connected path so separate workflows do not pulse in unison.
-        let hub_count = graph.hubs.len().max(1) as f32;
+        let focused = related.is_some();
         for e in &graph.edges {
             let (p1, p2, keys) = if e.hop == 1 {
                 (
@@ -424,13 +604,20 @@ impl TokenMonitor {
                     (format!("hub:{}", graph.hubs[e.from].id), format!("endpoint:{}", graph.ends[e.to].id)),
                 )
             };
-            let (Some(p1), Some(p2)) = (p1, p2) else { continue };
+            let (Some((x1, y1, v1)), Some((x2, y2, v2))) = (p1, p2) else { continue };
+            let vis = v1.min(v2);
+            if vis <= 0. {
+                continue;
+            }
+            let (p1, p2) = ((x1, y1), (x2, y2));
             let dx = ((p2.0 - p1.0) * 0.48).max(24.);
             let curve = [p1, (p1.0 + dx, p1.1), (p2.0 - dx, p2.1), p2];
             let dimmed = related.as_ref().is_some_and(|r| !(r.contains(&keys.0) && r.contains(&keys.1)));
             let hub = if e.hop == 1 { e.to } else { e.from };
-            let phase = if stagger { hub as f32 / hub_count } else { 0. };
-            links.push((curve, e.color, 1.15 + e.share.clamp(0., 1.) * 0.85, e.active, e.hop, dimmed, phase));
+            let phase = hub_phase(hub);
+            // `[data-focus] .topo-edge[data-related] .topo-edge-base`: 2.1px.
+            let sw = if focused && !dimmed { 2.1 } else { 1.15 + e.share.clamp(0., 1.) * 0.85 };
+            links.push((curve, e.color, sw, e.active, e.hop, dimmed, phase, vis, focused && !dimmed));
         }
         let width_cell = self.dashboard.topology_width.clone();
         let rails = canvas(
@@ -440,18 +627,22 @@ impl TokenMonitor {
             move |bounds, _, window, _| {
                 let o = bounds.origin;
                 let at = |p: (f32, f32)| point(o.x + px(p.0), o.y + px(p.1));
-                for (curve, color, sw, active, hop, dimmed, offset) in &links {
+                for (curve, color, sw, active, hop, dimmed, offset, vis, lit) in &links {
                     let mut b = PathBuilder::stroke(px(*sw));
                     b.move_to(at(curve[0]));
                     b.cubic_bezier_to(at(curve[3]), at(curve[1]), at(curve[2]));
                     let mut c = *color;
-                    c.a = if *dimmed {
-                        0.06
+                    // Focus: related rails at 0.86, the rest at 12% of their
+                    // own opacity.
+                    c.a = if *lit {
+                        0.86
+                    } else if *dimmed {
+                        (if *active { 0.22 } else { 0.17 }) * 0.12
                     } else if *active {
                         0.22
                     } else {
                         0.17
-                    };
+                    } * vis;
                     if let Ok(path) = b.build() {
                         window.paint_path(path, c);
                     }
@@ -477,7 +668,7 @@ impl TokenMonitor {
                         seg.move_to(at(a));
                         seg.line_to(at(b2));
                         let mut col = *color;
-                        col.a = 0.9 * fade * (i + 1) as f32 / steps as f32;
+                        col.a = 0.9 * fade * vis * (i + 1) as f32 / steps as f32;
                         if let Ok(path) = seg.build() {
                             window.paint_path(path, col);
                         }
@@ -488,7 +679,7 @@ impl TokenMonitor {
         .absolute()
         .inset_0();
 
-        let mut nodes: Vec<AnyElement> = Vec::new();
+        let mut nodes: [Vec<AnyElement>; 3] = Default::default();
         let max_hub = graph.hubs.iter().map(|h| h.tokens).max().unwrap_or(1).max(1);
         let node_shell = |key: String,
                           col: usize,
@@ -496,19 +687,31 @@ impl TokenMonitor {
                           active: bool,
                           accent: Rgba,
                           cx: &mut Context<Self>|
-         -> Option<Stateful<Div>> {
-            let top = *l.tops[col].get(idx)?;
-            let (x, w) = l.cols[col];
+         -> Option<ui::IconButton> {
+            let h = if col == 2 { END_H } else { NODE_H };
+            let top = *l.tops[col].get(idx)? - scroll[col];
+            let (_, w) = l.cols[col];
+            let fade = edge_fade(top, h, scroll[col], l.windows[col].1, l.content[col])
+                * col_motion[col].get(idx).map_or(1., |m| m.opacity);
             let dimmed = related.as_ref().is_some_and(|r| !r.contains(&key));
+            let p = if active { cycle(node_phase(col, idx)) } else { None };
+            // `.topo-port.is-live` pulses at its hop's moment.
+            let (in_pulse, out_pulse) = match (col, p) {
+                (_, None) => (0., 0.),
+                (0, Some(p)) => (0., pulse(p, 0.09, 0.16, 0.25)),
+                (1, Some(p)) => (pulse(p, 0.33, 0.38, 0.46), pulse(p, 0.56, 0.62, 0.70)),
+                (_, Some(p)) => (pulse(p, 0.79, 0.84, 0.92), 0.),
+            };
             let hover_key = key.clone();
             Some(
                 div()
                     .id(SharedString::from(format!("topo-{key}")))
+                    .test_support()
                     .absolute()
-                    .left(px(x))
+                    .left(px(8.))
                     .top(px(top))
                     .w(px(w))
-                    .h(px(if col == 2 { END_H } else { NODE_H }))
+                    .h(px(h))
                     .flex()
                     .flex_col()
                     .justify_center()
@@ -517,10 +720,13 @@ impl TokenMonitor {
                     .px(px(11.))
                     .rounded(px(10.))
                     .border_1()
-                    .border_color(if active { alpha(theme::line_rgb(), 0.16) } else { ui::card_border() })
+                    // `.topo-node.is-active`: an accent-tinted border.
+                    .border_color(if active { alpha(accent_rgb(accent), 0.34) } else { ui::card_border() })
                     .bg(if active { alpha(theme::overlay_rgb(), 0.05) } else { ui::card_bg() })
                     .cursor_pointer()
-                    .when(dimmed, |el| el.opacity(0.42))
+                    // `[data-focus] .topo-node:not([data-related])`: 0.24.
+                    .when(dimmed || fade < 1., |el| el.opacity(fade * if dimmed { 0.24 } else { 1. }))
+                    .children(p.and_then(|p| sweep(col, p, accent, w, h)))
                     .hover(|s| s.bg(alpha(theme::overlay_rgb(), 0.06)))
                     .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                         if *hovered {
@@ -531,20 +737,27 @@ impl TokenMonitor {
                         cx.notify();
                     }))
                     // `.topo-port`s
-                    .when(col > 0, |el| el.child(port_dot(true, active, accent)))
-                    .when(col < 2, |el| el.child(port_dot(false, active, accent))),
+                    .when(col > 0, |el| el.child(port_dot(true, active, accent, in_pulse)))
+                    .when(col < 2, |el| el.child(port_dot(false, active, accent, out_pulse))),
             )
         };
         for (i, d) in graph.devices.iter().enumerate() {
             let accent = d.tool_colors.first().copied().unwrap_or(theme::success());
             let id = d.id.clone();
             let Some(shell) = node_shell(format!("device:{}", d.id), 0, i, d.active > 0, accent, cx) else { break };
-            nodes.push(
+            nodes[0].push(
                 shell
                     .when(d.stale, |el| el.opacity(0.6))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.dashboard.drawer = Some(Drawer::Machine { id: id.clone() });
-                        cx.notify();
+                        // Fleet: the card toggles the device scope; one device
+                        // opens its drawer (`els.topology` click).
+                        if fleet {
+                            let next = if this.dashboard.device == id { "all".to_string() } else { id.clone() };
+                            this.select_dashboard_device(&next, cx);
+                        } else if id != "local" {
+                            this.dashboard.drawer = Some(Drawer::Machine { id: id.clone() });
+                            cx.notify();
+                        }
                     }))
                     .child(top_row(
                         svg()
@@ -577,7 +790,10 @@ impl TokenMonitor {
                                 .w(px(2.))
                                 .rounded_full()
                                 .bg(accent)
-                                .opacity(0.7),
+                                // `topoDeviceEdgePulse`: 0.52 → 1 at 15%.
+                                .opacity(
+                                    cycle(node_phase(0, i)).map_or(0.7, |p| 0.52 + 0.48 * pulse(p, 0., 0.15, 0.3)),
+                                ),
                         )
                     })
                     .into_any_element(),
@@ -588,20 +804,29 @@ impl TokenMonitor {
             let key = h.key.clone();
             let Some(shell) = node_shell(format!("hub:{}", h.id), 1, i, h.active > 0, accent, cx) else { break };
             let title = if h.general { t("dashboard.topology.generalWorkspace").to_string() } else { h.name.clone() };
-            nodes.push(
+            nodes[1].push(
                 shell
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.dashboard.drawer = Some(Drawer::Workspace { key: key.clone() });
+                        // Tools mode opens the tool's attribution drawer.
+                        this.dashboard.drawer = Some(if tools_mode {
+                            Drawer::Attribution { kind: super::model::Axis::Client, id: key.clone() }
+                        } else {
+                            Drawer::workspace(key.clone())
+                        });
                         cx.notify();
                     }))
                     .child(top_row(
-                        svg()
-                            .path(crate::assets::ui_icon("views", "project-row"))
-                            .size(px(12.))
-                            .flex_none()
-                            .text_color(theme::text())
-                            .opacity(0.78)
-                            .into_any_element(),
+                        if tools_mode {
+                            ui::client_mark(&h.key, 12., icons)
+                        } else {
+                            svg()
+                                .path(crate::assets::ui_icon("views", "project-row"))
+                                .size(px(12.))
+                                .flex_none()
+                                .text_color(theme::text())
+                                .opacity(0.78)
+                                .into_any_element()
+                        },
                         title,
                         compact(h.tokens as f64),
                     ))
@@ -630,12 +855,16 @@ impl TokenMonitor {
                 Some(p) => format!("{p}%"),
                 None => cost(e.cost, e.unpriced),
             };
-            nodes.push(
+            nodes[2].push(
                 div()
                     .child(
                         shell
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                this.dashboard.drawer = Some(Drawer::Session { key: key.clone() });
+                                this.dashboard.drawer = Some(if tools_mode {
+                                    Drawer::Attribution { kind: super::model::Axis::Model, id: key.clone() }
+                                } else {
+                                    Drawer::session(key.clone())
+                                });
                                 cx.notify();
                             }))
                             .when(tooltips, |el| {
@@ -651,7 +880,11 @@ impl TokenMonitor {
                                     .items_center()
                                     .gap(px(4.))
                                     .flex_none()
-                                    .child(ui::client_mark(&e.client, 12., icons))
+                                    .child(if tools_mode {
+                                        ui::model_mark(&e.id, 12., icons)
+                                    } else {
+                                        ui::client_mark(&e.client, 12., icons)
+                                    })
                                     .when(live(e.state), |el| {
                                         el.child(
                                             svg()
@@ -677,7 +910,8 @@ impl TokenMonitor {
                 .absolute()
                 .left(px(x))
                 .w(px(w))
-                .top(px(((l.height - HEAD_H) - l.tops[col].len() as f32 * 0.).max(0.) * 0.))
+                .top(px(l.windows[col].0 - HEAD_H))
+                .h(px(HEAD_H))
                 .flex()
                 .justify_between()
                 .px(px(3.))
@@ -688,8 +922,43 @@ impl TokenMonitor {
                 .child(t(label).to_uppercase())
                 .child(count)
         };
-        let col_top = |col: usize| l.tops[col].first().copied().unwrap_or(HEAD_H + 6.) - HEAD_H - 6.;
+        // `.dash-topo-col-scroll`: a clipped window over the column's cards,
+        // scrolled by the wheel (no scrollbar). Scrolling hides the flow
+        // tooltip and re-lays the rails (`els.topology` scroll listener).
+        let max_scroll: [f32; 3] = std::array::from_fn(|i| l.max_scroll(i));
+        let column = |col: usize, cards: Vec<AnyElement>, cx: &mut Context<Self>| {
+            let (x, w) = l.cols[col];
+            let (top, h) = l.windows[col];
+            let max = max_scroll[col];
+            div()
+                .id(SharedString::from(format!("dash-topo-col-{}", ["devices", "hubs", "endpoints"][col])))
+                .test_support()
+                .absolute()
+                .left(px(x - 8.))
+                .w(px(w + 16.))
+                .top(px(top))
+                .h(px(h))
+                .overflow_hidden()
+                .when(max > 0., |el| {
+                    el.on_scroll(cx.listener(move |this, e: &ScrollEvent, window, cx| {
+                        let dy = f32::from(e.delta.pixel_delta(window.line_height()).y);
+                        let current = this.dashboard.topology_scroll[col];
+                        let next = (current - dy).clamp(0., max);
+                        if (next - current).abs() < 0.01 {
+                            return;
+                        }
+                        this.dashboard.topology_scroll[col] = next;
+                        if this.dashboard.hover.as_ref().is_some_and(|(k, _)| k.starts_with("endpoint:")) {
+                            this.dashboard.hover = None;
+                        }
+                        cx.stop_propagation();
+                        cx.notify();
+                    }))
+                })
+                .children(cards)
+        };
         let conversations = o.conversations.map(|c| c.to_string()).unwrap_or_else(|| graph.ends.len().to_string());
+        let [devices, hubs, ends] = nodes;
         div()
             .id("dash-topology")
             .relative()
@@ -703,27 +972,162 @@ impl TokenMonitor {
                     .w_full()
                     .h(px(l.height))
                     .child(rails)
-                    .child(head(0, "dashboard.topology.colDevices", graph.devices.len().to_string()).mt(px(col_top(0))))
-                    .child(head(1, "dashboard.topology.colWorkspaces", graph.hubs.len().to_string()).mt(px(col_top(1))))
-                    .child(head(2, "dashboard.topology.colSessions", conversations).mt(px(col_top(2))))
-                    .children(nodes),
+                    .child(head(0, "dashboard.topology.colDevices", graph.devices.len().to_string()))
+                    .child(head(
+                        1,
+                        if tools_mode { "dashboard.topology.colTools" } else { "dashboard.topology.colWorkspaces" },
+                        graph.hubs.len().to_string(),
+                    ))
+                    .child(head(
+                        2,
+                        if tools_mode { "dashboard.topology.colModels" } else { "dashboard.topology.colSessions" },
+                        if tools_mode { graph.ends.len().to_string() } else { conversations },
+                    ))
+                    .child(column(0, devices, cx))
+                    .child(column(1, hubs, cx))
+                    .child(column(2, ends, cx)),
             )
             .into_any_element()
     }
 }
 
 /// `.topo-port`: a 5.5px terminal on the card edge, lit while live.
-fn port_dot(input: bool, live: bool, accent: Rgba) -> Div {
+fn port_dot(input: bool, live: bool, accent: Rgba, pulse: f32) -> Div {
+    // `topoPortEmit` / `HubIn` / `HubOut` / `Arrive`: scale 1.36, the fill
+    // 64% towards white, and a glow at the peak.
+    let size = 5.5 * (1. + 0.36 * pulse);
+    let fill = mix_white(accent, 0.64 * pulse);
     let dot = div()
         .absolute()
         .top(relative(0.5))
-        .mt(px(-2.75))
-        .size(px(5.5))
+        .mt(px(-size / 2.))
+        .size(px(size))
         .rounded_full()
         .border_1()
         .border_color(if live { accent } else { alpha(theme::line_rgb(), 0.28) })
-        .bg(if live { accent } else { alpha(theme::line_rgb(), 0.14) });
-    if input { dot.left(px(-3.)) } else { dot.right(px(-3.)) }
+        .bg(if live { fill } else { alpha(theme::line_rgb(), 0.14) })
+        .when(live && pulse > 0.01, |el| {
+            el.shadow(vec![BoxShadow {
+                color: Hsla::from(Rgba { a: 0.76 * pulse, ..accent }),
+                offset: point(px(0.), px(0.)),
+                blur_radius: px(10.),
+                spread_radius: px(1.),
+                inset: false,
+            }])
+        });
+    let edge = -3. - (size - 5.5) / 2.;
+    if input { dot.left(px(edge)) } else { dot.right(px(edge)) }
+}
+
+/// A keyframe peak: 0 outside `[start, end]`, 1 at `peak`, eased
+/// (`ease-in-out` between keyframes).
+fn pulse(p: f32, start: f32, peak: f32, end: f32) -> f32 {
+    let smooth = |t: f32| t * t * (3. - 2. * t);
+    if p <= start || p >= end {
+        0.
+    } else if p < peak {
+        smooth((p - start) / (peak - start))
+    } else {
+        smooth((end - p) / (end - peak))
+    }
+}
+
+/// `color-mix(in srgb, accent, #fff share)`
+fn mix_white(c: Rgba, share: f32) -> Rgba {
+    Rgba { r: c.r + (1. - c.r) * share, g: c.g + (1. - c.g) * share, b: c.b + (1. - c.b) * share, a: c.a }
+}
+
+fn accent_rgb(c: Rgba) -> u32 {
+    let ch = |v: f32| ((v.clamp(0., 1.) * 255.).round() as u32) & 0xff;
+    (ch(c.r) << 16) | (ch(c.g) << 8) | ch(c.b)
+}
+
+/// Linear keyframes `(offset, value)` at `p`.
+fn frames(p: f32, keys: &[(f32, f32)]) -> f32 {
+    for pair in keys.windows(2) {
+        let ((a, va), (b, vb)) = (pair[0], pair[1]);
+        if p >= a && p <= b {
+            let t = if b > a { (p - a) / (b - a) } else { 1. };
+            return va + (vb - va) * crate::shell::cubic_bezier(0.35, 0.05, 0.25, 1., t);
+        }
+    }
+    keys.last().map_or(0., |k| k.1)
+}
+
+/// `.topo-sweep-border` + `.topo-sweep-sheen`: a light band crossing the
+/// card (`topoSweepEmit` / `Pass` / `Arrive` by column). The band is a
+/// 280%-wide gradient moved by `translateX`; the border sweep is drawn on
+/// the card's top and bottom edges.
+fn sweep(col: usize, p: f32, accent: Rgba, w: f32, h: f32) -> Option<Div> {
+    let k = 9. / 14.;
+    let (tx, op) = match col {
+        0 => (
+            frames(p, &[(0., -0.55 * k), (0.15, -0.18 * k), (0.21, 0.), (1., 0.)]),
+            frames(p, &[(0., 0.), (0.05, 1.), (0.15, 1.), (0.21, 0.), (1., 0.)]),
+        ),
+        1 => (
+            frames(
+                p,
+                &[
+                    (0., -0.92 * k),
+                    (0.38, -0.92 * k),
+                    (0.43, -0.74 * k),
+                    (0.58, -0.24 * k),
+                    (0.62, -0.04 * k),
+                    (1., -0.04 * k),
+                ],
+            ),
+            frames(p, &[(0., 0.), (0.38, 0.), (0.43, 0.9), (0.58, 0.9), (0.62, 0.), (1., 0.)]),
+        ),
+        _ => (
+            frames(p, &[(0., -0.92 * k), (0.84, -0.92 * k), (0.88, -0.74 * k), (0.96, -0.24 * k), (1., -0.04 * k)]),
+            frames(p, &[(0., 0.), (0.84, 0.), (0.88, 1.), (0.96, 1.), (1., 0.)]),
+        ),
+    };
+    if op <= 0.01 {
+        return None;
+    }
+    let band_w = w * 2.8;
+    let left = band_w * tx;
+    let peak = |color: Rgba, edge: f32| {
+        // Two halves meet at 50%: transparent → color → transparent, with
+        // the color held from `50 - edge` to `50 + edge` percent.
+        let clear = Rgba { a: 0., ..color };
+        div()
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .left(px(left))
+            .w(px(band_w))
+            .flex()
+            .child(div().h_full().w(relative(0.5)).bg(linear_gradient(
+                90.,
+                linear_color_stop(clear, 1. - edge * 2.),
+                linear_color_stop(color, 1.),
+            )))
+            .child(div().h_full().w(relative(0.5)).bg(linear_gradient(
+                90.,
+                linear_color_stop(color, 0.),
+                linear_color_stop(clear, edge * 2.),
+            )))
+    };
+    let border = Rgba { a: 0.7 * op, ..mix_white(accent, 0.3) };
+    let sheen = Rgba { a: 0.10 * op, ..accent };
+    let strip = |top: bool| {
+        let el = div().absolute().left_0().right_0().h(px(1.)).overflow_hidden().child(peak(border, 0.16));
+        if top { el.top(px(-1.)) } else { el.bottom(px(-1.)) }
+    };
+    Some(
+        div()
+            .absolute()
+            .inset_0()
+            .rounded(px(10.))
+            .overflow_hidden()
+            .child(div().absolute().inset_0().overflow_hidden().child(peak(sheen, 0.12)))
+            .child(strip(true))
+            .child(strip(false))
+            .h(px(h)),
+    )
 }
 
 /// `.topo-node-top`

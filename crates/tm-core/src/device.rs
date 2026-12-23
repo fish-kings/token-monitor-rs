@@ -371,9 +371,28 @@ pub struct DevicePeriod {
     pub clients: Vec<(String, u64)>,
     /// Client id → model → tokens.
     pub client_models: Vec<(String, Vec<(String, u64)>)>,
+    /// `inputTokens` (prompt incl. cache), when the source reports it.
+    pub input_tokens: Option<u64>,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub output_tokens: u64,
+    pub unclassified_tokens: u64,
+    /// `capabilities.tokenComponents`
+    pub token_components: bool,
 }
 
 impl DevicePeriod {
+    /// Whether the period carries token components (`dashboard.js`
+    /// `machineUsageHtml`: `capabilities.tokenComponents`, `inputTokens`, or
+    /// any cache / output count).
+    pub fn has_token_components(&self) -> bool {
+        self.token_components
+            || self.input_tokens.is_some()
+            || self.cache_read_tokens > 0
+            || self.cache_write_tokens > 0
+            || self.output_tokens > 0
+    }
+
     pub fn from_period(period: &Period) -> Self {
         DevicePeriod {
             total_tokens: period.totals.tokens,
@@ -385,6 +404,13 @@ impl DevicePeriod {
                 .iter()
                 .map(|(k, models)| (k.clone(), models.iter().map(|(m, t)| (m.clone(), t.tokens)).collect()))
                 .collect(),
+            input_tokens: None,
+            cache_read_tokens: period.totals.cache_read,
+            cache_write_tokens: period.totals.cache_write,
+            output_tokens: period.totals.output,
+            unclassified_tokens: 0,
+            // The local scan reports cache and output components.
+            token_components: true,
         }
     }
 }

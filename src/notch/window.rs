@@ -10,12 +10,11 @@ use std::time::{Duration, Instant};
 use gpui_kit::*;
 
 use super::controller::{Effect, NotchController};
-use super::data::{HistoryDays, NotchData, NotchInputs, build_notch_data};
+use super::data::{HistoryDays, NotchData, NotchInputs, PanelRate, build_notch_data, summary_rate_items};
 use super::geometry::Slots;
 use super::screen::read_screens;
 use super::settings::{NotchSettings, notch_supported};
 use crate::app::TokenMonitor;
-use crate::edge_dock::cells::LiveRate;
 use crate::edge_dock::geometry::{Point, Rect};
 use crate::edge_dock::native::{self as dock_native, NativeWindow};
 use tm_collector::session_activity::SessionQuery;
@@ -46,8 +45,8 @@ pub fn install(monitor: &Entity<TokenMonitor>, cx: &mut App) {
 pub struct Notch {
     monitor: WeakEntity<TokenMonitor>,
     state: Option<Entity<NotchState>>,
-    live_rate: LiveRate,
-    rate_seen: (u64, u64),
+    /// `notchRateTrackers`: the summary's own live-rate trackers.
+    rates: crate::live_rate::ScopedRates,
     /// Live session evidence and when it was last read (`refreshSessionActivity`).
     live: Rc<LiveFactsMap>,
     live_read_at: Option<Instant>,
@@ -75,8 +74,7 @@ impl Notch {
         let mut this = Notch {
             monitor: monitor.downgrade(),
             state: None,
-            live_rate: LiveRate::default(),
-            rate_seen: (0, 0),
+            rates: crate::live_rate::ScopedRates::notch(),
             live: Rc::new(LiveFactsMap::new()),
             live_read_at: None,
             live_reading: false,
@@ -100,13 +98,23 @@ impl Notch {
         let now = chrono::Utc::now().timestamp_millis();
         let data = {
             let m = monitor.read(cx);
-            let today = m.summary.period(tm_core::PeriodKind::Today);
-            let counters = (today.timed_output_tokens, today.timed_duration_ms);
-            if counters != self.rate_seen {
-                self.rate_seen = counters;
-                self.live_rate.observe(&m.summary, now);
-            }
             let s = &m.settings;
+            // `notchDataFor`: the summary trackers, then the desktop reading.
+            let rate_input = m.live_rate_input(now);
+            let rate_items = if settings.summary_enabled {
+                summary_rate_items(&settings, &s.window.tray_content, &s.window.tray_custom_layout)
+            } else {
+                Vec::new()
+            };
+            self.rates.observe(&rate_input, &rate_items, now);
+            let summary_rates = self.rates.samples(rate_input.hub_mode, now);
+            let burn = m.token_rate_burn();
+            let desktop = m.desktop_live_rate(now);
+            let live_rate = PanelRate {
+                rate: desktop.sample.as_ref().map(|s| s.value(burn)),
+                idle: desktop.sample.as_ref().is_none_or(|s| s.idle),
+                burn,
+            };
             let limits = Some(m.displayed_limits()).filter(|l| !l.providers.is_empty()).unwrap_or(&m.limits.summary);
             let history = if s.history_enabled {
                 m.trends.history.as_ref().map(|h| HistoryDays { days: &h.daily, complete: true })
@@ -124,7 +132,8 @@ impl Notch {
                 tray_content: &s.window.tray_content,
                 tray_custom_layout: &s.window.tray_custom_layout,
                 history,
-                live_rate: self.live_rate.reading(now),
+                live_rate,
+                summary_rates,
                 now_ms: now,
                 utc_offset_secs: local.offset().local_minus_utc(),
                 today_key: local.format("%Y-%m-%d").to_string(),
@@ -777,6 +786,11 @@ impl NotchState {
     /// `onRefreshLimits` (the panel's refresh button).
     pub fn refresh_limits(&mut self, cx: &mut Context<Self>) {
         self.monitor.update(cx, |m, _| m.refresh_limits()).ok();
+    }
+
+    /// `bridge.toggleRateMode()` → `toggleDockRateMode()`
+    pub fn toggle_rate_mode(&mut self, cx: &mut Context<Self>) {
+        self.monitor.update(cx, |m, cx| m.toggle_token_rate_mode(cx)).ok();
     }
 
     /// Whether a limits refresh is in flight (the refresh button spins).

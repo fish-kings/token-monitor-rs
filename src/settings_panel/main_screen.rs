@@ -32,6 +32,7 @@ pub fn view_id(view: View) -> &'static str {
         View::Devices => "device",
         View::Trends => "trends",
         View::Subscriptions => "subscriptions",
+        View::Status => "status",
     }
 }
 

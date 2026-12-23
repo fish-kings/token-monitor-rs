@@ -33,6 +33,8 @@ pub struct Machine {
     pub cost: f64,
     pub share: f64,
     pub active_sessions: usize,
+    /// `sessionCount`: the device's sessions in this period.
+    pub session_count: usize,
     pub platform_label: String,
     pub period: DevicePeriod,
 }
@@ -53,6 +55,12 @@ pub struct Workspace {
     pub gradient: Vec<(Option<String>, f64)>,
     pub active_sessions: usize,
     pub devices: Vec<String>,
+    /// `accordionRows`: tool shares (`None` key: unattributed).
+    pub tool_shares: Vec<tm_core::projects::ProjectShare>,
+    /// `modelTokens`: model shares.
+    pub model_shares: Vec<tm_core::projects::ProjectShare>,
+    /// `deviceTokens`: device id -> tokens.
+    pub device_tokens: BTreeMap<String, u64>,
 }
 
 /// `buildScopedOverview` output for the selected device and period.
@@ -238,14 +246,14 @@ impl TokenMonitor {
         let machines: Vec<Machine> = records
             .iter()
             .map(|r| {
-                let active = sessions
+                let owned: Vec<&SessionRow> = sessions
                     .iter()
-                    .filter(|s| live(s.activity_state))
                     .filter(|s| {
                         s.source_device.as_ref().map(|d| d.device_id.clone()).unwrap_or_else(|| local_id.clone())
                             == r.device_id
                     })
-                    .count();
+                    .collect();
+                let active = owned.iter().filter(|s| live(s.activity_state)).count();
                 Machine {
                     device_id: r.device_id.clone(),
                     name: r.label(),
@@ -256,6 +264,7 @@ impl TokenMonitor {
                     cost: r.period.cost_usd,
                     share: if fleet_tokens > 0 { r.period.total_tokens as f64 / fleet_tokens as f64 } else { 0. },
                     active_sessions: active,
+                    session_count: owned.len(),
                     platform_label: tm_core::device::platform_label(&r.platform, &r.os_name, &r.os_version),
                     period: r.period.clone(),
                 }
@@ -336,6 +345,20 @@ impl TokenMonitor {
             period.sessions.iter().filter(|(_, s)| selected.is_none_or(|m| owner(s) == m.device_id)).collect();
         let rollup = tm_core::projects::project_rollup_from_sessions(scoped.iter().copied());
         let rows = tm_core::projects::project_rows(&rollup, tm_core::projects::ShareBy::Tool);
+        let mut model_rows: BTreeMap<String, Vec<tm_core::projects::ProjectShare>> =
+            tm_core::projects::project_rows(&rollup, tm_core::projects::ShareBy::Model)
+                .into_iter()
+                .map(|r| (r.key, r.shares))
+                .collect();
+        // `deviceTokens`: each owner's share of a workspace.
+        let mut device_tokens: BTreeMap<String, BTreeMap<String, u64>> = BTreeMap::new();
+        for (_, s) in &scoped {
+            let key = tm_core::projects::canonical_project_key(&s.project_label);
+            if key.is_empty() {
+                continue;
+            }
+            *device_tokens.entry(key).or_default().entry(owner(s)).or_default() += s.totals.tokens;
+        }
         // Live counts and devices by canonical project key.
         let mut active: BTreeMap<String, usize> = BTreeMap::new();
         let mut devices: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
@@ -382,6 +405,9 @@ impl TokenMonitor {
                     gradient: r.gradient.clone(),
                     active_sessions: active.get(&r.key).copied().unwrap_or(0),
                     devices: devices.get(&r.key).map(|d| d.iter().cloned().collect()).unwrap_or_default(),
+                    tool_shares: r.shares.clone(),
+                    model_shares: model_rows.remove(&r.key).unwrap_or_default(),
+                    device_tokens: device_tokens.remove(&r.key).unwrap_or_default(),
                     key: r.key,
                 }
             })
@@ -434,77 +460,94 @@ impl TokenMonitor {
                     ghost_list(t("dashboard.empty"))
                 } else {
                     let selected = self.dashboard.device.clone();
-                    div()
-                        .flex()
-                        .flex_col()
-                        .children(o.machines.iter().enumerate().map(|(i, m)| {
-                            let id = m.device_id.clone();
-                            let mut sub = Vec::new();
-                            if m.active_sessions > 0 {
-                                sub.push(
-                                    t_with(
-                                        "dashboard.fleet.activeAgents",
-                                        &[("count", &m.active_sessions.to_string())],
-                                    )
-                                    .to_string(),
-                                );
-                            }
-                            if !m.platform_label.is_empty() {
-                                sub.push(m.platform_label.clone());
-                            }
-                            let rel = if o.fleet_mode { m.share.clamp(0.02, 1.) as f32 } else { 0. };
-                            let pct =
-                                if o.fleet_mode { format!("{}%", (m.share * 100.).round()) } else { "—".into() };
-                            work_row(SharedString::from(format!("dash-device-row-{i}")), i > 0)
-                                .when(selected == m.device_id, |el| el.bg(alpha(theme::accent_rgb(), 0.09)))
-                                .when(m.stale, |el| el.opacity(0.6))
-                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                    this.dashboard.drawer = Some(Drawer::Machine { id: id.clone() });
-                                    cx.notify();
-                                }))
-                                .child(
-                                    div()
-                                        .relative()
-                                        .flex_none()
-                                        .child(
-                                            svg()
-                                                .path(m.kind.icon_path())
-                                                .size(px(14.))
-                                                .text_color(theme::text())
-                                                .opacity(0.78),
+                    let fleet = o.fleet_mode;
+                    let keys = o.machines.iter().map(|m| m.device_id.clone()).collect();
+                    motion_list(
+                        "work-devices",
+                        keys,
+                        o.machines
+                            .iter()
+                            .enumerate()
+                            .map(|(i, m)| {
+                                let id = m.device_id.clone();
+                                let mut sub = Vec::new();
+                                if m.active_sessions > 0 {
+                                    sub.push(
+                                        t_with(
+                                            "dashboard.fleet.activeAgents",
+                                            &[("count", &m.active_sessions.to_string())],
                                         )
-                                        .child(
-                                            div()
-                                                .absolute()
-                                                .right(px(-2.))
-                                                .bottom(px(-2.))
-                                                .size(px(6.))
-                                                .rounded_full()
-                                                .border(px(1.5))
-                                                .border_color(alpha(theme::glass_rgb(), 0.45))
-                                                .bg(if m.active_sessions > 0 {
-                                                    theme::success()
-                                                } else {
-                                                    theme::readable_muted()
-                                                })
-                                                .opacity(if m.active_sessions > 0 { 1. } else { 0.7 }),
-                                        ),
-                                )
-                                .child(
-                                    work_body()
-                                        .child(work_title(m.name.clone()).when(m.is_local && o.fleet_mode, |el| {
-                                            el.child(badge(t("dashboard.devices.you")))
-                                        }))
-                                        .child(work_sub().child(div().truncate().child(if sub.is_empty() {
-                                            "—".to_string()
-                                        } else {
-                                            sub.join(" · ")
-                                        })))
-                                        .child(project_bar(rel, vec![(theme::accent(), 0.)])),
-                                )
-                                .child(metrics(compact(m.tokens as f64), pct))
-                        }))
-                        .into_any_element()
+                                        .to_string(),
+                                    );
+                                }
+                                if !m.platform_label.is_empty() {
+                                    sub.push(m.platform_label.clone());
+                                }
+                                let rel = if o.fleet_mode { m.share.clamp(0.02, 1.) as f32 } else { 0. };
+                                let pct =
+                                    if o.fleet_mode { format!("{}%", (m.share * 100.).round()) } else { "—".into() };
+                                work_row(SharedString::from(format!("dash-device-row-{i}")), i > 0)
+                                    .when(selected == m.device_id, |el| el.bg(alpha(theme::accent_rgb(), 0.09)))
+                                    .when(m.stale, |el| el.opacity(0.6))
+                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                        // Fleet: the first click scopes to the device,
+                                        // the next opens its drawer.
+                                        if fleet && this.dashboard.device != id {
+                                            this.select_dashboard_device(&id, cx);
+                                            return;
+                                        }
+                                        this.dashboard.drawer = Some(Drawer::Machine { id: id.clone() });
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .relative()
+                                            .flex_none()
+                                            .child(
+                                                svg()
+                                                    .path(m.kind.icon_path())
+                                                    .size(px(14.))
+                                                    .text_color(theme::text())
+                                                    .opacity(0.78),
+                                            )
+                                            .child(
+                                                div()
+                                                    .absolute()
+                                                    .right(px(-2.))
+                                                    .bottom(px(-2.))
+                                                    .size(px(6.))
+                                                    .rounded_full()
+                                                    .border(px(1.5))
+                                                    .border_color(alpha(theme::glass_rgb(), 0.45))
+                                                    .bg(if m.active_sessions > 0 {
+                                                        theme::success()
+                                                    } else {
+                                                        theme::readable_muted()
+                                                    })
+                                                    .opacity(if m.active_sessions > 0 { 1. } else { 0.7 }),
+                                            ),
+                                    )
+                                    .child(
+                                        work_body()
+                                            .child(work_title(m.name.clone()).when(m.is_local && o.fleet_mode, |el| {
+                                                el.child(badge(t("dashboard.devices.you")))
+                                            }))
+                                            .child(work_sub().child(div().truncate().child(if sub.is_empty() {
+                                                "—".to_string()
+                                            } else {
+                                                sub.join(" · ")
+                                            })))
+                                            .child(project_bar(
+                                                &format!("dev/{}", m.device_id),
+                                                rel,
+                                                vec![(theme::accent(), 0.)],
+                                            )),
+                                    )
+                                    .child(metrics(compact(m.tokens as f64), pct))
+                                    .into_any_element()
+                            })
+                            .collect(),
+                    )
                 }
             }
             "workspaces" => {
@@ -513,65 +556,75 @@ impl TokenMonitor {
                 } else {
                     let visible: Vec<&Workspace> = o.workspaces.iter().take(12).collect();
                     let show_devices = visible.iter().flat_map(|w| w.devices.iter()).collect::<BTreeSet<_>>().len() > 1;
-                    div()
-                        .flex()
-                        .flex_col()
-                        .children(visible.into_iter().enumerate().map(|(i, ws)| {
-                            let key = ws.key.clone();
-                            let stops: Vec<(Rgba, f32)> = ws
-                                .gradient
-                                .iter()
-                                .map(|(k, pos)| {
-                                    (k.as_deref().map(ui::client_color).unwrap_or(theme::readable_muted()), *pos as f32)
-                                })
-                                .collect();
-                            div()
-                                .id(SharedString::from(format!("dash-ws-row-{i}")))
-                                .relative()
-                                .flex()
-                                .flex_col()
-                                .gap(px(3.))
-                                .py(px(7.))
-                                .px(px(8.))
-                                .mx(px(-8.))
-                                .rounded(px(9.))
-                                .cursor_pointer()
-                                .hover(|s| s.bg(alpha(theme::overlay_rgb(), 0.05)))
-                                .when(i > 0, |el| el.child(divider()))
-                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                    this.dashboard.drawer = Some(Drawer::Workspace { key: key.clone() });
-                                    cx.notify();
-                                }))
-                                .child(
-                                    line()
-                                        .child(
-                                            work_title(ws.name.clone())
-                                                .when(show_devices, |el| {
-                                                    el.children(ws.devices.iter().take(2).map(|d| {
-                                                        div()
-                                                            .text_size(ts(10.))
-                                                            .text_color(theme::readable_muted())
-                                                            .font_weight(FontWeight::NORMAL)
-                                                            .child(d.clone())
-                                                    }))
-                                                })
-                                                .when(ws.active_sessions > 0, |el| {
-                                                    el.child(live_chip(t_with(
-                                                        "dashboard.fleet.activeAgents",
-                                                        &[("count", &ws.active_sessions.to_string())],
-                                                    )))
-                                                }),
+                    let keys = visible.iter().map(|w| w.key.clone()).collect();
+                    motion_list(
+                        "work-workspaces",
+                        keys,
+                        visible
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, ws)| {
+                                let key = ws.key.clone();
+                                let stops: Vec<(Rgba, f32)> = ws
+                                    .gradient
+                                    .iter()
+                                    .map(|(k, pos)| {
+                                        (
+                                            k.as_deref().map(ui::client_color).unwrap_or(theme::readable_muted()),
+                                            *pos as f32,
                                         )
-                                        .child(row_tokens(compact(ws.tokens as f64))),
-                                )
-                                .child(
-                                    line()
-                                        .child(work_sub().child(client_marks(&ws.marks, icons, true)))
-                                        .child(row_cost(cost(ws.cost, ws.unpriced))),
-                                )
-                                .child(project_bar(ws.rel_width as f32, stops))
-                        }))
-                        .into_any_element()
+                                    })
+                                    .collect();
+                                div()
+                                    .id(SharedString::from(format!("dash-ws-row-{i}")))
+                                    .test_support()
+                                    .relative()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(3.))
+                                    .py(px(7.))
+                                    .px(px(8.))
+                                    .mx(px(-8.))
+                                    .rounded(px(9.))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(alpha(theme::overlay_rgb(), 0.05)))
+                                    .when(i > 0, |el| el.child(divider()))
+                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                        this.dashboard.drawer = Some(Drawer::workspace(key.clone()));
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        line()
+                                            .child(
+                                                work_title(ws.name.clone())
+                                                    .when(show_devices, |el| {
+                                                        el.children(ws.devices.iter().take(2).map(|d| {
+                                                            div()
+                                                                .text_size(ts(10.))
+                                                                .text_color(theme::readable_muted())
+                                                                .font_weight(FontWeight::NORMAL)
+                                                                .child(d.clone())
+                                                        }))
+                                                    })
+                                                    .when(ws.active_sessions > 0, |el| {
+                                                        el.child(live_chip(t_with(
+                                                            "dashboard.fleet.activeAgents",
+                                                            &[("count", &ws.active_sessions.to_string())],
+                                                        )))
+                                                    }),
+                                            )
+                                            .child(row_tokens(compact(ws.tokens as f64))),
+                                    )
+                                    .child(
+                                        line()
+                                            .child(work_sub().child(client_marks(&ws.marks, icons, true)))
+                                            .child(row_cost(cost(ws.cost, ws.unpriced))),
+                                    )
+                                    .child(project_bar(&format!("ws/{}", ws.key), ws.rel_width as f32, stops))
+                                    .into_any_element()
+                            })
+                            .collect(),
+                    )
                 }
             }
             _ => {
@@ -584,18 +637,29 @@ impl TokenMonitor {
                         "dashboard.work.emptySessions"
                     }))
                 } else {
-                    div()
-                        .flex()
-                        .flex_col()
-                        .children(list.into_iter().take(12).enumerate().map(|(i, s)| {
-                            let key = s.key.clone();
-                            self.render_dash_session_row(s, i, o.fleet_mode && self.dashboard.device == "all", icons)
+                    let list: Vec<&SessionRow> = list.into_iter().take(12).collect();
+                    let keys = list.iter().map(|s| s.key.clone()).collect();
+                    motion_list(
+                        if mode == "running" { "work-running" } else { "work-sessions" },
+                        keys,
+                        list.into_iter()
+                            .enumerate()
+                            .map(|(i, s)| {
+                                let key = s.key.clone();
+                                self.render_dash_session_row(
+                                    s,
+                                    i,
+                                    o.fleet_mode && self.dashboard.device == "all",
+                                    icons,
+                                )
                                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                    this.dashboard.drawer = Some(Drawer::Session { key: key.clone() });
+                                    this.dashboard.drawer = Some(Drawer::session(key.clone()));
                                     cx.notify();
                                 }))
-                        }))
-                        .into_any_element()
+                                .into_any_element()
+                            })
+                            .collect(),
+                    )
                 }
             }
         };
@@ -622,7 +686,7 @@ impl TokenMonitor {
     }
 
     /// `renderSessionRowsHtml` row.
-    fn render_dash_session_row(&self, s: &SessionRow, index: usize, show_device: bool, icons: bool) -> Stateful<Div> {
+    fn render_dash_session_row(&self, s: &SessionRow, index: usize, show_device: bool, icons: bool) -> ui::IconButton {
         let mut meta: Vec<String> = Vec::new();
         if show_device && let Some(d) = s.source_device.as_ref() {
             meta.push(d.name.clone());
@@ -674,7 +738,11 @@ impl TokenMonitor {
                                         .rounded_full()
                                         .bg(alpha(theme::overlay_rgb(), 0.1))
                                         .child(
-                                            div().h_full().w(relative(pct)).rounded_full().bg(theme::readable_muted()),
+                                            div()
+                                                .h_full()
+                                                .w(relative(super::motion::bar(&format!("ctx/{}", s.key), pct)))
+                                                .rounded_full()
+                                                .bg(theme::readable_muted()),
                                         ),
                                 )
                                 .child(div().text_size(ts(10.)).child(format!("{}%", c.percent_used)))
@@ -756,107 +824,135 @@ impl TokenMonitor {
                             .child(t(title).to_uppercase()),
                     )
                 })
-                .children(rows.into_iter().take(if mode == "both" { 6 } else { 14 }).enumerate().map(|(i, r)| {
-                    let id = r.id.clone();
-                    let (fraction, share) = if by_cost {
-                        (
-                            if max_cost > 0. { (r.cost / max_cost) as f32 } else { 0. },
-                            if total_cost > 0. { r.cost / total_cost } else { 0. },
-                        )
-                    } else {
-                        (r.rel_width as f32, r.share)
-                    };
-                    let color = if kind == Axis::Client { ui::client_color(&r.id) } else { ui::model_color(&r.id) };
-                    let mark = if kind == Axis::Client {
-                        ui::client_mark(&r.id, 13., icons)
-                    } else {
-                        ui::model_mark(&r.id, 13., icons)
-                    };
-                    let meta = r.session_count.map(|c| {
-                        if c == 1 {
-                            t("dashboard.tools.sessionMetaOne").to_string()
-                        } else {
-                            t_with("dashboard.tools.sessionMeta", &[("count", &c.to_string())]).to_string()
-                        }
-                    });
+                .child({
+                    // `renderBreakdown` + `animateListSnapshot` (dashboard.js:1250).
+                    let rows: Vec<UsageRow> = rows.into_iter().take(if mode == "both" { 6 } else { 14 }).collect();
+                    let list_key = format!("bd-{}", if kind == Axis::Client { "client" } else { "model" });
+                    let keys: Vec<String> = rows.iter().map(|r| r.id.clone()).collect();
+                    let motions = super::motion::list(&list_key, &keys);
+                    let record_key = list_key.clone();
                     div()
-                        .id(SharedString::from(format!(
-                            "dash-bd-{}-{i}",
-                            if kind == Axis::Client { "client" } else { "model" }
-                        )))
                         .flex()
-                        .items_center()
-                        .gap(px(10.))
-                        .py(px(7.))
-                        .px(px(7.))
-                        .mx(px(-7.))
-                        .rounded(px(8.))
-                        .text_size(ts(12.))
-                        .cursor_pointer()
-                        .hover(|s| s.bg(alpha(theme::overlay_rgb(), 0.05)))
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            this.dashboard.drawer = Some(Drawer::Attribution { kind, id: id.clone() });
-                            cx.notify();
-                        }))
-                        .child(
+                        .flex_col()
+                        .gap(px(2.))
+                        .on_children_prepainted(move |bounds, _, _| {
+                            super::motion::record_list(&record_key, keys.clone(), &bounds)
+                        })
+                        .children(rows.into_iter().enumerate().map(|(i, r)| {
+                            let m = motions[i];
+                            let id = r.id.clone();
+                            let (fraction, share) = if by_cost {
+                                (
+                                    if max_cost > 0. { (r.cost / max_cost) as f32 } else { 0. },
+                                    if total_cost > 0. { r.cost / total_cost } else { 0. },
+                                )
+                            } else {
+                                (r.rel_width as f32, r.share)
+                            };
+                            let color =
+                                if kind == Axis::Client { ui::client_color(&r.id) } else { ui::model_color(&r.id) };
+                            let mark = if kind == Axis::Client {
+                                ui::client_mark(&r.id, 13., icons)
+                            } else {
+                                ui::model_mark(&r.id, 13., icons)
+                            };
+                            let meta = r.session_count.map(|c| {
+                                if c == 1 {
+                                    t("dashboard.tools.sessionMetaOne").to_string()
+                                } else {
+                                    t_with("dashboard.tools.sessionMeta", &[("count", &c.to_string())]).to_string()
+                                }
+                            });
                             div()
+                                .id(SharedString::from(format!(
+                                    "dash-bd-{}-{i}",
+                                    if kind == Axis::Client { "client" } else { "model" }
+                                )))
+                                .test_support()
                                 .flex()
                                 .items_center()
-                                .gap(px(7.))
-                                .flex_basis(relative(0.36))
-                                .flex_shrink(1.)
-                                .min_w(px(90.))
-                                .opacity(0.92)
-                                .overflow_hidden()
-                                .child(mark)
-                                .child(div().min_w_0().truncate().child(r.label.clone()))
-                                .children(meta.map(|m| {
-                                    div()
-                                        .flex_none()
-                                        .text_size(ts(10.5))
-                                        .text_color(theme::readable_muted())
-                                        .font_features(tabular_nums())
-                                        .child(m)
-                                })),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(48.))
-                                .h(px(5.))
-                                .rounded_full()
-                                .bg(alpha(theme::overlay_rgb(), 0.06))
-                                .overflow_hidden()
+                                .gap(px(10.))
+                                .py(px(7.))
+                                .px(px(7.))
+                                .mx(px(-7.))
+                                .rounded(px(8.))
+                                .text_size(ts(12.))
+                                .relative()
+                                .top(px(m.offset))
+                                .opacity(m.opacity)
+                                .cursor_pointer()
+                                .hover(|s| s.bg(alpha(theme::overlay_rgb(), 0.05)))
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    this.dashboard.drawer = Some(Drawer::Attribution { kind, id: id.clone() });
+                                    cx.notify();
+                                }))
                                 .child(
                                     div()
-                                        .h_full()
-                                        .w(relative(fraction.clamp(0., 1.)))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(7.))
+                                        .flex_basis(relative(0.36))
+                                        .flex_shrink(1.)
+                                        .min_w(px(90.))
+                                        .opacity(0.92)
+                                        .overflow_hidden()
+                                        .child(mark)
+                                        .child(div().min_w_0().truncate().child(r.label.clone()))
+                                        .children(meta.map(|m| {
+                                            div()
+                                                .flex_none()
+                                                .text_size(ts(10.5))
+                                                .text_color(theme::readable_muted())
+                                                .font_features(tabular_nums())
+                                                .child(m)
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(48.))
+                                        .h(px(5.))
                                         .rounded_full()
-                                        .bg(ui::display_color(color)),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .w(px(82.))
-                                .flex_none()
-                                .text_right()
-                                .text_size(ts(11.5))
-                                .opacity(0.88)
-                                .font_features(tabular_nums())
-                                .whitespace_nowrap()
-                                .child(if by_cost { cost(r.cost, r.unpriced) } else { compact(r.tokens as f64) }),
-                        )
-                        .child(
-                            div()
-                                .w(px(44.))
-                                .flex_none()
-                                .text_right()
-                                .text_size(ts(11.))
-                                .opacity(0.72)
-                                .font_features(tabular_nums())
-                                .child(share_text(share)),
-                        )
-                }))
+                                        .bg(alpha(theme::overlay_rgb(), 0.06))
+                                        .overflow_hidden()
+                                        .child(
+                                            div()
+                                                .h_full()
+                                                .w(relative(super::motion::bar(
+                                                    &format!("{list_key}/{}", r.id),
+                                                    fraction.clamp(0., 1.),
+                                                )))
+                                                .rounded_full()
+                                                .bg(ui::display_color(color)),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(82.))
+                                        .flex_none()
+                                        .text_right()
+                                        .text_size(ts(11.5))
+                                        .opacity(0.88)
+                                        .font_features(tabular_nums())
+                                        .whitespace_nowrap()
+                                        .child(if by_cost {
+                                            cost(r.cost, r.unpriced)
+                                        } else {
+                                            compact(r.tokens as f64)
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(44.))
+                                        .flex_none()
+                                        .text_right()
+                                        .text_size(ts(11.))
+                                        .opacity(0.72)
+                                        .font_features(tabular_nums())
+                                        .child(share_text(share)),
+                                )
+                        }))
+                })
                 .into_any_element()
         };
         let mut body = div().flex().flex_col().gap(px(12.)).min_w_0();
@@ -944,9 +1040,10 @@ pub(super) fn share_text(share: f64) -> String {
 }
 
 /// `.dash-session-row` / `.dash-device-row`: lead, body, metrics.
-fn work_row(id: SharedString, divided: bool) -> Stateful<Div> {
+fn work_row(id: SharedString, divided: bool) -> ui::IconButton {
     div()
         .id(id)
+        .test_support()
         .relative()
         .flex()
         .items_center()
@@ -1038,9 +1135,29 @@ fn metrics(tokens: String, cost: String) -> Div {
     div().flex().flex_col().items_end().gap(px(2.)).flex_none().child(row_tokens(tokens)).child(row_cost(cost))
 }
 
-/// `.dash-project-bar` with a gradient fill (`barBackground`).
-fn project_bar(fraction: f32, stops: Vec<(Rgba, f32)>) -> Div {
-    let fill = div().h_full().w(relative(fraction.clamp(0., 1.))).rounded_full().overflow_hidden().flex();
+/// A work-panel list with `animateListSnapshot` motion (dashboard.js:2286,
+/// 2382, 2476): the container records row tops, each row slides / fades in
+/// its own wrapper.
+fn motion_list(list_key: &str, keys: Vec<String>, rows: Vec<AnyElement>) -> AnyElement {
+    let motions = super::motion::list(list_key, &keys);
+    let record_key = list_key.to_string();
+    div()
+        .flex()
+        .flex_col()
+        .on_children_prepainted(move |bounds, _, _| super::motion::record_list(&record_key, keys.clone(), &bounds))
+        .children(
+            rows.into_iter()
+                .zip(motions)
+                .map(|(row, m)| div().relative().top(px(m.offset)).opacity(m.opacity).child(row)),
+        )
+        .into_any_element()
+}
+
+/// `.dash-project-bar` with a gradient fill (`barBackground`); the fill
+/// grows from its old width (`.dash-project-bar-fill`).
+fn project_bar(key: &str, fraction: f32, stops: Vec<(Rgba, f32)>) -> Div {
+    let fraction = super::motion::bar(key, fraction.clamp(0., 1.));
+    let fill = div().h_full().w(relative(fraction)).rounded_full().overflow_hidden().flex();
     let fill = if stops.len() <= 1 {
         fill.bg(stops.first().map(|s| s.0).unwrap_or(theme::accent()))
     } else {

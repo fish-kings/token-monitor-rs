@@ -9,7 +9,8 @@
 //! (`customScanPaths`: add with a folder picker, remove); the Data retention
 //! card toggles and clears the session archive; the WSL card exists on
 //! Windows only. Not ported here: the rest of the health drill-down (source
-//! probes, sync status, repair), export and model pricing (M8).
+//! probes, sync status, repair) and model pricing (M8); the export card is
+//! `crate::export::card`.
 
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -81,6 +82,8 @@ impl TokenMonitor {
             .child(self.render_usage_collection(cx).mt(px(10.)))
             .children(cfg!(windows).then(|| self.render_wsl_card(cx).mt(px(10.))))
             .child(self.render_data_retention(cx).mt(px(10.)))
+            // M8d: `.settings-export-block`.
+            .child(self.render_data_export(cx).mt(px(10.)))
     }
 
     /// `#wslScanRow` (Windows only): `wslScanEnabled`.

@@ -1,13 +1,17 @@
 mod app;
 mod assets;
 mod dashboard;
+mod discord_rpc;
 mod edge_dock;
+mod export;
 mod floating_bubble;
 mod i18n;
+mod live_rate;
 mod mac_widget;
 mod native;
 mod notch;
 mod onboarding;
+mod service_status;
 mod settings;
 mod settings_panel;
 mod shell;

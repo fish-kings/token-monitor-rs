@@ -1063,12 +1063,13 @@ impl TokenMonitor {
         }
         if let Some(summary) = self.sync.summary.as_mut() {
             for (kind, paged) in &resolved.sessions {
-                let sessions = period::period_from_json(paged).sessions;
-                match kind {
-                    PeriodKind::Today => summary.today.sessions = sessions,
-                    PeriodKind::Month => summary.month.sessions = sessions,
-                    _ => {}
-                }
+                let paged = period::period_from_json(paged).sessions;
+                let target = match kind {
+                    PeriodKind::Today => &mut summary.today.sessions,
+                    PeriodKind::Month => &mut summary.month.sessions,
+                    _ => continue,
+                };
+                *target = merge_paged_sessions(target, paged);
             }
         }
     }
@@ -1296,6 +1297,24 @@ impl TokenMonitor {
         .detach();
     }
 
+    /// `hasPendingSyncedOwnership(stats, periodKey)`: a synced period whose
+    /// session pages (Today / Month with omitted details, or a fixed range)
+    /// have not been read yet, so session owners are not final.
+    pub(crate) fn synced_session_pages_pending(&self, kind: PeriodKind) -> bool {
+        if !self.sync.active() || kind == PeriodKind::AllTime {
+            return false;
+        }
+        let Some(stats) = self.sync.stats.as_ref() else { return false };
+        let has_revisions = stats.get("fixedRangeRevisions").and_then(Value::as_object).is_some_and(|r| !r.is_empty());
+        let paged = if kind.is_range() {
+            has_revisions
+        } else {
+            stats.pointer(&format!("/sessionDetailsOmitted/{}", kind.id())).and_then(Value::as_f64).is_some_and(|n| n > 0.0)
+                && has_revisions
+        };
+        paged && !matches!(&self.sync.range_resolution, Some((_, Some(_))))
+    }
+
     /// The current period's numbers in a shared mode (`None` when sync is
     /// not presenting an aggregate).
     pub(crate) fn synced_period(&self, kind: PeriodKind) -> Option<&Period> {
@@ -1304,6 +1323,27 @@ impl TokenMonitor {
         }
         self.sync.summary.as_ref().map(|s| s.period(kind))
     }
+}
+
+/// `attachSyncedSessionPages`: each paged session over its inline row; an
+/// ambiguous source device (paged first, then inline) wins over a single one.
+fn merge_paged_sessions(
+    inline: &std::collections::BTreeMap<String, tm_core::usage::Session>,
+    paged: std::collections::BTreeMap<String, tm_core::usage::Session>,
+) -> std::collections::BTreeMap<String, tm_core::usage::Session> {
+    paged
+        .into_iter()
+        .map(|(key, mut session)| {
+            let paged_ambiguous = session.meta.source_device.as_ref().is_some_and(|d| d.ambiguous);
+            if !paged_ambiguous
+                && let Some(device) =
+                    inline.get(&key).and_then(|i| i.meta.source_device.as_ref()).filter(|d| d.ambiguous)
+            {
+                session.meta.source_device = Some(device.clone());
+            }
+            (key, session)
+        })
+        .collect()
 }
 
 #[cfg(test)]

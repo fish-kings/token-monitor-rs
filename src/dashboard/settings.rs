@@ -116,6 +116,33 @@ pub fn normalize_provider_order(value: &str) -> String {
     out.join(",")
 }
 
+/// `saveDashboardQuotaOrder(order)` after a drop: moves `dragged` to
+/// `target` within the `shown` rows, then writes that subset order back into
+/// the saved order (`mergeSubsetOrder(full, order)`, where `full` is the saved
+/// ids followed by any shown id not yet saved). `None` when nothing moves.
+pub fn reorder_quota_order(saved: &str, shown: &[String], dragged: &str, target: usize) -> Option<String> {
+    let from = shown.iter().position(|id| id == dragged)?;
+    let target = target.min(shown.len().saturating_sub(1));
+    if from == target {
+        return None;
+    }
+    let mut order = shown.to_vec();
+    let id = order.remove(from);
+    order.insert(target, id);
+    let mut full: Vec<String> = saved.split(',').filter(|s| !s.is_empty()).map(str::to_string).collect();
+    for id in &order {
+        if !full.contains(id) {
+            full.push(id.clone());
+        }
+    }
+    let mut pending = order.iter();
+    let merged: Vec<String> = full
+        .iter()
+        .map(|id| if order.contains(id) { pending.next().cloned().unwrap_or_default() } else { id.clone() })
+        .collect();
+    Some(merged.join(","))
+}
+
 impl DashboardSettings {
     /// `readDashboardPreferences(saved, defaults, platform)` plus the bounds.
     pub fn from_json(saved: &Map<String, Value>) -> Self {
@@ -250,5 +277,19 @@ mod tests {
         saved.insert("dashboardBackdrop".into(), json!("bogus"));
         assert_eq!(DashboardSettings::from_json(&saved).backdrop, "inherit");
         assert_eq!(normalize_heatmap_metric("x", "tokens"), "tokens");
+    }
+
+    #[::core::prelude::v1::test]
+    fn quota_order_drop_merges_subset() {
+        let shown: Vec<String> = ["claude", "codex", "cursor"].map(String::from).to_vec();
+        // Fresh order: the shown rows become the saved order.
+        assert_eq!(reorder_quota_order("", &shown, "cursor", 0).as_deref(), Some("cursor,claude,codex"));
+        // Hidden saved ids keep their slots.
+        assert_eq!(
+            reorder_quota_order("zai,claude,kimi,codex,cursor", &shown, "claude", 2).as_deref(),
+            Some("zai,codex,kimi,cursor,claude")
+        );
+        assert_eq!(reorder_quota_order("", &shown, "codex", 1), None);
+        assert_eq!(reorder_quota_order("", &shown, "nope", 0), None);
     }
 }

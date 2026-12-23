@@ -69,17 +69,6 @@ impl AnatomyInput {
             ..Self::default()
         }
     }
-
-    pub fn from_day(d: &Day) -> Self {
-        Self {
-            total: d.tokens,
-            cache_read: d.cache_read,
-            cache_write: d.cache_write,
-            output: d.output,
-            unclassified: d.unclassified,
-            input: None,
-        }
-    }
 }
 
 /// `computeTokenAnatomy(periodData)`: Input excludes both cache categories;

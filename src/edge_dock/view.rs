@@ -317,7 +317,7 @@ impl SurfaceView {
                         cell.provider == "sessions" && cell.sub.is_empty() && !cell.running_clients.is_empty(),
                         |el| el.child(running_marks(cell, s)),
                     )
-                    .when(!cell.sub.is_empty(), |el| {
+                    .when(!cell.sub.is_empty() && cell.sub_unit.is_empty(), |el| {
                         el.child(
                             div()
                                 .max_w(px(56. * s))
@@ -327,6 +327,33 @@ impl SurfaceView {
                                 .whitespace_nowrap()
                                 .overflow_hidden()
                                 .child(cell.sub.clone()),
+                        )
+                    })
+                    // `.edge-dock-cell-rate`: the sessions cell's live rate.
+                    .when(!cell.sub_unit.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .items_baseline()
+                                .justify_center()
+                                .gap(px(3. * s))
+                                .max_w_full()
+                                .overflow_hidden()
+                                .text_size(px(9. * s))
+                                .line_height(px(9. * s))
+                                .whitespace_nowrap()
+                                .child(
+                                    div()
+                                        .font_weight(FontWeight(650.))
+                                        .text_color(if cell.sub_idle { theme::muted() } else { theme::text() })
+                                        .child(cell.sub.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme::muted())
+                                        .child(cell.sub_unit.clone()),
+                                ),
                         )
                     }),
             };
@@ -434,7 +461,8 @@ impl SurfaceView {
             .gap(px(10. * s))
             .text_size(px(12. * s))
             .text_color(theme::text())
-            .child(card_head(&cell, s));
+            // `statCard`: the live-rate card brings its own header.
+            .when(!matches!(cell.body, CardBody::LiveRate { .. }), |el| el.child(card_head(&cell, s)));
         let history = dock.history.clone();
         let mode = dock.ctrl.settings.history_open_mode.clone();
         card = match &cell.body {
@@ -501,18 +529,14 @@ impl SurfaceView {
                         .child(div().text_color(theme::muted()).child(label.clone()))
                         .child(tokens.clone())
                 })),
-            CardBody::LiveRate { reading, live } => card.child(
-                div()
-                    .flex()
-                    .items_baseline()
-                    .justify_between()
-                    .child(div().text_size(px(20. * s)).font_weight(FontWeight::SEMIBOLD).child(reading.clone()))
-                    .child(div().text_color(theme::muted()).child(t(if *live {
-                        "edgeDock.rate.live"
-                    } else {
-                        "edgeDock.rate.idle"
-                    }))),
-            ),
+            CardBody::LiveRate { details, history } => {
+                // `appendLiveRate`: the figure toggles tok/s ↔ TPM.
+                let toggle = self.dock.clone();
+                let now = chrono::Utc::now().timestamp_millis();
+                card.child(crate::live_rate::card::render("edge-dock-live-rate", details, history, now, s, move |_, cx| {
+                    toggle.update(cx, |d, cx| d.toggle_rate_mode(cx))
+                }))
+            }
             CardBody::CacheHit { rate, detail } => card
                 .child(div().text_size(px(20. * s)).font_weight(FontWeight::SEMIBOLD).child(rate.clone()))
                 .child(div().text_color(theme::muted()).child(detail.clone()))

@@ -56,6 +56,12 @@ pub struct AppearanceSettings {
     pub compact_token_units: String,
     /// `showLiveDot`
     pub show_live_dot: bool,
+    /// `showLiveTokenRate`: the footer live-rate reading (M8d).
+    pub show_live_token_rate: bool,
+    /// `liveTokenRateScope`: `all` | `device`.
+    pub live_token_rate_scope: String,
+    /// `tokenRateMode`: `speed` (tok/s) | `burn` (TPM).
+    pub token_rate_mode: String,
     /// `titleIconOnly`
     pub title_icon_only: bool,
     /// `backgroundImageOpacity` (0–100): the custom background image layer.
@@ -98,6 +104,9 @@ impl Default for AppearanceSettings {
             detail_tokens_use_compact_units: false,
             compact_token_units: "western".into(),
             show_live_dot: true,
+            show_live_token_rate: false,
+            live_token_rate_scope: "all".into(),
+            token_rate_mode: "speed".into(),
             title_icon_only: true,
             background_image_opacity: 28.0,
             reduce_motion: "system".into(),
@@ -171,6 +180,9 @@ impl AppearanceSettings {
             compact_token_units: if str_of("compactTokenUnits") == Some("localized") { "localized" } else { "western" }
                 .into(),
             show_live_dot: bool_or("showLiveDot", true),
+            show_live_token_rate: bool_or("showLiveTokenRate", false),
+            live_token_rate_scope: if str_of("liveTokenRateScope") == Some("device") { "device" } else { "all" }.into(),
+            token_rate_mode: if str_of("tokenRateMode") == Some("burn") { "burn" } else { "speed" }.into(),
             title_icon_only: bool_or("titleIconOnly", true),
             background_image_opacity: percent(saved.get("backgroundImageOpacity"), 28.0),
             reduce_motion: normalize_reduce_motion(str_of("reduceMotion")).into(),
@@ -204,6 +216,9 @@ impl AppearanceSettings {
         out.insert("detailTokensUseCompactUnits".into(), self.detail_tokens_use_compact_units.into());
         out.insert("compactTokenUnits".into(), self.compact_token_units.clone().into());
         out.insert("showLiveDot".into(), self.show_live_dot.into());
+        out.insert("showLiveTokenRate".into(), self.show_live_token_rate.into());
+        out.insert("liveTokenRateScope".into(), self.live_token_rate_scope.clone().into());
+        out.insert("tokenRateMode".into(), self.token_rate_mode.clone().into());
         out.insert("titleIconOnly".into(), self.title_icon_only.into());
         out.insert("backgroundImageOpacity".into(), json_number(self.background_image_opacity));
         out.insert("reduceMotion".into(), self.reduce_motion.clone().into());

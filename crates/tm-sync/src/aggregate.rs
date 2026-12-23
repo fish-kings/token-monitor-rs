@@ -387,6 +387,15 @@ pub fn device_view_record(row: &Value, period: &str) -> tm_core::device::DeviceR
                 .flatten()
                 .map(|(c, m)| (c.clone(), num_map(m)))
                 .collect(),
+            input_tokens: p
+                .get("inputTokens")
+                .filter(|v| v.is_number())
+                .map(|v| as_number(Some(v)).max(0.0).round() as u64),
+            cache_read_tokens: as_number(p.get("cacheReadTokens")).max(0.0).round() as u64,
+            cache_write_tokens: as_number(p.get("cacheWriteTokens")).max(0.0).round() as u64,
+            output_tokens: as_number(p.get("outputTokens")).max(0.0).round() as u64,
+            unclassified_tokens: as_number(p.get("unclassifiedTokens")).max(0.0).round() as u64,
+            token_components: p["capabilities"]["tokenComponents"] == Value::Bool(true),
         },
     }
 }

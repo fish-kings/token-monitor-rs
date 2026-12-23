@@ -52,16 +52,23 @@ pub struct NativeState {
     utility_hovered: bool,
     /// The settings the window was last configured from.
     applied: Option<crate::settings::window::WindowSettings>,
-    /// M7d: the display live rate the `liveTokenRate` / custom tray reads.
-    live_rate: crate::floating_bubble::content::DisplayLiveRate,
+    /// The renderer's display live-rate trackers
+    /// (`observeDisplayLiveTokenRates`): shared by the tray, the floating
+    /// bubble and the notch's custom layout.
+    live_rate: std::cell::RefCell<crate::live_rate::ScopedRates>,
     _tasks: Vec<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl TokenMonitor {
     /// The display live rates (`displayLiveTokenRateSamples()`).
+    /// Observing first is idempotent: unchanged counters keep the sample.
     pub(crate) fn display_live_rates(&self, now_ms: i64) -> crate::native::tray_layout::LiveRates {
-        self.native.live_rate.samples(now_ms)
+        let input = self.live_rate_input(now_ms);
+        let items = self.display_live_rate_items();
+        let mut rates = self.native.live_rate.borrow_mut();
+        rates.observe(&input, &items, now_ms);
+        rates.samples(input.hub_mode, now_ms)
     }
 
     pub(crate) fn native_utility_hovered(&self) -> bool {
@@ -118,7 +125,13 @@ impl TokenMonitor {
         let task = cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
-                if this.update(cx, |this, cx| this.update_tray(cx)).is_err() {
+                let tick = this.update(cx, |this, cx| {
+                    this.update_tray(cx);
+                    this.tick_live_rates(cx);
+                    this.tick_auto_export(cx);
+                    this.tick_discord_rpc();
+                });
+                if tick.is_err() {
                     break;
                 }
             }
@@ -463,6 +476,11 @@ impl TokenMonitor {
     /// The footer's Refresh button / the tray's Refresh now
     /// (`refreshStats({ force: true })`).
     pub(crate) fn refresh_now(&mut self, cx: &mut Context<Self>) {
+        // M8d: the Status view's refresh re-checks the status pages.
+        if self.view == crate::views::View::Status && !self.settings_open {
+            self.refresh_status_view_manually(cx);
+            return;
+        }
         if let Some(collector) = &self.collector {
             collector.refresh(false);
         }
@@ -489,7 +507,7 @@ impl TokenMonitor {
         };
         let text = tray_text::format_tray_text(&stats, &mode, &options);
         let now = chrono::Utc::now().timestamp_millis();
-        self.native.live_rate.observe(&self.summary, now);
+        let live = self.display_live_rates(now);
         let (key, compose): (String, Box<dyn Fn() -> Option<tiny_skia::Pixmap>>) =
             if matches!(mode.as_str(), "liveTokenRate" | "custom" | "limitsAllSessions") {
                 // M7d: `trayDataUrlForMode(mode, 44, colors, { trayInk: true })`.
@@ -499,7 +517,7 @@ impl TokenMonitor {
                     w.show_tray_provider_badge,
                     &stats,
                     &options,
-                    self.native.live_rate.samples(now),
+                    live,
                     now,
                 );
                 let key =

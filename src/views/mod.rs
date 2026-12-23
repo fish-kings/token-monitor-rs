@@ -8,6 +8,7 @@ pub mod limits;
 pub mod models;
 pub mod projects;
 pub mod sessions;
+pub mod status;
 pub mod tools;
 pub mod trends;
 
@@ -29,10 +30,12 @@ pub enum View {
     Limits,
     Trends,
     Subscriptions,
+    /// M8d: official service status pages.
+    Status,
 }
 
 impl View {
-    pub const ALL: [View; 9] = [
+    pub const ALL: [View; 10] = [
         View::Home,
         View::Tools,
         View::Models,
@@ -42,6 +45,7 @@ impl View {
         View::Limits,
         View::Trends,
         View::Subscriptions,
+        View::Status,
     ];
 
     pub fn label(self) -> &'static str {
@@ -55,6 +59,7 @@ impl View {
             View::Limits => "Limits",
             View::Trends => "Trends",
             View::Subscriptions => "Subscriptions",
+            View::Status => "Status",
         }
     }
 
@@ -69,6 +74,7 @@ impl View {
             View::Limits => ui_icon("views", "limits"),
             View::Trends => ui_icon("views", "trends"),
             View::Subscriptions => ui_icon("settings", "subscriptions"),
+            View::Status => ui_icon("views", "status"),
         }
     }
 
@@ -81,7 +87,8 @@ impl View {
             | View::Projects
             | View::Devices
             | View::Limits
-            | View::Trends => None,
+            | View::Trends
+            | View::Status => None,
             View::Subscriptions => Some("M8"),
         }
     }
@@ -103,13 +110,14 @@ impl TokenMonitor {
             View::Trends => self.render_trends(cx),
             View::Limits => self.render_limits(cx),
             View::Subscriptions => self.render_placeholder(self.view).into_any_element(),
+            View::Status => self.render_status(cx),
         }
     }
 
     /// `fixedPeriodMessageKey`: why the selected range cannot be shown in
     /// this view (Limits and Subscriptions read nothing from the range).
     pub(crate) fn period_message_key(&self) -> Option<&'static str> {
-        if matches!(self.view, View::Limits | View::Subscriptions) {
+        if matches!(self.view, View::Limits | View::Subscriptions | View::Status) {
             return None;
         }
         match self.range_source() {

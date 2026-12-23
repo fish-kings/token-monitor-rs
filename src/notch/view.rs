@@ -1213,8 +1213,15 @@ impl Panel<'_> {
     fn status(&self, refresh: bool, refreshing: bool) -> Div {
         let ink = self.ink;
         let rate = self.data.panel.live_rate;
-        let idle = rate.is_none();
+        let idle = rate.rate.is_none() || rate.idle;
+        let unit = t(if rate.burn { "edgeDock.rate.burnUnit" } else { "edgeDock.rate.speedUnit" });
         let state = self.state.clone();
+        let toggle = self.state.clone();
+        // `.notch-rate-probe`: the widest compact readings reserve the
+        // value's width, so ordinary changes don't squeeze the tabs.
+        let probes = [0.01, 0.99, 999., 9999., 88888., 99999., 999999., 9999999., 99999999., 999999999.]
+            .into_iter()
+            .map(|v| div().h(px(0.)).overflow_hidden().invisible().child(rate_text(v)));
         div()
             .flex()
             .items_center()
@@ -1223,10 +1230,16 @@ impl Panel<'_> {
             .text_color(ink.muted)
             .whitespace_nowrap()
             .child(
+                // `.notch-rate`: a button that toggles tok/s ↔ TPM.
                 div()
+                    .id("notch-rate")
+                    .test_support()
+                    .cursor_pointer()
                     .flex()
                     .items_center()
                     .gap(self.px(6.))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(move |_, _, cx| toggle.update(cx, |s, cx| s.toggle_rate_mode(cx)))
                     .child(
                         svg().path(crate::assets::ui_icon("actions", "zap")).size(self.px(12.)).text_color(if idle {
                             ink.faint
@@ -1236,10 +1249,16 @@ impl Panel<'_> {
                     )
                     .child(
                         div()
-                            .text_color(if idle { ink.muted } else { ink.text })
-                            .child(rate.map_or("—".into(), rate_text)),
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .text_color(if idle { ink.muted } else { ink.text })
+                                    .child(rate.rate.map_or("—".into(), rate_text)),
+                            )
+                            .children(probes),
                     )
-                    .child(div().child(t("edgeDock.rate.speedUnit"))),
+                    .child(div().child(unit)),
             )
             .when(refresh, |el| {
                 el.child(div().w(px(1.)).h(self.px(12.)).bg(ink.rule())).child(

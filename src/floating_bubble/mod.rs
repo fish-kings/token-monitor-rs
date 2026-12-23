@@ -129,7 +129,6 @@ pub struct FloatingBubble {
     expanded_layer: (f64, bool),
     /// `devicePixelRatio` (generated images are drawn at 24px × this).
     scale: f32,
-    live_rate: content::DisplayLiveRate,
     _content_tick: Task<()>,
     pub drag: Option<Drag>,
     /// `suppressHoverRevealUntilReentry`
@@ -196,7 +195,6 @@ impl FloatingBubble {
             behavior: String::new(),
             expanded_layer: (0.0, false),
             scale: window.scale_factor(),
-            live_rate: content::DisplayLiveRate::default(),
             _content_tick: content_tick,
             drag: None,
             suppress_hover_reveal: false,
@@ -218,7 +216,6 @@ impl FloatingBubble {
         let (usable, hover, behavior, content) = {
             let m = monitor.read(cx);
             let s = &m.settings;
-            self.live_rate.observe(&m.summary, now);
             let usable = geometry::can_use_floating_bubble(
                 s.floating_bubble.enabled,
                 s.window.tray_mode,
@@ -244,7 +241,7 @@ impl FloatingBubble {
     }
 
     fn compose(&self, m: &TokenMonitor, now: i64) -> BubbleContent {
-        content::bubble_content(m, self.scale, self.live_rate.samples(now), now)
+        content::bubble_content(m, self.scale, m.display_live_rates(now), now)
     }
 
     fn set_content(&mut self, content: BubbleContent, cx: &mut Context<Self>) {

@@ -100,11 +100,12 @@ pub struct DesktopLiveRates {
 impl DesktopLiveRates {
     pub fn project(&mut self, p: &Projection, now: i64) -> Projected {
         let mut requested: Vec<(String, Request)> = Vec::new();
-        let set = |requested: &mut Vec<(String, Request)>, key: String, request: Request| {
-            match requested.iter_mut().find(|(k, _)| *k == key) {
-                Some(slot) => slot.1 = request,
-                None => requested.push((key, request)),
-            }
+        let set = |requested: &mut Vec<(String, Request)>, key: String, request: Request| match requested
+            .iter_mut()
+            .find(|(k, _)| *k == key)
+        {
+            Some(slot) => slot.1 = request,
+            None => requested.push((key, request)),
         };
         let mut devices: Vec<String> = Vec::new();
         let mut local_scope: Option<String> = None;
@@ -123,18 +124,30 @@ impl DesktopLiveRates {
             local_scope = Some(local.source.clone());
             if p.dashboard_enabled {
                 all_scope = Some(all.source.clone());
-                set(&mut requested, all.source.clone(), Request { entries: all.entries.clone(), history_enabled: true });
+                set(
+                    &mut requested,
+                    all.source.clone(),
+                    Request { entries: all.entries.clone(), history_enabled: true },
+                );
                 for entry in &all.entries {
                     if !devices.contains(&entry.id) {
                         devices.push(entry.id.clone());
                     }
-                    set(&mut requested, entry.id.clone(), Request { entries: vec![entry.clone()], history_enabled: true });
+                    set(
+                        &mut requested,
+                        entry.id.clone(),
+                        Request { entries: vec![entry.clone()], history_enabled: true },
+                    );
                 }
                 // The fleet can filter out a stale local device. Keep the dock's selection.
                 if !devices.contains(&local.source) {
                     devices.push(local.source.clone());
                 }
-                set(&mut requested, local.source.clone(), Request { entries: local.entries.clone(), history_enabled: true });
+                set(
+                    &mut requested,
+                    local.source.clone(),
+                    Request { entries: local.entries.clone(), history_enabled: true },
+                );
             }
             if p.desktop != Demand::None {
                 let selection = if p.device_only { &local } else { &all };
@@ -149,9 +162,11 @@ impl DesktopLiveRates {
         }
 
         self.scopes.retain(|(key, _)| requested.iter().any(|(k, _)| k == key));
-        let local_device = p.stats.and_then(|s| s.get("devices")).and_then(Value::as_array).and_then(|list| {
-            list.iter().find(|d| d.get("deviceId").and_then(Value::as_str) == Some(p.device_id))
-        });
+        let local_device = p
+            .stats
+            .and_then(|s| s.get("devices"))
+            .and_then(Value::as_array)
+            .and_then(|list| list.iter().find(|d| d.get("deviceId").and_then(Value::as_str) == Some(p.device_id)));
         let collected_clients = match local_device.and_then(|d| d.get("trackedClients")).and_then(Value::as_array) {
             Some(list) => {
                 let mut names: Vec<String> = list
@@ -233,7 +248,7 @@ mod tests {
     fn icloud_shares_one_fleet_reading() {
         let mut d = DesktopLiveRates::default();
         let mut now = 1000;
-        let mut publish = |d: &mut DesktopLiveRates, local: i64, remote: i64, device_only: bool, now: i64| {
+        let publish = |d: &mut DesktopLiveRates, local: i64, remote: i64, device_only: bool, now: i64| {
             let stats = json!({ "devices": [
                 { "deviceId": "a", "stale": true, "periods": periods(local, now) },
                 { "deviceId": "b", "periods": periods(remote, now) }
@@ -289,7 +304,7 @@ mod tests {
     fn device_replacing_the_aggregate_starts_fresh() {
         let mut d = DesktopLiveRates::default();
         let mut now = 1000;
-        let mut publish = |d: &mut DesktopLiveRates, output: i64, has_device: bool, now: i64| {
+        let publish = |d: &mut DesktopLiveRates, output: i64, has_device: bool, now: i64| {
             let current = periods(output, now);
             let devices = if has_device { json!([{ "deviceId": "a", "periods": current }]) } else { json!([]) };
             d.project(&proj(&json!({ "periods": current, "devices": devices })), now).desktop
@@ -324,6 +339,9 @@ mod tests {
         let reset = d.project(&proj(&json!({ "periods": periods(5, 100) })), 4000);
         assert_eq!(reset.desktop, Reading::default());
         assert_eq!(reset.expires_at, None);
-        assert_eq!(d.project(&proj(&json!({ "periods": periods(25, 1100) })), 5000).desktop.sample.unwrap().speed, 20.0);
+        assert_eq!(
+            d.project(&proj(&json!({ "periods": periods(25, 1100) })), 5000).desktop.sample.unwrap().speed,
+            20.0
+        );
     }
 }

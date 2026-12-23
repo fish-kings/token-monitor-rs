@@ -14,7 +14,9 @@
 //! and [`TokenMonitor::render_dashboard_subscriptions`]; the Live Velocity
 //! card reads [`TokenMonitor::dashboard_live_rate`] (M8d live rate).
 
+mod drawer;
 pub mod model;
+mod motion;
 mod overview;
 mod panel;
 pub mod settings;
@@ -74,14 +76,26 @@ pub const RANGES: [&str; 5] = ["7", "30", "90", "365", "all"];
 pub enum Drawer {
     /// A tool or model attribution row.
     Attribution { kind: Axis, id: String },
-    /// A session row (its `Period.sessions` key).
-    Session { key: String },
-    /// A workspace row.
-    Workspace { key: String },
+    /// A session row (its `Period.sessions` key). `back` is the group it
+    /// was opened from and the member's index (`returnToGroup`,
+    /// `memberIndex`).
+    Session { key: String, back: Option<(String, usize)> },
+    /// A workspace row and its breakdown axis (`workspaceAxis`).
+    Workspace { key: String, axis: Axis },
     /// A device row.
     Machine { id: String },
     /// A Daily Breakdown day.
     Day { date: String, axis: Axis },
+}
+
+impl Drawer {
+    pub fn session(key: impl Into<String>) -> Self {
+        Drawer::Session { key: key.into(), back: None }
+    }
+
+    pub fn workspace(key: impl Into<String>) -> Self {
+        Drawer::Workspace { key: key.into(), axis: Axis::Client }
+    }
 }
 
 /// `#dashTooltip` content: a head, `.tt-row`s (dot, name, value) and
@@ -133,6 +147,8 @@ pub struct DashboardState {
     pub hover_at: Point<Pixels>,
     /// The topology node under the pointer (`applyTopologyFocus`).
     pub topology_focus: Option<String>,
+    /// Each topology column's scroll offset (devices, workspaces, sessions).
+    pub topology_scroll: [f32; 3],
     /// The Live Flow canvas width of the last frame (card layout).
     pub topology_width: std::rc::Rc<std::cell::Cell<f32>>,
     /// The Trends chart's width and left edge of the last frame.
@@ -150,6 +166,14 @@ pub struct DashboardState {
     pub flow_epoch: std::time::Instant,
     /// The refresh button's feedback (`setRefreshBtnState`).
     pub refreshing_until: Option<std::time::Instant>,
+    /// Focus for each quota-order handle (keyboard reorder).
+    pub quota_handle_focus: std::collections::HashMap<String, FocusHandle>,
+    /// The drawer body's scroll, and the group's offset to return to
+    /// (`groupScrollTop`).
+    pub drawer_scroll: ScrollHandle,
+    pub drawer_group_scroll: Point<Pixels>,
+    /// `renderedFixedCalendar`: the range period and local day last drawn.
+    pub rendered_calendar: Option<(PeriodKind, String)>,
 }
 
 impl Default for DashboardState {
@@ -182,6 +206,7 @@ impl Default for DashboardState {
             hover: None,
             hover_at: Point::default(),
             topology_focus: None,
+            topology_scroll: [0.; 3],
             topology_width: std::rc::Rc::new(std::cell::Cell::new(0.)),
             chart_width: std::rc::Rc::new(std::cell::Cell::new(0.)),
             chart_origin: std::rc::Rc::new(std::cell::Cell::new(px(0.))),
@@ -191,6 +216,10 @@ impl Default for DashboardState {
             motion_started: None,
             flow_epoch: std::time::Instant::now(),
             refreshing_until: None,
+            quota_handle_focus: Default::default(),
+            drawer_scroll: ScrollHandle::new(),
+            drawer_group_scroll: Point::default(),
+            rendered_calendar: None,
         }
     }
 }
@@ -296,6 +325,8 @@ impl TokenMonitor {
         self.settings_open = false;
         self.dashboard.open = true;
         self.dashboard.motion_started = Some(std::time::Instant::now());
+        // `state.motion = 'entry'`: bars, rows and the heatmap play in.
+        motion::reset_all();
         self.dashboard.flow_epoch = std::time::Instant::now();
         // `populatePeriodSelect`: the current selection when visible, else
         // the default usage range or the first tab.
@@ -384,7 +415,7 @@ impl TokenMonitor {
     /// until it lands there is no sample and the card shows its waiting
     /// state like upstream before the first sample.
     pub(crate) fn dashboard_live_rate(&self) -> Option<model_velocity::Velocity> {
-        None
+        self.dashboard_live_velocity(self.dashboard.rate_burn)
     }
 
     /// The 3D stage view (`activitySkyline3d.js`, M8b). Empty until that
@@ -402,6 +433,7 @@ impl TokenMonitor {
     /// `#dashShell`
     pub(crate) fn render_dashboard(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         self.ensure_demo_history();
+        motion::prune();
         let header = self.render_dashboard_header(window, cx);
         let pane = match self.dashboard.tab {
             Tab::Activity => self.render_dashboard_overview(window, cx),
@@ -437,7 +469,7 @@ impl TokenMonitor {
             .child(header)
             .child(
                 // `.dash-stage`: the scrolling column.
-                div().id("dash-stage").flex_1().min_h_0().overflow_y_scroll().child(
+                div().id("dash-stage").test_support().flex_1().min_h_0().overflow_y_scroll().child(
                     // `.dash-pane`
                     div()
                         .w_full()
@@ -449,6 +481,8 @@ impl TokenMonitor {
                         .pb(px(24.))
                         .max_w(px(1380.))
                         .mx_auto()
+                        // `animateSectionReveal` on the first render of a tab.
+                        .opacity(motion::reveal(self.dashboard.tab.id()))
                         .child(pane),
                 ),
             )
@@ -500,6 +534,7 @@ impl TokenMonitor {
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         if this.dashboard.tab != tab {
                             this.dashboard.tab = tab;
+                            motion::reset("reveal:");
                             this.dashboard.hover = None;
                             this.dashboard.drawer = None;
                             this.dashboard.motion_started = Some(std::time::Instant::now());

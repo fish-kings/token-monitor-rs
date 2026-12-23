@@ -306,3 +306,18 @@ fn all_time_sessions_merge_month_then_local() {
     assert_eq!(merged["codex:a"]["totalTokens"], 50);
     assert_eq!(merged_local_all_time_sessions(&periods, None)["codex:a"]["totalTokens"], 5);
 }
+
+#[test]
+fn device_view_record_keeps_token_components() {
+    let row = json!({ "deviceId": "mac", "periods": { "today": {
+        "totalTokens": 100, "costUsd": 1.5, "inputTokens": 70, "cacheReadTokens": 40, "cacheWriteTokens": 5,
+        "outputTokens": 30, "capabilities": { "tokenComponents": true }
+    }, "month": { "totalTokens": 9 } } });
+    let today = device_view_record(&row, "today").period;
+    assert_eq!(today.input_tokens, Some(70));
+    assert_eq!((today.cache_read_tokens, today.cache_write_tokens, today.output_tokens), (40, 5, 30));
+    assert!(today.token_components && today.has_token_components());
+    let month = device_view_record(&row, "month").period;
+    assert_eq!(month.input_tokens, None);
+    assert!(!month.has_token_components());
+}

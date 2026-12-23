@@ -1,6 +1,7 @@
 //! General section (`#generalSettingsDetails`). Only the Preferences card's
-//! language picker and start at login are ported: app updates, Discord, proxy
-//! and About belong to later milestones.
+//! language picker and start at login are ported here; app updates and the
+//! Integrations card (Discord) come from their own modules. Proxy and About
+//! belong to later milestones.
 
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -45,6 +46,8 @@ impl TokenMonitor {
             )
             // `.app-update-settings` (`src/updater/settings_panel.rs`).
             .child(self.render_app_update_card(cx))
+            // M8d: Integrations (`src/discord_rpc/`).
+            .child(self.render_integrations_card(cx).mt(px(10.)))
     }
 
     /// `#startupGroup`: disabled (with its "packaged builds" note) where no

@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::*;
 
-use super::cells::{CellInputs, DockCell, LiveRate, build_cells};
+use super::cells::{CellInputs, DockCell, build_cells};
 use super::controller::{DockController, Dropped, Haptic, RailPaint, Surface};
 use super::geometry::{Point as DockPoint, Rect};
 use super::history::{HOVER_MS, InlineHistory};
@@ -39,6 +39,8 @@ pub enum DockEvent {
     Dropped(Dropped),
     /// `onRefreshLimits` (the refresh button).
     Refresh,
+    /// `onToggleRateMode` (the live-rate card's figure).
+    ToggleRateMode,
 }
 /// One window's pending frame / alpha / click-through change.
 type NativeOp = (NativeWindow, Option<Rect>, Option<f64>, Option<bool>);
@@ -70,9 +72,6 @@ pub struct EdgeDock {
     docks: Vec<Entity<DockState>>,
     settings: Option<EdgeDockSettings>,
     cells: Rc<Vec<DockCell>>,
-    live_rate: LiveRate,
-    /// Today's timed counters last fed to the live-rate tracker.
-    rate_seen: (u64, u64),
     /// The material last pushed to the docks (`glass`, shaped-glass options).
     material: Option<(bool, Option<DockGlass>)>,
     _observe: Subscription,
@@ -101,8 +100,6 @@ impl EdgeDock {
             docks: Vec::new(),
             settings: None,
             cells: Rc::new(Vec::new()),
-            live_rate: LiveRate::default(),
-            rate_seen: (0, 0),
             material: None,
             _observe: observe,
             _clock: clock,
@@ -116,12 +113,8 @@ impl EdgeDock {
         let now = chrono::Utc::now().timestamp_millis();
         let (settings, cells, show_used, glass, liquid, source) = {
             let m = monitor.read(cx);
-            let today = m.summary.period(tm_core::PeriodKind::Today);
-            let counters = (today.timed_output_tokens, today.timed_duration_ms);
-            if counters != self.rate_seen {
-                self.rate_seen = counters;
-                self.live_rate.observe(&m.summary, now);
-            }
+            // `desktopLiveRate`: the shared desktop projection.
+            let rate = m.desktop_live_rate(now);
             let s = &m.settings;
             // The shared aggregate when it carries limits, else this machine's.
             let limits = Some(m.displayed_limits()).filter(|l| !l.providers.is_empty()).unwrap_or(&m.limits.summary);
@@ -133,7 +126,9 @@ impl EdgeDock {
                 show_used: s.show_limit_used,
                 now_ms: now,
                 utc_offset_secs: chrono::Local::now().offset().local_minus_utc(),
-                live_rate: self.live_rate.reading(now),
+                live_rate: rate.sample.as_ref(),
+                rate_burn: m.token_rate_burn(),
+                rate_history: &rate.history,
             };
             let own =
                 if cfg!(target_os = "windows") { &s.edge_dock.windows_backdrop } else { &s.edge_dock.mac_backdrop };
@@ -245,6 +240,11 @@ fn handle_event(monitor: &WeakEntity<TokenMonitor>, event: DockEvent, cx: &mut A
         DockEvent::Dropped(dropped) => dropped,
         DockEvent::Refresh => {
             monitor.update(cx, |m, _| m.refresh_limits()).ok();
+            return;
+        }
+        // `toggleDockRateMode()`
+        DockEvent::ToggleRateMode => {
+            monitor.update(cx, |m, cx| m.toggle_token_rate_mode(cx)).ok();
             return;
         }
     };
@@ -660,6 +660,11 @@ impl DockState {
         }
         self.apply(now);
         cx.notify();
+    }
+
+    /// `bridge.toggleRateMode()`
+    pub fn toggle_rate_mode(&mut self, cx: &mut Context<Self>) {
+        (self.on_event)(DockEvent::ToggleRateMode, cx);
     }
 
     pub fn click_peek(&mut self, cx: &mut Context<Self>) {

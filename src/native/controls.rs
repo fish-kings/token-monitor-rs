@@ -76,7 +76,8 @@ impl TokenMonitor {
 
     /// `.refresh-button`
     fn render_refresh_button(&self, cx: &mut Context<Self>) -> AnyElement {
-        let busy = self.limits.probing > 0;
+        let busy = self.limits.probing > 0
+            || (self.view == crate::views::View::Status && self.service_status_busy());
         div()
             .id("refresh-button")
             .test_support()
