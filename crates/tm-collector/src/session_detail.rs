@@ -6,11 +6,21 @@
 //! A transcript is read once, read-only, line by line; a record over 16 MiB
 //! fails the read (`line-too-large`) instead of dropping usage.
 //!
-//! Not ported in this pass: the CodeBuddy / WorkBuddy, OpenCode,
-//! Antigravity, DSH and Reasonix readers (`readCodebuddyExtensionSessionDetail`,
-//! `readOpenCodeSessionDetail`, `providers/antigravity|dsh|reasonix/
-//! sessionDetail.js`), the Codex Dots ledger fallback and the WSL home
-//! fallback; those sessions report "Transcript not found".
+//! Readers: Claude, Codex (rollout, else the Codex Dots ledger), Pi / OMP /
+//! Senpi, CodeBuddy / WorkBuddy (transcripts, else the CodeBuddy extension
+//! store: `readCodebuddyExtensionSessionDetail`), OpenCode
+//! (`readOpenCodeSessionDetail`), Antigravity and DSH
+//! (`providers/antigravity|dsh/sessionDetail.js`), with the Windows WSL home
+//! fallback of `sessionDetailResolver.js` (`resolveSessionDetailForPlatform`).
+//!
+//! Not ported: `providers/reasonix/sessionDetail.js`. Its only entry point is
+//! a Reasonix native session row (`sessionRowDetailAvailable` needs the
+//! per-session `sessionDetailAvailable` flag and `reasonixSessionRef` from
+//! `listReasonixSessions`, `renderer/app.js:3650`), which the rewrite does
+//! not collect, so no row can open it.
+
+// Per-file caches keyed by fingerprint use nested tuple maps.
+#![allow(clippy::type_complexity)]
 
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
@@ -39,6 +49,18 @@ impl Tokens {
         Tokens { input, output, cache_read, cache_write, reasoning, total: input + output + cache_read + cache_write }
     }
 
+    /// Buddy usage counts reasoning additively (`buddyUsageTokens`).
+    fn buddy(t: &crate::session_metadata::buddy::BuddyTokens) -> Self {
+        Tokens {
+            input: t.input,
+            output: t.output,
+            cache_read: t.cache_read,
+            cache_write: t.cache_write,
+            reasoning: t.reasoning,
+            total: t.total,
+        }
+    }
+
     fn add(&mut self, other: &Tokens) {
         self.input += other.input;
         self.output += other.output;
@@ -65,6 +87,9 @@ pub struct Turn {
     pub tokens_available: bool,
     pub tools: Vec<String>,
     pub cost: f64,
+    /// The request's model (Codex Dots ledger rows).
+    pub model: String,
+    pub unpriced: u64,
 }
 
 /// One prompt and the replies it produced.
@@ -78,6 +103,7 @@ pub struct Exchange {
     pub tokens: Tokens,
     pub tokens_available: bool,
     pub cost: f64,
+    pub unpriced: u64,
     pub turns: Vec<Turn>,
 }
 
@@ -493,6 +519,7 @@ fn parse_pi(lines: &[Value]) -> Vec<Event> {
             tokens_available: true,
             tools: uniq(tools),
             cost: fnum(u.get("cost").and_then(|c| c.get("total"))),
+            ..Default::default()
         }));
     }
     events
@@ -505,6 +532,7 @@ fn finalize(ex: &mut Exchange) {
     ex.turn_count = ex.turns.iter().filter(|t| t.kind.as_deref().is_none_or(|k| !NON_REPLY.contains(&k))).count();
     ex.tools = uniq(ex.turns.iter().flat_map(|t| t.tools.clone()).collect());
     ex.tokens_available = ex.turns.iter().all(|t| t.tokens_available);
+    ex.unpriced = ex.turns.iter().map(|t| t.unpriced).sum();
 }
 
 fn new_exchange(prompt: &str, timestamp: &str) -> Exchange {
@@ -671,6 +699,16 @@ pub fn resolve_session_file(roots: &Roots, home: &Path, client: &str, id: &str) 
         "pi" => find_timestamped(&home.join(".pi/agent/sessions"), id),
         "omp" => find_timestamped(&home.join(".omp/agent/sessions"), id),
         "senpi" => find_timestamped(&home.join(".senpi/agent/sessions"), id),
+        "codebuddy" => {
+            let ids: HashSet<String> = [id.to_string()].into_iter().collect();
+            crate::session_metadata::common::find_session_files(&home.join(".codebuddy/projects"), &ids).remove(id)
+        }
+        "workbuddy" => {
+            [home.join(".workbuddy/projects"), home.join(".workbuddy-ai/projects")].into_iter().find_map(|root| {
+                let ids: HashSet<String> = [id.to_string()].into_iter().collect();
+                crate::session_metadata::common::find_session_files(&root, &ids).remove(id)
+            })
+        }
         _ => None,
     }
 }
@@ -699,6 +737,16 @@ fn find_codex_by_name(codex_home: &Path, id: &str) -> Option<PathBuf> {
     None
 }
 
+/// What a detail read needs beside the session.
+pub struct DetailEnv<'a> {
+    pub roots: &'a Roots,
+    pub home: &'a Path,
+    /// The app data directory (the Codex Dots ledger).
+    pub data_dir: Option<&'a Path>,
+    /// Per-model rates for Codex Dots requests (`priceLocalSessionDetail`).
+    pub price: Option<&'a dyn Fn(&str) -> Option<crate::codex_dots::Rates>>,
+}
+
 /// `readSessionDetail`
 pub fn read_session_detail(
     roots: &Roots,
@@ -708,10 +756,485 @@ pub fn read_session_detail(
     period: &DetailPeriod,
     session_cost: f64,
 ) -> SessionDetail {
-    let Some(path) = resolve_session_file(roots, home, client, session_id) else {
+    let env = DetailEnv { roots, home, data_dir: None, price: None };
+    read_session_detail_with(&env, client, session_id, period, session_cost)
+}
+
+/// `WSL_FALLBACK_CLIENTS`
+const WSL_FALLBACK_CLIENTS: [&str; 9] =
+    ["antigravity", "claude", "codebuddy", "codex", "dsh", "omp", "pi", "senpi", "workbuddy"];
+
+/// `resolveSessionDetailForPlatform`: the native home, then (Windows) every
+/// running WSL distro's home holding client data, with no host env roots.
+pub fn read_session_detail_with(
+    env: &DetailEnv<'_>,
+    client: &str,
+    session_id: &str,
+    period: &DetailPeriod,
+    session_cost: f64,
+) -> SessionDetail {
+    let native = read_one(env, client, session_id, period, session_cost);
+    if native.found || native.error.is_some() || !cfg!(windows) || !WSL_FALLBACK_CLIENTS.contains(&client) {
+        return native;
+    }
+    wsl_fallback(env, client, session_id, period, session_cost).unwrap_or(native)
+}
+
+#[cfg(windows)]
+fn wsl_fallback(
+    env: &DetailEnv<'_>,
+    client: &str,
+    id: &str,
+    period: &DetailPeriod,
+    cost: f64,
+) -> Option<SessionDetail> {
+    let host = crate::wsl::RealHost::default();
+    for home in crate::wsl::wsl_usage_homes(&host) {
+        let home = PathBuf::from(home);
+        if home == env.home {
+            continue;
+        }
+        let roots =
+            Roots { codex_home: home.join(".codex"), claude_config: home.join(".claude"), t3_home: home.join(".t3") };
+        let scoped = DetailEnv { roots: &roots, home: &home, data_dir: None, price: None };
+        let detail = read_one(&scoped, client, id, period, cost);
+        if detail.found || detail.error.is_some() {
+            return Some(detail);
+        }
+    }
+    None
+}
+
+#[cfg(not(windows))]
+fn wsl_fallback(_: &DetailEnv<'_>, _: &str, _: &str, _: &DetailPeriod, _: f64) -> Option<SessionDetail> {
+    None
+}
+
+fn now_day() -> (i32, u32, u32) {
+    let now = Local::now();
+    (now.year(), now.month(), now.day())
+}
+
+fn iso_from_ms(ms: i64) -> String {
+    if ms <= 0 {
+        return String::new();
+    }
+    chrono::DateTime::from_timestamp_millis(ms)
+        .map(|d| d.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+        .unwrap_or_default()
+}
+
+/// A finished detail: grouped, filtered and costed.
+fn finish(events: Vec<Event>, period: &DetailPeriod, session_cost: f64, real_cost: bool) -> SessionDetail {
+    let mut exchanges = filter_by_period(group_events(events), period, now_day());
+    if real_cost {
+        for ex in &mut exchanges {
+            ex.cost = ex.turns.iter().map(|t| t.cost).sum();
+        }
+    } else {
+        distribute_cost(&mut exchanges, session_cost);
+    }
+    SessionDetail { found: true, exchanges, ..Default::default() }
+}
+
+fn read_one(env: &DetailEnv<'_>, client: &str, id: &str, period: &DetailPeriod, session_cost: f64) -> SessionDetail {
+    match client {
+        "opencode" => return read_opencode(env.home, id, period),
+        "antigravity" => return read_antigravity(env, id, period, session_cost),
+        "dsh" => return read_dsh(env.home, id, period, session_cost),
+        _ => {}
+    }
+    if !is_safe_session_id(id) {
+        return SessionDetail::default();
+    }
+    match resolve_session_file(env.roots, env.home, client, id) {
+        Some(path) => read_session_detail_file(&path, client, period, session_cost),
+        None if client == "codebuddy" => read_codebuddy_extension(env.home, id, period, session_cost),
+        None if client == "codex" => read_codex_dots(env, id, period).unwrap_or_default(),
+        None => SessionDetail::default(),
+    }
+}
+
+/// `readCodebuddyExtensionSessionDetail`: the request's user messages are
+/// the prompts, its own usage the single turn.
+fn read_codebuddy_extension(home: &Path, id: &str, period: &DetailPeriod, session_cost: f64) -> SessionDetail {
+    let ids: HashSet<String> = [id.to_string()].into_iter().collect();
+    let Some(session) = crate::session_metadata::buddy::find_extension_sessions(home, &ids).remove(id) else {
         return SessionDetail::default();
     };
-    read_session_detail_file(&path, client, period, session_cost)
+    let mut events = Vec::new();
+    for entry in session.entries.iter().filter(|e| e.role == "user") {
+        let prompt = clean_prompt_text(if entry.display_text.is_empty() { &entry.text } else { &entry.display_text });
+        if !prompt.is_empty() {
+            events.push(Event::Prompt { timestamp: buddy_timestamp(entry.created_at.as_ref()), text: prompt });
+        }
+    }
+    let tokens = crate::session_metadata::buddy::buddy_usage_tokens(session.usage.as_ref());
+    let timestamp = Some(buddy_timestamp(session.started_at.as_ref())).filter(|s| !s.is_empty()).unwrap_or_else(|| {
+        session.entries.iter().map(|e| buddy_timestamp(e.created_at.as_ref())).max().unwrap_or_default()
+    });
+    events.push(Event::Turn(Turn {
+        timestamp,
+        tokens: tokens.as_ref().map(Tokens::buddy).unwrap_or_default(),
+        tokens_available: tokens.is_some(),
+        ..Default::default()
+    }));
+    finish(events, period, session_cost, false)
+}
+
+/// `codebuddyTimestamp`: epoch ms or ISO → ISO.
+fn buddy_timestamp(value: Option<&Value>) -> String {
+    match value {
+        Some(Value::Number(n)) => iso_from_ms(n.as_f64().unwrap_or(0.0) as i64),
+        Some(Value::String(s)) => match s.trim().parse::<f64>() {
+            Ok(ms) if ms > 0.0 => iso_from_ms(ms as i64),
+            _ => crate::session_metadata::common::iso_ms(s).map(iso_from_ms).unwrap_or_default(),
+        },
+        _ => String::new(),
+    }
+}
+
+/// `parseCodebuddyTranscriptLines`: one turn per response `messageId`
+/// (usage on the call or the message), ungrouped calls riding the next turn.
+fn parse_codebuddy(lines: &[Value]) -> Vec<Event> {
+    use crate::session_metadata::buddy::{is_user_prompt_record, message_id_of, usage_tokens, user_prompt_text};
+    let mut events: Vec<Event> = Vec::new();
+    let mut turns: HashMap<String, usize> = HashMap::new();
+    let mut pending: Vec<String> = Vec::new();
+    for entry in lines {
+        if is_user_prompt_record(entry) {
+            pending.clear();
+            events.push(Event::Prompt {
+                timestamp: buddy_timestamp(entry.get("timestamp")),
+                text: user_prompt_text(entry),
+            });
+            continue;
+        }
+        let kind = entry.get("type").and_then(Value::as_str).unwrap_or("");
+        let response = kind == "function_call"
+            || (kind == "message" && entry.get("role").and_then(Value::as_str) == Some("assistant"));
+        if !response {
+            continue;
+        }
+        let tool =
+            || entry.get("name").or_else(|| entry.get("tool_name")).and_then(Value::as_str).unwrap_or("").to_string();
+        let message_id = message_id_of(entry);
+        let usage = usage_tokens(entry);
+        if message_id.is_empty() {
+            if let Some(u) = usage {
+                let mut tools = std::mem::take(&mut pending);
+                if kind == "function_call" {
+                    tools.push(tool());
+                }
+                events.push(Event::Turn(Turn {
+                    timestamp: buddy_timestamp(entry.get("timestamp")),
+                    tokens: Tokens::buddy(&u),
+                    tokens_available: true,
+                    tools: uniq(tools),
+                    ..Default::default()
+                }));
+            } else if kind == "function_call" && !tool().is_empty() {
+                pending.push(tool());
+            }
+            continue;
+        }
+        let index = *turns.entry(message_id).or_insert_with(|| {
+            events.push(Event::Turn(Turn::default()));
+            events.len() - 1
+        });
+        let Event::Turn(turn) = &mut events[index] else { continue };
+        if turn.timestamp.is_empty() {
+            turn.timestamp = buddy_timestamp(entry.get("timestamp"));
+        }
+        if kind == "function_call" && !tool().is_empty() {
+            turn.tools.push(tool());
+        }
+        if let Some(u) = usage
+            && (!turn.tokens_available || u.total >= turn.tokens.total)
+        {
+            turn.tokens = Tokens::buddy(&u);
+            turn.tokens_available = true;
+            let ts = buddy_timestamp(entry.get("timestamp"));
+            if !ts.is_empty() {
+                turn.timestamp = ts;
+            }
+        }
+    }
+    events
+}
+
+/// `readOpenCodeSessionDetail`: OpenCode's real per-message costs.
+fn read_opencode(home: &Path, id: &str, period: &DetailPeriod) -> SessionDetail {
+    use crate::session_metadata::opencode::{OpenCodeEvent, read_session_events};
+    let (found, events, _) = read_session_events(home, id);
+    if !found {
+        return SessionDetail::default();
+    }
+    let events = events
+        .into_iter()
+        .map(|e| match e {
+            OpenCodeEvent::Prompt { timestamp_ms, text } => {
+                Event::Prompt { timestamp: iso_from_ms(timestamp_ms), text }
+            }
+            OpenCodeEvent::Turn {
+                timestamp_ms,
+                kind,
+                tokens: [input, output, reasoning, cache_read, cache_write],
+                tools,
+                cost,
+            } => Event::Turn(Turn {
+                kind,
+                timestamp: iso_from_ms(timestamp_ms),
+                tokens: Tokens::new(input, output, cache_read, cache_write, reasoning),
+                tokens_available: true,
+                tools,
+                cost,
+                ..Default::default()
+            }),
+        })
+        .collect();
+    finish(events, period, 0.0, true)
+}
+
+/// Antigravity: decoded conversation steps; the session subtotal split by
+/// tokens; no token data at all reads as unavailable.
+fn read_antigravity(env: &DetailEnv<'_>, id: &str, period: &DetailPeriod, session_cost: f64) -> SessionDetail {
+    use crate::session_metadata::antigravity::{AgEvent, read_session_events};
+    let events = match read_session_events(env.home, &env.roots.t3_home, id) {
+        Ok(Some(events)) => events,
+        Ok(None) => return SessionDetail::default(),
+        Err(error) => return SessionDetail { error: Some(error), ..Default::default() },
+    };
+    let events = events
+        .into_iter()
+        .map(|e| match e {
+            AgEvent::Prompt { timestamp, text } => Event::Prompt { timestamp, text },
+            AgEvent::Turn { timestamp, usage_only, tokens: [i, o, cr, cw, r], tokens_available, .. } => {
+                Event::Turn(Turn {
+                    kind: usage_only.then(|| "usage".to_string()),
+                    timestamp,
+                    tokens: Tokens::new(i, o, cr, cw, r),
+                    tokens_available,
+                    ..Default::default()
+                })
+            }
+        })
+        .collect();
+    let mut detail = finish(events, period, session_cost, false);
+    detail.token_data_unavailable =
+        !detail.exchanges.is_empty() && detail.exchanges.iter().all(|e| e.tokens.total == 0);
+    detail
+}
+
+/// `parseDshDetailRecords`: typed user prompts, replies / attempts /
+/// compaction summaries with usage, a forked log's inherited prefix cut.
+fn parse_dsh(records: &[Value]) -> Vec<Event> {
+    let header_index = records.iter().position(|r| r.get("type").and_then(Value::as_str) == Some("session"));
+    let header = header_index.map(|i| &records[i]);
+    let legacy_seed = header.and_then(|h| h.get("seedLength")).filter(|v| !v.is_null()).and_then(Value::as_f64);
+    let needs_tagged = legacy_seed.is_none() && header.and_then(|h| h.get("isSeeded")) == Some(&Value::Bool(true));
+    let mut cut = legacy_seed;
+    if needs_tagged {
+        for r in records {
+            if r.get("type").and_then(Value::as_str) == Some("session/end-seed")
+                && r.get("data").and_then(|d| d.get("inherited")) == Some(&Value::Bool(true))
+                && let Some(seq) = r.get("seq").and_then(Value::as_f64)
+            {
+                cut = Some(seq);
+            }
+        }
+    }
+    let num = |v: Option<&Value>| v.and_then(Value::as_f64).filter(|f| f.is_finite()).unwrap_or(0.0).max(0.0) as u64;
+    let mut seen = HashSet::new();
+    let mut events = Vec::new();
+    for (i, record) in records.iter().enumerate() {
+        let kind = record.get("type").and_then(Value::as_str).unwrap_or("");
+        if kind == "session" {
+            continue;
+        }
+        let seq = record.get("seq").and_then(Value::as_f64);
+        let applies = header_index.is_some_and(|h| i > h);
+        if applies && needs_tagged && cut.is_none() {
+            continue;
+        }
+        if applies
+            && let (Some(c), Some(s)) = (cut, seq)
+            && s < c
+        {
+            continue;
+        }
+        let time = record.get("time").and_then(Value::as_f64).unwrap_or(0.0);
+        if time <= 0.0 {
+            continue;
+        }
+        let timestamp = iso_from_ms(time as i64);
+        let data = record.get("data");
+        if kind == "user/message" {
+            if data.and_then(|d| d.get("source")).and_then(|s| s.get("kind")).and_then(Value::as_str) != Some("user") {
+                continue;
+            }
+            let blocks: Vec<&Value> = data
+                .and_then(|d| d.get("content"))
+                .and_then(Value::as_array)
+                .map(|a| a.iter().collect())
+                .unwrap_or_default();
+            let text = blocks
+                .iter()
+                .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
+                .filter_map(|b| b.get("text").and_then(Value::as_str).map(str::trim))
+                .filter(|t| !t.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            let images = blocks.iter().filter(|b| b.get("type").and_then(Value::as_str) == Some("image")).count();
+            let marker = count_marker(images, "[image]", "images");
+            let prompt = [marker, text].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ");
+            if !prompt.is_empty() {
+                events.push(Event::Prompt { timestamp, text: prompt });
+            }
+        } else if matches!(kind, "assistant/message" | "assistant/attempt" | "compaction/summary") {
+            let summary = kind == "compaction/summary";
+            let attempt = kind == "assistant/attempt";
+            let usage = if !attempt && data.and_then(|d| d.get("usage")).is_some_and(|u| u.is_object()) {
+                data.and_then(|d| d.get("usage")).cloned()
+            } else {
+                data.and_then(|d| d.get("stream")).and_then(Value::as_array).and_then(|s| {
+                    s.iter()
+                        .rev()
+                        .find_map(|e| e.get("chunk").and_then(|c| c.get("usage")).filter(|u| u.is_object()).cloned())
+                })
+            };
+            let Some(u) = usage else { continue };
+            let tokens = Tokens::new(
+                num(u.get("inputTokens")),
+                num(u.get("outputTokens")),
+                num(u.get("cacheReadTokens")),
+                num(u.get("cacheWriteTokens")),
+                num(u.get("reasoningTokens")),
+            );
+            if tokens.total == 0 {
+                continue;
+            }
+            let message = data.and_then(|d| d.get("message"));
+            let source = message.and_then(|m| m.get("source"));
+            let message_id = message.and_then(|m| m.get("id")).and_then(Value::as_str).unwrap_or("").trim().to_string();
+            let identity = if !message_id.is_empty() {
+                format!("msg:{message_id}")
+            } else if let Some(s) = seq {
+                format!("seq:{s}")
+            } else {
+                format!("sid:{}", header.and_then(|h| h.get("id")).and_then(Value::as_str).unwrap_or(""))
+            };
+            let prefix = if summary {
+                format!("summary:{identity}")
+            } else if attempt {
+                format!("attempt:{identity}")
+            } else {
+                identity
+            };
+            let text_of = |k: &str| source.and_then(|s| s.get(k)).and_then(Value::as_str).unwrap_or("").to_string();
+            let dedup = format!(
+                "{prefix}:{time}:{}:{}:{}:{}:{}:{}:{}",
+                text_of("provider"),
+                text_of("model"),
+                tokens.input,
+                tokens.output,
+                tokens.cache_read,
+                tokens.cache_write,
+                tokens.reasoning
+            );
+            if !seen.insert(dedup) {
+                continue;
+            }
+            let tools = if summary {
+                Vec::new()
+            } else {
+                message
+                    .and_then(|m| m.get("content"))
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter(|b| b.get("type").and_then(Value::as_str) == Some("tool-call"))
+                    .filter_map(|b| b.get("name").and_then(Value::as_str).map(String::from))
+                    .collect()
+            };
+            events.push(Event::Turn(Turn {
+                kind: Some(
+                    if summary {
+                        "compaction-summary"
+                    } else if attempt {
+                        "assistant-attempt"
+                    } else {
+                        "reply"
+                    }
+                    .to_string(),
+                ),
+                timestamp,
+                tokens,
+                tokens_available: true,
+                tools,
+                ..Default::default()
+            }));
+        }
+    }
+    events
+}
+
+/// `readDshSessionDetail`
+fn read_dsh(home: &Path, id: &str, period: &DetailPeriod, session_cost: f64) -> SessionDetail {
+    use crate::session_metadata::dsh;
+    let root = dsh::sessions_root(home);
+    let Some(path) = dsh::index_sessions(&root).remove(id) else { return SessionDetail::default() };
+    match dsh::read_records(&path) {
+        Ok(records) => finish(parse_dsh(&records), period, session_cost, false),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => SessionDetail::default(),
+        Err(_) => SessionDetail { error: Some("read-failed"), ..Default::default() },
+    }
+}
+
+/// The Codex Dots fallback: a thread with no rollout but observed requests
+/// in the local ledger (`usageSource: codex-dots-local`), each request a
+/// model attempt, priced per model when rates are known, else unpriced.
+fn read_codex_dots(env: &DetailEnv<'_>, id: &str, period: &DetailPeriod) -> Option<SessionDetail> {
+    let dir = env.data_dir?;
+    let store = crate::codex_dots::LedgerStore::with_paths(dir.join(crate::codex_dots::FILE_NAME), None);
+    let rows: Vec<crate::codex_dots::LedgerRow> =
+        store.rows().ok()?.into_iter().filter(|r| r.thread_id == id && !r.native_backed).collect();
+    if rows.is_empty() {
+        return None;
+    }
+    let mut prices: HashMap<String, Option<crate::codex_dots::Rates>> = HashMap::new();
+    let events = rows
+        .iter()
+        .map(|r| {
+            let model = if r.model.is_empty() { "unknown".to_string() } else { r.model.to_lowercase() };
+            let rates = if model == "unknown" || prices.len() >= 16 && !prices.contains_key(&model) {
+                None
+            } else {
+                *prices.entry(model.clone()).or_insert_with(|| env.price.and_then(|p| p(&model)))
+            };
+            let (cost, unpriced) = crate::codex_dots::estimated_cost(&r.usage, rates.as_ref());
+            Event::Turn(Turn {
+                kind: Some("assistant-attempt".into()),
+                timestamp: r.observed_at.clone(),
+                tokens: Tokens::new(
+                    r.usage.input,
+                    r.usage.output,
+                    r.usage.cache_read,
+                    r.usage.cache_write,
+                    r.usage.reasoning,
+                ),
+                tokens_available: true,
+                tools: Vec::new(),
+                cost,
+                model,
+                unpriced,
+            })
+        })
+        .collect();
+    let mut detail = finish(events, period, 0.0, true);
+    detail.canonical_session_id = id.to_string();
+    Some(detail)
 }
 
 /// [`read_session_detail`] for a resolved transcript.
@@ -724,11 +1247,11 @@ pub fn read_session_detail_file(path: &Path, client: &str, period: &DetailPeriod
     let pi = matches!(client, "pi" | "omp" | "senpi");
     let (events, canonical) = match client {
         "codex" => parse_codex(&lines),
+        "codebuddy" | "workbuddy" => (parse_codebuddy(&lines), String::new()),
         _ if pi => (parse_pi(&lines), String::new()),
         _ => (parse_claude(&lines), String::new()),
     };
-    let now = Local::now();
-    let mut exchanges = filter_by_period(group_events(events), period, (now.year(), now.month(), now.day()));
+    let mut exchanges = filter_by_period(group_events(events), period, now_day());
     let reported: f64 = if pi { exchanges.iter().flat_map(|e| &e.turns).map(|t| t.cost).sum() } else { 0.0 };
     if reported > 0.0 {
         for ex in &mut exchanges {
@@ -770,6 +1293,7 @@ pub struct TurnRow {
     pub value: u64,
     pub tokens_available: bool,
     pub cost: f64,
+    pub unpriced: u64,
     pub tokens: Tokens,
     /// `formatToolList`
     pub tools: String,
@@ -785,6 +1309,7 @@ pub struct ExchangeRow {
     pub value: u64,
     pub tokens_available: bool,
     pub cost: f64,
+    pub unpriced: u64,
     pub start_ms: i64,
     pub turns: Vec<TurnRow>,
 }
@@ -843,6 +1368,7 @@ pub fn exchange_rows(detail: &SessionDetail, by_tokens: bool) -> Vec<ExchangeRow
                         value: t.tokens.total,
                         tokens_available: t.tokens_available,
                         cost: t.cost,
+                        unpriced: t.unpriced,
                         tokens: t.tokens,
                         tools: uniq(t.tools.clone()).join(" · "),
                     }
@@ -856,6 +1382,7 @@ pub fn exchange_rows(detail: &SessionDetail, by_tokens: bool) -> Vec<ExchangeRow
                 value: ex.tokens.total,
                 tokens_available: ex.tokens_available,
                 cost: ex.cost,
+                unpriced: ex.unpriced,
                 start_ms: time_ms(&ex.started_at),
                 turns: turn_rows,
             }
@@ -970,5 +1497,66 @@ mod tests {
         assert_eq!(rows[0].turns[1].label, "Compaction summary");
         assert_eq!(find_timestamped(&dir, "s1"), Some(path));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn codebuddy_turns_group_by_message_id() {
+        let dir = temp("buddy");
+        let path = write(
+            &dir,
+            "b.jsonl",
+            &[
+                json!({"type":"message","role":"user","content":"<user_query>fix it</user_query>","timestamp":1_766_000_000_000_i64}),
+                json!({"type":"function_call","name":"read","providerData":{"messageId":"r1","usage":{"input_tokens":10,"output_tokens":2}}}),
+                json!({"type":"message","role":"assistant","providerData":{"messageId":"r1"}}),
+                json!({"type":"function_call","name":"grep"}),
+                json!({"type":"message","role":"assistant","providerData":{"usage":{"input_tokens":1,"output_tokens":1,"completion_thinking_tokens":3}}}),
+            ],
+        );
+        let detail = read_session_detail_file(&path, "workbuddy", &DetailPeriod::Total, 0.0);
+        let ex = &detail.exchanges[0];
+        assert_eq!(ex.prompt_preview, "fix it");
+        assert_eq!(ex.turns.len(), 2);
+        assert_eq!(ex.turns[0].tools, vec!["read"]);
+        assert_eq!(ex.turns[1].tools, vec!["grep"]);
+        assert_eq!(ex.turns[1].tokens.total, 5, "Buddy reasoning is additive");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dsh_detail_cuts_the_inherited_prefix() {
+        let records = vec![
+            json!({"type":"session","id":"c","isSeeded":true}),
+            json!({"type":"user/message","seq":1,"time":1000,"data":{"source":{"kind":"user"},"content":[{"type":"text","text":"parent prompt"}]}}),
+            json!({"type":"session/end-seed","seq":2,"data":{"inherited":true}}),
+            json!({"type":"user/message","seq":3,"time":2000,"data":{"source":{"kind":"agent-instructions"},"content":[{"type":"text","text":"AGENTS"}]}}),
+            json!({"type":"user/message","seq":4,"time":3000,"data":{"source":{"kind":"user"},"content":[{"type":"text","text":"child prompt"},{"type":"image"}]}}),
+            json!({"type":"assistant/message","seq":5,"time":4000,"data":{"usage":{"inputTokens":7,"outputTokens":3},"message":{"id":"m","content":[{"type":"tool-call","name":"edit"}]}}}),
+            json!({"type":"assistant/message","seq":6,"time":4000,"data":{"usage":{"inputTokens":7,"outputTokens":3},"message":{"id":"m"}}}),
+        ];
+        let events = parse_dsh(&records);
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0], Event::Prompt { timestamp: iso_from_ms(3000), text: "[image] child prompt".into() });
+        assert!(matches!(&events[1], Event::Turn(t) if t.tokens.total == 10 && t.tools == vec!["edit".to_string()]));
+    }
+
+    #[test]
+    fn opencode_and_missing_clients() {
+        let home = temp("none");
+        std::fs::create_dir_all(&home).unwrap();
+        let roots =
+            Roots { codex_home: home.join(".codex"), claude_config: home.join(".claude"), t3_home: home.join(".t3") };
+        for client in ["opencode", "antigravity", "dsh", "codebuddy", "workbuddy", "codex"] {
+            let d = read_session_detail(
+                &roots,
+                &home,
+                client,
+                "0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b",
+                &DetailPeriod::Total,
+                0.0,
+            );
+            assert!(!d.found && d.error.is_none(), "{client}");
+        }
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

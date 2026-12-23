@@ -352,8 +352,10 @@ impl TokenMonitor {
             },
         };
         let demo = self.tokscale.is_none();
+        let tokscale = self.tokscale.clone();
         let roots = tm_collector::session_activity::Roots::from_env();
-        let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+        let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(std::path::PathBuf::from);
+        let data_dir = crate::settings::shared_data_dir();
         let task = cx.background_executor().spawn(async move {
             if demo {
                 // Demo data names no transcripts: a fixed demo conversation.
@@ -361,7 +363,25 @@ impl TokenMonitor {
             }
             match (roots, home) {
                 (Some(roots), Some(home)) => {
-                    detail_api::read_session_detail(&roots, &home, &client, &id, &detail_period, cost)
+                    // Codex Dots requests are priced per model from the catalog.
+                    let cancel = tm_collector::subprocess::CancelToken::new();
+                    let price = |model: &str| {
+                        let tokscale = tokscale.as_ref()?;
+                        let p = tm_collector::pricing::lookup_model_pricing(tokscale, model, &cancel).ok()??;
+                        Some(tm_collector::codex_dots::Rates {
+                            input: p.input_cost_per_token,
+                            cache_read: p.cache_read_input_token_cost,
+                            cache_write: p.cache_creation_input_token_cost,
+                            output: p.output_cost_per_token,
+                        })
+                    };
+                    let env = detail_api::DetailEnv {
+                        roots: &roots,
+                        home: &home,
+                        data_dir: data_dir.as_deref(),
+                        price: Some(&price),
+                    };
+                    detail_api::read_session_detail_with(&env, &client, &id, &detail_period, cost)
                 }
                 _ => SessionDetail::default(),
             }
@@ -1340,7 +1360,7 @@ impl TokenMonitor {
             .child(div().min_w_0().truncate().text_color(theme::text()).child(row.title.clone()));
         let value =
             if row.tokens_available { format::number(row.value) } else { t("detailTokenUnavailable").to_string() };
-        let cost = if row.tokens_available { format::cost_label(row.cost, 0) } else { String::new() };
+        let cost = if row.tokens_available { format::cost_label(row.cost, row.unpriced) } else { String::new() };
         div()
             .id(SharedString::from(format!("session-exchange-{index}")))
             .flex()
@@ -1491,7 +1511,7 @@ fn render_turn(turn: TurnRow) -> AnyElement {
                     t("detailTokenUnavailable").to_string()
                 }))
                 .child(div().text_size(theme::ts(10.)).text_color(theme::muted()).child(if available {
-                    format::cost_label(turn.cost, 0)
+                    format::cost_label(turn.cost, turn.unpriced)
                 } else {
                     String::new()
                 })),
@@ -1608,6 +1628,7 @@ fn demo_detail(session: &Session) -> SessionDetail {
             tokens,
             tokens_available: true,
             cost: t.cost_usd * share,
+            unpriced: 0,
             turns,
         });
     }

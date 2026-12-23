@@ -129,6 +129,9 @@ fn session_from_json(key: &str, s: &Value) -> Session {
                     ambiguous: d.get("ambiguous") == Some(&Value::Bool(true)),
                 }
             }),
+            turn_ended: s.get("turnEnded").and_then(Value::as_bool),
+            context_tokens: count(s.get("contextTokens")),
+            context_window: count(s.get("contextWindow")),
         },
     }
 }

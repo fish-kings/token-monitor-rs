@@ -66,6 +66,12 @@ pub struct SessionMeta {
     pub t3_parent_link: bool,
     /// Synced provenance (`sourceDevice`).
     pub source_device: Option<SourceDevice>,
+    /// `turnEnded` from a provider catalog / transcript the live readers do
+    /// not cover (Cursor, OpenCode, DSH, CodeBuddy, Antigravity, …).
+    pub turn_ended: Option<bool>,
+    /// `contextTokens` / `contextWindow` from such a provider (0 = none).
+    pub context_tokens: u64,
+    pub context_window: u64,
 }
 
 impl SessionMeta {
@@ -93,6 +99,13 @@ impl SessionMeta {
         }
         if self.source_device.is_none() {
             self.source_device.clone_from(&other.source_device);
+        }
+        if self.turn_ended.is_none() {
+            self.turn_ended = other.turn_ended;
+        }
+        if self.context_window == 0 {
+            self.context_tokens = other.context_tokens;
+            self.context_window = other.context_window;
         }
     }
 
@@ -502,9 +515,23 @@ pub fn next_status_change_at(period: &Period, live: &LiveFactsMap, now_ms: i64) 
     let pairs: Vec<(SessionRef, LiveFacts)> = sessions
         .iter()
         .zip(&models)
-        .map(|((key, s), m)| (session_ref(s, m), live.get(*key).copied().unwrap_or_default()))
+        .map(|((key, s), m)| (session_ref(s, m), merged_facts(live.get(*key).copied(), s)))
         .collect();
     session_live::next_status_change_at(&pairs, now_ms)
+}
+
+/// The live facts for a session: the live readers' reading, completed by
+/// the provider metadata's turn boundary and context pair.
+pub fn merged_facts(live: Option<LiveFacts>, session: &Session) -> LiveFacts {
+    let mut facts = live.unwrap_or_default();
+    if facts.turn_ended.is_none() {
+        facts.turn_ended = session.meta.turn_ended;
+    }
+    if (facts.context_tokens == 0 || facts.context_window == 0) && session.meta.context_window > 0 {
+        facts.context_tokens = session.meta.context_tokens;
+        facts.context_window = session.meta.context_window;
+    }
+    facts
 }
 
 /// The [`SessionRef`] of a session.
@@ -626,7 +653,7 @@ fn session_row(key: &str, session: &Session, options: &ListOptions<'_>, bots: &B
     let titled = !session_title.is_empty();
     let models: Vec<&str> = session.models.iter().filter(|(_, t)| t.tokens > 0).map(|(m, _)| m.as_str()).collect();
     let reference = session_ref(session, &models);
-    let facts = options.live.get(key).copied().unwrap_or_default();
+    let facts = merged_facts(options.live.get(key).copied(), session);
     let activity_state = session_live::activity_state(&reference, &facts, clock.now_ms);
     let grok_bot = session_live::is_grok_bot_session(&reference)
         || (client == "cursor" && bots.contains(session_id.trim_start_matches("cursor:")));

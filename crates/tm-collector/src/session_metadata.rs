@@ -1,26 +1,27 @@
 //! Session metadata fold (`src/shared/sessionMetadata.js`
-//! `applySessionMetadata` / `sessionMetadataMap`, with the Claude and Codex
-//! resolvers from `providers/claude/sessionMetadata.js` and
-//! `providers/codex/sessionMetadata.js`).
+//! `applySessionMetadata` / `sessionMetadataMap` / `applyT3SessionParents`)
+//! with every provider resolver of `SESSION_METADATA_RESOLVERS`:
+//! Antigravity, CatPaw, Claude (transcript + Desktop / Cowork sidebar
+//! titles), CodeBuddy (CLI + VS Code extension store), Codex, Cursor, Devin,
+//! Droid, DSH, Grok, Kimi, OpenCode, WorkBuddy and ZCode, plus T3 Code
+//! titles and parent threads ([`t3`]).
 //!
 //! Every collected session is decorated with what its own records say beyond
-//! the accounting row: the latest main-session model, the reasoning effort
-//! (Claude / Codex), the session kind (Codex guardian reviews), the Codex
-//! native id and the transcript title. The scan's own parent links come from
-//! Tokscale's `sessions` list (`tm_core::usage`).
+//! the accounting row: title, project path, activity bounds, latest model,
+//! reasoning effort (Claude / Codex), session kind (Codex guardian reviews),
+//! Codex native id, parent links, and for the providers the live readers do
+//! not cover the turn boundary and context pair. The scan's own parent links
+//! come from Tokscale's `sessions` list (`tm_core::usage`).
 //!
-//! Runs as a [`CollectorHook`] before publication, so the session archive
-//! captures the fields it retains (`latestModel`, `reasoningEffort`). Reads
-//! are read-only and cached: a session is re-read only when its last-use time
-//! moved (its transcript grew) or on a full tick for earlier misses.
-//!
-//! Turn state, context headroom and prompt cache are live facts the views
-//! read on their own cadence ([`crate::session_activity::read_live_facts`]).
-//!
-//! Not ported in this pass (their resolvers keep the scan's own title): the
-//! Antigravity, CatPaw, CodeBuddy, Cursor, Devin, Droid, DSH, Grok, Kimi,
-//! OpenCode, WorkBuddy and ZCode catalogs, Claude Desktop / Cowork sidebar
-//! titles and T3 Code titles and parent threads (`t3/sessionMetadata.js`).
+//! Runs as a [`CollectorHook`] before publication (and before the project
+//! root and archive hooks), so project paths resolve to identities and the
+//! archive captures `latestModel` / `reasoningEffort`. Reads are read-only
+//! and cached per file / database fingerprint; a session is re-resolved when
+//! its last use moved, while it is recent (turn state can change without new
+//! usage), or on a full tick for earlier misses.
+
+// Per-file caches keyed by fingerprint use nested tuple maps.
+#![allow(clippy::type_complexity)]
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -37,9 +38,16 @@ use crate::session_activity::{
     read_codex_session_state,
 };
 
-/// `shouldReadSessionContext`'s window: only a session that may still be
-/// open has its transcript tail read for the model / effort reading.
-const CONTEXT_WINDOW_MS: i64 = 24 * 60 * 60 * 1000;
+pub mod antigravity;
+pub mod buddy;
+pub mod common;
+pub mod dsh;
+pub mod opencode;
+pub mod providers;
+pub mod t3;
+
+use common::{CONTEXT_READ_WINDOW_MS, should_read_context};
+
 /// `TITLE_MAX_CODE_POINTS` (Codex).
 const TITLE_MAX_CODE_POINTS: usize = 96;
 /// `QUERY_CHUNK_SIZE`
@@ -49,12 +57,45 @@ const QUERY_CHUNK_SIZE: usize = 400;
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ResolvedMeta {
     pub title: String,
+    /// `titleOnly`: a catalog title, not evidence about activity.
+    pub title_only: bool,
+    /// `catalogOnly` (Antigravity): only title, turn and a missing project.
+    pub catalog_only: bool,
     /// `Some(None)`: the record explicitly carries no latest model.
     pub latest_model: Option<Option<String>>,
     pub reasoning_effort: Option<Option<String>>,
     pub session_kind: String,
     pub native_session_id: String,
+    pub parent_session_id: String,
+    /// A workspace path (resolved to a project identity downstream).
+    pub project_path: String,
+    pub started_ms: Option<i64>,
+    pub last_used_ms: Option<i64>,
+    /// `turnEnded` in three states (`None` = no evidence).
+    pub turn_ended: Option<bool>,
+    /// The context pair; `Some((0, 0))` clears an earlier reading.
+    pub context: Option<(u64, u64)>,
 }
+
+/// What a resolver reads beside the ids.
+pub struct Ctx<'a> {
+    pub roots: &'a Roots,
+    pub home: &'a Path,
+    pub now_ms: i64,
+    /// Every session's latest use by key (`periods`), for recency gates.
+    pub last_used: &'a HashMap<String, i64>,
+}
+
+impl Ctx<'_> {
+    /// Whether any period's row for `client:id` is recent enough to read
+    /// its context (`shouldReadSessionContext` over `context.periods`).
+    pub fn live(&self, client: &str, id: &str) -> bool {
+        self.last_used.get(&format!("{client}:{id}")).is_some_and(|ms| should_read_context(*ms, self.now_ms))
+    }
+}
+
+/// One due session: `(key, session id, last use)`.
+pub type Due = (String, String, i64);
 
 #[derive(Debug, Clone)]
 struct Cached {
@@ -71,6 +112,7 @@ struct State {
 /// The collector hook that folds session metadata into every period.
 pub struct SessionMetadataHook {
     roots: Option<Roots>,
+    home: Option<PathBuf>,
     state: Mutex<State>,
 }
 
@@ -82,18 +124,27 @@ impl Default for SessionMetadataHook {
 
 impl SessionMetadataHook {
     pub fn new(roots: Option<Roots>) -> Self {
-        Self { roots, state: Mutex::new(State::default()) }
+        Self { roots, home: common::home_dir(), state: Mutex::new(State::default()) }
     }
 
-    /// `applySessionMetadata` over the summary's periods and ranges.
+    /// A hook reading a specific home (tests, WSL distros).
+    pub fn with_home(roots: Option<Roots>, home: PathBuf) -> Self {
+        Self { roots, home: Some(home), state: Mutex::new(State::default()) }
+    }
+
+    /// `applySessionMetadata` over the summary's periods and ranges, then
+    /// `applyT3SessionParents`.
     pub fn apply(&self, summary: &mut UsageSummary, now_ms: i64, retry_misses: bool) {
-        let Some(roots) = &self.roots else { return };
+        let (Some(roots), Some(home)) = (&self.roots, &self.home) else { return };
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let refs = session_refs(summary);
-        let mut due: BTreeMap<String, Vec<(String, String, i64)>> = BTreeMap::new();
+        let last_used: HashMap<String, i64> = refs.iter().map(|(k, (_, _, last))| (k.clone(), *last)).collect();
+        let ctx = Ctx { roots, home, now_ms, last_used: &last_used };
+        let mut due: BTreeMap<String, Vec<Due>> = BTreeMap::new();
         for (key, (client, id, last)) in &refs {
+            let recent = *last > 0 && now_ms - *last <= CONTEXT_READ_WINDOW_MS;
             let fresh = match state.cache.get(key) {
-                Some(c) => c.last_used_ms == *last && (c.meta.is_some() || !retry_misses),
+                Some(c) => c.last_used_ms == *last && !recent && (c.meta.is_some() || !retry_misses),
                 None => false,
             };
             if !fresh && is_safe_session_id(id) {
@@ -101,25 +152,46 @@ impl SessionMetadataHook {
             }
         }
         for (client, sessions) in due {
-            let resolved = match client.as_str() {
-                "claude" => resolve_claude(roots, &mut state.claude_files, &sessions, retry_misses),
-                "codex" => resolve_codex(roots, &sessions, now_ms),
+            let mut resolved = match client.as_str() {
+                "claude" => resolve_claude(&ctx, &mut state.claude_files, &sessions),
+                "codex" => resolve_codex(&ctx, &sessions),
+                "antigravity" => antigravity::resolve(&ctx, &sessions),
+                "catpaw" => providers::resolve_catpaw(&ctx, &sessions),
+                "codebuddy" => buddy::resolve_codebuddy(&ctx, &sessions),
+                "workbuddy" => buddy::resolve_workbuddy(&ctx, &sessions),
+                "cursor" => providers::resolve_cursor(&ctx, &sessions),
+                "devin" => providers::resolve_devin(&ctx, &sessions),
+                "droid" => providers::resolve_droid(&ctx, &sessions),
+                "dsh" => dsh::resolve(&ctx, &sessions),
+                "grok" => providers::resolve_grok(&ctx, &sessions),
+                "kimi" => providers::resolve_kimi(&ctx, &sessions),
+                "opencode" => opencode::resolve(&ctx, &sessions),
+                "zcode" => providers::resolve_zcode(&ctx, &sessions),
                 _ => HashMap::new(),
             };
-            for (key, _, last) in sessions {
-                let meta = resolved.get(&key).cloned();
+            for (key, id, last) in sessions {
+                // The id-timestamp fallback for sessions no resolver answered.
+                let meta = resolved.remove(&key).or_else(|| {
+                    timestamp_from_session_id(&id).map(|ms| ResolvedMeta {
+                        started_ms: Some(ms),
+                        last_used_ms: Some(ms),
+                        ..Default::default()
+                    })
+                });
                 state.cache.insert(key, Cached { last_used_ms: last, meta });
             }
         }
         let metadata: HashMap<&str, &ResolvedMeta> =
             state.cache.iter().filter_map(|(k, c)| c.meta.as_ref().map(|m| (k.as_str(), m))).collect();
         for period in [&mut summary.today, &mut summary.month, &mut summary.all_time] {
-            apply_to_period(period, &metadata, false);
+            apply_to_period(period, &metadata, false, now_ms);
         }
         // Past days take a session's identity, never its later turn state.
         for period in summary.ranges.values_mut() {
-            apply_to_period(period, &metadata, true);
+            apply_to_period(period, &metadata, true, now_ms);
         }
+        drop(state);
+        t3::apply_t3_session_parents(summary, roots);
     }
 }
 
@@ -151,22 +223,201 @@ fn session_refs(summary: &UsageSummary) -> BTreeMap<String, (String, String, i64
     refs
 }
 
+/// `timestampFromSessionId`: a UTC ISO stamp, or a local `YYYY-MM-DDTHH-MM`
+/// stamp inside the id.
+pub fn timestamp_from_session_id(id: &str) -> Option<i64> {
+    static ISO: std::sync::OnceLock<(regex::Regex, regex::Regex)> = std::sync::OnceLock::new();
+    let (iso, local) = ISO.get_or_init(|| {
+        (
+            regex::Regex::new(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z").expect("regex"),
+            regex::Regex::new(r"(\d{4})-(\d{2})-(\d{2})T(\d{2})[:-](\d{2})(?:[:-](\d{2}))?").expect("regex"),
+        )
+    });
+    if let Some(m) = iso.find(id) {
+        return common::iso_ms(m.as_str());
+    }
+    let c = local.captures(id)?;
+    let n = |i: usize| c.get(i).map_or(0, |m| m.as_str().parse::<u32>().unwrap_or(0));
+    use chrono::TimeZone;
+    chrono::Local.with_ymd_and_hms(n(1) as i32, n(2), n(3), n(4), n(5), n(6)).single().map(|d| d.timestamp_millis())
+}
+
+/// `lastJsonlTimestamp`: the newest record timestamp in the last 64 KiB,
+/// else the file's mtime (cached by size + mtime).
+pub fn last_jsonl_timestamp(path: &Path) -> Option<i64> {
+    static CACHE: std::sync::OnceLock<Mutex<HashMap<PathBuf, (String, Option<i64>)>>> = std::sync::OnceLock::new();
+    let meta = std::fs::metadata(path).ok()?;
+    let key = format!("{}:{:?}", meta.len(), meta.modified().ok());
+    let cache = CACHE.get_or_init(Default::default);
+    if let Some((k, v)) = cache.lock().ok()?.get(path)
+        && *k == key
+    {
+        return *v;
+    }
+    let tail = read_tail(path, 64 * 1024);
+    let mut value = None;
+    for line in tail.lines().rev() {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) else { continue };
+        let stamp = ["timestamp", "updatedAt", "updated_at", "createdAt", "created_at"]
+            .iter()
+            .find_map(|k| common::json_time_ms(v.get(*k)));
+        if stamp.is_some() {
+            value = stamp;
+            break;
+        }
+    }
+    let value = value.or_else(|| common::mtime_ms(path));
+    if let Ok(mut c) = cache.lock() {
+        if c.len() > 4096 {
+            c.clear();
+        }
+        c.insert(path.to_path_buf(), (key, value));
+    }
+    value
+}
+
+fn read_tail(path: &Path, bytes: u64) -> String {
+    use std::io::{Read, Seek, SeekFrom};
+    if path.to_string_lossy().ends_with(".zst") {
+        let Ok(file) = std::fs::File::open(path) else { return String::new() };
+        let mut out = Vec::new();
+        if let Ok(mut d) = zstd::stream::read::Decoder::new(file) {
+            let _ = d.read_to_end(&mut out);
+        }
+        let start = out.len().saturating_sub(bytes as usize);
+        return String::from_utf8_lossy(&out[start..]).into_owned();
+    }
+    let Ok(mut file) = std::fs::File::open(path) else { return String::new() };
+    let size = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let start = size.saturating_sub(bytes);
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return String::new();
+    }
+    let mut buf = Vec::new();
+    let _ = file.take(bytes).read_to_end(&mut buf);
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+/// `projectPathFromJsonl`: the first `cwd` / project path in the first
+/// 256 KiB (cached by size + mtime).
+pub fn project_path_from_jsonl(path: &Path) -> String {
+    use std::io::Read;
+    static CACHE: std::sync::OnceLock<Mutex<HashMap<PathBuf, (String, String)>>> = std::sync::OnceLock::new();
+    let Ok(meta) = std::fs::metadata(path) else { return String::new() };
+    let key = format!("{}:{:?}", meta.len(), meta.modified().ok());
+    let cache = CACHE.get_or_init(Default::default);
+    if let Ok(c) = cache.lock()
+        && let Some((k, v)) = c.get(path)
+        && *k == key
+    {
+        return v.clone();
+    }
+    let mut buf = Vec::new();
+    if path.to_string_lossy().ends_with(".zst") {
+        if let Ok(file) = std::fs::File::open(path)
+            && let Ok(d) = zstd::stream::read::Decoder::new(file)
+        {
+            let _ = d.take(256 * 1024).read_to_end(&mut buf);
+        }
+    } else if let Ok(file) = std::fs::File::open(path) {
+        let _ = file.take(256 * 1024).read_to_end(&mut buf);
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let mut found = String::new();
+    for line in text.lines() {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) else { continue };
+        let payload = v.get("payload").filter(|p| p.is_object()).unwrap_or(&v);
+        if let Some(value) = ["cwd", "project_path", "projectPath", "workingDirectory", "working_directory"]
+            .iter()
+            .find_map(|k| payload.get(*k).and_then(serde_json::Value::as_str).map(str::trim).filter(|s| !s.is_empty()))
+        {
+            found = value.to_string();
+            break;
+        }
+    }
+    if let Ok(mut c) = cache.lock() {
+        if c.len() > 4096 {
+            c.clear();
+        }
+        c.insert(path.to_path_buf(), (key, found.clone()));
+    }
+    found
+}
+
+/// `fileSessionMetadata`: bounds from the id and the transcript tail, the
+/// project from the transcript's `cwd`.
+pub fn file_session_metadata(id: &str, path: &Path) -> ResolvedMeta {
+    let started = timestamp_from_session_id(id);
+    ResolvedMeta {
+        started_ms: started,
+        last_used_ms: last_jsonl_timestamp(path).or(started),
+        project_path: project_path_from_jsonl(path),
+        ..Default::default()
+    }
+}
+
 /// The per-session merge of `applySessionMetadata` (`identity_only` for the
 /// past-day ranges: `PAST_DAY_IDENTITY_FIELDS`).
-pub fn apply_to_period(period: &mut Period, metadata: &HashMap<&str, &ResolvedMeta>, identity_only: bool) {
+pub fn apply_to_period(period: &mut Period, metadata: &HashMap<&str, &ResolvedMeta>, identity_only: bool, now_ms: i64) {
     for (key, session) in period.sessions.iter_mut() {
         let Some(meta) = metadata.get(key.as_str()) else { continue };
+        if !meta.parent_session_id.is_empty()
+            && meta.parent_session_id != session.session_id
+            && session.meta.parent_session_id.is_empty()
+        {
+            session.meta.parent_session_id.clone_from(&meta.parent_session_id);
+        }
         if !meta.title.is_empty() {
             session.title.clone_from(&meta.title);
         }
         if session.client == "codex" && !meta.native_session_id.is_empty() {
             session.meta.native_session_id.clone_from(&meta.native_session_id);
         }
+        if identity_only {
+            if !meta.session_kind.is_empty() {
+                session.meta.session_kind.clone_from(&meta.session_kind);
+            }
+            if session.project_key.is_empty() && session.project_path.is_empty() && !meta.project_path.is_empty() {
+                set_project(session, &meta.project_path);
+            }
+            continue;
+        }
+        if meta.title_only {
+            continue;
+        }
+        if let Some(ms) = meta.last_used_ms
+            && session.last_active_ms.is_none_or(|l| ms > l)
+        {
+            session.last_active_ms = Some(ms);
+        }
+        if let Some((tokens, window)) = meta.context {
+            // A catalog context counts only while the session may be open.
+            let last = session.last_active_ms.unwrap_or(0);
+            let (tokens, window) =
+                if !meta.catalog_only || should_read_context(last, now_ms) { (tokens, window) } else { (0, 0) };
+            session.meta.context_tokens = tokens;
+            session.meta.context_window = window;
+        }
+        if meta.catalog_only {
+            if meta.turn_ended.is_some() {
+                session.meta.turn_ended = meta.turn_ended;
+            }
+            if session.project_key.is_empty() && session.project_path.is_empty() && !meta.project_path.is_empty() {
+                set_project(session, &meta.project_path);
+            }
+            continue;
+        }
+        if let Some(ms) = meta.started_ms
+            && session.first_active_ms.is_none_or(|f| ms < f)
+        {
+            session.first_active_ms = Some(ms);
+        }
+        // A scan-attributed project stays (`sessionsWithProject`).
+        if session.project_key.is_empty() && session.project_path.is_empty() && !meta.project_path.is_empty() {
+            set_project(session, &meta.project_path);
+        }
         if !meta.session_kind.is_empty() {
             session.meta.session_kind.clone_from(&meta.session_kind);
-        }
-        if identity_only {
-            continue;
         }
         if let Some(model) = &meta.latest_model {
             session.meta.latest_model = model.as_deref().and_then(|m| normalize_latest_model(m, &session.client));
@@ -176,18 +427,33 @@ pub fn apply_to_period(period: &mut Period, metadata: &HashMap<&str, &ResolvedMe
         {
             session.meta.reasoning_effort = normalize_reasoning_effort(effort.as_deref());
         }
+        // Copied in all three states: `None` is a client with no boundary.
+        session.meta.turn_ended = meta.turn_ended;
     }
+}
+
+/// `projectIdentity`: the path (the project-root hook turns it into the
+/// identity hash) and its last segment as the label.
+fn set_project(session: &mut tm_core::usage::Session, path: &str) {
+    let spelled = path.trim().replace('\\', "/");
+    let trimmed = spelled.trim_end_matches('/');
+    session.project_path = path.trim().to_string();
+    session.project_key =
+        crate::project_root::hash_key(&["project", &crate::project_root::normalize_project_path(path)]);
+    session.project_label =
+        if trimmed.is_empty() { "/".into() } else { trimmed.rsplit('/').next().unwrap_or("").to_string() };
 }
 
 // ------------------------------------------------------------------ claude
 
 /// `providers/claude/sessionMetadata.js` `resolveSessionMetadata`: the
-/// transcript's title (`custom-title` / `ai-title`), latest model and effort.
+/// transcript's title (`custom-title` / `ai-title`), latest model, effort,
+/// turn boundary and bounds, then the Desktop / Cowork sidebar title
+/// (`readDesktopSessionMetadata`) and the T3 Code title.
 fn resolve_claude(
-    roots: &Roots,
+    ctx: &Ctx<'_>,
     files: &mut HashMap<String, PathBuf>,
-    sessions: &[(String, String, i64)],
-    retry_misses: bool,
+    sessions: &[Due],
 ) -> HashMap<String, ResolvedMeta> {
     let missing: HashSet<String> = sessions
         .iter()
@@ -195,8 +461,7 @@ fn resolve_claude(
         .map(|(_, id, _)| id.clone())
         .collect();
     if !missing.is_empty() {
-        let _ = retry_misses;
-        for (id, path) in claude_session_files(roots, &missing) {
+        for (id, path) in claude_session_files(ctx.roots, &missing) {
             files.insert(id, path);
         }
     }
@@ -204,15 +469,55 @@ fn resolve_claude(
     for (key, id, _) in sessions {
         let Some(path) = files.get(id) else { continue };
         let Some(state) = read_claude_session_state(path) else { continue };
+        let base = file_session_metadata(id, path);
         out.insert(
             key.clone(),
             ResolvedMeta {
                 title: state.title,
                 latest_model: state.latest_model.map(Some),
                 reasoning_effort: state.reasoning_effort,
-                ..Default::default()
+                ..base
             },
         );
+    }
+    // Desktop / Cowork sidebar titles: a Cowork title always wins, a Code
+    // title only fills a session whose transcript named nothing.
+    let ids: HashSet<String> = sessions.iter().map(|(_, id, _)| id.clone()).collect();
+    let titled: HashSet<String> = sessions
+        .iter()
+        .filter(|(k, _, _)| out.get(k).is_some_and(|m| !m.title.is_empty()))
+        .map(|(_, id, _)| id.clone())
+        .collect();
+    let desktop = providers::read_claude_desktop_titles(ctx.home, &ids, &titled);
+    for (key, id, _) in sessions {
+        let Some(entry) = desktop.get(id) else { continue };
+        let meta = out.entry(key.clone()).or_insert_with(|| ResolvedMeta { title_only: true, ..Default::default() });
+        if entry.cowork || meta.title.is_empty() {
+            let title = crate::session_activity::clean_title(&entry.title);
+            if !title.is_empty() {
+                meta.title = title;
+            }
+        }
+        if meta.project_path.is_empty()
+            && let Some(folder) = entry.selected_folder.as_ref()
+        {
+            meta.project_path.clone_from(folder);
+        }
+    }
+    // T3 Code's title supersedes Desktop and transcript titles.
+    let t3 = t3::read_t3_titles(
+        ctx.roots,
+        "claudeAgent",
+        &ids,
+        |id| vec![id.to_string()],
+        crate::session_activity::clean_title,
+    );
+    for (key, id, _) in sessions {
+        if let Some(title) = t3.get(id) {
+            let meta =
+                out.entry(key.clone()).or_insert_with(|| ResolvedMeta { title_only: true, ..Default::default() });
+            meta.title.clone_from(title);
+        }
     }
     out
 }
@@ -290,7 +595,11 @@ fn is_background_review(thread_source: &str, source: &str) -> bool {
 /// `readSessionMeta`: Codex's thread catalog (`threads` in
 /// `state_<n>.sqlite`): title (`name`, then `title`), model, effort and the
 /// guardian-review kind.
-fn read_codex_threads(codex_home: &Path, session_ids: &[String]) -> HashMap<String, ResolvedMeta> {
+fn read_codex_threads(
+    codex_home: &Path,
+    session_ids: &[String],
+    generated: &mut HashSet<String>,
+) -> HashMap<String, ResolvedMeta> {
     let mut out = HashMap::new();
     if session_ids.is_empty() {
         return out;
@@ -352,7 +661,11 @@ fn read_codex_threads(codex_home: &Path, session_ids: &[String]) -> HashMap<Stri
                     continue;
                 }
                 // `preview` / `first_user_message` are content, never titles.
+                let is_generated = !clean_codex_title(&name).is_empty();
                 let title = [name, title].iter().map(|v| clean_codex_title(v)).find(|t| !t.is_empty());
+                if is_generated {
+                    generated.insert(id.clone());
+                }
                 let model = normalize_latest_model(&model, "codex");
                 let effort = normalize_reasoning_effort(Some(&effort));
                 if title.is_none() && model.is_none() && effort.is_none() {
@@ -370,8 +683,12 @@ fn read_codex_threads(codex_home: &Path, session_ids: &[String]) -> HashMap<Stri
             }
         }
     }
+    let generated_threads = std::mem::take(generated);
     for (id, cands) in candidates {
-        if let Some(meta) = cands.iter().find_map(|c| by_thread.get(c)) {
+        if let Some((thread, meta)) = cands.iter().find_map(|c| by_thread.get(c).map(|m| (c, m))) {
+            if generated_threads.contains(thread) && meta.session_kind.is_empty() {
+                generated.insert(id.clone());
+            }
             out.insert(id, meta.clone());
         }
     }
@@ -381,18 +698,36 @@ fn read_codex_threads(codex_home: &Path, session_ids: &[String]) -> HashMap<Stri
 /// `providers/codex/sessionMetadata.js` `resolveSessionMetadata`: the thread
 /// catalog, then the rollout (native id; while the session may still be
 /// open, the newest turn's model and effort win over the catalog).
-fn resolve_codex(roots: &Roots, sessions: &[(String, String, i64)], now_ms: i64) -> HashMap<String, ResolvedMeta> {
+fn resolve_codex(ctx: &Ctx<'_>, sessions: &[Due]) -> HashMap<String, ResolvedMeta> {
     let ids: Vec<String> = sessions.iter().map(|(_, id, _)| id.clone()).collect();
-    let threads = read_codex_threads(&roots.codex_home, &ids);
+    let mut generated: HashSet<String> = HashSet::new();
+    let threads = read_codex_threads(&ctx.roots.codex_home, &ids, &mut generated);
+    // T3 replaces a prompt-derived `title`, never a Codex-generated `name`.
+    let t3_wanted: HashSet<String> = ids
+        .iter()
+        .filter(|id| !(threads.get(*id).is_some_and(|m| !m.title.is_empty()) && generated.contains(*id)))
+        .cloned()
+        .collect();
+    let t3 = t3::read_t3_titles(ctx.roots, "codex", &t3_wanted, thread_id_candidates, clean_codex_title);
     let mut out = HashMap::new();
-    for (key, id, last) in sessions {
+    for (key, id, _) in sessions {
         let mut meta = threads.get(id).cloned();
-        if let Some(path) = codex_session_file(roots, id) {
-            let m = meta.get_or_insert_with(ResolvedMeta::default);
+        if let Some(title) = t3.get(id)
+            && meta.as_ref().is_none_or(|m| m.title != *title)
+        {
+            meta.get_or_insert_with(ResolvedMeta::default).title.clone_from(title);
+        }
+        if let Some(path) = codex_session_file(ctx.roots, id) {
+            let previous = meta.take().unwrap_or_default();
+            let file = file_session_metadata(id, &path);
+            let mut m = ResolvedMeta { title: previous.title.clone(), ..file };
+            m.latest_model = previous.latest_model.clone();
+            m.reasoning_effort = previous.reasoning_effort.clone();
+            m.session_kind = previous.session_kind.clone();
             if let Some(native) = codex_native_id(&path) {
                 m.native_session_id = native;
             }
-            if *last > 0 && now_ms - *last <= CONTEXT_WINDOW_MS {
+            if should_read_context(m.last_used_ms.unwrap_or(0), ctx.now_ms) {
                 let state = read_codex_session_state(&path);
                 if let Some(effort) = state.reasoning_effort {
                     m.reasoning_effort = Some(effort);
@@ -400,7 +735,12 @@ fn resolve_codex(roots: &Roots, sessions: &[(String, String, i64)], now_ms: i64)
                 if let Some(model) = state.latest_model {
                     m.latest_model = Some(model);
                 }
+                m.turn_ended = state.turn_ended;
+                if state.context_window > 0 && state.context_tokens > 0 {
+                    m.context = Some((state.context_tokens, state.context_window));
+                }
             }
+            meta = Some(m);
         }
         if let Some(meta) = meta {
             out.insert(key.clone(), meta);
@@ -482,7 +822,7 @@ mod tests {
 
         let roots = Roots { codex_home: codex.clone(), claude_config: claude.clone(), t3_home: home.join(".t3") };
         let hook = SessionMetadataHook::new(Some(roots));
-        let now = 1_800_000_000_000;
+        let now = chrono::Utc::now().timestamp_millis();
         let mut summary = UsageSummary::default();
         for s in [session("claude", "c1", now), session("codex", &rollout, now - 1000), session("codex", "rev-1", 0)] {
             summary.month.sessions.insert(format!("{}:{}", s.client, s.session_id), s);
