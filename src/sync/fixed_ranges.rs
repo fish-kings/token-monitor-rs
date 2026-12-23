@@ -160,11 +160,14 @@ pub struct HostRangePublisher {
 }
 
 impl HostRangePublisher {
-    /// Publish `record`'s `nativeRanges` unless this observation already
-    /// published. Blocking.
-    pub fn publish(&self, hub: &tm_hub::Hub, record: &Value, titles: bool, generation: Option<i64>) {
+    /// `embeddedHubWorker.ingest`'s range step: publish `record`'s ranges
+    /// (daily when it carries `dailySessionPeriods`, else the four names)
+    /// once per observation. A daily publication that does not fit falls
+    /// back to the four names without marking the observation. Returns
+    /// whether this observation is published. Blocking.
+    pub fn publish(&self, hub: &tm_hub::Hub, record: &Value, titles: bool, generation: Option<i64>) -> bool {
         if record.get("nativeRanges").is_none_or(Value::is_null) {
-            return;
+            return false;
         }
         let observation = json!([
             record["deviceId"],
@@ -175,26 +178,41 @@ impl HostRangePublisher {
             record.get("dailySessionPeriods").is_some()
         ])
         .to_string();
-        if *self.observed.lock().unwrap_or_else(|e| e.into_inner()) == observation {
-            return;
+        let mut observed = self.observed.lock().unwrap_or_else(|e| e.into_inner());
+        if *observed == observation {
+            return true;
         }
-        let device_id = record["deviceId"].as_str().unwrap_or_default();
-        let revision = new_revision();
-        let Ok(pages) = tm_sync::fixed_range_pages::fixed_range_upload_pages(record, titles, generation, &revision)
-        else {
-            return;
-        };
-        for page in pages {
-            match hub.accept_fixed_range(device_id, &page) {
-                Ok((200, Some(true))) => {
-                    *self.observed.lock().unwrap_or_else(|e| e.into_inner()) = observation;
-                    return;
-                }
-                Ok((200, _)) => continue,
-                _ => return,
+        if publish_ranges(hub, record, titles, generation) {
+            *observed = observation;
+            return true;
+        }
+        if record.get("dailySessionPeriods").is_some() {
+            let mut fixed = record.clone();
+            if let Some(m) = fixed.as_object_mut() {
+                m.shift_remove("dailySessionPeriods");
             }
+            publish_ranges(hub, &fixed, titles, generation);
+        }
+        false
+    }
+}
+
+/// `publishRanges(record, options)`: page by page until the Hub reports the
+/// publication complete.
+fn publish_ranges(hub: &tm_hub::Hub, record: &Value, titles: bool, generation: Option<i64>) -> bool {
+    let device_id = record["deviceId"].as_str().unwrap_or_default();
+    let Ok(pages) = tm_sync::fixed_range_pages::fixed_range_upload_pages(record, titles, generation, &new_revision())
+    else {
+        return false;
+    };
+    for page in pages {
+        match hub.accept_fixed_range(device_id, &page) {
+            Ok((200, Some(true))) => return true,
+            Ok((200, _)) => continue,
+            _ => return false,
         }
     }
+    false
 }
 
 #[cfg(test)]
@@ -260,6 +278,46 @@ mod tests {
         assert_eq!(period["sessions"]["codex:s1"]["sourceDevice"]["deviceId"], "mac");
         assert_eq!(rows.len(), 1);
         assert!(resolution_key(&stats, None, 1, &day).is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[::core::prelude::v1::test]
+    fn host_publishes_daily_session_ranges() {
+        let dir = std::env::temp_dir().join(format!("tm-rs-daily-ranges-{}", new_revision()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = tm_hub::HubConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            data_path: dir.join("rs-hub.sqlite"),
+            ..tm_hub::HubConfig::default()
+        };
+        let handle = Arc::new(tm_hub::Hub::start(config).unwrap());
+        let now = chrono::Utc::now();
+        let day = now.format("%Y-%m-%d").to_string();
+        let at = now.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
+        let end = (now + chrono::Duration::days(1)).format("%Y-%m-%dT00:00:00.000Z").to_string();
+        let mut days = Map::new();
+        for i in 0..31 {
+            let key = tm_sync::fixed_range::shift_day(&day, -i);
+            days.insert(
+                key.clone(),
+                json!({ "totalTokens": 2, "sessions": { format!("codex:{key}"): {
+                "client": "codex", "sessionId": key, "totalTokens": 2 } } }),
+            );
+        }
+        let record = json!({ "deviceId": "mac", "updatedAt": at,
+            "periodWindows": { "today": { "key": day, "endsAt": end } },
+            "today": { "totalTokens": 2 }, "month": { "totalTokens": 2 }, "allTime": { "totalTokens": 62 },
+            "nativeRanges": { "last7": { "totalTokens": 14 } },
+            "nativeRangeWindows": { "last7": { "start": tm_sync::fixed_range::shift_day(&day, -6), "end": day } },
+            "dailySessionPeriods": days });
+        handle.ingest(&record).unwrap();
+        assert!(HostRangePublisher::default().publish(&handle, &record, false, None));
+        let revision = handle.get_stats()["fixedRangeRevisions"]["mac"].as_str().unwrap().to_string();
+        let start = tm_sync::fixed_range::shift_day(&day, -6);
+        let week = handle.read_fixed_range("mac", "last7", &start, &day, &revision).expect("seven days");
+        assert_eq!(week["totalTokens"], 14);
+        assert_eq!(week["sessions"].as_object().unwrap().len(), 7);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

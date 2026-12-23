@@ -75,7 +75,12 @@ pub fn full_scan(tokscale: &Tokscale, options: &CollectOptions, cal: &TickCalend
         ("month".into(), cal.month_start.clone(), cal.day_key.clone()),
         ("allTime".into(), options.all_time_since.clone(), String::new()),
     ];
-    let past_days = if options.native_ranges { native_range_past_days(&cal.day_key) } else { Vec::new() };
+    // `nativeRangePastDays(todayKey, dailySync)`: daily publication needs one
+    // more closed day so all 31 daily ranges can be published.
+    let mut past_days = if options.native_ranges { native_range_past_days(&cal.day_key) } else { Vec::new() };
+    if options.native_ranges && options.daily_session_sync {
+        past_days.push(tm_core::history::day_key_add_days(&cal.day_key, -(past_days.len() as i64 + 1)));
+    }
     windows.extend(past_days.iter().map(|day| (format!("d{day}"), day.clone(), day.clone())));
     let borrowed: Vec<(&str, &str, &str)> =
         windows.iter().map(|(n, s, u)| (n.as_str(), s.as_str(), u.as_str())).collect();

@@ -106,6 +106,39 @@ pub struct RuntimeConfig {
     /// !== false`): `rs-daily-history-calendars.json`. Set by
     /// [`RuntimeConfig::with_anchor_dir`]; `None` disables it.
     pub daily_archive: Option<crate::daily_archive::DailyHistoryArchive>,
+    /// Where each tick leaves the past days' sessions for daily fixed-range
+    /// publication (`summary.dailySessionPeriods`, minus Today).
+    pub daily_sessions: DailySessionsSlot,
+}
+
+/// `dailySessionPeriods` without Today: every past day of the daily
+/// publication window, for the local day `today_key`.
+#[derive(Debug, Clone)]
+pub struct DailySessions {
+    pub today_key: String,
+    pub days: Arc<BTreeMap<String, Period>>,
+}
+
+/// The latest [`DailySessions`], shared with the app.
+pub type DailySessionsSlot = Arc<std::sync::Mutex<Option<DailySessions>>>;
+
+/// `summary.dailySessionPeriods` (`collector.js:1787–1808`): only when every
+/// past day of the window was scanned and All Time reaches back to it.
+fn daily_sessions_for(
+    days: Option<&BTreeMap<String, Period>>,
+    today_key: &str,
+    all_time_since: &str,
+) -> Option<DailySessions> {
+    let days = days?;
+    let past = tm_core::ranges::native_range_past_days(today_key);
+    let mut keys = past.clone();
+    keys.push(tm_core::history::day_key_add_days(today_key, -(past.len() as i64 + 1)));
+    let oldest = keys.last()?;
+    if !keys.iter().all(|k| days.contains_key(k)) || all_time_since > oldest.as_str() {
+        return None;
+    }
+    let days = keys.iter().filter_map(|k| days.get(k).map(|p| (k.clone(), p.clone()))).collect();
+    Some(DailySessions { today_key: today_key.to_string(), days: Arc::new(days) })
 }
 
 impl RuntimeConfig {
@@ -134,6 +167,7 @@ impl RuntimeConfig {
             pricing_refresh: false,
             health_env: crate::client_health::HealthEnv::current(),
             daily_archive: None,
+            daily_sessions: DailySessionsSlot::default(),
         }
     }
 
@@ -370,6 +404,7 @@ pub struct CollectorHandle {
     commands: Sender<Command>,
     events: async_channel::Receiver<CollectorEvent>,
     thread: Option<JoinHandle<()>>,
+    daily_sessions: DailySessionsSlot,
 }
 
 impl CollectorHandle {
@@ -389,6 +424,7 @@ impl CollectorHandle {
             p.thread.take()
         });
         let control_tx = commands.clone();
+        let daily_sessions = config.daily_sessions.clone();
         let thread = std::thread::Builder::new()
             .name("tm-collector".into())
             .spawn(move || {
@@ -398,7 +434,13 @@ impl CollectorHandle {
                 Control::new(tokscale, config, hooks, control_tx, event_tx).run(rx);
             })
             .expect("spawn collector");
-        Self { commands, events, thread: Some(thread) }
+        Self { commands, events, thread: Some(thread), daily_sessions }
+    }
+
+    /// The past days' sessions of the latest tick (`dailySessionPeriods`
+    /// minus Today), when daily session sync is on and complete.
+    pub fn daily_sessions(&self) -> Option<DailySessions> {
+        self.daily_sessions.lock().ok()?.clone()
     }
 
     pub fn events(&self) -> async_channel::Receiver<CollectorEvent> {
@@ -1096,7 +1138,9 @@ impl Control {
         let ranges_stale = |a: &Anchor| {
             options.native_ranges
                 && self.tokscale.windows_supported()
-                && a.native_past.as_ref().is_none_or(|p| !p.matches(&cal.day_key, options.week_starts_on))
+                && (a.native_past.as_ref().is_none_or(|p| !p.matches(&cal.day_key, options.week_starts_on))
+                    // `needsDailyRescan`: a saved range has no daily days.
+                    || (options.daily_session_sync && a.daily_past.is_none()))
         };
         let anchored = request.today_only
             && !request.explicit_full
@@ -1146,6 +1190,8 @@ impl Control {
             SyncSelection::Kinds(acknowledged)
         });
         let native_ranges = options.native_ranges;
+        let daily_session_sync = native_ranges && options.daily_session_sync;
+        let daily_slot = self.config.daily_sessions.clone();
         let week_starts_on = options.week_starts_on;
         let all_time_since = options.all_time_since.clone();
         let health_env = self.config.health_env.clone();
@@ -1183,7 +1229,7 @@ impl Control {
                         let scan = full_scan(&tokscale, &options, &cal)?;
                         let past =
                             scan.days.as_ref().map(|d| NativePastRanges::from_days(d, &cal.day_key, week_starts_on));
-                        info.native_days = scan.days.map(Arc::new);
+                        info.native_days = scan.days.clone().map(Arc::new);
                         let anchor = Anchor {
                             date_key: cal.day_key.clone(),
                             calendar_key: cal.calendar_key.clone(),
@@ -1193,10 +1239,16 @@ impl Control {
                             config_fingerprint: fingerprint,
                             full_scan_at_ms: now_ms(),
                             native_past: past.clone(),
+                            daily_past: scan.days.clone().filter(|_| daily_session_sync),
                         };
                         (scan.summary, Some(Arc::new(anchor)), scan.partitions, Vec::new(), past)
                     }
                 };
+                if daily_session_sync {
+                    let days = new_anchor.as_ref().or(anchor.as_ref()).and_then(|a| a.daily_past.as_ref());
+                    let daily = daily_sessions_for(days, &cal.day_key, &all_time_since);
+                    *daily_slot.lock().unwrap_or_else(|e| e.into_inner()) = daily;
+                }
                 if native_ranges
                     && let Some(past) = past.as_ref().filter(|p| p.matches(&cal.day_key, week_starts_on))
                     && let Some((ranges, windows)) = compose_native_ranges(past, &summary.today, &all_time_since)
@@ -1548,6 +1600,21 @@ fn run_history(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn daily_sessions_need_every_day_and_an_all_time_boundary_before_them() {
+        let today = "2026-12-20";
+        let days: BTreeMap<String, Period> =
+            (1..=30).map(|i| (tm_core::history::day_key_add_days(today, -i), Period::default())).collect();
+        let daily = daily_sessions_for(Some(&days), today, "2024-01-01").expect("complete");
+        assert_eq!(daily.days.len(), 30);
+        assert!(daily.days.contains_key("2026-11-20"));
+        assert!(daily_sessions_for(Some(&days), today, "2026-12-01").is_none());
+        let mut partial = days.clone();
+        partial.remove("2026-11-20");
+        assert!(daily_sessions_for(Some(&partial), today, "2024-01-01").is_none());
+        assert!(daily_sessions_for(None, today, "2024-01-01").is_none());
+    }
+
     use super::*;
     use tm_core::history::Day;
 

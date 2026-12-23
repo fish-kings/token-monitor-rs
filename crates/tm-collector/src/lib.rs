@@ -10,9 +10,9 @@
 pub mod anchor;
 pub mod client_archive;
 pub mod client_health;
-pub mod daily_archive;
 pub mod codex_dots;
 pub mod codex_native;
+pub mod daily_archive;
 pub mod delta;
 pub mod graph;
 pub mod hooks;
@@ -45,6 +45,10 @@ pub struct CollectOptions {
     pub native_ranges: bool,
     /// First day of the week for This week (0 = Sunday).
     pub week_starts_on: u32,
+    /// `dailySessionSyncEnabled`: scan one more past day (30) and keep each
+    /// past day's sessions (`dailySessionPastDays`) for daily fixed-range
+    /// publication. Upstream turns it on in Hub client/host modes.
+    pub daily_session_sync: bool,
 }
 
 impl Default for CollectOptions {
@@ -55,6 +59,7 @@ impl Default for CollectOptions {
             projects: true,
             native_ranges: false,
             week_starts_on: 1,
+            daily_session_sync: false,
         }
     }
 }

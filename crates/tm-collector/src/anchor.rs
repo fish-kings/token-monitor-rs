@@ -37,6 +37,9 @@ pub struct Anchor {
     /// The past part of the native ranges for `date_key` (`nativePastRanges`),
     /// when the full scan reported day windows.
     pub native_past: Option<NativePastRanges>,
+    /// `dailySessionPastDays`: each scanned past day's period (with its
+    /// sessions), kept only while daily session sync is on.
+    pub daily_past: Option<BTreeMap<String, Period>>,
 }
 
 impl Anchor {
@@ -62,6 +65,9 @@ impl Anchor {
                 .map(|d| d.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
                 .unwrap_or_default(),
             "nativePastRanges": self.native_past.as_ref().map(past_to_json).unwrap_or(Value::Null),
+            "dailySessionPastDays": self.daily_past.as_ref().map_or(Value::Null, |days| {
+                Value::Object(days.iter().map(|(k, p)| (k.clone(), period_to_json(p))).collect())
+            }),
         })
     }
 
@@ -82,6 +88,10 @@ impl Anchor {
                 .map(|d| d.timestamp_millis())
                 .unwrap_or(0),
             native_past: saved.get("nativePastRanges").and_then(past_from_json),
+            daily_past: saved
+                .get("dailySessionPastDays")
+                .and_then(Value::as_object)
+                .and_then(|days| days.iter().map(|(k, p)| Some((k.clone(), period_from_json(p)?))).collect()),
         })
     }
 }
@@ -401,7 +411,20 @@ mod tests {
             config_fingerprint: "claude|2024-01-01|projects:on".into(),
             full_scan_at_ms: 1_700_000_000_123,
             native_past: None,
+            daily_past: None,
         }
+    }
+
+    #[test]
+    fn daily_session_past_days_round_trip_with_sessions() {
+        let mut a = sample();
+        assert!(Anchor::from_json(&a.to_json()).unwrap().daily_past.is_none());
+        let day = a.today.clone();
+        a.daily_past = Some([("2026-12-17".to_string(), day)].into_iter().collect());
+        let b = Anchor::from_json(&a.to_json()).unwrap();
+        let days = b.daily_past.expect("days");
+        assert_eq!(days["2026-12-17"].sessions.len(), 1);
+        assert_eq!(days["2026-12-17"].totals.tokens, a.today.totals.tokens);
     }
 
     #[test]

@@ -190,6 +190,8 @@ pub struct SyncState {
     pub host_secret: Option<Secret>,
     /// The latest local device record (uploaded / ingested).
     pub local_record: Option<Value>,
+    /// The `daily_session_sync` the running collector was started with.
+    collector_daily: Option<bool>,
     /// `publishRanges` memo for the hosted Hub.
     host_ranges: Arc<fixed_ranges::HostRangePublisher>,
     /// Remote fixed-range reads (`createFixedRangeReadCache`).
@@ -258,6 +260,12 @@ pub fn compute_period_windows(now: chrono::DateTime<chrono::Local>) -> Value {
         windows["timeZone"] = json!(zone);
     }
     windows
+}
+
+/// `dailySessionSyncEnabled: synced && hubMode !== 'icloud'`
+/// (`main.js:601`): daily session ranges go to a Hub, not to iCloud.
+pub(crate) fn daily_session_sync(sync: &crate::settings::sync::SyncSettings) -> bool {
+    matches!(sync.hub_mode, HubMode::Client | HubMode::Host)
 }
 
 /// `composeLocalSyncStats(hubStats, localDevice)`: the Hub's devices with
@@ -331,6 +339,18 @@ impl TokenMonitor {
         if let Some((ranges, windows)) = fixed_ranges::native_ranges(&self.summary) {
             record["nativeRanges"] = ranges;
             record["nativeRangeWindows"] = windows;
+            // `dailySessionPeriods` (`collector.js:1787–1808`): each past
+            // day of the daily window plus Today, for daily publication.
+            let today = record.pointer("/periodWindows/today/key").and_then(Value::as_str).map(str::to_string);
+            if daily_session_sync(&self.settings.sync)
+                && let Some(daily) = self.collector.as_ref().and_then(|c| c.daily_sessions())
+                && today.as_deref() == Some(daily.today_key.as_str())
+            {
+                let mut days: serde_json::Map<String, Value> =
+                    daily.days.iter().map(|(k, p)| (k.clone(), tm_sync::record::period_json(p, true))).collect();
+                days.insert(daily.today_key.clone(), tm_sync::record::period_json(&self.summary.today, true));
+                record["dailySessionPeriods"] = Value::Object(days);
+            }
         }
         Some(record)
     }
@@ -339,6 +359,12 @@ impl TokenMonitor {
     pub(crate) fn start_sync(&mut self, cx: &mut Context<Self>) {
         if let Some(runtime) = self.sync.runtime.take() {
             runtime.shutdown();
+        }
+        // The collector's `dailySessionSyncEnabled` follows the mode
+        // (`electronUsageConfig({synced})`): restart it when that flips.
+        let daily = daily_session_sync(&self.settings.sync);
+        if self.sync.collector_daily.replace(daily).is_some_and(|was| was != daily) && self.collector.is_some() {
+            self.restart_collector(cx);
         }
         self.sync.generation += 1;
         let generation = self.sync.generation;
@@ -900,9 +926,18 @@ impl TokenMonitor {
                         ..Default::default()
                     };
                     let payload = tm_sync::payload::sync_payload(&summary, &options);
-                    let ok = handle.ingest(&payload).is_ok();
-                    if ok {
-                        publisher.publish(&handle, &summary, titles, title_generation);
+                    let accepted = handle.ingest(&payload);
+                    let ok = accepted.is_ok();
+                    if let Ok(accepted) = accepted
+                        && publisher.publish(&handle, &summary, titles, title_generation)
+                        && summary.get("dailySessionPeriods").is_some()
+                        && payload.pointer("/history/dailyTotalsOmitted").and_then(Value::as_f64).unwrap_or(0.0) > 0.0
+                        && accepted.pointer("/history/summary/activeDaysComplete") != Some(&Value::Bool(true))
+                    {
+                        // The calendar the payload omitted comes back from
+                        // the daily pages (`restoreHistory`).
+                        let paged = tm_sync::payload::PayloadOptions { paged_sessions: true, ..options };
+                        let _ = handle.restore_history(&tm_sync::payload::sync_payload(&summary, &paged));
                     }
                     if let Some(sender) = sender {
                         let _ = sender.send_blocking((generation, SyncEvent::Uploaded { ok, at: now_ms() }));
