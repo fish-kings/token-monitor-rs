@@ -423,7 +423,7 @@ fn load_archive(conn: &Connection) -> Result<SessionArchive> {
 impl SessionUsageArchive {
     /// Open (creating) the store at `path` and load every row.
     pub fn open(path: &Path) -> Result<Self> {
-        if let Some(dir) = path.parent() {
+        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
             std::fs::create_dir_all(dir)?;
         }
         let conn = Connection::open(path).with_context(|| format!("open {}", path.display()))?;
@@ -475,7 +475,8 @@ impl SessionUsageArchive {
         // `legacy-migrated`: our own pre-SQLite JSON beside the database is
         // imported once and then deleted (`sessionUsageArchiveStore.js`).
         let own_legacy = legacy_json_path(path);
-        if store.revision == 0 && metadata(&store.conn, "seeded-from")?.is_none() && own_legacy.exists() {
+        let in_memory = path == Path::new(":memory:");
+        if !in_memory && store.revision == 0 && metadata(&store.conn, "seeded-from")?.is_none() && own_legacy.exists() {
             let value: Value = serde_json::from_str(&std::fs::read_to_string(&own_legacy)?)
                 .with_context(|| format!("parse {}", own_legacy.display()))?;
             let seed = SessionArchive::from_json(&value);
@@ -520,6 +521,19 @@ impl SessionUsageArchive {
         let Some((seed, source)) = seed else { return Ok((store, 0)) };
         let count = store.seed_rows(&seed, &source.display().to_string())?;
         Ok((store, count))
+    }
+
+    /// A private in-memory copy for dry runs (`readSessionUsageArchiveSnapshot`
+    /// and `updateSessionUsageArchive` upstream): seeded read-only from the
+    /// first of `sources` that holds an archive; captures and replay work
+    /// as usual but nothing reaches a file.
+    pub fn open_in_memory(sources: &[&Path]) -> Result<(Self, usize)> {
+        for source in sources {
+            if source.exists() {
+                return Self::open_seeded(Path::new(":memory:"), Some(source));
+            }
+        }
+        Ok((Self::open(Path::new(":memory:"))?, 0))
     }
 
     /// Write `seed` into an empty store (revision 0) and mark its origin.
@@ -1034,5 +1048,22 @@ mod tests {
         let at = tz.timestamp_millis_opt(AT + 16 * 3_600_000).unwrap(); // 2026-09-16T00:00+09:00
         let s = stamp_at(&at);
         assert_eq!((s.day.as_str(), s.month.as_str()), ("2026-09-16", "2026-09"));
+    }
+
+    #[test]
+    fn in_memory_copy_never_writes_its_source() {
+        let dir = TempDir::new("memcopy");
+        let own = dir.0.join(FILE_NAME);
+        {
+            let mut store = SessionUsageArchive::open(&own).unwrap();
+            store.capture(&ScanRecord::summary(ScanKind::Full, &summary(100)), &stamp(0)).unwrap();
+        }
+        let before = std::fs::read(&own).unwrap();
+        let (mut copy, seeded) = SessionUsageArchive::open_in_memory(&[own.as_path()]).unwrap();
+        assert!(seeded > 0);
+        copy.capture(&ScanRecord::summary(ScanKind::Full, &summary(250)), &stamp(1)).unwrap();
+        drop(copy);
+        assert_eq!(std::fs::read(&own).unwrap(), before);
+        assert!(!dir.0.join(":memory:").exists());
     }
 }

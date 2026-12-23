@@ -154,6 +154,8 @@ pub struct AgentConfig {
     pub clients: Vec<String>,
     pub all_time_since: String,
     pub command_timeout_ms: u64,
+    /// `allTimeTimeoutMs`; `None` = the collector's default.
+    pub all_time_timeout_ms: Option<u64>,
     pub limits_enabled: bool,
     pub limit_providers: Vec<String>,
     pub limits_refresh_ms: u64,
@@ -250,8 +252,23 @@ pub fn resolve_config(
     let all_time_since = truthy_arg(&args, &["since", "allTimeSince"])
         .or_else(|| env_t("TOKEN_MONITOR_ALL_TIME_SINCE"))
         .unwrap_or_else(|| tm_collector::DEFAULT_ALL_TIME_SINCE.into());
-    let command_timeout_ms =
-        number(truthy_arg(&args, &["timeoutMs"]).or_else(|| env_t("TOKEN_MONITOR_TOKSCALE_TIMEOUT_MS")), 120_000);
+    let explicit_timeout = truthy_arg(&args, &["timeoutMs"]).or_else(|| env_t("TOKEN_MONITOR_TOKSCALE_TIMEOUT_MS"));
+    let command_timeout_ms = number(explicit_timeout.clone(), 120_000);
+    // Preserve an explicit legacy timeout for every period unless the
+    // operator supplies the full-history override (agent.js:121-123).
+    let all_time_arg = match args.get("allTimeTimeoutMs") {
+        Some(Arg::Value(v)) => v.trim().parse::<f64>().ok().filter(|n| n.is_finite() && *n > 0.0).map(|n| n as u64),
+        _ => None,
+    };
+    let all_time_timeout_ms = all_time_arg
+        .or_else(|| {
+            env.get("TOKEN_MONITOR_ALL_TIME_TIMEOUT_MS")
+                .map(|v| v.trim())
+                .filter(|v| !v.is_empty())
+                .and_then(|v| v.parse::<f64>().ok())
+                .map(|n| n.max(0.0) as u64)
+        })
+        .or_else(|| explicit_timeout.is_some().then_some(command_timeout_ms));
     let limits_enabled = flag(&["limits", "limitsEnabled"], "TOKEN_MONITOR_LIMITS_ENABLED", "limits", true);
     let providers_raw = arg(&args, &["limitProviders"]).or_else(|| env_v("TOKEN_MONITOR_LIMIT_PROVIDERS"));
     let provider_list: Option<Vec<String>> =
@@ -310,6 +327,7 @@ pub fn resolve_config(
         clients,
         all_time_since,
         command_timeout_ms,
+        all_time_timeout_ms,
         limits_enabled,
         limit_providers,
         limits_refresh_ms,
@@ -562,9 +580,7 @@ pub fn run(launch: Launch) -> anyhow::Result<i32> {
     let saved = crate::settings::read_settings_or_seed(&env)?;
     let config = resolve_config(&argv, &env, saved.as_ref(), combined.as_ref());
     // Only collection needs the scanner; preview stdout stays JSON.
-    let tokscale = Tokscale::locate()
-        .map(Arc::new)
-        .ok_or_else(|| anyhow::anyhow!("Scanner unavailable. Install the tokscale scanner or set TOKSCALE_BIN."))?;
+    let tokscale = crate::scanner::ensure_scanner(&env, dashboard)?;
     let (quit_tx, quit_rx) = std::sync::mpsc::channel::<Signal>();
     let out = if dashboard {
         let tx = Mutex::new(quit_tx.clone());
@@ -720,6 +736,8 @@ fn run_inner(
         native_ranges: true,
         week_starts_on: tm_sync::fixed_range::SYNC_WEEK_STARTS_ON as u32,
         daily_session_sync: !config.dry_run,
+        command_timeout_ms: Some(config.command_timeout_ms),
+        all_time_timeout_ms: config.all_time_timeout_ms,
     };
     let anchor = (!config.once && !config.dry_run).then(|| dir.clone());
     let mut runtime =
@@ -735,13 +753,16 @@ fn run_inner(
     } else {
         runtime.daily_archive = None;
     }
-    let _ = config.command_timeout_ms;
     let mut hooks: Vec<Arc<dyn CollectorHook>> = Vec::new();
     if cfg!(windows) && config.wsl_scan {
         hooks.push(Arc::new(tm_collector::hooks::WslHook::new(tokscale.clone(), options.clone())));
     }
     hooks.push(Arc::new(tm_collector::session_metadata::SessionMetadataHook::default()));
     let mut dots = None;
+    if config.dry_run && config.session_archive {
+        // Dry runs replay the archive from a private in-memory copy.
+        hooks.push(Arc::new(tm_collector::hooks::SessionArchiveHook::read_only_in_data_dir(&dir, &options.clients)));
+    }
     if !config.dry_run {
         hooks.push(Arc::new(tm_collector::hooks::ProjectRootHook::in_data_dir(&dir)));
         hooks.push(Arc::new(tm_collector::client_archive::ClientArchiveHook::in_data_dir(&dir, &options.clients)));

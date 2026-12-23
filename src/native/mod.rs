@@ -7,6 +7,7 @@ mod controls;
 pub mod glass;
 pub mod glass_chrome;
 pub mod native_sessions;
+pub mod scanner;
 pub mod shortcuts;
 pub mod single_instance;
 pub mod tray;
@@ -241,21 +242,6 @@ impl TokenMonitor {
                     return;
                 }
                 let b = window.bounds();
-                // M8a: while the Dashboard fills the window, its size is
-                // `dashboardWindowBounds`.
-                if this.dashboard.open {
-                    let next = crate::settings::window::SavedBounds {
-                        x: Some(f64::from(b.origin.x)),
-                        y: Some(f64::from(b.origin.y)),
-                        width: f64::from(b.size.width),
-                        height: f64::from(b.size.height),
-                    };
-                    if this.settings.dashboard.window_bounds != Some(next) {
-                        this.settings.dashboard.window_bounds = Some(next);
-                        this.save_settings();
-                    }
-                    return;
-                }
                 let prev = this.settings.window.window_bounds;
                 let (width, height) = (f64::from(b.size.width), f64::from(b.size.height));
                 let next = if this.settings.window.tray_mode {

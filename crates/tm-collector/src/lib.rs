@@ -12,6 +12,7 @@ pub mod client_archive;
 pub mod client_health;
 pub mod codex_dots;
 pub mod codex_native;
+pub mod collector_lock;
 pub mod daily_archive;
 pub mod delta;
 pub mod graph;
@@ -22,6 +23,7 @@ pub mod session_detail;
 pub mod session_metadata;
 pub mod sources;
 pub mod tokscale;
+pub mod vendored;
 pub mod watch;
 
 use anyhow::Result;
@@ -49,6 +51,47 @@ pub struct CollectOptions {
     /// past day's sessions (`dailySessionPastDays`) for daily fixed-range
     /// publication. Upstream turns it on in Hub client/host modes.
     pub daily_session_sync: bool,
+    /// `commandTimeoutMs`: the deadline of a short-window scan (Today,
+    /// Month, a Today delta); the scanner is killed when it passes.
+    /// `None` = upstream's 120 s.
+    pub command_timeout_ms: Option<u64>,
+    /// `allTimeTimeoutMs`: the deadline of a scan that reaches All Time
+    /// (`--window` / `--since`). `None` = `TOKEN_MONITOR_ALL_TIME_TIMEOUT_MS`,
+    /// else `max(5 min, commandTimeoutMs)` (`allTimeScanTimeoutMs`).
+    pub all_time_timeout_ms: Option<u64>,
+}
+
+/// Upstream's default `commandTimeoutMs`.
+pub const DEFAULT_COMMAND_TIMEOUT_MS: u64 = 120 * 1000;
+/// `MAX_TIMER_DELAY_MS` (Node's timer ceiling).
+const MAX_TIMER_DELAY_MS: u64 = 2_147_483_647;
+
+/// `clampTimerDelayMs(value, fallback)`.
+fn clamp_timer_delay_ms(value: Option<f64>, fallback: u64) -> u64 {
+    match value {
+        Some(v) if v.is_finite() && v > 0.0 => (v as u64).clamp(1, MAX_TIMER_DELAY_MS),
+        _ => fallback,
+    }
+}
+
+impl CollectOptions {
+    /// The short-window scan deadline.
+    pub fn command_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(clamp_timer_delay_ms(
+            self.command_timeout_ms.map(|v| v as f64),
+            DEFAULT_COMMAND_TIMEOUT_MS,
+        ))
+    }
+
+    /// `allTimeScanTimeoutMs(options)`.
+    pub fn all_time_timeout(&self) -> std::time::Duration {
+        let command = clamp_timer_delay_ms(self.command_timeout_ms.map(|v| v as f64), DEFAULT_COMMAND_TIMEOUT_MS);
+        let fallback = (5 * 60 * 1000).max(command);
+        let value = self.all_time_timeout_ms.map(|v| v as f64).or_else(|| {
+            std::env::var("TOKEN_MONITOR_ALL_TIME_TIMEOUT_MS").ok().and_then(|v| v.trim().parse::<f64>().ok())
+        });
+        std::time::Duration::from_millis(clamp_timer_delay_ms(value, fallback))
+    }
 }
 
 impl Default for CollectOptions {
@@ -60,6 +103,8 @@ impl Default for CollectOptions {
             native_ranges: false,
             week_starts_on: 1,
             daily_session_sync: false,
+            command_timeout_ms: None,
+            all_time_timeout_ms: None,
         }
     }
 }

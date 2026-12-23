@@ -110,15 +110,27 @@ impl Tokscale {
             args.extend(extra.iter().cloned());
             args.push("--client".into());
             args.push(filter);
-            // `tokscaleProcess.js`: report scans run below normal priority.
-            let output = crate::subprocess::output_lowered(self.command().args(&args))
-                .with_context(|| format!("failed to start {}", self.bin.display()))?;
-            if output.status.success() {
+            // `tokscaleProcess.js`: report scans run below normal priority,
+            // with a deadline (`commandTimeoutMs` / `allTimeTimeoutMs`)
+            // after which the scanner's process tree is killed.
+            let reaches_all_time = extra.iter().any(|a| a == "--since")
+                || extra.iter().any(|a| a.starts_with("allTime:") || a.starts_with("all:"));
+            let timeout = if reaches_all_time { options.all_time_timeout() } else { options.command_timeout() };
+            let mut command = self.command();
+            command.args(&args);
+            let output = match crate::subprocess::run(command, timeout, &crate::subprocess::CancelToken::new(), true) {
+                Ok(output) => output,
+                Err(crate::subprocess::RunError::Spawn(e)) => {
+                    return Err(anyhow::Error::new(e).context(format!("failed to start {}", self.bin.display())));
+                }
+                Err(other) => bail!("{other}"),
+            };
+            if output.code == Some(0) {
                 return serde_json::from_slice(&output.stdout).context("tokscale returned malformed JSON");
             }
-            let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+            let stderr = output.stderr.clone();
             if attempt == 0
-                && output.status.code() == Some(UNKNOWN_CLIENT_EXIT_CODE)
+                && output.code == Some(UNKNOWN_CLIENT_EXIT_CODE)
                 && let Some(values) = possible_client_values(&stderr)
             {
                 *self.supported.lock().unwrap() = Some(values);
@@ -355,5 +367,41 @@ mod tests {
         *t.supported.lock().unwrap() = Some(vec!["claude".into(), "micode".into()]);
         let clients = vec!["claude".into(), "mimo".into(), "catpaw".into()];
         assert_eq!(t.client_filter(&clients), "claude,micode");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_scan_past_its_deadline_is_killed() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("tm-tokscale-timeout-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("tokscale");
+        std::fs::write(&bin, "#!/bin/sh\nsleep 30\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let t = Tokscale::new(bin);
+        let options = CollectOptions {
+            clients: vec!["claude".into()],
+            command_timeout_ms: Some(200),
+            all_time_timeout_ms: Some(300),
+            ..CollectOptions::default()
+        };
+        let start = std::time::Instant::now();
+        let err = t.run_json(&["--today".into()], &options).unwrap_err().to_string();
+        assert_eq!(err, "tokscale timed out after 200ms");
+        let err = t.run_json(&["--since".into(), "2024-01-01".into()], &options).unwrap_err().to_string();
+        assert_eq!(err, "tokscale timed out after 300ms");
+        assert!(start.elapsed() < std::time::Duration::from_secs(10));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn all_time_timeout_defaults() {
+        let o = CollectOptions::default();
+        assert_eq!(o.command_timeout().as_millis(), 120_000);
+        if std::env::var_os("TOKEN_MONITOR_ALL_TIME_TIMEOUT_MS").is_none() {
+            assert_eq!(o.all_time_timeout().as_millis(), 300_000);
+            let long = CollectOptions { command_timeout_ms: Some(600_000), ..CollectOptions::default() };
+            assert_eq!(long.all_time_timeout().as_millis(), 600_000);
+        }
     }
 }

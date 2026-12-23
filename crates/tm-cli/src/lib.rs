@@ -13,6 +13,7 @@ pub mod lock;
 pub mod preferences;
 pub mod prompts;
 pub mod roles;
+pub mod scanner;
 pub mod seed_clients;
 pub mod settings;
 pub mod setup;

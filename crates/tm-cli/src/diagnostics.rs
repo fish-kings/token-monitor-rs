@@ -64,18 +64,6 @@ pub fn check_hub(transport: &dyn Transport, hub_url: &str, secret: &str) -> anyh
     Ok(())
 }
 
-/// `scannerVersion()`: the located scanner's `--version`.
-pub fn scanner_version() -> anyhow::Result<String> {
-    let scanner = tm_collector::Tokscale::locate().ok_or_else(|| anyhow::anyhow!("missing"))?;
-    let mut command = scanner.command();
-    command.arg("--version");
-    let output = crate::agent::run_with_timeout(command, Duration::from_secs(5))?;
-    if !output.status.success() {
-        anyhow::bail!("scanner failed");
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
-}
-
 /// `doctor(settings)`: prints the report; returns the exit code.
 pub fn doctor(settings: &Resolved, env: &Env, transport: &dyn Transport) -> anyhow::Result<i32> {
     use std::io::IsTerminal;
@@ -102,11 +90,13 @@ pub fn doctor(settings: &Resolved, env: &Env, transport: &dyn Transport) -> anyh
         if tools.is_empty() { "none detected for tracked tools".to_string() } else { tools.join(", ") }
     );
     let mut failed = false;
-    match scanner_version() {
+    match crate::scanner::scanner_version(env) {
         Ok(version) => println!("Scanner: {version}"),
         Err(_) => {
             failed = true;
-            eprintln!("Scanner unavailable. Install the tokscale scanner or set TOKSCALE_BIN, then rerun tm doctor.");
+            eprintln!(
+                "Scanner unavailable. Run tm preview to refresh the verified build and check optional dependencies."
+            );
         }
     }
     check_hub(transport, &settings.hub_url, &settings.secret)?;

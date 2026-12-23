@@ -88,6 +88,8 @@ pub struct SessionArchiveHook {
     source_keys: Mutex<Option<SourceKeys>>,
     /// `usageTransform` `lastUpdate` (for the diagnostic report).
     last_update: Mutex<ArchiveUpdate>,
+    /// Dry runs: an in-memory copy, never written back.
+    read_only: bool,
 }
 
 /// The last capture's outcome (`{ at, durationMs, failureCode }`).
@@ -123,6 +125,7 @@ impl SessionArchiveHook {
             omp_root: omp_root(),
             source_keys: Mutex::new(None),
             last_update: Mutex::new(ArchiveUpdate::default()),
+            read_only: false,
         }
     }
 
@@ -137,7 +140,15 @@ impl SessionArchiveHook {
             omp_root: omp_root(),
             source_keys: Mutex::new(None),
             last_update: Mutex::new(ArchiveUpdate::default()),
+            read_only: false,
         }
+    }
+
+    /// Read-only replay for dry runs (`preview`, agent.js:170-177): the
+    /// rewrite's archive (else the installed app's) is copied into memory;
+    /// scans are captured and replayed there and no file is written.
+    pub fn read_only_in_data_dir(data_dir: &Path, tracked: &[String]) -> Self {
+        Self { read_only: true, ..Self::in_data_dir(data_dir, tracked) }
     }
 
     pub fn path(&self) -> &Path {
@@ -170,7 +181,14 @@ impl SessionArchiveHook {
     fn with_store<R>(&self, f: impl FnOnce(&mut SessionUsageArchive) -> R) -> Option<R> {
         let mut guard = lock(&self.store);
         if guard.is_none() {
-            match SessionUsageArchive::open_seeded(&self.path, self.upstream.as_deref()) {
+            let opened = if self.read_only {
+                let mut sources = vec![self.path.as_path()];
+                sources.extend(self.upstream.as_deref());
+                SessionUsageArchive::open_in_memory(&sources)
+            } else {
+                SessionUsageArchive::open_seeded(&self.path, self.upstream.as_deref())
+            };
+            match opened {
                 Ok((store, seeded)) => {
                     if seeded > 0 {
                         log(&format!("session archive seeded with {seeded} sessions"));

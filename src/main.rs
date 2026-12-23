@@ -45,6 +45,15 @@ fn main() {
         // `shouldShowFirstLaunchOnboarding`, read before the load writes anything.
         let onboarding_inputs = onboarding::gate_inputs();
         let mut settings = settings::Settings::load();
+        // `claimCollector('widget')`: never collect alongside a `tm` Agent.
+        if !native::driver_session() {
+            i18n::set_language(&settings.language);
+            if let Err(message) = native::scanner::claim_collector() {
+                COLLECTOR_BUSY.store(true, std::sync::atomic::Ordering::SeqCst);
+                native::scanner::show_busy_and_quit(message, cx);
+                return;
+            }
+        }
         let onboarding_mode = onboarding::decide(&mut settings, &onboarding_inputs);
         // `onboardingDeferredInitialReveal`: a first launch shows the main
         // window only after onboarding.
@@ -116,4 +125,10 @@ fn main() {
         }
     });
     drop(instance_guard);
+    if COLLECTOR_BUSY.load(std::sync::atomic::Ordering::SeqCst) {
+        std::process::exit(1);
+    }
 }
+
+/// The collector lock was held by another process (`app.exit(1)`).
+static COLLECTOR_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
