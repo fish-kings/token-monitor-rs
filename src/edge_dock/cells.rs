@@ -38,6 +38,8 @@ pub struct CardAccount {
     pub name: String,
     pub plan: String,
     pub windows: Vec<CardWindow>,
+    /// M8c (`dock.js:688–705`): the plan label's subscription card rows.
+    pub subscription: Vec<crate::views::limits::nodes::Entry>,
 }
 
 /// One session row on a card (`.edge-dock-session`).
@@ -171,6 +173,8 @@ pub struct CellInputs<'a> {
     pub rate_burn: bool,
     /// `desktopLiveRate.history`
     pub rate_history: &'a [crate::live_rate::tracker::HistoryPoint],
+    /// M8c: the widget's subscription records, for the plan hover card.
+    pub subscriptions: Option<&'a crate::subscriptions::limits_card::SubscriptionCards>,
 }
 
 impl CellInputs<'_> {
@@ -302,6 +306,13 @@ fn limit_cell(item: &Value, input: &CellInputs, sessions: &[(SessionLine, i64)])
             history_key: crate::views::limits::history::has_history(p).then(|| tm_limits::history::history_row_key(p)),
             name: crate::views::limits::account_title(p, i),
             plan: crate::views::limits::provider_plan(p),
+            // `subscriptionCardForRow`: a lone account stands for the
+            // provider and carries its rollup.
+            subscription: input
+                .subscriptions
+                .filter(|_| !crate::views::limits::provider_plan(p).is_empty())
+                .map(|c| c.for_row(p, entries.len() == 1))
+                .unwrap_or_default(),
             windows: p
                 .windows
                 .iter()
@@ -558,6 +569,7 @@ mod tests {
             live_rate: None,
             rate_burn: false,
             rate_history: &[],
+            subscriptions: None,
         }
     }
 

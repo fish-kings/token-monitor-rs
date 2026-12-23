@@ -629,7 +629,25 @@ fn account_block(provider: &str, account: &CardAccount, show_used: bool, s: f32)
             .justify_between()
             .gap(px(8. * s))
             .child(div().min_w_0().font_weight(FontWeight::MEDIUM).truncate().child(account.name.clone()))
-            .child(div().flex_none().text_color(theme::muted()).child(account.plan.clone())),
+            .child({
+                let plan = div()
+                    .id(SharedString::from(format!("edge-dock-plan-{provider}-{}", account.name)))
+                    .flex_none()
+                    .text_color(theme::muted())
+                    .child(account.plan.clone());
+                // M8c `decoratePlanWithSubscription` on the dock's card.
+                if account.subscription.is_empty() {
+                    plan.into_any_element()
+                } else {
+                    crate::views::limits::render::with_tooltip(
+                        plan.hover(|st| st.text_color(theme::text())),
+                        account.subscription.clone(),
+                        None,
+                        false,
+                    )
+                    .into_any_element()
+                }
+            }),
     );
     for win in &account.windows {
         let share = win.remaining.unwrap_or(0.0) as f32 / 100.0;

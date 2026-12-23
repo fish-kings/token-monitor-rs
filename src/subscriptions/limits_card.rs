@@ -310,6 +310,20 @@ fn separator() -> Entry {
 }
 
 impl crate::app::TokenMonitor {
+    /// The cards' inputs from the list as last synced (for windows that
+    /// only read the main window, like the edge dock).
+    pub(crate) fn subscription_cards_snapshot(&self) -> Option<SubscriptionCards> {
+        if self.subscriptions.list.is_empty() {
+            return None;
+        }
+        Some(SubscriptionCards {
+            list: self.subscriptions.list.clone(),
+            accounts: self.subscription_accounts(),
+            rates: self.subscriptions.rates.clone(),
+            month_client_costs: self.subscription_usage().month_client_costs,
+        })
+    }
+
     /// The cards' inputs for this render.
     pub(crate) fn subscription_cards(&mut self) -> Option<SubscriptionCards> {
         self.sync_subscription_list();
@@ -322,5 +336,44 @@ impl crate::app::TokenMonitor {
             rates: self.subscriptions.rates.clone(),
             month_client_costs: self.subscription_usage().month_client_costs,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[::core::prelude::v1::test]
+    fn a_bound_record_decorates_its_account_and_the_group_summarises() {
+        let sub = |id: &str, email: &str| {
+            model::parse_subscription(
+                &json!({"id": id, "provider": "codex", "amountMinor": 2000, "currency": "USD",
+                    "startDate": "2026-01-01", "binding": {"accountEmail": email}}),
+                Fx::Codes,
+            )
+            .unwrap()
+        };
+        let a: LimitProvider = serde_json::from_value(
+            json!({"provider": "codex", "accountKey": "a", "accountEmail": "a@x.co", "status": "ok"}),
+        )
+        .unwrap();
+        let b: LimitProvider = serde_json::from_value(
+            json!({"provider": "codex", "accountKey": "b", "accountEmail": "b@x.co", "status": "ok"}),
+        )
+        .unwrap();
+        let cards = SubscriptionCards {
+            list: vec![sub("s1", "a@x.co"), sub("s2", "b@x.co")],
+            accounts: vec![serde_json::to_value(&a).unwrap(), serde_json::to_value(&b).unwrap()],
+            rates: tm_core::currency::CURRENCIES.iter().map(|c| (c.code.to_string(), c.rate)).collect(),
+            month_client_costs: [("codex".to_string(), 100.0)].into(),
+        };
+        let row = cards.for_row(&a, false);
+        assert!(matches!(&row[0], Entry::Row(cells) if cells[1].starts_with("$20.00")));
+        // Two records on the drawn accounts: the provider summary with its value.
+        let group = cards.for_group_header("codex", &[&a, &b]);
+        assert!(matches!(group.last(), Some(Entry::Row(cells)) if cells[1] == "2.5×"));
+        let other: LimitProvider = serde_json::from_value(json!({"provider": "claude", "status": "ok"})).unwrap();
+        assert!(cards.for_row(&other, true).is_empty());
     }
 }

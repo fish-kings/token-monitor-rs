@@ -118,7 +118,10 @@ impl EdgeDock {
             let s = &m.settings;
             // The shared aggregate when it carries limits, else this machine's.
             let limits = Some(m.displayed_limits()).filter(|l| !l.providers.is_empty()).unwrap_or(&m.limits.summary);
+            // M8c: the records the widget holds (`appearance().subscriptions`).
+            let subscriptions = m.subscription_cards_snapshot();
             let input = CellInputs {
+                subscriptions: subscriptions.as_ref(),
                 items: s.edge_dock.items.as_deref(),
                 limits,
                 usage: &m.summary,

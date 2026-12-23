@@ -27,6 +27,14 @@ use crate::ui::tabular_nums;
 
 // ------------------------------------------------------------------ UI state
 
+/// M8c: the picker opened for a custom subscription service's colour.
+pub(crate) const SUBSCRIPTION_PICKER: &str = "subscription";
+
+/// Whether the picker is open for the subscription editor.
+pub(crate) fn subscription_picker_open() -> bool {
+    ui(|u| u.picker.as_ref().is_some_and(|p| p.key == SUBSCRIPTION_PICKER))
+}
+
 struct Picker {
     slot: PaletteSlot,
     key: &'static str,
@@ -318,7 +326,7 @@ impl TokenMonitor {
         }))
     }
 
-    fn appearance_toggle_color_picker(
+    pub(crate) fn appearance_toggle_color_picker(
         &mut self,
         slot: PaletteSlot,
         key: &'static str,
@@ -362,10 +370,13 @@ impl TokenMonitor {
         cx.notify();
     }
 
-    fn appearance_close_color_picker(&mut self, cx: &mut Context<Self>) {
-        if ui(|u| u.picker.take()).is_some() {
-            // The picker commits on close (`commit()`).
-            self.save_settings();
+    pub(crate) fn appearance_close_color_picker(&mut self, cx: &mut Context<Self>) {
+        if let Some(p) = ui(|u| u.picker.take()) {
+            // The picker commits on close (`commit()`); the subscription
+            // editor's colour is written only by its Save.
+            if p.key != SUBSCRIPTION_PICKER {
+                self.save_settings();
+            }
             cx.notify();
         }
     }
@@ -375,6 +386,17 @@ impl TokenMonitor {
         let Some((slot, key, input)) = ui(|u| u.picker.as_ref().map(|p| (p.slot, p.key, p.hex_input.clone()))) else {
             return;
         };
+        if key == SUBSCRIPTION_PICKER {
+            // M8c `subscriptionAppearance.js`: `preview: chooseColor`.
+            if let Some(editor) = self.subscriptions.editor.as_mut() {
+                editor.custom_color = presets::hex(color).to_lowercase();
+            }
+            if sync_hex {
+                input.update(cx, |state, cx| state.set_value(presets::hex(color).to_uppercase(), window, cx));
+            }
+            cx.notify();
+            return;
+        }
         self.settings.appearance.set_color(slot, key, color);
         if sync_hex {
             input.update(cx, |state, cx| state.set_value(presets::hex(color).to_uppercase(), window, cx));
@@ -383,7 +405,7 @@ impl TokenMonitor {
     }
 
     /// `.appearance-color-picker`, shown under its swatch row.
-    fn render_appearance_color_picker(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn render_appearance_color_picker(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let Some((key, hsv, input, invalid)) =
             ui(|u| u.picker.as_ref().map(|p| (p.key, p.hsv, p.hex_input.clone(), p.invalid)))
         else {
@@ -516,7 +538,11 @@ impl TokenMonitor {
                             .text_size(ts(12.))
                             .font_weight(FontWeight::BOLD)
                             .text_color(theme::text())
-                            .child(t(&format!("settings.appearance.color.{key}"))),
+                            .child(if key == SUBSCRIPTION_PICKER {
+                                t("subscriptions.appearance.customColor")
+                            } else {
+                                t(&format!("settings.appearance.color.{key}"))
+                            }),
                     )
                     .child(
                         div()

@@ -87,6 +87,20 @@ pub struct EditorState {
     pub confirm_top_up: Option<String>,
     pub base_hub: String,
     pub base_version: String,
+    /// The date field whose calendar is open (`input.showPicker()`).
+    pub date_open: Option<DateField>,
+    /// The calendar's shown month (`YYYY-MM`) and keyboard day.
+    pub date_month: String,
+    pub date_focus: String,
+    pub date_focus_handle: Option<FocusHandle>,
+}
+
+/// The editor's date fields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DateField {
+    Start,
+    Date,
+    TopUp,
 }
 
 /// `matchedChoice`: the choice a record's binding resolves to among all
@@ -350,6 +364,10 @@ impl TokenMonitor {
             error: None,
             confirm_delete: false,
             confirm_top_up: None,
+            date_open: None,
+            date_month: String::new(),
+            date_focus: String::new(),
+            date_focus_handle: None,
             base_hub: snapshot.hub,
             base_version: snapshot.updated_at,
         };
@@ -389,6 +407,9 @@ impl TokenMonitor {
     }
 
     pub(crate) fn close_subscription_sheet(&mut self, cx: &mut Context<Self>) {
+        if crate::settings_panel::appearance::subscription_picker_open() {
+            self.appearance_close_color_picker(cx);
+        }
         self.subscriptions.editor = None;
         cx.notify();
     }
@@ -750,6 +771,7 @@ impl TokenMonitor {
                         .child(
                             div()
                                 .id("subscription-sheet-body")
+                                .test_support()
                                 .flex()
                                 .flex_col()
                                 .gap(px(8.))
@@ -1012,6 +1034,13 @@ impl TokenMonitor {
         let icons = self.settings.show_tool_icons;
         let choices = self.subscription_account_choices();
         let busy = self.subscriptions.busy;
+        let picker = crate::settings_panel::appearance::subscription_picker_open()
+            .then(|| self.render_appearance_color_picker(cx));
+        let mut calendar = self.render_date_popover(cx);
+        let mut calendar_for = |field: DateField| match &calendar {
+            Some((f, _)) if *f == field => calendar.take().map(|(_, el)| el),
+            _ => None,
+        };
         let state = self.subscriptions.editor.as_ref().expect("editor");
         let custom = model::is_custom_provider(&state.provider);
         let probe = model::parse_subscription(
@@ -1063,12 +1092,56 @@ impl TokenMonitor {
                     .border_color(if on { theme::text() } else { transparent_black().into() })
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        // A preset closes the custom picker (`colorPicker.close`).
+                        if crate::settings_panel::appearance::subscription_picker_open() {
+                            this.appearance_close_color_picker(cx);
+                        }
                         if let Some(s) = this.subscriptions.editor.as_mut() {
                             s.custom_color = color.clone();
                         }
                         cx.notify();
                     }))
             }));
+            // `.subs-editor-custom-color`: the free colour, through the
+            // Appearance colour picker (`appearanceColorPicker.js`).
+            let custom_selected = !model::CUSTOM_SERVICE_COLORS.contains(&state.custom_color.as_str());
+            let current = u32::from_str_radix(state.custom_color.trim_start_matches('#'), 16).unwrap_or(0x6366f1);
+            let picker_open = crate::settings_panel::appearance::subscription_picker_open();
+            let swatches = swatches.child(
+                div()
+                    .id("subs-color-custom")
+                    .test_support()
+                    .size(px(16.))
+                    .rounded_full()
+                    .border_2()
+                    .border_color(if custom_selected || picker_open { theme::text() } else { theme::line() })
+                    .bg(if custom_selected {
+                        st::hex_color(&state.custom_color)
+                    } else {
+                        alpha(theme::overlay_rgb(), 0.08)
+                    })
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .when(!custom_selected, |el| {
+                        el.child(
+                            svg()
+                                .path(crate::assets::ui_icon("actions", "plus"))
+                                .size(px(8.))
+                                .text_color(theme::muted()),
+                        )
+                    })
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.appearance_toggle_color_picker(
+                            tm_core::theme_presets::PaletteSlot::Manual,
+                            crate::settings_panel::appearance::SUBSCRIPTION_PICKER,
+                            current,
+                            window,
+                            cx,
+                        );
+                    })),
+            );
             let has_icon = !state.custom_icon.is_empty();
             let mono = state.custom_icon_monochrome;
             form = form.child(sheet_group(
@@ -1132,6 +1205,7 @@ impl TokenMonitor {
                 ]
                 .into_iter(),
             ));
+            form = form.children(picker);
         } else {
             // Account: the bound one, or "Not bound", with the list below.
             let current = match &state.account {
@@ -1241,6 +1315,7 @@ impl TokenMonitor {
             )
             .flex_none()
             .w(px(84.))
+            .min_w(px(84.))
             .into_any_element();
         if kind == "topup" {
             let ledger_currency = state.currency.clone();
@@ -1344,7 +1419,7 @@ impl TokenMonitor {
                     [
                         sheet_row(
                             t("settings.subscriptions.topUpDate").to_string(),
-                            date_input(&state.inputs.top_date, cx),
+                            self.date_input(DateField::TopUp, &state.inputs.top_date, cx),
                         ),
                         sheet_row(t("subscriptions.editor.paidLabel").to_string(), input(&state.inputs.top_paid)),
                         sheet_row(
@@ -1354,8 +1429,10 @@ impl TokenMonitor {
                                 .flex()
                                 .items_center()
                                 .gap(px(6.))
-                                .child(div().flex_1().min_w_0().child(input(&state.inputs.top_credit)))
-                                .child(div().flex_none().w(px(84.)).child(credit_select))
+                                .child(
+                                    div().flex_1().flex_basis(px(0.)).min_w_0().child(input(&state.inputs.top_credit)),
+                                )
+                                .child(div().flex_none().w(px(84.)).min_w(px(84.)).child(credit_select))
                                 .into_any_element(),
                         ),
                         div()
@@ -1367,7 +1444,8 @@ impl TokenMonitor {
                             .into_any_element(),
                     ]
                     .into_iter(),
-                ));
+                ))
+                .children(calendar_for(DateField::TopUp));
         } else {
             let interval_value = if state.custom_cycle { "custom" } else { state.interval };
             let date_label = if state.renewing {
@@ -1384,8 +1462,8 @@ impl TokenMonitor {
                         .flex()
                         .items_center()
                         .gap(px(6.))
-                        .child(div().flex_1().min_w_0().child(input(&state.inputs.amount)))
-                        .child(div().flex_none().w(px(84.)).child(currency_select))
+                        .child(div().flex_1().flex_basis(px(0.)).min_w_0().child(input(&state.inputs.amount)))
+                        .child(div().flex_none().w(px(84.)).min_w(px(84.)).child(currency_select))
                         .into_any_element(),
                 ),
                 sheet_row(
@@ -1437,7 +1515,7 @@ impl TokenMonitor {
             }
             rows.push(sheet_row(
                 t("settings.subscriptions.startDate").to_string(),
-                date_input(&state.inputs.start, cx),
+                self.date_input(DateField::Start, &state.inputs.start, cx),
             ));
             rows.push(sheet_row(
                 t("subscriptions.editor.status").to_string(),
@@ -1462,7 +1540,7 @@ impl TokenMonitor {
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .child(date_input(&state.inputs.date, cx))
+                    .child(self.date_input(DateField::Date, &state.inputs.date, cx))
                     .child(sheet_link("subs-date-reset", t("subscriptions.editor.autoReset"), "undo-2").on_click(
                         cx.listener(|this, _: &ClickEvent, window, cx| {
                             if let Some(s) = this.subscriptions.editor.as_ref() {
@@ -1474,6 +1552,7 @@ impl TokenMonitor {
                     .into_any_element(),
             ));
             form = form.child(sheet_group(rows.into_iter()));
+            form = form.children(calendar_for(DateField::Start)).children(calendar_for(DateField::Date));
             // Plan history.
             if state.periods.len() > 1 {
                 let summaries = st::period_summaries(&state.periods, &today);
@@ -1607,6 +1686,256 @@ impl TokenMonitor {
         .into_any_element()
     }
 
+    /// A date field (`dateControl`): the date in the app's wording on a
+    /// button that opens the calendar, with typed `YYYY-MM-DD` entry beside.
+    fn date_input(&self, field: DateField, input: &Entity<InputState>, cx: &mut Context<Self>) -> AnyElement {
+        let value = input.read(cx).value().trim().to_string();
+        let text = if value.is_empty() {
+            t("subscriptions.editor.setDate").to_string()
+        } else if model::parse_date(&value).is_some() {
+            st::date_text(&value)
+        } else {
+            value.clone()
+        };
+        let open = self.subscriptions.editor.as_ref().is_some_and(|s| s.date_open == Some(field));
+        let id = match field {
+            DateField::Start => "subs-date-start",
+            DateField::Date => "subs-date-next",
+            DateField::TopUp => "subs-date-topup",
+        };
+        div()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .child(div().w(px(78.)).child(Input::new(input).appearance(false).bordered(false).text_size(ts(10.))))
+            .child(sheet_link(id, text.into(), "calendar").when(open, |el| el.opacity(0.7)).on_click(
+                cx.listener(move |this, _: &ClickEvent, window, cx| this.toggle_date_popover(field, window, cx)),
+            ))
+            .into_any_element()
+    }
+
+    fn date_field_input(state: &EditorState, field: DateField) -> Entity<InputState> {
+        match field {
+            DateField::Start => state.inputs.start.clone(),
+            DateField::Date => state.inputs.date.clone(),
+            DateField::TopUp => state.inputs.top_date.clone(),
+        }
+    }
+
+    /// `input.showPicker()`: open (or close) the field's calendar on its
+    /// month, focused on its day (or today).
+    fn toggle_date_popover(&mut self, field: DateField, window: &mut Window, cx: &mut Context<Self>) {
+        let handle = cx.focus_handle();
+        let Some(state) = self.subscriptions.editor.as_mut() else { return };
+        if state.date_open == Some(field) {
+            state.date_open = None;
+            cx.notify();
+            return;
+        }
+        let value = Self::date_field_input(state, field).read(cx).value().trim().to_string();
+        let day = if model::parse_date(&value).is_some() { value } else { model::today_string() };
+        state.date_month = day[..7].to_string();
+        state.date_focus = day;
+        state.date_open = Some(field);
+        window.focus(&handle, cx);
+        state.date_focus_handle = Some(handle);
+        cx.notify();
+    }
+
+    /// A picked day writes the field and closes the calendar.
+    fn pick_date(&mut self, date: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(state) = self.subscriptions.editor.as_mut() else { return };
+        let Some(field) = state.date_open.take() else { return };
+        let input = Self::date_field_input(state, field);
+        set_input(&input, &date, window, cx);
+        cx.notify();
+    }
+
+    fn move_date_focus(&mut self, days: i64, months: i64, cx: &mut Context<Self>) {
+        let Some(state) = self.subscriptions.editor.as_mut() else { return };
+        let mut next = state.date_focus.clone();
+        if months != 0 {
+            next = model::add_months_str(&next, months);
+        }
+        if days != 0 {
+            next = model::shift_days_str(&next, days);
+        }
+        if model::parse_date(&next).is_some() {
+            state.date_month = next[..7].to_string();
+            state.date_focus = next;
+        }
+        cx.notify();
+    }
+
+    /// The calendar popover: month title with prev / next, a Monday-first
+    /// grid (selected day, today ring), Today, and the keyboard (arrows,
+    /// Page Up / Down, Home / End, Enter, Escape).
+    fn render_date_popover(&mut self, cx: &mut Context<Self>) -> Option<(DateField, AnyElement)> {
+        let state = self.subscriptions.editor.as_ref()?;
+        let field = state.date_open?;
+        let handle = state.date_focus_handle.clone()?;
+        let today = model::today_string();
+        let selected = Self::date_field_input(state, field).read(cx).value().trim().to_string();
+        let focus = state.date_focus.clone();
+        let month = state.date_month.clone();
+        let year: i32 = month[..4].parse().unwrap_or(2026);
+        let mon: u32 = month[5..7].parse().unwrap_or(1);
+        let last = model::days_in_month(year, mon);
+        let first = chrono::NaiveDate::from_ymd_opt(year, mon, 1).unwrap_or_default();
+        let lead = chrono::Datelike::weekday(&first).num_days_from_monday() as usize;
+        let cells = (lead + last as usize).div_ceil(7) * 7;
+        let lang = crate::i18n::resolved_language();
+        let dows: [&str; 7] = if lang.starts_with("zh") {
+            ["一", "二", "三", "四", "五", "六", "日"]
+        } else if lang.starts_with("ja") {
+            ["月", "火", "水", "木", "金", "土", "日"]
+        } else if lang.starts_with("ko") {
+            ["월", "화", "수", "목", "금", "토", "일"]
+        } else {
+            ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"]
+        };
+        let nav = |id: &'static str, months: i64, rot: f32| {
+            div()
+                .id(id)
+                .test_support()
+                .size(px(22.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(6.))
+                .cursor_pointer()
+                .hover(|s| s.bg(alpha(theme::overlay_rgb(), 0.06)))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.move_date_focus(0, months, cx)))
+                .child(
+                    svg()
+                        .path(crate::assets::ui_icon("actions", "chevron-down"))
+                        .size(px(10.))
+                        .text_color(theme::muted())
+                        .with_transformation(Transformation::rotate(gpui_kit::radians(rot))),
+                )
+        };
+        let mut grid = div().flex().flex_col().gap(px(2.)).child(
+            div().flex().children(
+                dows.into_iter()
+                    .map(|d| div().flex_1().text_center().text_size(ts(9.)).text_color(theme::muted()).child(d)),
+            ),
+        );
+        for week in 0..cells / 7 {
+            let mut row = div().flex().gap(px(2.));
+            for col in 0..7 {
+                let day = (week * 7 + col) as i64 - lead as i64 + 1;
+                if day < 1 || day > i64::from(last) {
+                    row = row.child(div().flex_1().h(px(24.)));
+                    continue;
+                }
+                let date = format!("{month}-{day:02}");
+                let is_selected = date == selected;
+                let is_focus = date == focus;
+                let is_today = date == today;
+                let d = date.clone();
+                row = row.child(
+                    div()
+                        .id(SharedString::from(format!("subs-cal-day-{date}")))
+                        .test_support()
+                        .flex_1()
+                        .h(px(24.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(6.))
+                        .text_size(ts(10.))
+                        .cursor_pointer()
+                        .map(|el| {
+                            if is_selected {
+                                el.bg(theme::text())
+                                    .text_color(rgb(theme::glass_rgb()))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                            } else {
+                                el.text_color(theme::text()).hover(|s| s.bg(alpha(theme::overlay_rgb(), 0.08)))
+                            }
+                        })
+                        .when(is_focus && !is_selected, |el| el.bg(alpha(theme::overlay_rgb(), 0.08)))
+                        .when(is_today && !is_selected, |el| el.border_1().border_color(alpha(theme::line_rgb(), 0.5)))
+                        .on_click(
+                            cx.listener(move |this, _: &ClickEvent, window, cx| this.pick_date(d.clone(), window, cx)),
+                        )
+                        .child(day.to_string()),
+                );
+            }
+            grid = grid.child(row);
+        }
+        let element = div()
+            .id("subs-date-popover")
+            .track_focus(&handle)
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| match ev.keystroke.key.as_str() {
+                "left" => this.move_date_focus(-1, 0, cx),
+                "right" => this.move_date_focus(1, 0, cx),
+                "up" => this.move_date_focus(-7, 0, cx),
+                "down" => this.move_date_focus(7, 0, cx),
+                "pageup" => this.move_date_focus(0, -1, cx),
+                "pagedown" => this.move_date_focus(0, 1, cx),
+                "home" | "end" => {
+                    if let Some(s) = this.subscriptions.editor.as_mut() {
+                        let m = s.date_month.clone();
+                        let (y, mo) = (m[..4].parse().unwrap_or(2026), m[5..7].parse().unwrap_or(1));
+                        s.date_focus = if ev.keystroke.key == "home" {
+                            format!("{m}-01")
+                        } else {
+                            format!("{m}-{:02}", model::days_in_month(y, mo))
+                        };
+                    }
+                    cx.notify();
+                }
+                "enter" | "space" => {
+                    let day = this.subscriptions.editor.as_ref().map(|s| s.date_focus.clone()).unwrap_or_default();
+                    this.pick_date(day, window, cx);
+                }
+                "escape" => {
+                    if let Some(s) = this.subscriptions.editor.as_mut() {
+                        s.date_open = None;
+                    }
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+                _ => {}
+            }))
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .p(px(10.))
+            .rounded(px(10.))
+            .border_1()
+            .border_color(alpha(theme::line_rgb(), 0.16))
+            .bg(alpha(theme::overlay_rgb(), 0.05))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(ts(11.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(crate::subscriptions::ui::month_title(year, mon)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(2.))
+                            .child(nav("subs-cal-prev", -1, std::f32::consts::FRAC_PI_2))
+                            .child(nav("subs-cal-next", 1, -std::f32::consts::FRAC_PI_2)),
+                    ),
+            )
+            .child(grid)
+            .child(div().flex().justify_end().child(
+                sheet_link("subs-cal-today", t("subscriptions.editor.today"), "").on_click(
+                    cx.listener(|this, _: &ClickEvent, window, cx| this.pick_date(model::today_string(), window, cx)),
+                ),
+            ))
+            .into_any_element();
+        Some((field, element))
+    }
+
     /// A segmented choice (`subscriptionUi.segmented`).
     fn segmented(
         &self,
@@ -1683,26 +2012,6 @@ fn field_box(input: AnyElement) -> AnyElement {
         .rounded(px(6.))
         .bg(alpha(theme::overlay_rgb(), theme::control_alpha()))
         .child(input)
-        .into_any_element()
-}
-
-/// A date field: typed `YYYY-MM-DD`, read back in the app's wording.
-fn date_input(input: &Entity<InputState>, cx: &App) -> AnyElement {
-    let value = input.read(cx).value().trim().to_string();
-    let reading = if value.is_empty() {
-        t("subscriptions.editor.setDate").to_string()
-    } else if model::parse_date(&value).is_some() {
-        st::date_text(&value)
-    } else {
-        String::new()
-    };
-    div()
-        .flex()
-        .items_center()
-        .gap(px(6.))
-        .child(svg().path(crate::assets::ui_icon("actions", "calendar")).size(px(11.)).text_color(theme::muted()))
-        .child(div().w(px(86.)).child(Input::new(input).appearance(false).bordered(false).text_size(ts(11.))))
-        .child(div().text_size(ts(9.)).text_color(theme::muted()).child(reading))
         .into_any_element()
 }
 
