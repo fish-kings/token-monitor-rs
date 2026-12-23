@@ -90,7 +90,8 @@ impl Notch {
     /// `syncNotch` / `controller.sync()`: follow settings and data.
     fn sync(&mut self, monitor: &Entity<TokenMonitor>, cx: &mut Context<Self>) {
         let settings = monitor.read(cx).settings.notch.clone();
-        if !notch_supported() || !settings.enabled {
+        // `suspendScreenUi` / `setLocked`: stopped while the screen is locked.
+        if !notch_supported() || !settings.enabled || monitor.read(cx).screen_ui_suspended {
             if let Some(state) = self.state.take() {
                 state.update(cx, |s, cx| s.close(cx));
             }
@@ -415,7 +416,7 @@ impl NotchState {
         let now = self.now();
         if now - self.screens_read_at >= GEOMETRY_POLL_MS {
             self.screens_read_at = now;
-            self.ctrl.set_reduced_motion(super::native::prefers_reduced_motion());
+            self.ctrl.set_reduced_motion(crate::theme::reduce_motion());
             self.reduce_transparency = super::blur::reduce_transparency();
             let screens = read_screens();
             if !screens.displays.is_empty() {

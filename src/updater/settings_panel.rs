@@ -1,6 +1,6 @@
 //! Settings → General → App Updates card (upstream `index.html`
-//! `.app-update-settings` + `renderSettingsAppUpdateRow`). The "What's new"
-//! notes and the footer update pill/popover are not ported.
+//! `.app-update-settings` + `renderSettingsAppUpdateRow`) with the "What's
+//! new" notes (`renderAppUpdateNotes`). The footer pill is `pill.rs`.
 
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -213,6 +213,7 @@ impl TokenMonitor {
             .child(header)
             .child(version_row.mt(px(4.)))
             .child(automatic)
+            .children(self.render_app_update_notes(latest.as_ref(), avail.has_update))
             .children(message.map(|(text, error)| {
                 div()
                     .id("app-update-message")
@@ -223,5 +224,74 @@ impl TokenMonitor {
                     .text_color(if error { theme::red() } else { theme::muted() })
                     .child(text)
             }))
+    }
+}
+
+impl TokenMonitor {
+    /// `renderAppUpdateNotes`: "What's new in vX" with the release's notes
+    /// for the UI locale, shown while that release is newer.
+    fn render_app_update_notes(&self, latest: Option<&release::Latest>, has_update: bool) -> Option<AnyElement> {
+        let latest = latest.filter(|_| has_update)?;
+        let groups = release::release_note_groups_for_locale(&latest.release_notes, crate::i18n::resolved_language());
+        if groups.is_empty() {
+            return None;
+        }
+        let title = t_with("settings.appUpdate.whatsNew", &[("version", &latest.version)]);
+        Some(
+            div()
+                .id("app-update-notes")
+                .test_support()
+                .mt(px(8.))
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .text_size(theme::ts(10.))
+                .text_color(theme::muted())
+                .child(
+                    div()
+                        .text_size(theme::ts(10.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::text())
+                        .child(title),
+                )
+                .children(groups.iter().map(|group| {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .text_size(theme::ts(9.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::text())
+                                .child(group.title.clone()),
+                        )
+                        .children(group.items.iter().map(|item| {
+                            let (lead, body) = release::split_release_note_lead(item);
+                            div()
+                                .mt(px(3.))
+                                .flex()
+                                .gap(px(6.))
+                                .pl(px(6.))
+                                .line_height(relative(1.45))
+                                .child(div().flex_none().child("•"))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_wrap()
+                                        .gap_x(px(4.))
+                                        .children(lead.map(|l| {
+                                            div()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme::text())
+                                                .child(l.to_string())
+                                        }))
+                                        .child(body.to_string()),
+                                )
+                        }))
+                }))
+                .into_any_element(),
+        )
     }
 }

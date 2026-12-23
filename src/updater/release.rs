@@ -1,7 +1,8 @@
 //! Pure update-check logic (upstream `src/shared/appUpdater.js` +
 //! `renderer/appUpdatePresentation.js`): tag parsing, semver precedence, the
 //! latest-release payload, error classification, cooldowns and availability.
-//! Release-note extraction is not ported (no "What's new" card yet).
+//! Release notes (`extractReleaseNotes`, `releaseNoteGroupsForLocale`,
+//! `splitReleaseNoteLead`) feed the footer update card.
 
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
@@ -115,6 +116,205 @@ pub struct Latest {
     pub name: String,
     pub html_url: String,
     pub published_at: String,
+    /// `releaseNotes`: per locale (`en`, `zh`, `zh-TW`, `ko`, `ja`).
+    pub release_notes: Vec<(String, Vec<NoteGroup>)>,
+}
+
+/// One `### Title` section of release notes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NoteGroup {
+    pub title: String,
+    pub items: Vec<String>,
+}
+
+/// `MAX_RELEASE_BODY_CHARS` / `MAX_RELEASE_NOTE_GROUPS` / `_ITEMS` / `_ITEM_CHARS`.
+const MAX_RELEASE_BODY_CHARS: usize = 1024 * 1024;
+const MAX_RELEASE_NOTE_GROUPS: usize = 4;
+const MAX_RELEASE_NOTE_ITEMS: usize = 40;
+const MAX_RELEASE_NOTE_ITEM_CHARS: usize = 600;
+const NOTE_LOCALES: [&str; 5] = ["en", "zh", "zh-TW", "ko", "ja"];
+
+/// `truncateReleaseNoteText`
+fn truncate_chars(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let cut: String = text.chars().take(max.saturating_sub(1)).collect();
+    format!("{}…", cut.trim_end())
+}
+
+/// `plainReleaseNoteText`: markdown links / images / code / bold reduced to
+/// text, HTML tags dropped, whitespace collapsed, trailing `(#123)` removed.
+pub fn plain_release_note_text(value: &str, max: usize) -> String {
+    let chars: Vec<char> = value.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    let find = |from: usize, c: char| chars[from..].iter().position(|x| *x == c).map(|p| p + from);
+    while i < chars.len() {
+        let c = chars[i];
+        // HTML markup (`textOutsideHtmlMarkup`): `<tag …>` dropped.
+        if c == '<'
+            && chars.get(i + 1).is_some_and(|n| n.is_ascii_alphabetic() || *n == '/' || *n == '!')
+            && let Some(end) = find(i, '>').filter(|e| e - i <= 1024)
+        {
+            i = end + 1;
+            continue;
+        }
+        // `![alt](url)` / `[text](url)` → the text.
+        let link_start = if c == '!' && chars.get(i + 1) == Some(&'[') { Some(i + 1) } else { (c == '[').then_some(i) };
+        if let Some(open) = link_start
+            && let Some(close) = find(open, ']')
+            && chars.get(close + 1) == Some(&'(')
+            && let Some(paren) = find(close + 1, ')')
+        {
+            out.extend(&chars[open + 1..close]);
+            i = paren + 1;
+            continue;
+        }
+        // `code`, **bold**, __bold__ → the inner text.
+        if c == '`'
+            && let Some(end) = find(i + 1, '`').filter(|e| *e > i + 1)
+        {
+            out.extend(&chars[i + 1..end]);
+            i = end + 1;
+            continue;
+        }
+        if (c == '*' || c == '_') && chars.get(i + 1) == Some(&c) {
+            let pair = [c, c];
+            if let Some(end) = (i + 2..chars.len().saturating_sub(1)).find(|k| chars[*k..*k + 2] == pair)
+                && end > i + 2
+            {
+                out.extend(&chars[i + 2..end]);
+                i = end + 2;
+                continue;
+            }
+        }
+        out.push(c);
+        i += 1;
+    }
+    // Collapse whitespace; none after full-width punctuation.
+    let mut text = String::new();
+    for word in out.split_whitespace() {
+        if !text.is_empty() && !text.ends_with(['：', '。', '！', '？']) {
+            text.push(' ');
+        }
+        text.push_str(word);
+    }
+    truncate_chars(strip_trailing_pr_refs(&text), max)
+}
+
+/// `TRAILING_PULL_REQUEST_REFERENCES_RE`: a trailing `(#12, #34)` / `（#12、#34）`.
+fn strip_trailing_pr_refs(text: &str) -> &str {
+    let trimmed = text.trim_end();
+    let (open, close) = if trimmed.ends_with(')') {
+        ('(', ')')
+    } else if trimmed.ends_with('）') {
+        ('（', '）')
+    } else {
+        return trimmed;
+    };
+    let Some(start) = trimmed.rfind(open) else { return trimmed };
+    let inner = &trimmed[start + open.len_utf8()..trimmed.len() - close.len_utf8()];
+    let refs_ok = !inner.trim().is_empty()
+        && inner.split([',', '、', '，']).all(|part| {
+            let part = part.trim();
+            part.strip_prefix('#').is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+        });
+    if refs_ok { trimmed[..start].trim_end() } else { trimmed }
+}
+
+/// `parseReleaseNoteGroups(section)`
+fn parse_release_note_groups(section: &str) -> Vec<NoteGroup> {
+    let mut groups: Vec<NoteGroup> = Vec::new();
+    let mut current: Option<NoteGroup> = None;
+    let mut count = 0;
+    let finish = |current: Option<NoteGroup>, groups: &mut Vec<NoteGroup>| {
+        if let Some(g) = current
+            && !g.title.is_empty()
+            && !g.items.is_empty()
+            && groups.len() < MAX_RELEASE_NOTE_GROUPS
+        {
+            groups.push(g);
+        }
+    };
+    for line in section.lines() {
+        let trimmed = line.trim();
+        if let Some(heading) = trimmed.strip_prefix("### ") {
+            finish(current.take(), &mut groups);
+            let heading = heading.trim().trim_end_matches('#').trim();
+            current = (groups.len() < MAX_RELEASE_NOTE_GROUPS)
+                .then(|| NoteGroup { title: plain_release_note_text(heading, 80), items: Vec::new() });
+            continue;
+        }
+        let bullet = trimmed.strip_prefix("- ").or_else(|| trimmed.strip_prefix("* "));
+        let (Some(bullet), Some(group)) = (bullet, current.as_mut()) else { continue };
+        if count >= MAX_RELEASE_NOTE_ITEMS {
+            continue;
+        }
+        let text = plain_release_note_text(bullet.trim(), MAX_RELEASE_NOTE_ITEM_CHARS);
+        if !text.is_empty() {
+            group.items.push(text);
+            count += 1;
+        }
+    }
+    finish(current, &mut groups);
+    groups
+}
+
+/// `extractReleaseNotes(body)`: the `<!-- app-update-notes:<locale>:start -->`
+/// … `:end -->` sections of a release body.
+pub fn extract_release_notes(body: &str) -> Vec<(String, Vec<NoteGroup>)> {
+    let body: String = body.chars().take(MAX_RELEASE_BODY_CHARS).collect();
+    let mut notes = Vec::new();
+    for locale in NOTE_LOCALES {
+        let start_marker = format!("<!-- app-update-notes:{locale}:start -->");
+        let end_marker = format!("<!-- app-update-notes:{locale}:end -->");
+        let Some(start) = body.find(&start_marker) else { continue };
+        let content = &body[start + start_marker.len()..];
+        let Some(end) = content.find(&end_marker) else { continue };
+        let groups = parse_release_note_groups(&content[..end]);
+        if !groups.is_empty() {
+            notes.push((locale.to_string(), groups));
+        }
+    }
+    notes
+}
+
+/// `releaseNoteGroupsForLocale(notes, locale)` with its fallbacks.
+pub fn release_note_groups_for_locale<'a>(notes: &'a [(String, Vec<NoteGroup>)], locale: &str) -> &'a [NoteGroup] {
+    let order: &[&str] = match locale {
+        "zh-TW" => &["zh-TW", "zh", "en"],
+        "zh-CN" => &["zh", "en"],
+        "ko" => &["ko", "en", "zh"],
+        "ja" => &["ja", "en", "zh"],
+        _ => &["en", "zh"],
+    };
+    order
+        .iter()
+        .find_map(|key| notes.iter().find(|(l, g)| l == key && !g.is_empty()).map(|(_, g)| g.as_slice()))
+        .unwrap_or(&[])
+}
+
+/// `splitReleaseNoteLead(item)`: `RELEASE_NOTE_LEAD_RE`
+/// (`^([^。．.!?！？:：]{1,40}?[:：])\s*(\S[\s\S]*)$`).
+pub fn split_release_note_lead(item: &str) -> (Option<&str>, &str) {
+    for (count, (i, c)) in item.char_indices().enumerate() {
+        if count > 40 {
+            break;
+        }
+        if c == ':' || c == '：' {
+            let end = i + c.len_utf8();
+            let body = item[end..].trim_start();
+            if count >= 1 && !body.is_empty() {
+                return (Some(&item[..end]), body);
+            }
+            break;
+        }
+        if "。．.!?！？".contains(c) {
+            break;
+        }
+    }
+    (None, item)
 }
 
 impl Latest {
@@ -125,13 +325,49 @@ impl Latest {
             "name": self.name,
             "htmlUrl": self.html_url,
             "publishedAt": self.published_at,
+            "releaseNotes": self.release_notes.iter().map(|(locale, groups)| {
+                (locale.clone(), json!(groups.iter().map(|g| json!({ "title": g.title, "items": g.items })).collect::<Vec<_>>()))
+            }).collect::<serde_json::Map<String, Value>>(),
         })
     }
 
     pub fn from_json(value: &Value) -> Option<Latest> {
         let s = |k: &str| value.get(k).and_then(Value::as_str).unwrap_or("").to_string();
         let version = parse_tag(&s("version"))?;
-        Some(Latest { version, tag: s("tag"), name: s("name"), html_url: s("htmlUrl"), published_at: s("publishedAt") })
+        let release_notes = value
+            .get("releaseNotes")
+            .and_then(Value::as_object)
+            .map(|notes| {
+                notes
+                    .iter()
+                    .map(|(locale, groups)| {
+                        let groups = groups
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .map(|g| NoteGroup {
+                                title: g["title"].as_str().unwrap_or("").to_string(),
+                                items: g["items"]
+                                    .as_array()
+                                    .into_iter()
+                                    .flatten()
+                                    .filter_map(|i| i.as_str().map(str::to_string))
+                                    .collect(),
+                            })
+                            .collect();
+                        (locale.clone(), groups)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Some(Latest {
+            version,
+            tag: s("tag"),
+            name: s("name"),
+            html_url: s("htmlUrl"),
+            published_at: s("publishedAt"),
+            release_notes,
+        })
     }
 }
 
@@ -169,6 +405,7 @@ pub fn parse_latest_payload(payload: &Value, repo: &str) -> Option<Latest> {
         name: name.to_string(),
         html_url: format!("{}/tag/{}", releases_url(repo), encode_component(tag)),
         published_at: payload.get("published_at").and_then(Value::as_str).unwrap_or("").to_string(),
+        release_notes: payload.get("body").and_then(Value::as_str).map(extract_release_notes).unwrap_or_default(),
     })
 }
 
@@ -328,6 +565,27 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
+    fn release_notes_extract_per_locale() {
+        let body = "intro\n<!-- app-update-notes:en:start -->\n### New\n- **Pill**: shows [notes](http://x) (#12)\n- `code` item\n### Empty\n<!-- app-update-notes:en:end -->\n<!-- app-update-notes:zh:start -->\n### 新\n- 项目\n<!-- app-update-notes:zh:end -->";
+        let notes = extract_release_notes(body);
+        assert_eq!(notes.len(), 2);
+        let en = release_note_groups_for_locale(&notes, "en");
+        assert_eq!(en.len(), 1, "a heading without items is dropped");
+        assert_eq!(en[0].items, vec!["Pill: shows notes", "code item"]);
+        assert_eq!(release_note_groups_for_locale(&notes, "zh-CN")[0].title, "新");
+        assert_eq!(split_release_note_lead("Pill: shows notes"), (Some("Pill:"), "shows notes"));
+        let latest = Latest {
+            version: "1.0.0".into(),
+            tag: "v1.0.0".into(),
+            name: String::new(),
+            html_url: String::new(),
+            published_at: String::new(),
+            release_notes: notes.clone(),
+        };
+        assert_eq!(Latest::from_json(&latest.to_json()).unwrap().release_notes, notes);
+    }
+
+    #[::core::prelude::v1::test]
     fn cooldowns_and_availability() {
         let now = DateTime::parse_from_rfc3339("2026-12-22T12:00:00Z").unwrap().with_timezone(&Utc);
         let newer = Latest {
@@ -336,6 +594,7 @@ mod tests {
             name: "v0.2.0".into(),
             html_url: String::new(),
             published_at: String::new(),
+            release_notes: Vec::new(),
         };
         let a = availability("0.1.0", Some(&newer), None);
         assert!(a.has_update && a.show_update_notice);

@@ -12,10 +12,13 @@
 //!   `<TEAMID>.<name>`) **and** be rs-namespaced (last segment ends in
 //!   `-rs` or is `rs`), e.g. `group.com.example.token-monitor-rs`.
 //!
-//! Not ported: the demand markers (`demand.js`; the snapshot is small and is
-//! written only when it changes) and the WidgetKit reload helper
-//! (`reloader.js`; WidgetKit's timeline policy picks the new file up). See
-//! `native/macos/README.md`.
+//! Demand markers (`demand.js`): the extension touches `widget-demand` on
+//! every timeline request (and `widget-demand-provisional` while a Widget is
+//! being placed) beside the snapshot; with neither marker fresh, no snapshot
+//! work runs. A lease that appears primes the first snapshot at once.
+//!
+//! Not ported: the WidgetKit reload helper (`reloader.js`; WidgetKit's
+//! timeline policy picks the new file up). See `native/macos/README.md`.
 
 pub mod snapshot;
 
@@ -29,6 +32,65 @@ use crate::app::TokenMonitor;
 
 /// The snapshot file name inside the App Group container.
 pub const SNAPSHOT_FILE: &str = "snapshot.json";
+/// `WIDGET_DEMAND_MARKER` / `WIDGET_DEMAND_PROVISIONAL_MARKER`.
+pub const WIDGET_DEMAND_MARKER: &str = "widget-demand";
+pub const WIDGET_DEMAND_PROVISIONAL_MARKER: &str = "widget-demand-provisional";
+/// `DEFAULT_DEMAND_LEASE_MS` (72h) / `DEFAULT_PROVISIONAL_LEASE_MS` (10min).
+pub const DEMAND_LEASE_MS: u128 = 72 * 60 * 60 * 1000;
+pub const PROVISIONAL_LEASE_MS: u128 = 10 * 60 * 1000;
+/// The marker check interval. Upstream watches the directory and reconciles
+/// every 30s; a stat every 2s gives the same "moments after placement".
+const DEMAND_POLL_MS: u64 = 2000;
+
+/// `createMacWidgetDemandState`: whether a Widget is on screen.
+pub struct Demand {
+    dir: PathBuf,
+    /// Fail-open until a probe confirms otherwise.
+    installed: bool,
+}
+
+impl Demand {
+    pub fn new(dir: PathBuf) -> Self {
+        let mut demand = Demand { dir, installed: true };
+        demand.refresh();
+        demand
+    }
+
+    /// Age of a marker in ms, `None` when missing; `Err` when unreadable.
+    fn age(&self, name: &str) -> std::io::Result<Option<u128>> {
+        match std::fs::symlink_metadata(self.dir.join(name)) {
+            Ok(meta) => {
+                let modified = meta.modified()?;
+                Ok(Some(std::time::SystemTime::now().duration_since(modified).map(|d| d.as_millis()).unwrap_or(0)))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// `refresh()`; returns true when the lease was just acquired
+    /// (`onActivation`).
+    pub fn refresh(&mut self) -> bool {
+        let fresh = match (self.age(WIDGET_DEMAND_MARKER), self.age(WIDGET_DEMAND_PROVISIONAL_MARKER)) {
+            (Ok(full), Ok(provisional)) => {
+                full.is_some_and(|a| a < DEMAND_LEASE_MS) || provisional.is_some_and(|a| a < PROVISIONAL_LEASE_MS)
+            }
+            // A broken marker must not read as "no widgets".
+            _ => true,
+        };
+        let activated = fresh && !self.installed;
+        if activated {
+            eprintln!("[mac-widget] widget demand lease acquired; priming the first snapshot");
+        }
+        self.installed = fresh;
+        activated
+    }
+
+    pub fn is_installed(&self) -> bool {
+        self.installed
+    }
+}
+
 /// Debounce between a data change and the write.
 const WRITE_DEBOUNCE_MS: u64 = 1500;
 
@@ -194,20 +256,38 @@ pub fn install(monitor: &Entity<TokenMonitor>, cx: &mut App) {
 
 struct MacWidget {
     path: PathBuf,
+    demand: Demand,
     pending: Option<Task<()>>,
     _observe: Subscription,
+    _demand_poll: Task<()>,
 }
 
 impl MacWidget {
     fn new(monitor: &Entity<TokenMonitor>, path: PathBuf, cx: &mut Context<Self>) -> Self {
         let observe = cx.observe(monitor, |this, monitor, cx| this.schedule(monitor.downgrade(), cx));
-        let mut this = MacWidget { path, pending: None, _observe: observe };
+        let weak = monitor.downgrade();
+        let demand_poll = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(DEMAND_POLL_MS)).await;
+                let alive = this.update(cx, |this, cx| {
+                    if this.demand.refresh() {
+                        this.schedule(weak.clone(), cx);
+                    }
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        });
+        let demand = Demand::new(path.parent().map(Path::to_path_buf).unwrap_or_default());
+        let mut this = MacWidget { path, demand, pending: None, _observe: observe, _demand_poll: demand_poll };
         this.schedule(monitor.downgrade(), cx);
         this
     }
 
     fn schedule(&mut self, monitor: WeakEntity<TokenMonitor>, cx: &mut Context<Self>) {
-        if self.pending.is_some() {
+        // No Widget on screen: skip the whole snapshot pipeline.
+        if self.pending.is_some() || !self.demand.is_installed() {
             return;
         }
         let path = self.path.clone();
@@ -236,6 +316,19 @@ mod tests {
         assert!(!valid_app_group("com.example.token-monitor-rs"), "no group. / team prefix");
         assert!(!valid_app_group("group.-rs"));
         assert!(!valid_app_group(""));
+    }
+
+    #[::core::prelude::v1::test]
+    fn demand_markers_gate_and_activate() {
+        let dir = std::env::temp_dir().join(format!("tm-rs-demand-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut demand = Demand::new(dir.clone());
+        assert!(!demand.is_installed(), "no markers: no widget");
+        std::fs::write(dir.join(WIDGET_DEMAND_PROVISIONAL_MARKER), b"").unwrap();
+        assert!(demand.refresh(), "a fresh lease activates");
+        assert!(demand.is_installed());
+        assert!(!demand.refresh(), "activation fires once");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[::core::prelude::v1::test]

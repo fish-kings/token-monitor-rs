@@ -227,10 +227,13 @@ impl TokenMonitor {
                             .gap(px(2.))
                             .flex_none()
                             .child(
-                                div()
-                                    .text_color(name_color)
-                                    .font_features(tabular_nums())
-                                    .child(format::number(period.total_tokens)),
+crate::shell::detail_token_toggle(
+                                    div()
+                                        .text_color(name_color)
+                                        .font_features(tabular_nums())
+                                        .child(crate::shell::row_number(&format!("device:{id}"), period.total_tokens, theme::ts(12.))),
+                                    SharedString::from(format!("device-tokens-{id}")),
+                                ),
                             )
                             .child(div().text_size(theme::ts(10.)).text_color(theme::muted()).child(cost)),
                     ),
@@ -348,7 +351,7 @@ fn render_device_tool(tool: DeviceTool, divided: bool, icons: bool) -> impl Into
                         .text_color(theme::text())
                         .opacity(0.85)
                         .font_features(tabular_nums())
-                        .child(format::number(tool.value)),
+                        .child(crate::shell::detail_tokens(tool.value)),
                 ),
         )
         .when(!tool.models.is_empty(), |el| {

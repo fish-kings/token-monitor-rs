@@ -7606,6 +7606,7 @@ dependencies = [
  "chrono",
  "chrono-tz",
  "indexmap",
+ "notify",
  "reqwest",
  "serde",
  "serde_json",

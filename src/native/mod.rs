@@ -8,6 +8,7 @@ pub mod glass;
 pub mod glass_chrome;
 pub mod native_sessions;
 pub mod shortcuts;
+pub mod single_instance;
 pub mod tray;
 pub mod tray_compose;
 pub mod tray_image;
@@ -124,6 +125,21 @@ impl TokenMonitor {
         });
         self.native._tasks.push(task);
 
+        // `powerMonitor` lock-screen / unlock-screen.
+        let (lock_tx, lock_rx) = async_channel::unbounded::<bool>();
+        window_behavior::observe_screen_lock(lock_tx);
+        let task = cx.spawn_in(window, async move |this, cx| {
+            while let Ok(locked) = lock_rx.recv().await {
+                let alive = this.update_in(cx, |this, window, cx| {
+                    if locked { this.suspend_screen_ui(window, cx) } else { this.resume_screen_ui(window, cx) }
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        });
+        self.native._tasks.push(task);
+
         // `syncLoginItemSettingFromOs`
         let actual = autostart::enabled();
         if self.settings.window.start_at_login != actual {
@@ -171,6 +187,8 @@ impl TokenMonitor {
         }
         let shown = window_behavior::is_shown(window);
         self.apply_activation_policy(shown, cx);
+        // `applyMacSpaceBehavior` (after the activation policy, as upstream).
+        window_behavior::apply_space_behavior(window, w.tray_mode);
         if let Some(reg) = self.native.shortcut.as_mut() {
             reg.configure(&w.window_toggle_shortcut);
         }
@@ -234,6 +252,63 @@ impl TokenMonitor {
             });
         });
         self.native.persist_bounds = Some(task);
+    }
+
+    /// `suspendScreenUi`: on lock, a tray-mode app drops its screen UI (edge
+    /// dock, notch, popover) until unlock (macOS only, like upstream).
+    fn suspend_screen_ui(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        eprintln!("[screen] locked");
+        if self.screen_ui_suspended || !self.settings.window.tray_mode || !cfg!(target_os = "macos") {
+            return;
+        }
+        self.screen_ui_suspended = true;
+        self.hide_main_window(window, cx);
+        cx.notify();
+    }
+
+    /// `resumeScreenUi`: rebuild the dock surfaces and refresh the tray; a
+    /// non-tray window is focused again.
+    fn resume_screen_ui(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        eprintln!("[screen] unlocked");
+        let was = std::mem::replace(&mut self.screen_ui_suspended, false);
+        if !was {
+            return;
+        }
+        self.update_tray(cx);
+        if !self.settings.window.tray_mode {
+            self.focus_existing_window(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// `app.on('second-instance', () => setImmediate(focusExistingWindow))`.
+    pub(crate) fn listen_second_instance(
+        &mut self,
+        focus: async_channel::Receiver<()>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let task = cx.spawn_in(window, async move |this, cx| {
+            while focus.recv().await.is_ok() {
+                eprintln!("[single-instance] second launch: focusing");
+                if this.update_in(cx, |this, window, cx| this.focus_existing_window(window, cx)).is_err() {
+                    break;
+                }
+            }
+        });
+        self.native._tasks.push(task);
+    }
+
+    /// `focusExistingWindow`: an open onboarding window takes the focus;
+    /// otherwise the popover / main window is shown (and restored).
+    pub(crate) fn focus_existing_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.screen_ui_suspended || crate::onboarding::focus_if_open(cx) {
+            return;
+        }
+        if !self.settings.window.tray_mode {
+            window_behavior::apply_space_behavior(window, false);
+        }
+        self.show_main_window(window, cx);
     }
 
     /// `showPopover` / `focusExistingWindow`.

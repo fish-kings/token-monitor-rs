@@ -30,6 +30,18 @@ pub struct TrendsState {
     pub error: Option<SharedString>,
     /// Bar under the pointer (the tooltip's selection).
     pub hovered: Option<usize>,
+    /// `animateTrendBarsFrom`: the running bar motion.
+    pub motion: Option<BarMotion>,
+    /// What the last frame drew: series signature, per-key fractions, when.
+    pub drawn: Option<(String, std::collections::HashMap<String, f32>, std::time::Instant)>,
+}
+
+/// The bars' entry / retarget motion (`scaleY(from)` → 1, 420ms
+/// `cubic-bezier(0.22, 1, 0.36, 1)`, new bars staggered 14ms apart).
+pub struct BarMotion {
+    pub started: std::time::Instant,
+    /// The previous fraction of each key; `None` = grow from zero.
+    pub from: Option<std::collections::HashMap<String, f32>>,
 }
 
 impl TokenMonitor {
@@ -112,7 +124,10 @@ impl TokenMonitor {
                             .child("↗"),
                     ),
             )
-            .child(self.render_trends_spark(&series, cx))
+            .child({
+                self.track_bar_motion(&series);
+                self.render_trends_spark(&series, cx)
+            })
             .child(
                 // `.trends-axis`
                 div()
@@ -130,6 +145,31 @@ impl TokenMonitor {
             .into_any_element()
     }
 
+    /// Start a bar motion when the series changes (`captureTrendBarMotion`,
+    /// then `animateTrendBarsFrom`); a view entry grows from zero
+    /// (`animateChartsOnRender`). Reduce Motion skips it.
+    fn track_bar_motion(&mut self, series: &TrendSeries) {
+        let max = series.points.iter().map(|p| p.tokens).max().unwrap_or(0).max(1) as f32;
+        let signature: String =
+            series.points.iter().map(|p| format!("{}={};", p.key, p.tokens)).collect::<String>() + self.period.id();
+        let fractions: std::collections::HashMap<String, f32> =
+            series.points.iter().map(|p| (p.key.clone(), p.tokens as f32 / max)).collect();
+        let now = std::time::Instant::now();
+        let fresh_entry = self.trends.drawn.is_none();
+        let changed = self.trends.drawn.as_ref().is_none_or(|(sig, _, _)| *sig != signature);
+        if crate::theme::reduce_motion() {
+            self.trends.motion = None;
+        } else if fresh_entry {
+            self.trends.motion = Some(BarMotion { started: now, from: None });
+        } else if changed {
+            let from = self.trends.drawn.as_ref().map(|(_, f, _)| f.clone());
+            self.trends.motion = Some(BarMotion { started: now, from });
+        } else if self.trends.motion.as_ref().is_some_and(|m| m.started.elapsed().as_millis() > 650) {
+            self.trends.motion = None;
+        }
+        self.trends.drawn = Some((signature, fractions, now));
+    }
+
     /// `.trends-spark` with the bars of `sparklinePreview(points, { gap: 0.3 })`
     /// and the hover tooltip.
     fn render_trends_spark(&self, series: &TrendSeries, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -140,10 +180,26 @@ impl TokenMonitor {
         // Zero markers only for the rolling 7-day window (`showZeroMarkers`).
         let zero_markers = self.period == PeriodKind::Today;
 
+        let motion = self.trends.motion.as_ref();
         let columns = points.iter().enumerate().map(|(i, point)| {
             let last = i + 1 == count;
             let active = hovered == Some(i) || last;
-            let fraction = point.tokens as f32 / max;
+            let target = point.tokens as f32 / max;
+            // `animateTrendBarsFrom`: scale from the previous height (or 0).
+            let fraction = match motion {
+                Some(m) => {
+                    let previous = m.from.as_ref().and_then(|f| f.get(&point.key).copied());
+                    let from_scale = match previous {
+                        Some(p) if target > 0. => p / target,
+                        Some(_) => 1.,
+                        None => 0.,
+                    };
+                    let delay = if previous.is_some() { 0. } else { i.min(14) as f32 * 14. };
+                    let p = crate::shell::bar_progress(m.started, delay, 420.);
+                    target * (from_scale + (1. - from_scale) * p)
+                }
+                None => target,
+            };
             let bar: AnyElement = if point.tokens == 0 && zero_markers {
                 // `.spark-zero-marker`
                 div()

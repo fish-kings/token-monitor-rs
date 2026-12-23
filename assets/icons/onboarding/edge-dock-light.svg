@@ -1,0 +1,69 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="296" height="138" viewBox="0 0 296 138" fill="none">
+                  <defs>
+                    <linearGradient id="bgGrad3" x1="0" y1="0" x2="296" y2="138" gradientUnits="userSpaceOnUse">
+                      <stop offset="0%" style="stop-color:#e6ebf2"/>
+                      <stop offset="100%" style="stop-color:#d6dfeb"/>
+                    </linearGradient>
+                    <radialGradient id="ambient3" cx="0.92" cy="0.5" r="0.62">
+                      <stop offset="0%" style="stop-color:rgba(255, 255, 255, 0.72)"/>
+                      <stop offset="100%" stop-color="transparent" />
+                    </radialGradient>
+                    <filter id="elev3" x="-26%" y="-10%" width="144%" height="124%">
+                      <feDropShadow dx="-4" dy="4" stdDeviation="6" flood-color="#000000" flood-opacity="0.34" />
+                    </filter>
+                  </defs>
+                  <rect width="296" height="138" fill="url(#bgGrad3)" />
+                  <rect width="296" height="138" fill="url(#ambient3)" />
+                  
+                  <rect width="296" height="12" style="fill:rgba(255, 255, 255, 0.72)"/>
+                  <line x1="0" y1="12" x2="296" y2="12" style="stroke:rgba(31, 30, 28, 0.1);stroke-width:0.75"/>
+                  
+                  <g filter="url(#elev3)" style="transform:none">
+                    <rect x="116" y="18" width="122" height="106" rx="10" style="fill:rgba(255, 255, 255, 0.94)"/>
+                    <rect x="116.5" y="18.5" width="121" height="105" rx="9.5" style="fill:none;stroke:rgba(31, 30, 28, 0.14);stroke-width:0.85"/>
+                    <line x1="126" y1="19" x2="228" y2="19" style="stroke:rgba(255, 255, 255, 0.95);stroke-width:0.75"/>
+                    <circle cx="129" cy="30" r="2.8" style="fill:#1f1e1c;opacity:0.88"/>
+                    <rect x="136" y="28.3" width="28" height="3.2" rx="1.6" style="fill:#1f1e1c;opacity:0.88"/>
+                    <rect x="208" y="28.5" width="18" height="2.6" rx="1.3" style="fill:#1f1e1c;opacity:0.2"/>
+                    <rect x="126" y="40" width="32" height="2.4" rx="1.2" style="fill:#1f1e1c;opacity:0.36"/>
+                    <rect x="206" y="40" width="20" height="2.4" rx="1.2" style="fill:#1f1e1c;opacity:0.36"/>
+                    <rect x="126" y="46.5" width="100" height="2.8" rx="1.4" style="fill:rgba(31, 30, 28, 0.1)"/>
+                    <rect x="126" y="46.5" width="66" height="2.8" rx="1.4" style="fill:#1f1e1c;opacity:0.76"/>
+                    <rect x="126" y="55" width="26" height="2.2" rx="1.1" style="fill:#1f1e1c;opacity:0.2"/>
+                    <line x1="126" y1="64" x2="226" y2="64" style="stroke:rgba(31, 30, 28, 0.1);stroke-width:0.75"/>
+                    <rect x="126" y="71" width="36" height="2.4" rx="1.2" style="fill:#1f1e1c;opacity:0.36"/>
+                    <rect x="126" y="77.5" width="100" height="2.8" rx="1.4" style="fill:rgba(31, 30, 28, 0.1)"/>
+                    <rect x="126" y="77.5" width="82" height="2.8" rx="1.4" style="fill:#1f1e1c;opacity:0.76"/>
+                    <rect x="126" y="90" width="47" height="24" rx="6" style="fill:rgba(31, 30, 28, 0.06)"/>
+                    <rect x="132" y="96" width="16" height="2.2" rx="1.1" style="fill:#1f1e1c;opacity:0.2"/>
+                    <rect x="132" y="102" width="28" height="4.5" rx="2" style="fill:#1f1e1c;opacity:0.88"/>
+                    <rect x="179" y="90" width="47" height="24" rx="6" style="fill:rgba(31, 30, 28, 0.06)"/>
+                    <rect x="185" y="96" width="18" height="2.2" rx="1.1" style="fill:#1f1e1c;opacity:0.2"/>
+                    <rect x="185" y="102" width="24" height="4.5" rx="2" style="fill:#1f1e1c;opacity:0.88"/>
+                  </g>
+                  
+                  <g filter="url(#elev3)" style="transform:none">
+                    <path d="M296 10C296 18 290 21 283 21H272C263.2 21 256 28.2 256 37V109C256 117.8 263.2 125 272 125H283C290 125 296 128 296 136V10Z" style="fill:rgba(255, 255, 255, 0.94)"/>
+                    <path d="M295.5 11C295.5 18.3 289.8 21.5 283 21.5H272C263.5 21.5 256.5 28.5 256.5 37V109C256.5 117.5 263.5 124.5 272 124.5H283C289.8 124.5 295.5 127.7 295.5 135" style="fill:none;stroke:rgba(31, 30, 28, 0.14);stroke-width:0.85"/>
+                    <rect x="267" y="30" width="18" height="2.2" rx="1.1" style="fill:#1f1e1c;opacity:0.2"/>
+                    <rect x="265" y="35" width="22" height="3.2" rx="1.6" style="fill:#1f1e1c;opacity:0.88"/>
+                    <g transform="translate(276, 53)">
+                      <circle r="7.5" stroke-width="1.8" style="fill:none;stroke:rgba(31, 30, 28, 0.12)"/>
+                      <circle r="7.5" stroke-width="1.8" stroke-linecap="round" stroke-dasharray="38 9" transform="rotate(-90)" style="fill:none;stroke:#1f1e1c;opacity:0.78"/>
+                      <circle r="2" style="fill:#1f1e1c;opacity:0.88"/>
+                    </g>
+                    <rect x="270" y="64" width="12" height="2" rx="1" style="fill:#1f1e1c;opacity:0.2"/>
+                    <g transform="translate(276, 79)">
+                      <circle r="7.5" stroke-width="1.8" style="fill:none;stroke:rgba(31, 30, 28, 0.12)"/>
+                      <circle r="7.5" stroke-width="1.8" stroke-linecap="round" stroke-dasharray="28 19" transform="rotate(-90)" style="fill:none;stroke:#1f1e1c;opacity:0.52"/>
+                      <circle r="2" style="fill:#1f1e1c;opacity:0.88"/>
+                    </g>
+                    <rect x="270" y="90" width="12" height="2" rx="1" style="fill:#1f1e1c;opacity:0.2"/>
+                    <g transform="translate(276, 105)">
+                      <circle r="7.5" stroke-width="1.8" style="fill:none;stroke:rgba(31, 30, 28, 0.12)"/>
+                      <circle r="7.5" stroke-width="1.8" stroke-linecap="round" stroke-dasharray="44 3" transform="rotate(-90)" style="fill:none;stroke:#1f1e1c;opacity:0.78"/>
+                      <circle r="2" style="fill:#1f1e1c;opacity:0.88"/>
+                    </g>
+                    <rect x="270" y="116" width="12" height="2" rx="1" style="fill:#1f1e1c;opacity:0.2"/>
+                  </g>
+                </svg>

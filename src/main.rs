@@ -6,8 +6,10 @@ mod i18n;
 mod mac_widget;
 mod native;
 mod notch;
+mod onboarding;
 mod settings;
 mod settings_panel;
+mod shell;
 mod sync;
 mod theme;
 mod ui;
@@ -21,14 +23,30 @@ const DEFAULT_WINDOW: (f32, f32) = (340.0, 650.0);
 const MIN_WINDOW: (f32, f32) = (240.0, 140.0);
 
 fn main() {
+    // `requestSingleInstanceLock()`: a second launch focuses the first.
+    let instance = settings::shared_data_dir().map(|dir| native::single_instance::acquire(&dir));
+    let (focus_rx, instance_guard) = match instance {
+        Some(native::single_instance::Instance::Primary { focus, _guard }) => (Some(focus), Some(_guard)),
+        Some(native::single_instance::Instance::Secondary) => {
+            eprintln!("[single-instance] already running; focusing the existing window");
+            return;
+        }
+        None => (None, None),
+    };
     gpui_kit::application().with_assets(assets::Assets).run(|cx| {
         gpui_kit::init(cx);
-        let settings = settings::Settings::load();
+        // `shouldShowFirstLaunchOnboarding`, read before the load writes anything.
+        let onboarding_inputs = onboarding::gate_inputs();
+        let mut settings = settings::Settings::load();
+        let onboarding_mode = onboarding::decide(&mut settings, &onboarding_inputs);
+        // `onboardingDeferredInitialReveal`: a first launch shows the main
+        // window only after onboarding.
+        let defer_main = onboarding_mode == Some(onboarding::state::Mode::FirstLaunch);
         // `restoredBounds(settings.windowBounds)`; the driver keeps the default.
         let saved = if native::driver_session() { None } else { settings.window.window_bounds };
         let bounds = native::window_behavior::restored_bounds(saved, DEFAULT_WINDOW, MIN_WINDOW, cx);
         // A tray-only popover starts hidden (`enterTrayMode`).
-        let show = !(settings.window.tray_mode && !native::driver_session());
+        let show = !(settings.window.tray_mode && !native::driver_session()) && !defer_main;
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: Some(TitlebarOptions {
@@ -49,6 +67,13 @@ fn main() {
             window.set_native_titlebar_visibility(false);
             settings.appearance.install(window, cx);
             let monitor = cx.new(|cx| app::TokenMonitor::new(settings, window, cx));
+            if let Some(mode) = onboarding_mode {
+                let (source, main) = (monitor.clone(), window.window_handle());
+                cx.defer(move |cx| onboarding::open(source, main, mode, cx));
+            }
+            if let Some(focus) = focus_rx {
+                monitor.update(cx, |this, cx| this.listen_second_instance(focus, window, cx));
+            }
             // `attachNativeMaterialVisibility`: re-sync on show / hide / focus.
             monitor.update(cx, |_, cx| {
                 cx.observe_window_activation(window, |_, window, _| {
@@ -83,4 +108,5 @@ fn main() {
             cx.activate(true);
         }
     });
+    drop(instance_guard);
 }

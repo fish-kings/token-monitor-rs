@@ -5,7 +5,6 @@
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use tm_core::catalog;
-use tm_core::format;
 use tm_core::model_vendor::{FALLBACK_MODEL_COLORS, model_paint, stable_color};
 use tm_core::projects::{ProjectRow, ShareBy, project_rollup_from_sessions, project_rows};
 
@@ -151,10 +150,13 @@ impl TokenMonitor {
                             .gap(px(2.))
                             .flex_none()
                             .child(
-                                div()
-                                    .text_color(theme::text())
-                                    .font_features(tabular_nums())
-                                    .child(format::number(row.value)),
+crate::shell::detail_token_toggle(
+                                    div()
+                                        .text_color(theme::text())
+                                        .font_features(tabular_nums())
+                                        .child(crate::shell::row_number(&format!("project:{}", row.key), row.value, theme::ts(12.))),
+                                    SharedString::from(format!("project-tokens-{}", row.key)),
+                                ),
                             )
                             .child(
                                 div()
@@ -293,7 +295,7 @@ fn project_share_accordion(row: &ProjectRow, share_by: ShareBy, project_color: R
                         .text_color(theme::text())
                         .opacity(0.85)
                         .font_features(tabular_nums())
-                        .child(format::number(share.value)),
+                        .child(crate::shell::detail_tokens(share.value)),
                 )
         }))
 }

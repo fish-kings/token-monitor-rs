@@ -58,6 +58,22 @@ pub struct AppearanceSettings {
     pub show_live_dot: bool,
     /// `titleIconOnly`
     pub title_icon_only: bool,
+    /// `backgroundImageOpacity` (0–100): the custom background image layer.
+    pub background_image_opacity: f64,
+    /// `reduceMotion`: `system` | `on` | `off` (`motionPreference.js`).
+    pub reduce_motion: String,
+    /// `tokenNumberAnimation`: `roll` | `count`.
+    pub token_number_animation: String,
+    // Shell keys kept beside appearance so they round-trip with it (the
+    // Settings UI for them is M11).
+    /// `periodTabOrder`: the titlebar's custom range tabs (`fixedPeriodRanges`).
+    pub period_tab_order: Vec<String>,
+    /// `proxyUrl` / `noProxy` (`networkProxy.js`): the app-scoped proxy.
+    pub proxy_url: String,
+    pub no_proxy: String,
+    /// `onboardingCompleted` / `onboardingVersion` (`onboardingState.mts`).
+    pub onboarding_completed: bool,
+    pub onboarding_version: u64,
 }
 
 impl Default for AppearanceSettings {
@@ -83,7 +99,24 @@ impl Default for AppearanceSettings {
             compact_token_units: "western".into(),
             show_live_dot: true,
             title_icon_only: true,
+            background_image_opacity: 28.0,
+            reduce_motion: "system".into(),
+            token_number_animation: "roll".into(),
+            period_tab_order: Vec::new(),
+            proxy_url: String::new(),
+            no_proxy: String::new(),
+            onboarding_completed: false,
+            onboarding_version: 0,
         }
+    }
+}
+
+/// `motionPreference.normalize`
+pub fn normalize_reduce_motion(value: Option<&str>) -> &'static str {
+    match value.map(str::trim) {
+        Some("on") => "on",
+        Some("off") => "off",
+        _ => "system",
     }
 }
 
@@ -139,6 +172,14 @@ impl AppearanceSettings {
                 .into(),
             show_live_dot: bool_or("showLiveDot", true),
             title_icon_only: bool_or("titleIconOnly", true),
+            background_image_opacity: percent(saved.get("backgroundImageOpacity"), 28.0),
+            reduce_motion: normalize_reduce_motion(str_of("reduceMotion")).into(),
+            token_number_animation: crate::notch::number_roll::normalize(str_of("tokenNumberAnimation")).into(),
+            period_tab_order: crate::app::normalize_period_tab_order(saved.get("periodTabOrder")),
+            proxy_url: str_of("proxyUrl").unwrap_or("").to_string(),
+            no_proxy: str_of("noProxy").unwrap_or("").to_string(),
+            onboarding_completed: bool_or("onboardingCompleted", false),
+            onboarding_version: saved.get("onboardingVersion").and_then(Value::as_u64).unwrap_or(0),
         }
     }
 
@@ -164,6 +205,14 @@ impl AppearanceSettings {
         out.insert("compactTokenUnits".into(), self.compact_token_units.clone().into());
         out.insert("showLiveDot".into(), self.show_live_dot.into());
         out.insert("titleIconOnly".into(), self.title_icon_only.into());
+        out.insert("backgroundImageOpacity".into(), json_number(self.background_image_opacity));
+        out.insert("reduceMotion".into(), self.reduce_motion.clone().into());
+        out.insert("tokenNumberAnimation".into(), self.token_number_animation.clone().into());
+        out.insert("periodTabOrder".into(), self.period_tab_order.clone().into());
+        out.insert("proxyUrl".into(), self.proxy_url.clone().into());
+        out.insert("noProxy".into(), self.no_proxy.clone().into());
+        out.insert("onboardingCompleted".into(), self.onboarding_completed.into());
+        out.insert("onboardingVersion".into(), self.onboarding_version.into());
     }
 
     // ------------------------------------------------------------ palettes
@@ -352,7 +401,19 @@ impl AppearanceSettings {
     /// `applyNativeMaterial()` for the main window: the macOS material and
     /// the Windows backdrop.
     fn sync_native_material(&self, scheme: Scheme, window: &mut Window) -> NativeMaterialState {
-        let state = glass::sync_window_material(window, &self.material_options(scheme));
+        #[allow(unused_mut)]
+        let mut state = glass::sync_window_material(window, &self.material_options(scheme));
+        // Driver builds: `TOKEN_MONITOR_FORCE_LIQUID_GLASS=1` publishes a Liquid
+        // Glass material where AppKit has none (macOS < 26), so the chrome
+        // restyle over it can be verified; the native glass layer is not drawn.
+        #[cfg(feature = "driver")]
+        if std::env::var_os("TOKEN_MONITOR_FORCE_LIQUID_GLASS").is_some()
+            && state.kind == MaterialType::Vibrancy
+            && glass::is_liquid_glass_backdrop(&self.mac_backdrop)
+        {
+            state.kind = MaterialType::LiquidGlass;
+            state.liquid_glass_supported = true;
+        }
         #[cfg(windows)]
         if let Some(applied) = glass::sync_windows_backdrop(window, self.system_glass, &self.windows_backdrop) {
             *windows_backdrop_cell().write().unwrap() =

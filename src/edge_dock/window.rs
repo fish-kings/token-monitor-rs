@@ -158,7 +158,8 @@ impl EdgeDock {
                 }
             });
         }
-        if !can_use_edge_dock(&settings) {
+        // `suspendScreenUi`: stopped while the screen is locked.
+        if !can_use_edge_dock(&settings) || monitor.read(cx).screen_ui_suspended {
             self.stop(cx);
             self.settings = Some(settings);
             return;
@@ -386,6 +387,10 @@ impl DockState {
             if !displays.is_empty() {
                 self.ctrl.set_displays(displays);
             }
+        }
+        // `prefersReducedMotion` (the `reduceMotion` setting, else the OS).
+        if now - self.displays_read_at < 1.0 {
+            self.ctrl.reduced_motion = crate::theme::reduce_motion();
         }
         let open_before = self.ctrl.bubble_cell();
         let (cursor, button) = scripted_pointer().unwrap_or_else(|| (native::cursor(), native::primary_button_down()));

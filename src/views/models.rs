@@ -264,10 +264,13 @@ impl TokenMonitor {
                             .gap(px(2.))
                             .flex_none()
                             .child(
-                                div()
-                                    .text_color(theme::text())
-                                    .font_features(tabular_nums())
-                                    .child(format::number(row.totals.tokens)),
+crate::shell::detail_token_toggle(
+                                    div()
+                                        .text_color(theme::text())
+                                        .font_features(tabular_nums())
+                                        .child(crate::shell::row_number(&format!("model:{}", row.key), row.totals.tokens, theme::ts(12.))),
+                                    SharedString::from(format!("model-tokens-{}", row.key)),
+                                ),
                             )
                             .child(
                                 div()
@@ -290,16 +293,16 @@ fn model_token_accordion(totals: &Totals) -> Div {
     accordion()
         .child(accordion_row(
             t("dashboard.tooltip.inputCacheHit"),
-            format::number(parts.cache_read),
+            crate::shell::detail_tokens(parts.cache_read),
             Some(format::detail_percent(hit)),
         ))
         .child(accordion_row(
             t("dashboard.tooltip.inputCacheMiss"),
-            format::number(parts.cache_miss),
+            crate::shell::detail_tokens(parts.cache_miss),
             Some(format::detail_percent(miss)),
         ))
-        .child(accordion_row(t("dashboard.tooltip.output"), format::number(parts.output), None))
+        .child(accordion_row(t("dashboard.tooltip.output"), crate::shell::detail_tokens(parts.output), None))
         .when(parts.unclassified > 0, |el| {
-            el.child(accordion_row(t("dashboard.tooltip.unclassified"), format::number(parts.unclassified), None))
+            el.child(accordion_row(t("dashboard.tooltip.unclassified"), crate::shell::detail_tokens(parts.unclassified), None))
         })
 }

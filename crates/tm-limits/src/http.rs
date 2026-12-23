@@ -153,7 +153,11 @@ pub fn parse_proxy_url(value: &str) -> Result<String, &'static str> {
         return Err("proxy_credentials_unsupported");
     }
     let host = parsed.host_str().unwrap_or("");
-    if host.is_empty() || (parsed.path() != "/" && !parsed.path().is_empty()) || parsed.query().is_some() || parsed.fragment().is_some() {
+    if host.is_empty()
+        || (parsed.path() != "/" && !parsed.path().is_empty())
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
         return Err("proxy_invalid_url");
     }
     let port = parsed.port().map(|p| format!(":{p}")).unwrap_or_default();
@@ -178,7 +182,8 @@ fn canonical_ipv6(address: &str) -> Option<String> {
 fn host_name_ok(name: &str) -> bool {
     !name.is_empty()
         && name.split('.').all(|label| {
-            !label.is_empty() && label.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
+            !label.is_empty()
+                && label.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
         })
 }
 
@@ -837,7 +842,8 @@ mod tests {
         assert_eq!(parse_proxy_url("http://u:p@h:1"), Err("proxy_credentials_unsupported"));
         assert_eq!(parse_proxy_url("http://h:1/path"), Err("proxy_invalid_url"));
         assert_eq!(parse_proxy_url(""), Ok(String::new()));
-        let (keys, invalid) = parsed_no_proxy_entries("*.Example.com, .corp:8080; 10.0.0.1 [2001:0db8::0:1] example.com");
+        let (keys, invalid) =
+            parsed_no_proxy_entries("*.Example.com, .corp:8080; 10.0.0.1 [2001:0db8::0:1] example.com");
         assert_eq!(keys, vec!["example.com", "corp:8080", "10.0.0.1", "[2001:db8::1]"]);
         assert!(!invalid);
         assert!(parsed_no_proxy_entries("10.0.0.0/8").1, "CIDR is refused");

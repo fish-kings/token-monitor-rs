@@ -189,6 +189,10 @@ pub fn purple() -> Rgba {
 pub fn blue() -> Rgba {
     rgb(with(|t| t.blue))
 }
+/// `--blue-rgb`
+pub fn blue_rgb() -> u32 {
+    with(|t| t.blue)
+}
 pub fn line() -> Rgba {
     with(|t| alpha(t.line_rgb, t.line_alpha))
 }
@@ -206,4 +210,40 @@ pub fn chart() -> Rgba {
 }
 pub fn chart_bar() -> Rgba {
     rgb(chart_bar_rgb())
+}
+
+// ---------------------------------------------------------------- motion
+
+/// `reduceMotion` (`system` | `on` | `off`), set from the settings.
+static REDUCE_MOTION: RwLock<&'static str> = RwLock::new("system");
+
+/// Apply the `reduceMotion` setting (`applyReduceMotion`).
+pub fn set_reduce_motion_preference(value: &str) {
+    let next = crate::settings::appearance::normalize_reduce_motion(Some(value));
+    *REDUCE_MOTION.write().unwrap_or_else(|e| e.into_inner()) = next;
+}
+
+pub fn reduce_motion_preference() -> &'static str {
+    *REDUCE_MOTION.read().unwrap_or_else(|e| e.into_inner())
+}
+
+/// `motionPreference.shouldReduceMotion(value, systemReduced)`.
+pub fn should_reduce_motion(preference: &str, system_reduced: bool) -> bool {
+    match crate::settings::appearance::normalize_reduce_motion(Some(preference)) {
+        "on" => true,
+        "off" => false,
+        _ => system_reduced,
+    }
+}
+
+/// `prefersReducedMotion()`: the setting, else System Settings →
+/// Accessibility → Reduce motion. Gates every animation (number rolls, bar
+/// entries, the tab indicator, marquees, the notch and edge dock motion).
+pub fn reduce_motion() -> bool {
+    let preference = reduce_motion_preference();
+    match preference {
+        "on" => true,
+        "off" => false,
+        _ => crate::notch::native::prefers_reduced_motion(),
+    }
 }

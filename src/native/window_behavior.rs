@@ -117,6 +117,60 @@ mod imp {
         }
     }
 
+    /// `NSWindowCollectionBehavior` bits used by `applyMacSpaceBehavior`.
+    const CAN_JOIN_ALL_SPACES: usize = 1 << 0;
+    const MOVE_TO_ACTIVE_SPACE: usize = 1 << 1;
+    const TRANSIENT: usize = 1 << 3;
+    const FULL_SCREEN_AUXILIARY: usize = 1 << 8;
+
+    /// `applyMacSpaceBehavior(trayMode)`: the tray popover is on every Space
+    /// (full-screen ones too) and hidden in Mission Control; a normal window
+    /// moves to the active Space when shown (applied last, as upstream).
+    pub fn apply_space_behavior(window: &gpui_kit::Window, tray_mode: bool) {
+        use objc2::msg_send;
+        let Some(ns) = ns_window(window) else { return };
+        unsafe {
+            let mut behavior: usize = msg_send![&*ns, collectionBehavior];
+            if tray_mode {
+                behavior &= !MOVE_TO_ACTIVE_SPACE;
+                behavior |= CAN_JOIN_ALL_SPACES | FULL_SCREEN_AUXILIARY | TRANSIENT;
+            } else {
+                behavior &= !(CAN_JOIN_ALL_SPACES | FULL_SCREEN_AUXILIARY | TRANSIENT);
+                behavior |= MOVE_TO_ACTIVE_SPACE;
+            }
+            let _: () = msg_send![&*ns, setCollectionBehavior: behavior];
+        }
+    }
+
+    /// `powerMonitor.on('lock-screen' | 'unlock-screen')`: the distributed
+    /// `com.apple.screenIsLocked` / `screenIsUnlocked` notifications (what
+    /// Electron's power monitor observes). Sends `true` on lock.
+    pub fn observe_screen_lock(tx: async_channel::Sender<bool>) {
+        use block2::RcBlock;
+        use objc2::msg_send;
+        use objc2::runtime::AnyObject;
+        use objc2_foundation::NSString;
+        unsafe {
+            let center: *mut AnyObject = msg_send![objc2::class!(NSDistributedNotificationCenter), defaultCenter];
+            if center.is_null() {
+                return;
+            }
+            for (name, locked) in [("com.apple.screenIsLocked", true), ("com.apple.screenIsUnlocked", false)] {
+                let tx = tx.clone();
+                let block = RcBlock::new(move |_note: *mut AnyObject| {
+                    let _ = tx.try_send(locked);
+                });
+                let name = NSString::from_str(name);
+                let nil: *mut AnyObject = std::ptr::null_mut();
+                let observer: *mut AnyObject =
+                    msg_send![center, addObserverForName: &*name, object: nil, queue: nil, usingBlock: &*block];
+                // The observer lives for the process.
+                let _: *mut AnyObject = msg_send![observer, retain];
+                std::mem::forget(block);
+            }
+        }
+    }
+
     /// Place the window under the tray item (`popoverBounds`).
     pub fn position_popover(window: &gpui_kit::Window, tray_frame: objc2_foundation::NSRect) {
         let Some(ns) = ns_window(window) else { return };
@@ -159,6 +213,9 @@ mod imp {
     pub fn show(window: &gpui_kit::Window) {
         window.activate_window();
     }
+    pub fn apply_space_behavior(_: &gpui_kit::Window, _: bool) {}
+    /// Electron reports lock-screen on Windows too; unverified here.
+    pub fn observe_screen_lock(_: async_channel::Sender<bool>) {}
 }
 
 pub use imp::*;

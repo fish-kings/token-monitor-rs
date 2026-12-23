@@ -814,11 +814,14 @@ impl TokenMonitor {
                             .min_w(px(66.))
                             .gap(px(2.))
                             .child(
-                                div()
-                                    .line_height(theme::ts(13.8))
-                                    .text_color(theme::text())
-                                    .font_features(tabular_nums())
-                                    .child(format::number(row.value)),
+crate::shell::detail_token_toggle(
+                                    div()
+                                        .line_height(theme::ts(13.8))
+                                        .text_color(theme::text())
+                                        .font_features(tabular_nums())
+                                        .child(crate::shell::row_number(&format!("session:{}", row.key), row.value, theme::ts(12.))),
+                                    SharedString::from(format!("{id_base}-tokens")),
+                                ),
                             )
                             .child(
                                 div()
@@ -878,7 +881,7 @@ impl TokenMonitor {
                     .items_end()
                     .gap(px(2.))
                     .font_features(tabular_nums())
-                    .child(div().text_color(theme::text()).child(format::number(subtotal.tokens)))
+                    .child(div().text_color(theme::text()).child(crate::shell::detail_tokens(subtotal.tokens)))
                     .child(div().text_size(theme::ts(10.)).text_color(theme::muted()).child(subtotal.cost_label)),
             )
     }
@@ -1218,7 +1221,7 @@ impl TokenMonitor {
                     .child(div().min_w_0().truncate().child(count))
                     .child(div().flex_none().text_color(theme::text()).font_features(tabular_nums()).child(format!(
                         "{} · {}",
-                        format::number(summary.value),
+                        crate::shell::detail_tokens(summary.value),
                         format::cost_label(summary.cost, summary.unpriced)
                     ))),
             );
@@ -1447,7 +1450,7 @@ impl TokenMonitor {
             })
             .child(div().min_w_0().truncate().text_color(theme::text()).child(row.title.clone()));
         let value =
-            if row.tokens_available { format::number(row.value) } else { t("detailTokenUnavailable").to_string() };
+            if row.tokens_available { crate::shell::detail_tokens(row.value) } else { t("detailTokenUnavailable").to_string() };
         let cost = if row.tokens_available { format::cost_label(row.cost, row.unpriced) } else { String::new() };
         div()
             .id(SharedString::from(format!("session-exchange-{index}")))
@@ -1554,12 +1557,12 @@ fn render_turn(turn: TurnRow) -> AnyElement {
     let cache = tk.cache_read + tk.cache_write;
     let mut split = format!(
         "in {} · out {} · cache {}",
-        format::number(tk.input),
-        format::number(tk.output),
-        format::number(cache)
+        crate::shell::detail_tokens(tk.input),
+        crate::shell::detail_tokens(tk.output),
+        crate::shell::detail_tokens(cache)
     );
     if tk.reasoning > 0 {
-        split.push_str(&format!(" · reason {}", format::number(tk.reasoning)));
+        split.push_str(&format!(" · reason {}", crate::shell::detail_tokens(tk.reasoning)));
     }
     let available = turn.tokens_available;
     div()
@@ -1594,7 +1597,7 @@ fn render_turn(turn: TurnRow) -> AnyElement {
                 .items_end()
                 .font_features(tabular_nums())
                 .child(div().text_color(theme::text()).child(if available {
-                    format::number(turn.value)
+                    crate::shell::detail_tokens(turn.value)
                 } else {
                     t("detailTokenUnavailable").to_string()
                 }))

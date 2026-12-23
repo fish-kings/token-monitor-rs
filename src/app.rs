@@ -29,6 +29,10 @@ use crate::views::sessions::SessionsState;
 use crate::views::tools::ToolsState;
 use crate::views::trends::TrendsState;
 
+/// `VIEW_SWITCHER_LONG_PRESS_MS` / `VIEW_SWITCHER_HOVER_CLOSE_MS`.
+const VIEW_SWITCHER_LONG_PRESS_MS: u64 = 420;
+const VIEW_SWITCHER_HOVER_CLOSE_MS: u64 = 160;
+
 /// `TOKEN_MONITOR_DEMO=1` skips scanner discovery and shows demo data.
 pub(crate) fn demo_mode_requested() -> bool {
     std::env::var("TOKEN_MONITOR_DEMO").is_ok_and(|v| !v.is_empty() && v != "0")
@@ -93,6 +97,37 @@ pub struct TokenMonitor {
     pub(crate) sync: crate::sync::SyncState,
     /// Tray, window behaviours, shortcut, login item (`src/native/`).
     pub(crate) native: crate::native::NativeState,
+    /// `viewSwitcherLongPressTimer` / `viewSwitcherLongPressTriggered`.
+    view_switcher_long_press: Option<Task<()>>,
+    view_switcher_long_press_triggered: bool,
+    /// `viewSwitcherHoverCloseTimer`
+    view_switcher_hover_close: Option<Task<()>>,
+    /// The `proxyUrl` / `noProxy` pair last applied to the HTTP clients.
+    applied_proxy: Option<(String, String)>,
+    /// The period tab indicator's slide (`.tab-indicator` transform
+    /// transition): from index, when.
+    tab_indicator_motion: Option<(f32, std::time::Instant)>,
+    tab_indicator_index: usize,
+    /// `screenUiSuspended`: the screen is locked (`powerMonitor` lock-screen).
+    pub(crate) screen_ui_suspended: bool,
+    /// The footer update card (`src/updater/pill.rs`).
+    pub(crate) update_card: crate::updater::pill::CardState,
+    /// `window.innerWidth` of the last frame (popover sizing).
+    pub(crate) viewport_width: f32,
+}
+
+/// `normalizePeriodTabOrder`: unique known ids, at least three (else the
+/// legacy three-tab layout), at most six.
+pub(crate) fn normalize_period_tab_order(value: Option<&serde_json::Value>) -> Vec<String> {
+    const OPTIONS: [&str; 7] = ["today", "yesterday", "week", "last7", "month", "last30", "allTime"];
+    let Some(list) = value.and_then(serde_json::Value::as_array) else { return Vec::new() };
+    let mut order: Vec<String> = Vec::new();
+    for id in list.iter().filter_map(serde_json::Value::as_str) {
+        if OPTIONS.contains(&id) && !order.iter().any(|o| o == id) {
+            order.push(id.to_string());
+        }
+    }
+    if order.len() < 3 { Vec::new() } else { order.into_iter().take(6).collect() }
 }
 
 /// Where the selected range's numbers come from (`fixedPeriodSnapshot`).
@@ -170,7 +205,18 @@ impl TokenMonitor {
             _exchange_rates: Task::ready(()),
             sync: crate::sync::SyncState::default(),
             native: crate::native::NativeState::default(),
+            view_switcher_long_press: None,
+            view_switcher_long_press_triggered: false,
+            view_switcher_hover_close: None,
+            applied_proxy: None,
+            tab_indicator_motion: None,
+            tab_indicator_index: 0,
+            screen_ui_suspended: false,
+            update_card: Default::default(),
+            viewport_width: 340.,
         };
+        this.sync_shell_settings();
+        this.ensure_visible_period();
         this.collector_clients = this.settings.collect.clients.clone();
         this._exchange_rates = Self::start_exchange_rate_refresh(cx);
         this.trends.pending = this.tokscale.is_some() && this.settings.history_enabled;
@@ -498,6 +544,8 @@ impl TokenMonitor {
     /// opened the view.
     pub(crate) fn set_view(&mut self, view: View, from_home: bool, cx: &mut Context<Self>) {
         if view != self.view {
+            // `animateChartsOnRender`: the next Trends render grows from zero.
+            self.trends.drawn = None;
             self.home_return_visible = from_home && self.view == View::Home && view != View::Home;
             self.view = view;
         }
@@ -538,7 +586,50 @@ impl TokenMonitor {
         )
     }
 
+    /// Settings the shell applies outside the settings panel, re-read every
+    /// frame so any writer (Settings, onboarding) takes effect:
+    /// `reduceMotion`, `tokenNumberAnimation`, `detailTokensUseCompactUnits`
+    /// and the app proxy (`sessionProxy.apply()`; a changed route re-polls
+    /// limits, `queueLimitInvalidation({ all: true })`).
+    pub(crate) fn sync_shell_settings(&mut self) {
+        let appearance = &self.settings.appearance;
+        theme::set_reduce_motion_preference(&appearance.reduce_motion);
+        crate::shell::set_number_mode(&appearance.token_number_animation);
+        crate::shell::set_detail_compact_enabled(appearance.detail_tokens_use_compact_units);
+        let proxy = (appearance.proxy_url.clone(), appearance.no_proxy.clone());
+        if self.applied_proxy.as_ref() != Some(&proxy) {
+            let first = self.applied_proxy.is_none();
+            let changed = tm_limits::http::set_app_proxy(&proxy.0, &proxy.1);
+            // CLI-based limit probes get the same proxy (`resolveLimitsCliEnv`).
+            tm_limits::cli_env::set_app_proxy_settings(&proxy.0, &proxy.1);
+            self.applied_proxy = Some(proxy);
+            if changed && !first {
+                self.refresh_limits();
+            }
+        }
+    }
+
+    /// `periodTabOrder` as period kinds (empty = the legacy three tabs).
+    pub(crate) fn custom_period_tabs(&self) -> Vec<PeriodKind> {
+        self.settings.appearance.period_tab_order.iter().filter_map(|id| PeriodKind::from_id(id)).collect()
+    }
+
+    /// `ensureVisiblePeriod(order)`: a custom order without the selection
+    /// selects its first tab.
+    pub(crate) fn ensure_visible_period(&mut self) {
+        let order = self.custom_period_tabs();
+        if let Some(first) = order.first()
+            && !order.contains(&self.period)
+        {
+            self.period = *first;
+            self.period_menu_open = false;
+        }
+    }
+
     fn set_period(&mut self, period: PeriodKind, cx: &mut Context<Self>) {
+        if period != self.period {
+            self.trends.drawn = None;
+        }
         self.period = period;
         self.period_menu_open = false;
         cx.notify();
@@ -576,23 +667,23 @@ impl TokenMonitor {
 
     /// `updateTitleFit`: whether "Token Monitor" would truncate beside the
     /// period tabs, so the title collapses to Σ (`title-collapsed`).
-    fn title_collapsed(window: &Window) -> bool {
+    fn title_collapsed(window: &Window, controls_width: f32) -> bool {
         const TITLE: &str = "Token Monitor";
         let text = text_width(window, TITLE, font(theme::ui_font()).bold(), Self::title_font_size(window));
         // The title's share of `.titlebar`: the shell's 14px padding on each
         // side, the 12px gap and the 148px `.title-controls`.
-        let container = window.viewport_size().width - px(14. * 2. + 12. + 148.);
+        let container = window.viewport_size().width - px(14. * 2. + 12. + controls_width);
         // `dotSpace` (live dot + margin) and the 4px buffer before clipping.
         let dot_space = px(4. + 5.);
         text + px(4.) > container - dot_space
     }
 
     /// `.titlebar`
-    fn render_titlebar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_titlebar(&mut self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let live = matches!(self.data, DataState::Live) && self.error.is_none();
         let appearance = &self.settings.appearance;
         // `title-icon-only` (the setting) or `title-collapsed` (no room).
-        let icon_only = appearance.title_icon_only || Self::title_collapsed(window);
+        let icon_only = appearance.title_icon_only || Self::title_collapsed(window, self.title_controls_width(window));
         let size = Self::title_font_size(window);
         let title = div()
             .flex()
@@ -647,15 +738,52 @@ impl TokenMonitor {
                 }
             })
             .child(title.min_w_0().flex_1())
-            .child(self.render_title_controls(cx))
+            .child(self.render_title_controls(window, cx))
     }
 
-    /// `.title-controls`: the period tabs, with the window buttons revealed
-    /// over them from the corner hotspot.
-    fn render_title_controls(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let index = PeriodKind::ALL.iter().position(|p| *p == self.period.slot()).unwrap_or(0);
+    /// `--period-width`: `max(148px, count * 44px)` for a custom order,
+    /// capped at `calc(100% - 44px)`.
+    fn title_controls_width(&self, window: &Window) -> f32 {
+        let count = self.custom_period_tabs().len();
+        if count == 0 {
+            return 148.;
+        }
+        let shell = f32::from(window.viewport_size().width) - 28.;
+        (count as f32 * 44.).max(148.).min(shell - 44.)
+    }
+
+    /// `.title-controls`: the period tabs (the legacy DAY / MONTH / TOTAL
+    /// with the range menu, or the `periodTabOrder` tabs), with the window
+    /// buttons revealed over them from the corner hotspot.
+    fn render_title_controls(&mut self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let custom = self.custom_period_tabs();
         let middle = self.middle_period();
-        let tabs = div()
+        // (selection, label) per tab, and the lit index (`syncPeriodTabs`).
+        let tabs: Vec<PeriodKind> = if custom.is_empty() {
+            PeriodKind::ALL.iter().map(|p| if *p == PeriodKind::Month { middle } else { *p }).collect()
+        } else {
+            custom.clone()
+        };
+        let index = if custom.is_empty() {
+            PeriodKind::ALL.iter().position(|p| *p == self.period.slot()).unwrap_or(0)
+        } else {
+            custom.iter().position(|p| *p == self.period).unwrap_or(0)
+        };
+        let count = tabs.len().max(1);
+        let width = self.title_controls_width(window);
+        // `.tab-indicator`: slides between tabs (220ms
+        // `cubic-bezier(0.32, 1.18, 0.48, 1)`), still under Reduce Motion.
+        if index != self.tab_indicator_index {
+            let from = self.indicator_position();
+            self.tab_indicator_motion = (!theme::reduce_motion()).then(|| (from, std::time::Instant::now()));
+            self.tab_indicator_index = index;
+        }
+        let position = self.indicator_position();
+        let cell = (width - 6. - (count as f32 - 1.) * 2.) / count as f32;
+        let custom_mode = !custom.is_empty();
+        // `.custom-period-tabs > .tab` font: fits five monospace characters.
+        let tab_font = if custom_mode { ts(9.).min(px(cell / 3.1)) } else { ts(9.) };
+        let tabs_el = div()
             .id("period-tabs")
             .relative()
             .flex()
@@ -668,31 +796,43 @@ impl TokenMonitor {
             .bg(alpha(theme::overlay_rgb(), 0.026))
             .map(|el| crate::native::glass_chrome::capsule(el, false))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .children(PeriodKind::ALL.iter().enumerate().map(|(i, period)| {
-                // The MONTH slot shows the selected (or default) range.
-                let period = if *period == PeriodKind::Month { middle } else { *period };
+            .child({
+                // `.tab-indicator`
+                let el = div()
+                    .absolute()
+                    .top(px(3.))
+                    .bottom(px(3.))
+                    .left(px(3. + position * (cell + 2.)))
+                    .w(px(cell))
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(alpha(theme::line_rgb(), 0.13))
+                    .bg(crate::native::glass_chrome::tab_indicator_bg().unwrap_or(alpha(theme::overlay_rgb(), 0.06)));
+                crate::native::glass_chrome::capsule(el, false)
+            })
+            .children(tabs.into_iter().enumerate().map(|(i, period)| {
                 let active = i == index;
                 div()
                     .id(("period-tab", i))
                     .test_support()
+                    .relative()
                     .flex_1()
+                    .min_w_0()
                     .h(px(22.))
                     .flex()
                     .items_center()
                     .justify_center()
                     .rounded(px(6.))
-                    .text_size(ts(9.))
+                    .whitespace_nowrap()
+                    .text_size(tab_font)
                     .text_color(if active { theme::accent() } else { theme::muted() })
-                    .when(active, |el| {
-                        // `.tab-indicator`
-                        let el = el.border_1().border_color(alpha(theme::line_rgb(), 0.13));
-                        let el = el.bg(crate::native::glass_chrome::tab_indicator_bg().unwrap_or(alpha(theme::overlay_rgb(), 0.06)));
-                        crate::native::glass_chrome::capsule(el, false)
+                    .when(!active, |el| el.hover(|s| s.text_color(theme::text())))
+                    .map(|el| {
+                        crate::native::glass_chrome::capsule(el.border_1().border_color(transparent_black()), true)
                     })
-                    .when(!active, |el| crate::native::glass_chrome::capsule(el.border_1().border_color(transparent_black()), true))
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        if i == 1 && this.period.slot() == PeriodKind::Month {
+                        if !custom_mode && i == 1 && this.period.slot() == PeriodKind::Month {
                             // The selected MONTH tab opens its range menu.
                             let just_closed =
                                 this.period_menu_closed_at.is_some_and(|at| at.elapsed().as_millis() < 250);
@@ -709,13 +849,28 @@ impl TokenMonitor {
             .relative()
             .flex_shrink(1.)
             .min_w(px(100.))
-            .w(px(148.))
+            .w(px(width))
             .h(px(30.))
             .flex()
             .items_center()
-            .when(!self.settings_open, |el| el.child(tabs))
-            .when(self.period_menu_open && !self.settings_open, |el| el.child(self.render_period_menu(cx)))
+            .when(!self.settings_open, |el| el.child(tabs_el))
+            .when(self.period_menu_open && !self.settings_open && !custom_mode, |el| {
+                el.child(self.render_period_menu(cx))
+            })
             .when(self.window_actions_visible || self.settings_open, |el| el.child(self.render_window_actions(cx)))
+    }
+
+    /// The indicator's current position in tab units (animating or settled).
+    fn indicator_position(&mut self) -> f32 {
+        let target = self.tab_indicator_index as f32;
+        let Some((from, at)) = self.tab_indicator_motion else { return target };
+        let t = (at.elapsed().as_secs_f32() * 1000. / 220.).clamp(0., 1.);
+        if t >= 1. {
+            self.tab_indicator_motion = None;
+            return target;
+        }
+        crate::shell::request_frame();
+        from + (target - from) * crate::shell::cubic_bezier(0.32, 1.18, 0.48, 1., t)
     }
 
     /// `#monthPeriodMenu.period-menu`: 132px wide, 6px under the MONTH tab,
@@ -857,6 +1012,12 @@ impl TokenMonitor {
         };
         let number = if unknown { "—".to_string() } else { format::number(total) };
         let size = Self::total_font_size(window, &number, compact.as_deref());
+        // `animateTotalNumber`: the total rolls (or counts over 1000ms) to a
+        // new value; a period switch replaces the reading the same way.
+        let total_reading =
+            crate::shell::rolled_number("total", &number, (!unknown).then_some(total as f64), 1000., px(size), &|v| {
+                format::number(v.max(0.).round() as u64)
+            });
         div()
             .flex()
             .flex_col()
@@ -886,8 +1047,8 @@ impl TokenMonitor {
                             .line_height(px(size * 1.05))
                             .text_color(theme::number())
                             .font_features(tabular_nums())
-                            .truncate()
-                            .child(number),
+                            .overflow_hidden()
+                            .child(total_reading),
                     )
                     .children(compact.map(|text| {
                         // `.total-compact`
@@ -946,7 +1107,16 @@ impl TokenMonitor {
             .text_color(theme::muted())
             .child(self.render_view_switcher(cx))
             .children(view_footer)
-            .child(self.render_utility_actions(cx))
+            .child(
+                // `.footer-update-actions`
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(6.))
+                    .children(self.render_update_pill(cx))
+                    .child(self.render_utility_actions(cx)),
+            )
     }
 
     /// `.view-switcher`: current view plus a disclosure that opens the menu.
@@ -985,11 +1155,55 @@ impl TokenMonitor {
             .rounded_l(px(7.))
             .map(|el| crate::native::glass_chrome::switcher_half(el, true))
             .border_r_0()
+            // `current.click`: advance to the next view, unless a long
+            // press already opened the menu.
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                // The main button advances to the next ported view; with only
-                // Tools ported it opens the menu instead.
-                this.view_menu_open = !this.view_menu_open;
+                this.view_switcher_long_press = None;
+                if std::mem::take(&mut this.view_switcher_long_press_triggered) {
+                    return;
+                }
+                let views = this.switcher_views();
+                let next = views
+                    .iter()
+                    .position(|v| *v == this.view)
+                    .map(|i| views[(i + 1) % views.len()])
+                    .or_else(|| views.first().copied());
+                this.view_menu_open = false;
+                if let Some(next) = next {
+                    this.set_view(next, false, cx);
+                }
                 cx.notify();
+            }))
+            // `pointerdown`: a 420ms press opens the menu.
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.view_switcher_long_press_triggered = false;
+                    this.view_switcher_long_press = Some(cx.spawn(async move |this, cx| {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(VIEW_SWITCHER_LONG_PRESS_MS))
+                            .await;
+                        let _ = this.update(cx, |this, cx| {
+                            this.view_switcher_long_press = None;
+                            this.view_switcher_long_press_triggered = true;
+                            this.set_view_switcher_open(true, cx);
+                        });
+                    }));
+                }),
+            )
+            // `contextmenu`: right click opens the menu.
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _, _, cx| {
+                    this.view_switcher_long_press = None;
+                    this.set_view_switcher_open(true, cx);
+                }),
+            )
+            // `pointerleave` cancels a pending long press.
+            .on_hover(cx.listener(|this, hovered: &bool, _, _| {
+                if !*hovered {
+                    this.view_switcher_long_press = None;
+                }
             }))
             .child(svg().path(self.view.icon()).size(px(15.)).flex_none().text_color(if open {
                 theme::text()
@@ -1011,9 +1225,22 @@ impl TokenMonitor {
             .justify_center()
             .rounded_r(px(7.))
             .map(|el| crate::native::glass_chrome::switcher_half(el, false))
-            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                this.view_menu_open = !this.view_menu_open;
-                cx.notify();
+            // `pointerenter` (mouse): open on hover.
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                if *hovered {
+                    this.view_switcher_hover_close = None;
+                    if !this.view_menu_open {
+                        this.set_view_switcher_open(true, cx);
+                    }
+                }
+            }))
+            // A pointer click on a menu the hover already opened keeps it.
+            .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
+                if event.click_count() > 0 && this.view_menu_open && !event.is_keyboard() {
+                    return;
+                }
+                let open = !this.view_menu_open;
+                this.set_view_switcher_open(open, cx);
             }))
             .child(
                 svg()
@@ -1024,15 +1251,42 @@ impl TokenMonitor {
             );
 
         div()
+            .id("view-switcher")
             .relative()
             .flex()
             .items_center()
             .min_w_0()
             .max_w(px(150.))
             .mr_auto()
+            // `pointerenter` / `pointerleave` on the switcher (and its menu).
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| this.view_switcher_hovered(*hovered, cx)))
             .child(current)
             .child(disclosure)
             .when(open, |el| el.child(self.render_view_menu(cx)))
+    }
+
+    /// `setViewSwitcherOpen(open)`
+    fn set_view_switcher_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        if self.view_menu_open != open {
+            self.view_menu_open = open;
+            cx.notify();
+        }
+    }
+
+    /// `clearViewSwitcherHoverClose` on enter, `scheduleViewSwitcherHoverClose`
+    /// (160ms) on leave.
+    fn view_switcher_hovered(&mut self, hovered: bool, cx: &mut Context<Self>) {
+        if hovered {
+            self.view_switcher_hover_close = None;
+            return;
+        }
+        self.view_switcher_hover_close = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(std::time::Duration::from_millis(VIEW_SWITCHER_HOVER_CLOSE_MS)).await;
+            let _ = this.update(cx, |this, cx| {
+                this.view_switcher_hover_close = None;
+                this.set_view_switcher_open(false, cx);
+            });
+        }));
     }
 
     /// `.view-switcher-menu`
@@ -1059,6 +1313,7 @@ impl TokenMonitor {
                         this.view_menu_open = false;
                         cx.notify();
                     }))
+                    .on_hover(cx.listener(|this, hovered: &bool, _, cx| this.view_switcher_hovered(*hovered, cx)))
                     .children(self.switcher_views().into_iter().map(|view| {
                         let current = view == self.view;
                         let ported = view.milestone().is_none();
@@ -1117,6 +1372,10 @@ fn text_width(window: &Window, text: &str, font: Font, size: Pixels) -> Pixels {
 impl Render for TokenMonitor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_limits_demand();
+        self.sync_shell_settings();
+        self.ensure_visible_period();
+        self.viewport_width = f32::from(window.viewport_size().width);
+        crate::shell::begin_rows_frame();
         // M7d: while collapsed, the main window is the floating bubble.
         if let Some(pill) = crate::floating_bubble::collapsed_root(cx) {
             return pill;
@@ -1129,6 +1388,13 @@ impl Render for TokenMonitor {
             .then(|| self.render_back_row(cx).into_any_element());
         let titlebar = self.render_titlebar(window, cx).into_any_element();
         let footer = self.render_footer(cx).into_any_element();
+        crate::shell::end_rows_frame(window);
+        // `.shell.has-custom-background::before`
+        let background = crate::shell::background_layer(
+            self.settings.appearance.background_image_opacity,
+            theme::glass_rgb(),
+            px(14.),
+        );
 
         // `.shell`
         div()
@@ -1148,6 +1414,7 @@ impl Render for TokenMonitor {
             .text_size(ts(11.))
             .line_height(relative(1.2))
             .text_color(theme::text())
+            .children(background)
             .child(titlebar)
             .children(total)
             .children(back_row)

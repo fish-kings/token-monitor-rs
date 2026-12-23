@@ -176,7 +176,7 @@ impl TokenMonitor {
                                 // `.row-mark.dot`
                                 div().size(px(8.)).flex_none().rounded_full().bg(fill).into_any_element()
                             })
-                            .child(div().min_w_0().truncate().child(label)),
+                            .child(crate::shell::marquee(format!("tool-title-{id}"), label).flex_1()),
                     )
                     .child(
                         // `.row-metrics`
@@ -187,10 +187,17 @@ impl TokenMonitor {
                             .gap(px(2.))
                             .flex_none()
                             .child(
-                                div()
-                                    .text_color(theme::text())
-                                    .font_features(tabular_nums())
-                                    .child(format::number(totals.tokens)),
+                                crate::shell::detail_token_toggle(
+                                    div()
+                                        .text_color(theme::text())
+                                        .font_features(tabular_nums())
+                                        .child(crate::shell::row_number(
+                                            &format!("tool:{id}"),
+                                            totals.tokens,
+                                            theme::ts(12.),
+                                        )),
+                                    SharedString::from(format!("tool-tokens-{id}")),
+                                ),
                             )
                             .child(
                                 div()
@@ -227,14 +234,14 @@ impl TokenMonitor {
             ToolDetailMode::Tokens => {
                 let parts = TokenBreakdown::from_totals(totals);
                 let (hit, miss) = parts.input_percentages();
-                rows.push((t("dashboard.tooltip.inputCacheHit"), format::number(parts.cache_read), Some(hit)));
-                rows.push((t("dashboard.tooltip.inputCacheMiss"), format::number(parts.cache_miss), Some(miss)));
-                rows.push((t("dashboard.tooltip.output"), format::number(parts.output), None));
+                rows.push((t("dashboard.tooltip.inputCacheHit"), crate::shell::detail_tokens(parts.cache_read), Some(hit)));
+                rows.push((t("dashboard.tooltip.inputCacheMiss"), crate::shell::detail_tokens(parts.cache_miss), Some(miss)));
+                rows.push((t("dashboard.tooltip.output"), crate::shell::detail_tokens(parts.output), None));
             }
             ToolDetailMode::Models => {
                 for (name, model_totals, percent) in models {
                     let metric = if model_totals.tokens > 0 {
-                        format::number(model_totals.tokens)
+                        crate::shell::detail_tokens(model_totals.tokens)
                     } else {
                         format::usd(model_totals.cost_usd)
                     };

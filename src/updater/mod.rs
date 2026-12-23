@@ -11,6 +11,7 @@
 //! or hand off to. "Download updates automatically" is shown unavailable
 //! (upstream's unsupported-build state) and the setting is kept as saved.
 
+pub mod pill;
 pub mod release;
 pub mod settings;
 pub mod settings_panel;
