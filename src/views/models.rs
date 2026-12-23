@@ -263,15 +263,16 @@ impl TokenMonitor {
                             .items_end()
                             .gap(px(2.))
                             .flex_none()
-                            .child(
-crate::shell::detail_token_toggle(
-                                    div()
-                                        .text_color(theme::text())
-                                        .font_features(tabular_nums())
-                                        .child(crate::shell::row_number(&format!("model:{}", row.key), row.totals.tokens, theme::ts(12.))),
-                                    SharedString::from(format!("model-tokens-{}", row.key)),
+                            .child(crate::shell::detail_token_toggle(
+                                div().text_color(theme::text()).font_features(tabular_nums()).child(
+                                    crate::shell::row_number(
+                                        &format!("model:{}", row.key),
+                                        row.totals.tokens,
+                                        theme::ts(12.),
+                                    ),
                                 ),
-                            )
+                                SharedString::from(format!("model-tokens-{}", row.key)),
+                            ))
                             .child(
                                 div()
                                     .text_size(theme::ts(10.))
@@ -303,6 +304,10 @@ fn model_token_accordion(totals: &Totals) -> Div {
         ))
         .child(accordion_row(t("dashboard.tooltip.output"), crate::shell::detail_tokens(parts.output), None))
         .when(parts.unclassified > 0, |el| {
-            el.child(accordion_row(t("dashboard.tooltip.unclassified"), crate::shell::detail_tokens(parts.unclassified), None))
+            el.child(accordion_row(
+                t("dashboard.tooltip.unclassified"),
+                crate::shell::detail_tokens(parts.unclassified),
+                None,
+            ))
         })
 }

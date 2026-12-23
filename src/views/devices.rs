@@ -226,15 +226,16 @@ impl TokenMonitor {
                             .items_end()
                             .gap(px(2.))
                             .flex_none()
-                            .child(
-crate::shell::detail_token_toggle(
-                                    div()
-                                        .text_color(name_color)
-                                        .font_features(tabular_nums())
-                                        .child(crate::shell::row_number(&format!("device:{id}"), period.total_tokens, theme::ts(12.))),
-                                    SharedString::from(format!("device-tokens-{id}")),
+                            .child(crate::shell::detail_token_toggle(
+                                div().text_color(name_color).font_features(tabular_nums()).child(
+                                    crate::shell::row_number(
+                                        &format!("device:{id}"),
+                                        period.total_tokens,
+                                        theme::ts(12.),
+                                    ),
                                 ),
-                            )
+                                SharedString::from(format!("device-tokens-{id}")),
+                            ))
                             .child(div().text_size(theme::ts(10.)).text_color(theme::muted()).child(cost)),
                     ),
             )
