@@ -686,6 +686,7 @@ impl TokenMonitor {
                           idx: usize,
                           active: bool,
                           accent: Rgba,
+                          workspace: Vec<Rgba>,
                           cx: &mut Context<Self>|
          -> Option<ui::IconButton> {
             let h = if col == 2 { END_H } else { NODE_H };
@@ -721,12 +722,40 @@ impl TokenMonitor {
                     .rounded(px(10.))
                     .border_1()
                     // `.topo-node.is-active`: an accent-tinted border.
-                    .border_color(if active { alpha(accent_rgb(accent), 0.34) } else { ui::card_border() })
+                    // `.has-tool-gradient`: the workspace ring replaces it.
+                    .border_color(if workspace.len() > 1 {
+                        transparent_black().into()
+                    } else if active {
+                        alpha(accent_rgb(accent), 0.34)
+                    } else {
+                        ui::card_border()
+                    })
                     .bg(if active { alpha(theme::overlay_rgb(), 0.05) } else { ui::card_bg() })
                     .cursor_pointer()
                     // `[data-focus] .topo-node:not([data-related])`: 0.24.
                     .when(dimmed || fade < 1., |el| el.opacity(fade * if dimmed { 0.24 } else { 1. }))
-                    .children(p.and_then(|p| sweep(col, p, accent, w, h)))
+                    .children({
+                        let s = super::sweep::NodeSweep {
+                            column: [
+                                super::sweep::Column::Device,
+                                super::sweep::Column::Hub,
+                                super::sweep::Column::Endpoint,
+                            ][col],
+                            phase: p,
+                            accent,
+                            workspace,
+                        };
+                        // `.topo-sweep-*` / `.topo-workspace-border`: `inset: -1px`.
+                        s.visible().then(|| {
+                            div()
+                                .absolute()
+                                .top(px(-1.))
+                                .left(px(-1.))
+                                .right(px(-1.))
+                                .bottom(px(-1.))
+                                .child(super::sweep::element(s))
+                        })
+                    })
                     .hover(|s| s.bg(alpha(theme::overlay_rgb(), 0.06)))
                     .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                         if *hovered {
@@ -744,7 +773,9 @@ impl TokenMonitor {
         for (i, d) in graph.devices.iter().enumerate() {
             let accent = d.tool_colors.first().copied().unwrap_or(theme::success());
             let id = d.id.clone();
-            let Some(shell) = node_shell(format!("device:{}", d.id), 0, i, d.active > 0, accent, cx) else { break };
+            let Some(shell) = node_shell(format!("device:{}", d.id), 0, i, d.active > 0, accent, Vec::new(), cx) else {
+                break;
+            };
             nodes[0].push(
                 shell
                     .when(d.stale, |el| el.opacity(0.6))
@@ -802,7 +833,17 @@ impl TokenMonitor {
         for (i, h) in graph.hubs.iter().enumerate() {
             let accent = h.tool_colors.first().copied().unwrap_or(theme::accent());
             let key = h.key.clone();
-            let Some(shell) = node_shell(format!("hub:{}", h.id), 1, i, h.active > 0, accent, cx) else { break };
+            let Some(shell) = node_shell(
+                format!("hub:{}", h.id),
+                1,
+                i,
+                h.active > 0,
+                accent,
+                if h.active > 0 { h.tool_colors.clone() } else { Vec::new() },
+                cx,
+            ) else {
+                break;
+            };
             let title = if h.general { t("dashboard.topology.generalWorkspace").to_string() } else { h.name.clone() };
             nodes[1].push(
                 shell
@@ -850,7 +891,7 @@ impl TokenMonitor {
                 ],
                 subs: if e.sub.is_empty() { Vec::new() } else { vec![e.sub.clone()] },
             };
-            let Some(shell) = node_shell(tip_key.clone(), 2, i, live(e.state), accent, cx) else { break };
+            let Some(shell) = node_shell(tip_key.clone(), 2, i, live(e.state), accent, Vec::new(), cx) else { break };
             let right = match e.context {
                 Some(p) => format!("{p}%"),
                 None => cost(e.cost, e.unpriced),
@@ -1040,94 +1081,6 @@ fn mix_white(c: Rgba, share: f32) -> Rgba {
 fn accent_rgb(c: Rgba) -> u32 {
     let ch = |v: f32| ((v.clamp(0., 1.) * 255.).round() as u32) & 0xff;
     (ch(c.r) << 16) | (ch(c.g) << 8) | ch(c.b)
-}
-
-/// Linear keyframes `(offset, value)` at `p`.
-fn frames(p: f32, keys: &[(f32, f32)]) -> f32 {
-    for pair in keys.windows(2) {
-        let ((a, va), (b, vb)) = (pair[0], pair[1]);
-        if p >= a && p <= b {
-            let t = if b > a { (p - a) / (b - a) } else { 1. };
-            return va + (vb - va) * crate::shell::cubic_bezier(0.35, 0.05, 0.25, 1., t);
-        }
-    }
-    keys.last().map_or(0., |k| k.1)
-}
-
-/// `.topo-sweep-border` + `.topo-sweep-sheen`: a light band crossing the
-/// card (`topoSweepEmit` / `Pass` / `Arrive` by column). The band is a
-/// 280%-wide gradient moved by `translateX`; the border sweep is drawn on
-/// the card's top and bottom edges.
-fn sweep(col: usize, p: f32, accent: Rgba, w: f32, h: f32) -> Option<Div> {
-    let k = 9. / 14.;
-    let (tx, op) = match col {
-        0 => (
-            frames(p, &[(0., -0.55 * k), (0.15, -0.18 * k), (0.21, 0.), (1., 0.)]),
-            frames(p, &[(0., 0.), (0.05, 1.), (0.15, 1.), (0.21, 0.), (1., 0.)]),
-        ),
-        1 => (
-            frames(
-                p,
-                &[
-                    (0., -0.92 * k),
-                    (0.38, -0.92 * k),
-                    (0.43, -0.74 * k),
-                    (0.58, -0.24 * k),
-                    (0.62, -0.04 * k),
-                    (1., -0.04 * k),
-                ],
-            ),
-            frames(p, &[(0., 0.), (0.38, 0.), (0.43, 0.9), (0.58, 0.9), (0.62, 0.), (1., 0.)]),
-        ),
-        _ => (
-            frames(p, &[(0., -0.92 * k), (0.84, -0.92 * k), (0.88, -0.74 * k), (0.96, -0.24 * k), (1., -0.04 * k)]),
-            frames(p, &[(0., 0.), (0.84, 0.), (0.88, 1.), (0.96, 1.), (1., 0.)]),
-        ),
-    };
-    if op <= 0.01 {
-        return None;
-    }
-    let band_w = w * 2.8;
-    let left = band_w * tx;
-    let peak = |color: Rgba, edge: f32| {
-        // Two halves meet at 50%: transparent → color → transparent, with
-        // the color held from `50 - edge` to `50 + edge` percent.
-        let clear = Rgba { a: 0., ..color };
-        div()
-            .absolute()
-            .top_0()
-            .bottom_0()
-            .left(px(left))
-            .w(px(band_w))
-            .flex()
-            .child(div().h_full().w(relative(0.5)).bg(linear_gradient(
-                90.,
-                linear_color_stop(clear, 1. - edge * 2.),
-                linear_color_stop(color, 1.),
-            )))
-            .child(div().h_full().w(relative(0.5)).bg(linear_gradient(
-                90.,
-                linear_color_stop(color, 0.),
-                linear_color_stop(clear, edge * 2.),
-            )))
-    };
-    let border = Rgba { a: 0.7 * op, ..mix_white(accent, 0.3) };
-    let sheen = Rgba { a: 0.10 * op, ..accent };
-    let strip = |top: bool| {
-        let el = div().absolute().left_0().right_0().h(px(1.)).overflow_hidden().child(peak(border, 0.16));
-        if top { el.top(px(-1.)) } else { el.bottom(px(-1.)) }
-    };
-    Some(
-        div()
-            .absolute()
-            .inset_0()
-            .rounded(px(10.))
-            .overflow_hidden()
-            .child(div().absolute().inset_0().overflow_hidden().child(peak(sheen, 0.12)))
-            .child(strip(true))
-            .child(strip(false))
-            .h(px(h)),
-    )
 }
 
 /// `.topo-node-top`

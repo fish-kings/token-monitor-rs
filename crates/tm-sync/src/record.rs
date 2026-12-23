@@ -88,6 +88,23 @@ pub fn session_json(session: &Session) -> Value {
     s.insert("projectId".into(), json!(session.project_key));
     s.insert("projectLabel".into(), json!(session.project_label));
     s.insert("title".into(), json!(session.title));
+    // Identity links (`PAST_DAY_IDENTITY_FIELDS`, collector.js:793): the
+    // reader keeps subagent groups and native ids only when these travel.
+    let m = &session.meta;
+    for (key, value) in [
+        ("sessionKind", &m.session_kind),
+        ("nativeSessionId", &m.native_session_id),
+        ("t3ThreadId", &m.t3_thread_id),
+        ("parentSessionId", &m.parent_session_id),
+        ("parentClient", &m.parent_client),
+    ] {
+        if !value.is_empty() {
+            s.insert(key.into(), json!(value));
+        }
+    }
+    if m.t3_parent_link {
+        s.insert("t3ParentLink".into(), json!(true));
+    }
     s.insert("models".into(), token_map(&session.models, |m| m.tokens as f64));
     s.insert("modelCosts".into(), token_map(&session.models, |m| round6(m.cost_usd)));
     s.insert(
@@ -347,6 +364,17 @@ pub fn device_record(summary: &UsageSummary, ctx: &RecordContext<'_>) -> Value {
 mod tests {
     use super::*;
     use crate::payload::{PayloadOptions, serialize_sync_payload};
+
+    #[test]
+    fn session_json_keeps_identity_links() {
+        let mut session = Session { client: "claude".into(), session_id: "kid".into(), ..Default::default() };
+        session.meta.parent_session_id = "root".into();
+        session.meta.native_session_id = "n-1".into();
+        let v = session_json(&session);
+        assert_eq!(v["parentSessionId"], "root");
+        assert_eq!(v["nativeSessionId"], "n-1");
+        assert!(v.get("parentClient").is_none() && v.get("t3ParentLink").is_none());
+    }
 
     fn sample() -> UsageSummary {
         let mut s = UsageSummary::default();

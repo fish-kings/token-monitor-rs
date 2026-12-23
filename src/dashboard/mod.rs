@@ -17,6 +17,7 @@
 mod drawer;
 pub mod model;
 mod motion;
+mod sweep;
 mod overview;
 mod panel;
 pub mod settings;

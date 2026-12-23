@@ -315,6 +315,40 @@ const SESSIONS: &[DemoSession] = &[
     ),
 ];
 
+/// Claude subagents of the first session (`parentSessionId`), so the
+/// Sessions list and the Dashboard show a subagent group.
+const SUBAGENTS: &[DemoSession] = &[
+    (
+        "claude",
+        "agent-7f3a9c21",
+        "Map checkout routes to server actions",
+        "checkout-web",
+        "claude-fable-5-2",
+        18_402_311,
+        31.62,
+        14,
+        91,
+        152,
+        0,
+    ),
+    (
+        "claude",
+        "agent-b81e04d6",
+        "Review form error handling",
+        "checkout-web",
+        "claude-sonnet-5",
+        6_915_740,
+        7.48,
+        9,
+        88,
+        118,
+        3,
+    ),
+];
+
+/// The session the [`SUBAGENTS`] belong to.
+const SUBAGENT_PARENT: &str = "migrate-checkout-server-actions";
+
 fn demo_session(row: &DemoSession, now_ms: i64) -> Session {
     let &(client, id, title, project, model, tokens, cost, calls, cache, rate, ago) = row;
     let output = tokens / 80;
@@ -344,8 +378,12 @@ fn demo_session(row: &DemoSession, now_ms: i64) -> Session {
 fn add_sessions(summary: &mut UsageSummary, now_ms: i64) {
     let day_of_month = crate::sessions::civil_from_days(now_ms.div_euclid(86_400_000)).2 as i64;
     let minutes_today = now_ms.div_euclid(60_000).rem_euclid(DAY_MINUTES);
-    for row in SESSIONS {
-        let session = demo_session(row, now_ms);
+    let subagents = SUBAGENTS.iter().map(|row| {
+        let mut session = demo_session(row, now_ms);
+        session.meta.parent_session_id = SUBAGENT_PARENT.into();
+        (row, session)
+    });
+    for (row, session) in SESSIONS.iter().map(|row| (row, demo_session(row, now_ms))).chain(subagents) {
         let key = format!("{}:{}", session.client, session.session_id);
         let ago = row.10;
         if ago <= minutes_today {

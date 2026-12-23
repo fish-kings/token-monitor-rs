@@ -1769,8 +1769,13 @@ mod tests {
         assert_eq!(rows[0].activity, "19:55 · 85 calls · 93% · 141 tok/s");
         let audit = rows.iter().find(|r| r.client == "cursor").unwrap();
         assert_eq!(audit.shown_detail(), "audit-warehouse-schema");
+        // The two demo subagents fold under their parent.
         let listed = list_rows(&demo.today, &ListOptions::new(clock(), SortOrder::Newest));
-        assert_eq!(listed.len(), rows.len());
+        assert_eq!(listed.len(), rows.len() - 2);
+        let group = listed.iter().find(|r| r.subagent_group).expect("demo subagent group");
+        assert_eq!(group.key, "session-group:subagents:claude:migrate-checkout-server-actions");
+        assert_eq!(group.group_rows.len(), 3);
+        assert_eq!(group.group_rows[0].group_role, Some("main"));
     }
 
     fn child(client: &str, id: &str, parent: &str, tokens: u64, last: i64) -> Session {
