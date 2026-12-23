@@ -6,14 +6,13 @@
 //! activity heatmap, Subscriptions (M8) and plugin modules are skipped until
 //! their data exists; their place in the saved order is kept.
 
-use std::collections::BTreeMap;
-
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use tm_core::catalog;
 use tm_core::device::{self, OsMark, UNATTRIBUTED_KEY, compact_tokens};
 use tm_core::model_vendor;
-use tm_core::usage::{Period, Session};
+use tm_core::session_live::ActivityState;
+use tm_core::usage::Period;
 
 use crate::app::{DataState, TokenMonitor};
 use crate::assets::brand_icon;
@@ -27,8 +26,6 @@ use crate::views::devices::{local_device, now_ms, you_badge};
 mod home_limits;
 
 const KNOWN_MODULES: [&str; 7] = ["limits", "tool", "model", "session", "device", "trends", "subscriptions"];
-/// `RUNNING_WINDOW_MS` (`sessionLive.js`).
-const RUNNING_WINDOW_MS: i64 = 10 * 60 * 1000;
 /// `HOME_GHOST_ROWS`.
 const GHOST_ROWS: usize = 3;
 
@@ -171,54 +168,101 @@ fn with_shares(mut rows: Vec<SplitRow>, total: u64) -> Vec<SplitRow> {
     rows
 }
 
-/// A Home session line (`recentSessionRows`, without live-transcript state).
+/// A Home session line (`recentSessionRows` → `sessionRowsFor`).
 struct SessionRow {
     key: String,
     client: String,
     name: String,
-    model: String,
+    /// The Sessions list row (model label, effort, tooltip, live status).
+    row: tm_core::sessions::SessionRow,
     value: u64,
     last_ms: i64,
-    running: bool,
+    state: ActivityState,
+    remote: Option<tm_core::sessions::SourceDevice>,
+    /// Grok Bot summary: its record count.
+    grok_count: Option<usize>,
+}
+
+impl SessionRow {
+    fn live(&self) -> bool {
+        matches!(self.state, ActivityState::Running | ActivityState::Waiting)
+    }
 }
 
 impl TokenMonitor {
-    /// `accountingSessionSources` + `selectRecentSessionRows`: Month and
-    /// Today sessions by last use, the cap plus any running beyond it.
+    /// `accountingSessionSources` + `groupedSessionRows` +
+    /// `selectRecentSessionRows(includeRunningBeyondCap)`: Month and Today
+    /// sessions by last use, grouped like the Sessions list, the cap plus any
+    /// running or waiting beyond it.
     fn home_session_rows(&self, cap: usize, now: i64) -> Vec<SessionRow> {
-        let mut by_key: BTreeMap<&str, &Session> = BTreeMap::new();
+        let mut sources = Period::default();
         for period in [&self.summary.month, &self.summary.today] {
             for (key, session) in &period.sessions {
-                if session.last_active_ms.or(session.first_active_ms).is_some() {
-                    by_key.entry(key.as_str()).or_insert(session);
+                if tm_core::sessions::is_background_review(session)
+                    || session.last_active_ms.or(session.first_active_ms).is_none()
+                {
+                    continue;
+                }
+                match sources.sessions.get(key) {
+                    // A live row replaces an archived one, never the reverse.
+                    Some(previous) if session.archived || !previous.archived => {}
+                    _ => {
+                        sources.sessions.insert(key.clone(), session.clone());
+                    }
                 }
             }
         }
-        let mut rows: Vec<SessionRow> = by_key
-            .into_iter()
-            .map(|(key, s)| {
-                let last_ms = s.last_active_ms.or(s.first_active_ms).unwrap_or(0);
-                let name = [s.title.trim(), s.project_label.trim()]
-                    .into_iter()
-                    .find(|v| !v.is_empty())
-                    .map(String::from)
-                    .unwrap_or_else(|| {
-                        let id: String = s.session_id.chars().take(12).collect();
-                        if id.is_empty() { "—".into() } else { id }
+        let clock =
+            tm_core::sessions::Clock { now_ms: now, utc_offset_secs: chrono::Local::now().offset().local_minus_utc() };
+        let mut options = tm_core::sessions::ListOptions::new(clock, tm_core::sessions::SortOrder::Newest);
+        options.live = &self.sessions.live;
+        options.history = vec![&self.summary.today, &self.summary.month, &self.summary.all_time];
+        options.titles_enabled = false;
+        let local = self.local_device_id().unwrap_or_default();
+        let rows = tm_core::sessions::list_rows(&sources, &options);
+        let name_of = |key: &str| {
+            let s = sources.sessions.get(key);
+            let title = s.map(|s| tm_core::sessions::title_for_display(&s.client, &s.title)).unwrap_or_default();
+            let project = s.map(|s| s.project_label.trim().to_string()).unwrap_or_default();
+            let id: String = s.map(|s| s.session_id.chars().take(12).collect()).unwrap_or_default();
+            [title, project, id].into_iter().find(|v| !v.is_empty()).unwrap_or_else(|| "—".into())
+        };
+        rows.into_iter()
+            .enumerate()
+            .filter(|(i, r)| *i < cap || matches!(r.activity_state, ActivityState::Running | ActivityState::Waiting))
+            .map(|(_, row)| {
+                let main_key = row.group_rows.first().map_or(row.key.clone(), |m| m.key.clone());
+                let named_group = row.session_group.is_some() && !row.subagent_group;
+                let main = sources.sessions.get(&main_key);
+                let remote = main
+                    .and_then(|s| tm_core::sessions::remote_session_device(s.meta.source_device.as_ref(), &local))
+                    .cloned()
+                    // A synthetic group has a source only when every member shares it.
+                    .filter(|d| {
+                        !named_group
+                            || row.group_rows.iter().all(|m| {
+                                sources
+                                    .sessions
+                                    .get(&m.key)
+                                    .and_then(|s| s.meta.source_device.as_ref())
+                                    .map(|s| &s.device_id)
+                                    == Some(&d.device_id)
+                            })
                     });
                 SessionRow {
-                    key: key.to_string(),
-                    client: s.client.clone(),
-                    name,
-                    model: s.top_model().unwrap_or_default().to_string(),
-                    value: s.totals.tokens,
-                    last_ms,
-                    running: now - last_ms <= RUNNING_WINDOW_MS,
+                    key: row.key.clone(),
+                    client: row.client.clone(),
+                    name: if named_group { row.name.clone() } else { name_of(&main_key) },
+                    value: row.value,
+                    last_ms: row.sort_time,
+                    state: row.activity_state,
+                    remote,
+                    grok_count: (row.session_group.as_deref() == Some("cursor-grok-bot"))
+                        .then_some(row.group_rows.len()),
+                    row,
                 }
             })
-            .collect();
-        rows.sort_by_key(|a| std::cmp::Reverse(a.last_ms));
-        rows.into_iter().enumerate().filter(|(i, r)| *i < cap || r.running).map(|(_, r)| r).collect()
+            .collect()
     }
 
     /// `#homePanel`
@@ -476,7 +520,7 @@ impl TokenMonitor {
 
     /// `renderHomeSessionModule` (compact layout): live sessions first with
     /// their details, then the recent ones one line each.
-    fn home_session_module(&self, loading: bool, cx: &mut Context<Self>) -> AnyElement {
+    fn home_session_module(&mut self, loading: bool, cx: &mut Context<Self>) -> AnyElement {
         let icons = self.settings.show_tool_icons;
         let count = self.settings.home_module_count("session");
         if loading {
@@ -490,6 +534,11 @@ impl TokenMonitor {
             );
         }
         let now = now_ms();
+        self.refresh_session_live(cx);
+        let mut merged = self.summary.month.clone();
+        merged.add_period(&Period { sessions: self.summary.today.sessions.clone(), ..Default::default() });
+        let next = tm_core::sessions::next_status_change_at(&merged, &self.sessions.live, now);
+        self.schedule_session_status(next, cx);
         let rows = self.home_session_rows(count, now);
         if rows.is_empty() {
             return self.home_ghost_module(
@@ -501,18 +550,61 @@ impl TokenMonitor {
                 cx,
             );
         }
-        let running = rows.iter().filter(|r| r.running).count();
+        let running = rows.iter().filter(|r| r.state == ActivityState::Running).count();
         let meta =
             (running > 0).then(|| t_with("home.runningSessions", &[("count", &running.to_string())]).to_string());
-        let (live, quiet): (Vec<_>, Vec<_>) = rows.into_iter().partition(|r| r.running);
+        // `homeSessionDisplayMode` default (`compact`): live rows lead with
+        // their details, the rest close the list one line each.
+        let (live, quiet): (Vec<_>, Vec<_>) = rows.into_iter().partition(|r| r.live());
         let has_live = !live.is_empty();
         let mut children: Vec<AnyElement> = Vec::new();
-        for row in live {
+        for (index, row) in live.into_iter().enumerate() {
             let age = age_short(row.last_ms, now);
-            let details: Vec<String> = [row.model.clone(), if age != "<1m" { age } else { String::new() }]
-                .into_iter()
-                .filter(|s| !s.is_empty())
-                .collect();
+            let model = row.row.model_label.clone();
+            let effort = row.row.shown_effort().map(str::to_string);
+            let tooltip = row.row.model_tooltip.clone();
+            let mut description: Vec<AnyElement> = Vec::new();
+            if !model.is_empty() {
+                let el = div().id(SharedString::from(format!("home-session-models-{index}"))).child(model.clone());
+                let el = if tooltip.len() > 1 {
+                    let entries = tooltip
+                        .iter()
+                        .map(|e| match e {
+                            tm_core::sessions::TooltipEntry::Full(text) => {
+                                crate::views::limits::nodes::Entry::full(text.clone())
+                            }
+                            tm_core::sessions::TooltipEntry::Row(a, b, c) => {
+                                crate::views::limits::nodes::Entry::row(&[a, b, c])
+                            }
+                        })
+                        .collect();
+                    crate::views::limits::render::with_tooltip(el, entries, None, false)
+                } else {
+                    el
+                };
+                description.push(el.into_any_element());
+            }
+            let mut texts: Vec<String> = Vec::new();
+            if let Some(effort) = effort {
+                texts.push(effort);
+            }
+            if let Some(n) = row.grok_count {
+                texts.push(t_with("sessions.grokBotCount", &[("count", &n.to_string())]).to_string());
+            }
+            if !age.is_empty() && age != "<1m" {
+                texts.push(age);
+            }
+            for text in texts {
+                if !description.is_empty() {
+                    description.push(div().child(" · ").into_any_element());
+                }
+                description.push(div().child(text).into_any_element());
+            }
+            let status = home_session_status(&row.row, index);
+            let device = row
+                .remote
+                .as_ref()
+                .map(|d| div().flex_none().max_w(px(90.)).truncate().child(d.name.clone()).into_any_element());
             children.push(
                 div()
                     .id(SharedString::from(format!("home-session-row-{}", row.key)))
@@ -523,20 +615,26 @@ impl TokenMonitor {
                         list_row()
                             .gap(px(7.))
                             .child(mark_cell(render_mark(session_mark(&row.client, icons))))
-                            .child(state_glyph(true))
+                            .child(state_glyph(row.state))
                             .child(list_name(row.name))
                             .child(list_value(compact_tokens(row.value))),
                     )
-                    .when(!details.is_empty(), |el| {
+                    .when(!description.is_empty() || status.is_some() || device.is_some(), |el| {
                         // `.home-session-meta`
                         el.child(
                             div()
-                                .pl(px(17.))
+                                .flex()
+                                .min_w_0()
+                                .items_center()
+                                .gap(px(6.))
+                                .pl(px(34.))
                                 .text_size(theme::ts(10.))
                                 .text_color(theme::readable_muted())
-                                .min_w_0()
-                                .truncate()
-                                .child(details.join(" · ")),
+                                .children(device)
+                                .child(
+                                    div().flex().min_w_0().overflow_hidden().whitespace_nowrap().children(description),
+                                )
+                                .children(status),
                         )
                     })
                     .into_any_element(),
@@ -547,8 +645,17 @@ impl TokenMonitor {
             let line = list_row()
                 .gap(px(7.))
                 .child(mark_cell(render_mark(session_mark(&row.client, icons))))
-                .child(state_glyph(false))
+                .child(state_glyph(row.state))
                 .child(list_name(row.name).text_color(theme::readable_muted()))
+                .children(row.remote.as_ref().map(|d| {
+                    div()
+                        .flex_none()
+                        .max_w(px(80.))
+                        .truncate()
+                        .text_size(theme::ts(10.))
+                        .text_color(theme::readable_muted())
+                        .child(d.name.clone())
+                }))
                 .child(list_aux(age_short(row.last_ms, now)))
                 .child(list_value(compact_tokens(row.value)).text_color(theme::readable_muted()));
             let line = line.id(SharedString::from(format!("home-session-row-{}", row.key)));
@@ -581,6 +688,74 @@ impl TokenMonitor {
     }
 }
 
+/// `sessionStatusNode` with the `home-session` prefix: the context gauge
+/// while live, else the prompt-cache estimate (each with its tooltip).
+fn home_session_status(row: &tm_core::sessions::SessionRow, index: usize) -> Option<AnyElement> {
+    use crate::views::limits::nodes::Entry;
+    let status = row.status_row();
+    let cache = status.prompt_cache.map(|c| c.2);
+    let tooltip = |context: Option<&tm_core::session_live::ContextReading>| {
+        let mut entries = Vec::new();
+        if let Some(c) = context.filter(|c| c.context_tokens > 0 && c.context_window > 0) {
+            entries.push(Entry::full(format!(
+                "{} / {}",
+                compact_tokens(c.context_tokens),
+                compact_tokens(c.context_window)
+            )));
+        }
+        if let Some(m) = cache {
+            entries.push(Entry::full(t_with("session.cacheEstimateTooltip", &[("minutes", &m.to_string())])));
+        }
+        entries
+    };
+    if let Some(context) = status.context {
+        // `sessionContextMetric` default: used.
+        let percent = context.percent_used;
+        let tone = match context.tone {
+            "low" => Some(theme::orange()),
+            "caution" => Some(theme::yellow()),
+            _ => None,
+        };
+        let el = div()
+            .id(SharedString::from(format!("home-session-context-{index}")))
+            .ml_auto()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(4.))
+            .text_color(tone.unwrap_or(theme::muted()))
+            .child(
+                div()
+                    .w(px(16.))
+                    .h(px(3.))
+                    .rounded(px(2.))
+                    .overflow_hidden()
+                    .bg(alpha(theme::overlay_rgb(), 0.18))
+                    .child(
+                        div()
+                            .h_full()
+                            .w(relative(percent as f32 / 100.))
+                            .bg(tone.unwrap_or(alpha(theme::overlay_rgb(), 0.5))),
+                    ),
+            )
+            .child(div().min_w(px(16.)).text_right().font_features(tabular_nums()).child(format!("{percent}%")));
+        return Some(
+            crate::views::limits::render::with_tooltip(el, tooltip(Some(&context)), None, false).into_any_element(),
+        );
+    }
+    let minutes = cache?;
+    let el = div()
+        .id(SharedString::from(format!("home-session-cache-{index}")))
+        .ml_auto()
+        .flex_none()
+        .text_color(theme::muted())
+        .child(t_with("session.cacheEstimate", &[("minutes", &minutes.to_string())]));
+    Some(
+        crate::views::limits::render::with_tooltip(el, tooltip(status.context_snapshot.as_ref()), None, false)
+            .into_any_element(),
+    )
+}
+
 impl TokenMonitor {
     /// Upstream keeps the TOTAL TOKENS panel above Home (no `.home-mode`
     /// rule hides it).
@@ -597,13 +772,38 @@ fn session_mark(client: &str, icons: bool) -> Mark {
     }
 }
 
-/// `.home-session-state`: a ring while running, a faint dot when idle.
-fn state_glyph(running: bool) -> Div {
-    let cell = div().size(px(10.)).flex_none().flex().items_center().justify_center();
-    if running {
-        cell.child(div().size(px(9.)).rounded_full().border(px(1.5)).border_color(theme::text()))
-    } else {
-        cell.child(div().size(px(5.)).rounded_full().bg(alpha(theme::overlay_rgb(), 0.22)))
+/// `.home-session-state` (`sessionStateMarkup`): an open ring while
+/// running, the closed ring with a tick once the turn ended, two orange bars
+/// while waiting for the user, a faint dot when idle.
+fn state_glyph(state: ActivityState) -> Div {
+    let cell = div().size(px(10.)).mt(px(1.)).flex_none().relative().flex().items_center().justify_center();
+    match state {
+        ActivityState::Running => cell.child(
+            div()
+                .size(px(8.5))
+                .rounded_full()
+                // The open ring: three sides drawn, the gap on the right.
+                .border_t(px(1.5))
+                .border_l(px(1.5))
+                .border_b(px(1.5))
+                .border_color(theme::text()),
+        ),
+        ActivityState::Ended => cell.child(
+            div()
+                .size(px(8.5))
+                .rounded_full()
+                .border(px(1.5))
+                .border_color(theme::muted())
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(svg().path(crate::assets::ui_icon("actions", "check")).size(px(6.)).text_color(theme::muted())),
+        ),
+        ActivityState::Waiting => cell
+            .gap(px(2.5))
+            .child(div().w(px(1.8)).h(px(7.)).rounded(px(1.)).bg(theme::orange()))
+            .child(div().w(px(1.8)).h(px(7.)).rounded(px(1.)).bg(theme::orange())),
+        ActivityState::Idle => cell.child(div().size(px(5.)).rounded_full().bg(alpha(theme::overlay_rgb(), 0.22))),
     }
 }
 

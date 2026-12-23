@@ -436,6 +436,13 @@ struct ClaudeIndex {
     context_window: u64,
     prompt_cache: Option<Option<(i64, u32)>>,
     previous_message: String,
+    /// `customTitle` / `aiTitle` (`readSessionTitle`).
+    custom_title: String,
+    ai_title: String,
+    /// `latestModel` / `reasoningEffort`: `None` until a record states one,
+    /// `Some(None)` for an explicit clear.
+    latest_model: Option<String>,
+    reasoning_effort: Option<Option<String>>,
     identity: String,
     size: u64,
     mtime: f64,
@@ -582,6 +589,43 @@ fn is_local_command_output(text: &str) -> bool {
 }
 
 /// `isUserPrompt`
+/// `cleanTitle`: one line, at most 96 code points.
+pub fn clean_title(value: &str) -> String {
+    let text = value.split_whitespace().collect::<Vec<_>>().join(" ");
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= 96 { text } else { format!("{}…", chars[..95].iter().collect::<String>()) }
+}
+
+/// `applyLatestModel`
+fn claude_apply_latest_model(index: &mut ClaudeIndex, entry: &Value) {
+    if entry.get("isSidechain") == Some(&Value::Bool(true)) || entry.get("isApiErrorMessage") == Some(&Value::Bool(true))
+    {
+        return;
+    }
+    if let Some(model) = entry.get("message").and_then(|m| m.get("model")).and_then(Value::as_str)
+        && !model.trim().is_empty()
+        && model != "<synthetic>"
+    {
+        index.latest_model = Some(model.to_string());
+    }
+}
+
+/// `applyReasoningEffort`: a per-turn override wins over the session setting.
+fn claude_apply_effort(index: &mut ClaudeIndex, entry: &Value) {
+    if entry.get("isSidechain") == Some(&Value::Bool(true)) || entry.get("isApiErrorMessage") == Some(&Value::Bool(true))
+    {
+        return;
+    }
+    let per_turn = entry.get("perTurnEffort").filter(|v| !v.is_null());
+    let configured = entry.get("effort").is_some() || per_turn.is_some();
+    let stop = entry.get("message").and_then(|m| m.get("stop_reason")).and_then(Value::as_str).unwrap_or("");
+    if !configured && stop.is_empty() {
+        return;
+    }
+    let value = per_turn.or_else(|| entry.get("effort"));
+    index.reasoning_effort = Some(normalize_reasoning_effort(value.and_then(Value::as_str)));
+}
+
 fn is_user_prompt(entry: &Value) -> bool {
     if entry.get("isMeta") == Some(&Value::Bool(true)) || entry.get("isCompactSummary") == Some(&Value::Bool(true)) {
         return false;
@@ -619,7 +663,19 @@ fn claude_apply_line(index: &mut ClaudeIndex, line: &[u8]) {
                 .and_then(Value::as_str)
                 .is_some_and(|c| c.trim_start().starts_with("<local-command-caveat>"));
     }
-    if kind == "assistant" {
+    if kind == "custom-title" {
+        let title = clean_title(entry.get("customTitle").and_then(Value::as_str).unwrap_or(""));
+        if !title.is_empty() {
+            index.custom_title = title;
+        }
+    } else if kind == "ai-title" {
+        let title = clean_title(entry.get("aiTitle").and_then(Value::as_str).unwrap_or(""));
+        if !title.is_empty() {
+            index.ai_title = title;
+        }
+    } else if kind == "assistant" {
+        claude_apply_latest_model(index, &entry);
+        claude_apply_effort(index, &entry);
         let message = entry.get("message");
         if let Some(reason) =
             message.and_then(|m| m.get("stop_reason")).and_then(Value::as_str).filter(|r| !r.is_empty())
@@ -640,6 +696,9 @@ fn claude_apply_line(index: &mut ClaudeIndex, line: &[u8]) {
         index.user_since_stop = false;
     } else if !local_command && is_user_prompt(&entry) {
         index.user_since_stop = true;
+        if kind == "user" && entry.get("isSidechain") != Some(&Value::Bool(true)) {
+            index.reasoning_effort = Some(None);
+        }
     }
 }
 
@@ -679,7 +738,7 @@ fn closed_usage_object(text: &str) -> Option<&str> {
 }
 
 /// `applyLongLineFragments`: the boundary inside a record too large to parse.
-fn claude_apply_fragments(index: &mut ClaudeIndex) {
+fn claude_apply_fragments(index: &mut ClaudeIndex, terminated: bool) {
     let head = String::from_utf8_lossy(&std::mem::take(&mut index.head)).into_owned();
     let tail = String::from_utf8_lossy(&std::mem::take(&mut index.tail)).into_owned();
     let role = regex::Regex::new(r#""role"\s*:\s*"(user|assistant)""#)
@@ -704,6 +763,41 @@ fn claude_apply_fragments(index: &mut ClaudeIndex) {
         index.local_command_caveat = false;
     }
     if kind == "assistant" {
+        if terminated {
+            // `assistantMetadataFromTail` + the closed head prefix: the root
+            // flags and the response model, never the content itself.
+            let flags = format!("{head}\n{tail}");
+            let flag = |name: &str| {
+                regex::Regex::new(&format!(r#""{name}"\s*:\s*true"#)).is_ok_and(|r| r.is_match(&flags))
+            };
+            let string_field = |name: &str| {
+                regex::Regex::new(&format!(r#""{name}"\s*:\s*"([^"]*)""#))
+                    .ok()
+                    .and_then(|r| find_last(&tail, &r).or_else(|| find_last(&head, &r)))
+            };
+            let content_at = head.find("\"content\"").unwrap_or(head.len());
+            let model = regex::Regex::new(r#""model"\s*:\s*"([^"]+)""#)
+                .ok()
+                .and_then(|r| find_last(&tail, &r).or_else(|| find_last(&head[..content_at], &r)));
+            let mut entry = serde_json::json!({ "message": { "model": model } });
+            if flag("isSidechain") {
+                entry["isSidechain"] = Value::Bool(true);
+            }
+            if flag("isApiErrorMessage") {
+                entry["isApiErrorMessage"] = Value::Bool(true);
+            }
+            if let Some(effort) = string_field("perTurnEffort") {
+                entry["perTurnEffort"] = Value::String(effort);
+            }
+            if let Some(effort) = string_field("effort") {
+                entry["effort"] = Value::String(effort);
+            }
+            if let Some(reason) = string_field("stop_reason") {
+                entry["message"]["stop_reason"] = Value::String(reason);
+            }
+            claude_apply_latest_model(index, &entry);
+            claude_apply_effort(index, &entry);
+        }
         if let Some(at) = tail.rfind("\"usage\"")
             && let Some(json) = closed_usage_object(&tail[at..])
             && let Ok(usage) = serde_json::from_str::<Value>(json)
@@ -745,6 +839,9 @@ fn claude_apply_fragments(index: &mut ClaudeIndex) {
     if let Some(c) = regex::Regex::new(r#"^"content"\s*:\s*"([^"]*)"#).ok().and_then(|r| r.captures(after)) {
         if !c[1].trim().is_empty() && !is_local_command_output(&c[1]) {
             index.user_since_stop = true;
+            if terminated && !flags.contains("\"isSidechain\":true") {
+                index.reasoning_effort = Some(None);
+            }
         }
         return;
     }
@@ -754,6 +851,9 @@ fn claude_apply_fragments(index: &mut ClaudeIndex) {
     }
     if regex::Regex::new(r#""type"\s*:\s*"(text|image)""#).is_ok_and(|r| r.is_match(window)) {
         index.user_since_stop = true;
+        if terminated && !flags.contains("\"isSidechain\":true") {
+            index.reasoning_effort = Some(None);
+        }
     }
 }
 
@@ -776,7 +876,7 @@ fn claude_consume(index: &mut ClaudeIndex, chunk: &[u8]) {
         }
         if index.dropping {
             keep_tail(index, &bytes[line_start..i]);
-            claude_apply_fragments(index);
+            claude_apply_fragments(index, true);
             index.dropping = false;
         } else {
             let mut end = i;
@@ -814,6 +914,12 @@ pub struct ClaudeState {
     pub context: Option<(u64, u64)>,
     pub prompt_cache: Option<(i64, u32)>,
     pub mtime_ms: f64,
+    /// `customTitle || aiTitle`
+    pub title: String,
+    /// `latestModel` (`None` when no main reply named one).
+    pub latest_model: Option<String>,
+    /// `reasoningEffort`: `None` = never stated, `Some(None)` = cleared.
+    pub reasoning_effort: Option<Option<String>>,
 }
 
 /// `readSessionTitle`'s index pass (append-only) for the turn boundary.
@@ -842,7 +948,7 @@ pub fn read_claude_session_state(path: &Path) -> Option<ClaudeState> {
             let caveat = index.local_command_caveat;
             if index.dropping {
                 let (head, tail) = (index.head.clone(), index.tail.clone());
-                claude_apply_fragments(&mut index);
+                claude_apply_fragments(&mut index, false);
                 index.head = head;
                 index.tail = tail;
             } else if !index.trailing.is_empty() {
@@ -870,6 +976,9 @@ pub fn read_claude_session_state(path: &Path) -> Option<ClaudeState> {
         context: index.context_observed.then_some((index.context_tokens, index.context_window)),
         prompt_cache: index.prompt_cache.flatten(),
         mtime_ms: mtime,
+        title: if index.custom_title.is_empty() { index.ai_title.clone() } else { index.custom_title.clone() },
+        latest_model: index.latest_model.clone(),
+        reasoning_effort: index.reasoning_effort.clone(),
     })
 }
 

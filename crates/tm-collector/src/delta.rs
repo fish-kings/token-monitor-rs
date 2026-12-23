@@ -206,9 +206,92 @@ pub fn delta_scan(
     };
     let (partitions, scanned) = next;
     let today = merge_periods(partitions.values());
-    let month = apply_period_delta(&anchor.month, &today, &anchor.today);
-    let all_time = apply_period_delta(&anchor.all_time, &today, &anchor.today);
+    let mut month = apply_period_delta(&anchor.month, &today, &anchor.today);
+    let mut all_time = apply_period_delta(&anchor.all_time, &today, &anchor.today);
+    propagate_today_identity(&today, &mut [&mut month, &mut all_time]);
     Ok(DeltaScan { summary: UsageSummary { today, month, all_time, ..Default::default() }, partitions, scanned })
+}
+
+/// `sessionHasPeriodUsage`
+fn has_period_usage(period: &Period, client: &str, session_id: &str) -> bool {
+    period.sessions.get(&format!("{client}:{session_id}")).is_some_and(|s| s.totals.tokens > 0)
+}
+
+/// `propagateTodayProjects` on a watch tick: copy the fresh Today scan's
+/// identity onto the same session in the delta-derived periods (which carry
+/// the anchor's older reading). The fresh title is authoritative; a project
+/// only fills a missing one; parent links are re-resolved per period; the
+/// latest model / effort follow the newer observation.
+pub fn propagate_today_identity(today: &Period, periods: &mut [&mut Period]) {
+    for (key, session) in &today.sessions {
+        for period in periods.iter_mut() {
+            let parent_usage = |client: &str, id: &str| has_period_usage(period, client, id);
+            let Some(target) = period.sessions.get(key) else { continue };
+            let fresh_parent_client =
+                if session.meta.parent_client.is_empty() { &session.client } else { &session.meta.parent_client };
+            let target_parent_client =
+                if target.meta.parent_client.is_empty() { &target.client } else { &target.meta.parent_client };
+            let fresh_parent = &session.meta.parent_session_id;
+            let target_parent = &target.meta.parent_session_id;
+            let take_parent = !fresh_parent.is_empty()
+                && ((target.meta.t3_parent_link
+                    && !session.meta.t3_parent_link
+                    && ((fresh_parent_client == target_parent_client && fresh_parent == target_parent)
+                        || parent_usage(fresh_parent_client, fresh_parent)
+                        || !parent_usage(target_parent_client, target_parent)))
+                    || ((fresh_parent != target_parent || fresh_parent_client != target_parent_client)
+                        && (target_parent.is_empty()
+                            || (!parent_usage(target_parent_client, target_parent)
+                                && parent_usage(fresh_parent_client, fresh_parent)))));
+            let fresh_parent_client = fresh_parent_client.clone();
+            let Some(target) = period.sessions.get_mut(key) else { continue };
+            if !session.project_key.is_empty() && target.project_key.is_empty() {
+                target.project_key.clone_from(&session.project_key);
+                target.project_label.clone_from(&session.project_label);
+                target.project_path.clone_from(&session.project_path);
+            }
+            if !session.title.is_empty() {
+                target.title.clone_from(&session.title);
+            }
+            let (fresh, meta) = (&session.meta, &mut target.meta);
+            if !fresh.session_kind.is_empty() && meta.session_kind.is_empty() {
+                meta.session_kind.clone_from(&fresh.session_kind);
+            }
+            if !fresh.native_session_id.is_empty() {
+                meta.native_session_id.clone_from(&fresh.native_session_id);
+            }
+            if !fresh.t3_thread_id.is_empty() && !meta.t3_parent_link {
+                meta.t3_thread_id.clone_from(&fresh.t3_thread_id);
+            }
+            if take_parent {
+                meta.parent_session_id.clone_from(&fresh.parent_session_id);
+                meta.t3_parent_link = fresh.t3_parent_link;
+                meta.parent_client =
+                    if fresh_parent_client != target.client { fresh_parent_client } else { String::new() };
+            }
+            let fresh_at = session.last_active_ms.unwrap_or(0);
+            let retained_at = target.last_active_ms.unwrap_or(0);
+            if fresh_at >= retained_at {
+                if fresh.latest_model.is_some() {
+                    meta.latest_model.clone_from(&fresh.latest_model);
+                } else if fresh_at > retained_at {
+                    meta.latest_model = None;
+                }
+            }
+            if tm_core::sessions::is_reasoning_effort_client(&session.client) {
+                if fresh_at >= retained_at && fresh.reasoning_effort.is_some() {
+                    meta.reasoning_effort.clone_from(&fresh.reasoning_effort);
+                } else if fresh_at > retained_at {
+                    meta.reasoning_effort = None;
+                }
+            }
+            target.first_active_ms = match (target.first_active_ms, session.first_active_ms) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            target.last_active_ms = target.last_active_ms.max(session.last_active_ms);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -222,6 +305,27 @@ mod tests {
 
     fn v(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn today_identity_reaches_the_derived_periods() {
+        let fresh = period_from_report(&json!({
+            "entries": [{ "client": "claude", "sessionId": "child", "input": 5 }],
+            "sessions": [{ "client": "claude", "sessionId": "child", "title": "Renamed", "parentSessionId": "root",
+                "lastActiveMs": 20 }]
+        }));
+        let mut month = period_from_report(&json!({
+            "entries": [{ "client": "claude", "sessionId": "child", "input": 3 },
+                        { "client": "claude", "sessionId": "root", "input": 9 }],
+            "sessions": [{ "client": "claude", "sessionId": "child", "title": "Old", "lastActiveMs": 10 }]
+        }));
+        month.sessions.get_mut("claude:child").unwrap().meta.latest_model = Some("old-model".into());
+        propagate_today_identity(&fresh, &mut [&mut month]);
+        let child = &month.sessions["claude:child"];
+        assert_eq!(child.title, "Renamed");
+        assert_eq!(child.meta.parent_session_id, "root");
+        assert_eq!(child.meta.latest_model, None, "a newer observation without a reading clears it");
+        assert_eq!(child.last_active_ms, Some(20));
     }
 
     #[test]

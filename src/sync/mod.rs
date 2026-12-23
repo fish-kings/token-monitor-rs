@@ -907,7 +907,8 @@ impl TokenMonitor {
                 }
             }
         }
-        self.sync.summary = Some(period::summary_from_stats(&stats));
+        // `projectSessionDeviceStats` (WP2 A2.7): each synced session's source device.
+        self.sync.summary = Some(period::summary_from_stats(&tm_sync::aggregate::project_session_device_stats(&stats)));
         self.sync.limits = stats.get("limits").filter(|l| l.is_object()).map(LimitsSummary::from_value);
         let ranges = self.synced_history_ranges(&stats, now);
         self.sync.ranges = ranges.iter().map(|(k, rows)| (*k, coordinator::merged_fallback_period(rows))).collect();

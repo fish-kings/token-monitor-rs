@@ -107,6 +107,29 @@ fn session_from_json(key: &str, s: &Value) -> Session {
         timed_output_tokens: count(s.get("timedOutputTokens")),
         timed_duration_ms: count(s.get("timedDurationMs")),
         archived: s.get("archived") == Some(&Value::Bool(true)),
+        // Synced session metadata (WP2: `latestModel`, effort, links).
+        meta: tm_core::sessions::SessionMeta {
+            latest_model: Some(text("latestModel")).filter(|m| !m.is_empty()),
+            reasoning_effort: tm_core::session_live::normalize_reasoning_effort(
+                s.get("reasoningEffort").and_then(Value::as_str),
+            ),
+            session_kind: text("sessionKind"),
+            native_session_id: text("nativeSessionId"),
+            parent_session_id: text("parentSessionId"),
+            parent_client: text("parentClient"),
+            t3_thread_id: text("t3ThreadId"),
+            t3_parent_link: s.get("t3ParentLink") == Some(&Value::Bool(true)),
+            source_device: s.get("sourceDevice").filter(|d| d.is_object()).map(|d| {
+                let text = |k: &str| d.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+                tm_core::sessions::SourceDevice {
+                    device_id: text("deviceId"),
+                    name: text("name"),
+                    platform: text("platform"),
+                    device_kind: text("deviceKind"),
+                    ambiguous: d.get("ambiguous") == Some(&Value::Bool(true)),
+                }
+            }),
+        },
     }
 }
 

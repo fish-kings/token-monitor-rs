@@ -1,29 +1,128 @@
 //! Sessions list presentation: row labels, sort orders, search, the tool
-//! filter strip, paging and the compact time labels.
+//! filter strip, paging, the compact time labels, session metadata and the
+//! subagent / background-review / Grok Bot grouping.
 //!
 //! Ports of upstream `renderer/sessionRows.js` (`sessionRowsForPeriod`,
-//! `sessionListRows`, `groupSessionRows` sort, `filterSessionRows`,
-//! `sessionIdLabel`, `sessionToolSubtotal`), `renderer/sessionToolFilter.js`,
+//! `sessionListRows`, `groupSessionRows`, `groupSubagentRows`,
+//! `subagentGroupRow`, `sessionSummaryRow`, `groupBackgroundReviewRows`,
+//! `grokBotSessionIdsForMaps`, `sessionModelTooltipEntries`,
+//! `filterSessionRows`, `sessionIdLabel`, `sessionToolSubtotal`,
+//! `remoteSessionDevice`), `renderer/sessionToolFilter.js`,
 //! `renderer/breakdownRenderPolicy.js` (`breakdownPage`, `rowWidth`) and the
 //! label helpers in `src/shared/sessionLive.js` (`compactSessionTime`,
 //! `sessionModelLabel`, `messageLabel`, `tokenRateLabel`, `cacheHitLabel`).
+//! Synced sessions carry their `sourceDevice` from
+//! `tm_sync::aggregate::project_session_device_stats`.
 //!
-//! Not ported because the collector does not record the inputs yet: reasoning
-//! effort, latest model, subagent / background-review / Grok Bot grouping,
-//! running state and the context / prompt-cache gauges, and remote source
-//! devices. Archived sessions (replayed from the session archive) lead their
-//! activity line with "Archived".
+//! Live state (running / waiting / ended, context headroom, prompt cache)
+//! comes from [`crate::session_live`] facts the app reads beside the usage.
+//! Not ported: `nativeSessions` / Reasonix display rows (upstream rows that
+//! have no accounting entry; the rewrite has no such native source).
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
 use regex::Regex;
 
 use crate::catalog;
 use crate::format;
+use crate::session_live::{self, ActivityState, ContextReading, LiveFacts, LiveFactsMap, SessionRef};
 use crate::usage::{Period, Session, TokenBreakdown, Totals};
 
 /// `SESSION_BREAKDOWN_PAGE_SIZE`
 pub const PAGE_SIZE: usize = 100;
+
+// ---------------------------------------------------------------- metadata
+
+/// `sourceDevice` (`sessionDeviceSources.sourceLabel`): the synced device a
+/// session's usage came from. Presentation only, never persisted.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SourceDevice {
+    pub device_id: String,
+    pub name: String,
+    pub platform: String,
+    pub device_kind: String,
+    /// `{ ambiguous: true }`: several devices report the same session.
+    pub ambiguous: bool,
+}
+
+/// Session facts beyond accounting (`applySessionMetadata`,
+/// `applyTokscaleSessionMetadata`, `applyT3SessionParents`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SessionMeta {
+    /// `latestModel`: the model of the newest main-session reply.
+    pub latest_model: Option<String>,
+    /// `reasoningEffort` (Claude / Codex only).
+    pub reasoning_effort: Option<String>,
+    /// `sessionKind` (`background-review` for Codex guardian runs).
+    pub session_kind: String,
+    /// Codex `nativeSessionId` (the rollout's `session_meta` id).
+    pub native_session_id: String,
+    /// `parentSessionId` / `parentClient` (empty = same client).
+    pub parent_session_id: String,
+    pub parent_client: String,
+    /// T3 Code's thread id and whether the parent link came from T3.
+    pub t3_thread_id: String,
+    pub t3_parent_link: bool,
+    /// Synced provenance (`sourceDevice`).
+    pub source_device: Option<SourceDevice>,
+}
+
+impl SessionMeta {
+    /// `addPeriodInto` for the metadata: keep what is set, fill the rest.
+    pub fn fill_from(&mut self, other: &SessionMeta) {
+        if self.latest_model.is_none() {
+            self.latest_model.clone_from(&other.latest_model);
+        }
+        if self.reasoning_effort.is_none() {
+            self.reasoning_effort.clone_from(&other.reasoning_effort);
+        }
+        for (field, value) in [
+            (&mut self.session_kind, &other.session_kind),
+            (&mut self.native_session_id, &other.native_session_id),
+            (&mut self.t3_thread_id, &other.t3_thread_id),
+        ] {
+            if field.is_empty() {
+                field.clone_from(value);
+            }
+        }
+        if self.parent_session_id.is_empty() && !other.parent_session_id.is_empty() {
+            self.parent_session_id.clone_from(&other.parent_session_id);
+            self.parent_client.clone_from(&other.parent_client);
+            self.t3_parent_link = other.t3_parent_link;
+        }
+        if self.source_device.is_none() {
+            self.source_device.clone_from(&other.source_device);
+        }
+    }
+
+    /// The metadata of one `applyPeriodDelta` session: the fresh Today
+    /// reading wins where it has one, the retained row keeps the rest.
+    pub fn delta(base: &SessionMeta, fresh: &SessionMeta) -> SessionMeta {
+        let mut out = fresh.clone();
+        out.fill_from(base);
+        out
+    }
+}
+
+/// `isSessionReasoningEffortClient`
+pub fn is_reasoning_effort_client(client: &str) -> bool {
+    client == "codex" || client == "claude"
+}
+
+/// `isBackgroundReviewSession`
+pub fn is_background_review(session: &Session) -> bool {
+    session.meta.session_kind.trim() == "background-review"
+}
+
+/// `remoteSessionDevice`: a named source that is not this device.
+pub fn remote_session_device<'a>(source: Option<&'a SourceDevice>, local_device_id: &str) -> Option<&'a SourceDevice> {
+    source.filter(|s| {
+        !local_device_id.is_empty() && !s.device_id.is_empty() && s.device_id != local_device_id && !s.name.is_empty()
+    })
+}
+
+// ------------------------------------------------------------------ sorting
 
 /// `state.sessionSort`: the total panel's sort toggle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -54,28 +153,135 @@ impl SortOrder {
     }
 }
 
-/// One row of the Sessions list.
+// --------------------------------------------------------------------- rows
+
+/// `row.kind`: a session, or a group summary (subagents, background reviews,
+/// Grok Bot).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RowKind {
+    #[default]
+    Session,
+    Summary,
+}
+
+/// One line of a model tooltip (`sessionModelTooltipEntries`).
 #[derive(Debug, Clone, PartialEq)]
+pub enum TooltipEntry {
+    /// `{ full }`: one spanning line.
+    Full(String),
+    /// `[model, tokens, share]`
+    Row(String, String, String),
+}
+
+/// `sessionUsageMetrics`: raw counters, summed across a group before any
+/// ratio is taken.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct UsageMetrics {
+    pub message_count: u64,
+    /// Non-cached input (cache writes included, like the Tool detail).
+    pub input: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+    pub output: u64,
+    pub timed_output: u64,
+    pub timed_duration_ms: u64,
+}
+
+impl UsageMetrics {
+    fn of(session: &Session) -> Self {
+        let b = TokenBreakdown::from_totals(&session.totals);
+        let timed = session.timed_duration_ms;
+        UsageMetrics {
+            message_count: session.message_count,
+            input: b.cache_miss,
+            cache_read: b.cache_read,
+            cache_write: session.totals.cache_write,
+            output: b.output,
+            timed_output: if timed > 0 { session.totals.output.min(session.timed_output_tokens) } else { 0 },
+            timed_duration_ms: timed,
+        }
+    }
+
+    fn add(&mut self, other: &UsageMetrics) {
+        self.message_count += other.message_count;
+        self.input += other.input;
+        self.cache_read += other.cache_read;
+        self.cache_write += other.cache_write;
+        self.output += other.output;
+        self.timed_output += other.timed_output;
+        self.timed_duration_ms += other.timed_duration_ms;
+    }
+
+    /// `sessionCacheHitPercent`
+    pub fn cache_hit_percent(&self) -> Option<f64> {
+        if self.cache_read == 0 && self.cache_write == 0 {
+            return None;
+        }
+        let input = self.input + self.cache_read;
+        (input > 0).then(|| self.cache_read as f64 / input as f64 * 100.0)
+    }
+
+    /// `cacheHitLabel`
+    pub fn cache_hit_label(&self) -> String {
+        percent_label(self.cache_hit_percent())
+    }
+
+    /// `tokenRateLabel`
+    pub fn token_rate_label(&self) -> String {
+        let output = self.output.min(self.timed_output);
+        let rate = if self.timed_duration_ms > 0 && output > 0 {
+            (output as f64 * 1000.0 / self.timed_duration_ms as f64).round() as u64
+        } else {
+            0
+        };
+        if rate > 0 { format!("{} tok/s", format::number(rate)) } else { String::new() }
+    }
+}
+
+fn percent_label(percent: Option<f64>) -> String {
+    match percent {
+        None => String::new(),
+        Some(p) if p > 0.0 && p < 1.0 => "<1%".into(),
+        Some(p) => format!("{}%", p.min(100.0).round() as i64),
+    }
+}
+
+/// One row of the Sessions list (a session, or a group summary).
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct SessionRow {
-    /// The `Period.sessions` key (`client:sessionId`).
+    /// The `Period.sessions` key (`client:sessionId`) of a session row; a
+    /// group row's `session-group:<id>`.
     pub key: String,
+    pub kind: RowKind,
     pub client: String,
     pub client_label: String,
     /// `.row-title`
     pub name: String,
     /// `.row-subtitle` before `sessionSubtitleForDisplay`.
     pub subtitle: String,
+    /// A subagent group's subtitle without its count (`subtitleIdentity`).
+    pub subtitle_identity: String,
     /// `.row-activity` (empty when the subtitle already carries it).
     pub activity: String,
     /// `time · calls · cache · tok/s`
     pub activity_summary: String,
+    pub activity_time: String,
     /// The session id label (`.row-detail`).
     pub detail: String,
     /// The title Session Details shows for a project-named row.
     pub detail_heading: Option<String>,
     /// The session's own title (after `sessionTitleForDisplay`).
     pub session_title: String,
+    pub titled: bool,
+    pub project_label: String,
+    /// `sessionModelLabel` (latest model `+N`, the single model or `N models`).
     pub model_label: String,
+    pub model_tooltip: Vec<TooltipEntry>,
+    /// Raw per-model tokens, so a group can rebuild its label and tooltip.
+    pub model_tokens: BTreeMap<String, u64>,
+    pub latest_model: Option<String>,
+    pub reasoning_effort: Option<String>,
+    pub usage: UsageMetrics,
     pub value: u64,
     pub cost: f64,
     pub unpriced: u64,
@@ -83,49 +289,117 @@ pub struct SessionRow {
     pub sort_time: i64,
     /// `${clientLabel} session ${detail}` (the row's accessible title).
     pub title: String,
+    pub archived: bool,
+    pub archived_label: String,
+    pub activity_state: ActivityState,
+    /// `context`: the headroom gauge while the session is not idle.
+    pub context: Option<ContextReading>,
+    /// `contextSnapshot`: the last reading, for the cache badge's tooltip.
+    pub context_snapshot: Option<ContextReading>,
+    /// `promptCache`: `(expiresAt, ttlSeconds, minutes left)`.
+    pub prompt_cache: Option<(i64, u32, i64)>,
+    pub source_device: Option<SourceDevice>,
+    pub native_session_id: String,
+    pub t3_thread_id: String,
+    pub subagent: bool,
+    pub subagent_label: String,
+    /// The parent's period key (`client:sessionId`).
+    pub parent_key: Option<String>,
+    pub background_review: bool,
+    pub grok_bot: bool,
+    /// A group row's id (`sessionGroup`).
+    pub session_group: Option<String>,
+    pub subagent_group: bool,
+    pub subagent_count: usize,
+    pub subagent_count_label: String,
+    pub group_detail: String,
+    /// A member's role in a subagent group (`main` / `subagent`).
+    pub group_role: Option<&'static str>,
+    pub group_rows: Vec<SessionRow>,
 }
 
 impl SessionRow {
     /// `sessionRowDetailAvailable`: clients whose transcripts Session Details
     /// can read.
     pub fn detail_available(&self) -> bool {
-        detail_available(&self.client)
+        self.kind == RowKind::Session && detail_available(&self.client)
+    }
+
+    /// Whether the row opens a page: Session Details or a group page.
+    pub fn interactive(&self) -> bool {
+        self.session_group.is_some() || self.detail_available()
     }
 
     /// `sessionSubtitleForDisplay`: a row that shows the tool's icon drops the
     /// tool name the icon already says.
     pub fn display_subtitle(&self, keep_client: bool) -> String {
-        subtitle_for_display(&self.client_label, &self.subtitle, keep_client)
+        let text = if self.subagent_count_label.is_empty() { &self.subtitle } else { &self.subtitle_identity };
+        subtitle_for_display(&self.client_label, text, keep_client)
     }
 
     /// `updateRow`: named sessions move the id into Details; a project-named
     /// or non-interactive row keeps it visible.
     pub fn shown_detail(&self) -> &str {
-        if self.detail_available() && !self.activity.is_empty() && self.detail_heading.is_none() {
+        if self.kind == RowKind::Session
+            && self.detail_available()
+            && !self.activity.is_empty()
+            && self.detail_heading.is_none()
+        {
             ""
         } else {
             &self.detail
         }
     }
 
-    fn haystack(&self) -> String {
+    /// `sessionModelMetadataLabel`: model, then the reasoning effort.
+    pub fn model_metadata_label(&self) -> String {
+        [self.model_label.as_str(), self.shown_effort().unwrap_or("")]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" · ")
+    }
+
+    /// `sessionReasoningEffortForRow`: the main row's effort.
+    pub fn shown_effort(&self) -> Option<&str> {
+        let main = self.group_rows.first().unwrap_or(self);
+        if is_reasoning_effort_client(&main.client) { main.reasoning_effort.as_deref() } else { None }
+    }
+
+    /// The row whose live status the compact surfaces show (the group's
+    /// main session).
+    pub fn status_row(&self) -> &SessionRow {
+        self.group_rows.first().unwrap_or(self)
+    }
+
+    fn haystack_fields(&self) -> [&str; 13] {
         [
             &self.name,
             &self.title,
             &self.detail,
             &self.subtitle,
+            &self.subtitle_identity,
             &self.activity,
             &self.activity_summary,
             &self.client,
             &self.client_label,
             &self.model_label,
+            &self.group_detail,
+            &self.subagent_label,
+            &self.archived_label,
         ]
-        .iter()
-        .filter(|v| !v.trim().is_empty())
-        .map(|v| v.trim())
-        .collect::<Vec<_>>()
-        .join("\n")
-        .to_lowercase()
+    }
+
+    /// `sessionSearchHaystack`: every folded member's labels too.
+    fn haystack(&self) -> String {
+        let mut values: Vec<&str> = Vec::new();
+        let members: Vec<&SessionRow> =
+            if self.group_rows.is_empty() { vec![self] } else { self.group_rows.iter().collect() };
+        for member in members {
+            values.extend(member.haystack_fields().into_iter().map(str::trim).filter(|v| !v.is_empty()));
+        }
+        values.extend(self.haystack_fields().into_iter().map(str::trim).filter(|v| !v.is_empty()));
+        values.join("\n").to_lowercase()
     }
 }
 
@@ -157,74 +431,629 @@ pub struct Clock {
     pub utc_offset_secs: i32,
 }
 
-/// `sessionRowsForPeriod` + `sessionListRows` (titles on), sorted by `order`.
+/// What a list projection reads beside the period.
+pub struct ListOptions<'a> {
+    pub clock: Clock,
+    pub order: SortOrder,
+    /// Live facts by session key.
+    pub live: &'a LiveFactsMap,
+    /// Other periods' sessions, for Grok Bot identity (`sourcePeriods`).
+    pub history: Vec<&'a Period>,
+    /// `sessionTitlesEnabled`
+    pub titles_enabled: bool,
+}
+
+static NO_LIVE: OnceLock<LiveFactsMap> = OnceLock::new();
+
+impl<'a> ListOptions<'a> {
+    pub fn new(clock: Clock, order: SortOrder) -> Self {
+        ListOptions {
+            clock,
+            order,
+            live: NO_LIVE.get_or_init(LiveFactsMap::new),
+            history: Vec::new(),
+            titles_enabled: true,
+        }
+    }
+}
+
+/// `sessionRowsForPeriod` + project naming (titles on), ungrouped, sorted by
+/// `order`. The compact surfaces (notch, edge dock) read this.
 pub fn rows_for_period(period: &Period, clock: Clock, order: SortOrder) -> Vec<SessionRow> {
-    let mut rows: Vec<SessionRow> =
-        period.sessions.iter().filter_map(|(key, session)| session_row(key, session, clock)).collect();
+    let options = ListOptions::new(clock, order);
+    let mut rows: Vec<SessionRow> = session_rows(period, &options).into_iter().map(project_named).collect();
     sort_rows(&mut rows, order);
     rows
 }
 
-fn session_row(key: &str, session: &Session, clock: Clock) -> Option<SessionRow> {
+/// `sessionListSnapshot().rows`: session rows grouped (subagents under their
+/// parent, background reviews and Grok Bot runs into one row each), sorted,
+/// then project naming for standalone rows.
+pub fn list_rows(period: &Period, options: &ListOptions<'_>) -> Vec<SessionRow> {
+    let rows = session_rows(period, options);
+    let grouped = group_session_rows(rows, options);
+    if !options.titles_enabled {
+        return grouped;
+    }
+    grouped.into_iter().map(project_named).collect()
+}
+
+/// `sessionListRows`: a project identifies an untitled standalone row.
+fn project_named(row: SessionRow) -> SessionRow {
+    if row.kind != RowKind::Session || row.titled || row.project_label.is_empty() {
+        return row;
+    }
+    SessionRow {
+        name: row.project_label.clone(),
+        subtitle: row.name.clone(),
+        activity: row.subtitle.clone(),
+        detail_heading: Some(row.name.clone()),
+        ..row
+    }
+}
+
+/// `nextSessionStatusChangeAt` over a period's sessions.
+pub fn next_status_change_at(period: &Period, live: &LiveFactsMap, now_ms: i64) -> i64 {
+    let mut models: Vec<Vec<&str>> = Vec::new();
+    let sessions: Vec<(&String, &Session)> = period.sessions.iter().filter(|(_, s)| s.totals.tokens > 0).collect();
+    for (_, s) in &sessions {
+        models.push(s.models.iter().filter(|(_, t)| t.tokens > 0).map(|(m, _)| m.as_str()).collect());
+    }
+    let pairs: Vec<(SessionRef, LiveFacts)> = sessions
+        .iter()
+        .zip(&models)
+        .map(|((key, s), m)| (session_ref(s, m), live.get(*key).copied().unwrap_or_default()))
+        .collect();
+    session_live::next_status_change_at(&pairs, now_ms)
+}
+
+/// The [`SessionRef`] of a session.
+pub fn session_ref<'a>(session: &'a Session, models: &'a [&'a str]) -> SessionRef<'a> {
+    SessionRef {
+        client: &session.client,
+        session_id: &session.session_id,
+        last_used_ms: session.last_active_ms.or(session.first_active_ms).unwrap_or(0),
+        archived: session.archived,
+        models,
+        ..Default::default()
+    }
+}
+
+/// `grokBotSessionIdsForMaps`: cursor conversation ids that are Grok Bot
+/// runs in this period or any of `history`.
+fn grok_bot_ids(period: &Period, history: &[&Period]) -> BTreeSet<String> {
+    let is_bot = |key: &str, s: &Session| {
+        let models: Vec<&str> = s.models.iter().filter(|(_, t)| t.tokens > 0).map(|(m, _)| m.as_str()).collect();
+        let id = if s.session_id.trim().is_empty() {
+            key.trim_start_matches("cursor:").to_string()
+        } else {
+            s.session_id.trim().to_string()
+        };
+        let reference = SessionRef { client: &s.client, session_id: &id, models: &models, ..Default::default() };
+        session_live::is_grok_bot_session(&reference)
+    };
+    let mut candidates = BTreeSet::new();
+    let mut bots = BTreeSet::new();
+    for (key, s) in &period.sessions {
+        if s.client != "cursor" {
+            continue;
+        }
+        let id = if s.session_id.trim().is_empty() {
+            key.trim_start_matches("cursor:").to_string()
+        } else {
+            s.session_id.trim().to_string()
+        };
+        if is_bot(key, s) {
+            bots.insert(id.clone());
+        }
+        candidates.insert(id);
+    }
+    for id in candidates {
+        if bots.contains(&id) {
+            continue;
+        }
+        let key = format!("cursor:{id}");
+        if history.iter().any(|p| p.sessions.get(&key).is_some_and(|s| is_bot(&key, s))) {
+            bots.insert(id);
+        }
+    }
+    bots
+}
+
+/// `sessionRowsForPeriod` without grouping.
+fn session_rows(period: &Period, options: &ListOptions<'_>) -> Vec<SessionRow> {
+    let bots = grok_bot_ids(period, &options.history);
+    let mut rows: Vec<SessionRow> =
+        period.sessions.iter().filter_map(|(key, session)| session_row(key, session, options, &bots)).collect();
+    rows.sort_by(|a, b| {
+        b.sort_time
+            .cmp(&a.sort_time)
+            .then(b.value.cmp(&a.value))
+            .then(b.cost.total_cmp(&a.cost))
+            .then(a.name.cmp(&b.name))
+    });
+    rows
+}
+
+fn join(parts: &[&str]) -> String {
+    parts.iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join(" · ")
+}
+
+fn session_row(key: &str, session: &Session, options: &ListOptions<'_>, bots: &BTreeSet<String>) -> Option<SessionRow> {
     let value = session.totals.tokens;
     if value == 0 || session.client.trim().is_empty() {
         return None;
     }
+    let clock = options.clock;
     let client = session.client.trim().to_string();
     let client_label = catalog::client_label(&client);
     let model_label = model_label(session);
-    let title_parts = [client_label.as_str(), model_label.as_str()]
-        .into_iter()
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join(" · ");
+    let effort = if is_reasoning_effort_client(&client) {
+        session_live::normalize_reasoning_effort(session.meta.reasoning_effort.as_deref())
+    } else {
+        None
+    };
+    let title_parts = join(&[&client_label, &model_label, effort.as_deref().unwrap_or("")]);
     let session_title = title_for_display(&client, &session.title);
     let sort_time = session.last_active_ms.or(session.first_active_ms).unwrap_or(0);
+    let archived = session.archived;
     let archived_label =
-        if session.archived { crate::l10n::tr("session.archived", "Archived", &[]).to_string() } else { String::new() };
-    let activity_summary = [
-        archived_label,
-        sort_time_label(session, clock),
-        message_label(session.message_count),
-        cache_hit_label(session),
-        token_rate_label(session),
-    ]
-    .into_iter()
-    .filter(|s| !s.is_empty())
-    .collect::<Vec<_>>()
-    .join(" · ");
-    let detail = session_id_label(if session.session_id.is_empty() { key } else { &session.session_id });
+        if archived { crate::l10n::tr("session.archived", "Archived", &[]).to_string() } else { String::new() };
+    let usage = UsageMetrics::of(session);
+    let activity_time = sort_time_label(session, clock);
+    let message = message_label(usage.message_count);
+    let cache = usage.cache_hit_label();
+    let rate = usage.token_rate_label();
+    let activity_summary = join(&[&archived_label, &activity_time, &message, &cache, &rate]);
+
+    let session_id = if session.session_id.is_empty() { key } else { &session.session_id };
+    let background_review = is_background_review(session);
+    let parent_id = session.meta.parent_session_id.trim();
+    let parent_client =
+        if session.meta.parent_client.trim().is_empty() { client.as_str() } else { session.meta.parent_client.trim() };
+    let subagent = !parent_id.is_empty() && (parent_client != client || parent_id != session_id) && !background_review;
+    let subagent_label =
+        if subagent { crate::l10n::tr("sessions.subagent", "Subagent", &[]).to_string() } else { String::new() };
+    let mut activity_parts: Vec<&str> = vec![&archived_label, &activity_time, &message, &cache, &rate];
+    if subagent {
+        activity_parts.insert(usize::from(archived), &subagent_label);
+    }
+    let activity_line = join(&activity_parts);
+
+    let detail = session_id_label(session_id);
     let title =
         if detail.is_empty() { format!("{client_label} session") } else { format!("{client_label} session {detail}") };
-
     let titled = !session_title.is_empty();
-    let project = session.project_label.trim();
-    let (name, subtitle, activity, detail_heading) = if titled {
-        (session_title.clone(), title_parts, activity_summary.clone(), None)
-    } else if !project.is_empty() {
-        // `sessionListRows`: a project identifies an untitled row.
-        (project.to_string(), title_parts.clone(), activity_summary.clone(), Some(title_parts))
-    } else {
-        (title_parts, activity_summary.clone(), String::new(), None)
-    };
+    let models: Vec<&str> = session.models.iter().filter(|(_, t)| t.tokens > 0).map(|(m, _)| m.as_str()).collect();
+    let reference = session_ref(session, &models);
+    let facts = options.live.get(key).copied().unwrap_or_default();
+    let activity_state = session_live::activity_state(&reference, &facts, clock.now_ms);
+    let grok_bot = session_live::is_grok_bot_session(&reference)
+        || (client == "cursor" && bots.contains(session_id.trim_start_matches("cursor:")));
+    let context_snapshot = session_live::context_row(&facts);
     Some(SessionRow {
         key: key.to_string(),
-        client,
+        kind: RowKind::Session,
+        client: client.clone(),
         client_label,
-        name,
-        subtitle,
-        activity,
+        name: if titled { session_title.clone() } else { title_parts.clone() },
+        subtitle: if titled { title_parts } else { activity_line.clone() },
+        activity: if titled { activity_line } else { String::new() },
         activity_summary,
+        activity_time,
         detail,
-        detail_heading,
         session_title,
+        titled,
+        project_label: session.project_label.trim().to_string(),
+        model_tooltip: model_tooltip_entries(&model_tokens(session), value, session.meta.latest_model.as_deref()),
+        model_tokens: model_tokens(session),
         model_label,
+        latest_model: session.meta.latest_model.clone(),
+        reasoning_effort: effort,
+        usage,
         value,
         cost: session.totals.cost_usd,
         unpriced: session.totals.unpriced,
         sort_time,
         title,
+        archived,
+        archived_label,
+        activity_state,
+        context: if activity_state == ActivityState::Idle { None } else { context_snapshot },
+        context_snapshot: if archived { None } else { context_snapshot },
+        prompt_cache: session_live::prompt_cache_for_row(&reference, &facts, clock.now_ms),
+        source_device: session.meta.source_device.clone(),
+        native_session_id: session.meta.native_session_id.trim().to_string(),
+        t3_thread_id: session.meta.t3_thread_id.trim().to_string(),
+        subagent,
+        subagent_label,
+        parent_key: subagent.then(|| format!("{parent_client}:{parent_id}")),
+        background_review,
+        grok_bot,
+        ..Default::default()
     })
+}
+
+fn model_tokens(session: &Session) -> BTreeMap<String, u64> {
+    session.models.iter().map(|(m, t)| (m.clone(), t.tokens)).collect()
+}
+
+/// `sessionModelTooltipEntries`: every model behind the label, heaviest
+/// first, with tokens and share; the latest model leads; tokens no model
+/// claimed close the list.
+pub fn model_tooltip_entries(models: &BTreeMap<String, u64>, total: u64, latest: Option<&str>) -> Vec<TooltipEntry> {
+    let mut entries: Vec<(&str, u64)> = models.iter().filter(|(_, t)| **t > 0).map(|(m, t)| (m.as_str(), *t)).collect();
+    let latest = latest.map(str::trim).filter(|l| !l.is_empty());
+    if entries.len() < 2 && latest.is_none_or(|l| entries.iter().all(|(m, _)| *m == l)) {
+        return Vec::new();
+    }
+    entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    let attributed: u64 = entries.iter().map(|(_, t)| t).sum();
+    let denominator = total.max(attributed);
+    let share = |tokens: u64| {
+        let percent = if denominator > 0 { tokens as f64 / denominator as f64 * 100.0 } else { 0.0 };
+        percent_label(Some(percent))
+    };
+    let named: Vec<&(&str, u64)> = entries.iter().filter(|(m, _)| !m.is_empty()).collect();
+    let mut rows: Vec<TooltipEntry> =
+        named.iter().map(|(m, t)| TooltipEntry::Row(m.to_string(), format::number(*t), share(*t))).collect();
+    if let Some(latest) = latest {
+        let label = crate::l10n::tr("session.latestModel", "Last used", &[]);
+        rows.insert(0, TooltipEntry::Full(format!("{label}: {latest}")));
+    }
+    let unlabeled = attributed - named.iter().map(|(_, t)| t).sum::<u64>();
+    let unattributed = unlabeled + total.saturating_sub(attributed);
+    if unattributed > 0 {
+        rows.push(TooltipEntry::Row(
+            crate::l10n::tr("dashboard.tooltip.unclassified", "Unclassified", &[]).to_string(),
+            format::number(unattributed),
+            share(unattributed),
+        ));
+    }
+    rows
+}
+
+/// `sessionConversationIdentity`
+fn conversation_identity(row: &SessionRow) -> String {
+    if !row.t3_thread_id.is_empty() {
+        return format!("t3:{}", row.t3_thread_id);
+    }
+    if row.client == "codex" && !row.native_session_id.is_empty() {
+        return format!("codex:{}", row.native_session_id);
+    }
+    format!("session:{}", row.key)
+}
+
+/// `groupSubagentRows`: a subagent folds under the visible session that
+/// started it; background reviews and Grok Bot runs are never linked.
+fn group_subagent_rows(rows: Vec<SessionRow>) -> Vec<SessionRow> {
+    let eligible = |row: &SessionRow| row.kind == RowKind::Session && !row.background_review && !row.grok_bot;
+    let mut identities = BTreeSet::new();
+    let mut needs = false;
+    for row in rows.iter().filter(|r| eligible(r)) {
+        let id = conversation_identity(row);
+        if row.parent_key.is_some() || identities.contains(&id) {
+            needs = true;
+            break;
+        }
+        identities.insert(id);
+    }
+    if !needs {
+        return rows;
+    }
+    let by_key: BTreeMap<&str, &SessionRow> =
+        rows.iter().filter(|r| eligible(r)).map(|r| (r.key.as_str(), r)).collect();
+    let identity = conversation_identity;
+    let mut aliases: BTreeMap<String, &SessionRow> = BTreeMap::new();
+    for row in by_key.values() {
+        let id = identity(row);
+        match aliases.get(&id) {
+            Some(previous) if previous.key <= row.key => {}
+            _ => {
+                aliases.insert(id, row);
+            }
+        }
+    }
+    struct Link {
+        link: String,
+        parent_key: String,
+        subagent_label: String,
+    }
+    let mut parent_links: BTreeMap<String, Link> = BTreeMap::new();
+    let mut conflicts: BTreeSet<String> = BTreeSet::new();
+    for row in by_key.values() {
+        let Some(parent_key) = &row.parent_key else { continue };
+        let id = identity(row);
+        let link = match by_key.get(parent_key.as_str()) {
+            Some(parent) => identity(parent),
+            None => format!("session:{parent_key}"),
+        };
+        if link == id {
+            continue;
+        }
+        match parent_links.get(&id) {
+            Some(existing) if existing.link != link => {
+                conflicts.insert(id);
+            }
+            Some(_) => {}
+            None => {
+                parent_links.insert(
+                    id,
+                    Link { link, parent_key: parent_key.clone(), subagent_label: row.subagent_label.clone() },
+                );
+            }
+        }
+    }
+    let canonical = |row: &'_ SessionRow| -> String {
+        let id = identity(row);
+        if conflicts.contains(&id) {
+            row.key.clone()
+        } else {
+            aliases.get(&id).map_or(row.key.clone(), |r| r.key.clone())
+        }
+    };
+    let root_of = |row: &SessionRow| -> String {
+        let mut seen = BTreeSet::new();
+        let mut current = canonical(row);
+        loop {
+            if seen.contains(&current) {
+                break;
+            }
+            let Some(current_row) = by_key.get(current.as_str()) else { break };
+            let id = identity(current_row);
+            let parent_key = if conflicts.contains(&id) {
+                current_row.parent_key.clone()
+            } else {
+                parent_links.get(&id).map(|l| l.parent_key.clone())
+            };
+            let Some(parent_key) = parent_key else { break };
+            seen.insert(current.clone());
+            let Some(parent) = by_key.get(parent_key.as_str()) else { break };
+            let next = canonical(parent);
+            if seen.contains(&next) {
+                return canonical(row);
+            }
+            current = next;
+        }
+        current
+    };
+    let mut children: BTreeMap<String, Vec<SessionRow>> = BTreeMap::new();
+    let mut grouped: BTreeSet<String> = BTreeSet::new();
+    for row in by_key.values() {
+        let root = root_of(row);
+        if root == row.key {
+            continue;
+        }
+        children.entry(root).or_default().push((*row).clone());
+        grouped.insert(row.key.clone());
+    }
+    if grouped.is_empty() {
+        return rows;
+    }
+    let root_info: BTreeMap<String, (bool, Option<String>)> = children
+        .keys()
+        .filter_map(|k| by_key.get(k.as_str()))
+        .map(|row| {
+            let id = identity(row);
+            let split = conflicts.contains(&id);
+            let label = if split { None } else { parent_links.get(&id).map(|l| l.subagent_label.clone()) };
+            (row.key.clone(), (split, label))
+        })
+        .collect();
+    rows.into_iter()
+        .filter(|row| !grouped.contains(&row.key))
+        .map(|row| match children.remove(&row.key) {
+            Some(members) => {
+                let (split, label) = root_info.get(&row.key).cloned().unwrap_or((false, None));
+                subagent_group_row(row, members, split, label)
+            }
+            None => row,
+        })
+        .collect()
+}
+
+/// `subagentGroupRow`: the parent's own row with the group's totals.
+fn subagent_group_row(
+    parent: SessionRow,
+    members: Vec<SessionRow>,
+    split_identity: bool,
+    root_subagent_label: Option<String>,
+) -> SessionRow {
+    let parent_identity = conversation_identity(&parent);
+    let same = |row: &SessionRow| conversation_identity(row) == parent_identity;
+    let mut all = vec![parent.clone()];
+    all.extend(members);
+    let (mut main, mut ordered): (Vec<SessionRow>, Vec<SessionRow>) = all.into_iter().partition(|r| same(r));
+    main.sort_by_key(|r| std::cmp::Reverse(r.sort_time));
+    ordered.sort_by_key(|r| std::cmp::Reverse(r.sort_time));
+    let subagent_count = ordered.iter().map(conversation_identity).collect::<BTreeSet<_>>().len();
+    let group_rows: Vec<SessionRow> = main
+        .into_iter()
+        .map(|r| SessionRow { group_role: Some("main"), ..r })
+        .chain(ordered.into_iter().map(|r| SessionRow { group_role: Some("subagent"), ..r }))
+        .collect();
+    let value: u64 = group_rows.iter().map(|r| r.value).sum();
+    let cost: f64 = group_rows.iter().map(|r| r.cost).sum();
+    let unpriced: u64 = group_rows.iter().map(|r| r.unpriced).sum();
+    let activity_state = [ActivityState::Running, ActivityState::Waiting]
+        .into_iter()
+        .find(|s| group_rows.iter().any(|r| r.activity_state == *s))
+        .unwrap_or(parent.activity_state);
+    let count_label = if subagent_count == 0 {
+        String::new()
+    } else {
+        crate::l10n::tr("sessions.subagentCount", "{count} subagents", &[("count", &subagent_count.to_string())])
+    };
+    let mut id = conversation_identity(&parent).trim_start_matches("session:").to_string();
+    id = format!("subagents:{id}");
+    if split_identity {
+        id = format!("{id}:root:{}", urlencoding_component(&format!("session:{}", parent.key)));
+    }
+    let mut models: BTreeMap<String, u64> = BTreeMap::new();
+    for row in &group_rows {
+        for (model, tokens) in &row.model_tokens {
+            *models.entry(model.clone()).or_default() += tokens;
+        }
+    }
+    let display = group_rows[0].clone();
+    let model_label = model_label_from(&models, display.latest_model.as_deref());
+    let title_parts = join(&[
+        if display.client_label.is_empty() { &display.client } else { &display.client_label },
+        &model_label,
+        display.shown_effort().unwrap_or(""),
+    ]);
+    let mut usage = UsageMetrics::default();
+    for row in &group_rows {
+        usage.add(&row.usage);
+    }
+    let latest = group_rows.iter().fold(&group_rows[0], |a, b| if b.sort_time > a.sort_time { b } else { a });
+    let activity_time = latest.activity_time.clone();
+    let archived_label =
+        if group_rows.iter().all(|r| r.archived) { display.archived_label.clone() } else { String::new() };
+    let message = message_label(usage.message_count);
+    let cache = usage.cache_hit_label();
+    let rate = usage.token_rate_label();
+    let activity_summary = join(&[&archived_label, &activity_time, &message, &cache, &rate]);
+    let root_label = root_subagent_label.unwrap_or_default();
+    let mut parts: Vec<&str> = vec![&archived_label, &activity_time, &message, &cache, &rate];
+    if !root_label.is_empty() {
+        parts.insert(usize::from(!archived_label.is_empty()), &root_label);
+    }
+    let activity = join(&parts);
+    let identity_line = if display.titled { title_parts.clone() } else { activity.clone() };
+    let sort_time = group_rows.iter().map(|r| r.sort_time).max().unwrap_or(0);
+    let model_tooltip = model_tooltip_entries(&models, value, display.latest_model.as_deref());
+    let running_or_waiting = activity_state;
+    SessionRow {
+        key: format!("session-group:{id}"),
+        kind: RowKind::Summary,
+        name: if display.titled { display.name.clone() } else { title_parts.clone() },
+        model_label,
+        model_tooltip,
+        model_tokens: models,
+        subtitle: join(&[&identity_line, &count_label]),
+        subtitle_identity: identity_line,
+        activity: if display.titled { activity } else { String::new() },
+        subagent_label: root_label,
+        activity_summary,
+        activity_time,
+        usage,
+        subagent_count_label: count_label.clone(),
+        subagent_count,
+        detail: if display.activity.is_empty() { display.detail.clone() } else { String::new() },
+        group_detail: count_label,
+        value,
+        cost,
+        unpriced,
+        activity_state: running_or_waiting,
+        sort_time,
+        session_group: Some(id),
+        subagent_group: true,
+        archived_label,
+        group_rows,
+        detail_heading: None,
+        parent_key: None,
+        group_role: None,
+        ..display
+    }
+}
+
+/// `encodeURIComponent` for the split-root group id.
+fn urlencoding_component(value: &str) -> String {
+    let mut out = String::new();
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-_.!~*'()".contains(&byte) {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+/// `sessionSummaryRow`: a named group of runs (background reviews, Grok Bot).
+fn session_summary_row(
+    rows: Vec<SessionRow>,
+    id: &str,
+    client: &str,
+    label: String,
+    count_label: String,
+    subtitle: impl Fn(&str, u64) -> String,
+    clock: Clock,
+) -> SessionRow {
+    let value = rows.iter().map(|r| r.value).sum();
+    let cost = rows.iter().map(|r| r.cost).sum();
+    let unpriced = rows.iter().map(|r| r.unpriced).sum();
+    let mut ordered = rows;
+    ordered.sort_by_key(|r| std::cmp::Reverse(r.sort_time));
+    let sort_time = ordered.first().map_or(0, |r| r.sort_time);
+    let latest_value = ordered.first().map_or(0, |r| r.value);
+    let latest_time = compact_time(sort_time, clock);
+    SessionRow {
+        key: format!("session-group:{id}"),
+        kind: RowKind::Summary,
+        name: label,
+        subtitle: subtitle(&latest_time, latest_value),
+        detail: count_label,
+        value,
+        cost,
+        unpriced,
+        client: client.to_string(),
+        client_label: catalog::client_label(client),
+        sort_time,
+        session_group: Some(id.to_string()),
+        group_rows: ordered,
+        ..Default::default()
+    }
+}
+
+/// `groupSessionRows`
+fn group_session_rows(rows: Vec<SessionRow>, options: &ListOptions<'_>) -> Vec<SessionRow> {
+    let (bots, primary): (Vec<SessionRow>, Vec<SessionRow>) = rows.into_iter().partition(|r| r.grok_bot);
+    let grouped = group_subagent_rows(primary);
+    let (reviews, mut grouped): (Vec<SessionRow>, Vec<SessionRow>) =
+        grouped.into_iter().partition(|r| r.background_review);
+    let clock = options.clock;
+    if !reviews.is_empty() {
+        let count = reviews.len().to_string();
+        grouped.push(session_summary_row(
+            reviews,
+            "codex-auto-review",
+            "codex",
+            crate::l10n::tr("sessions.backgroundReviews", "Codex Auto Review", &[]).to_string(),
+            crate::l10n::tr("sessions.backgroundReviewCount", "{count} background runs", &[("count", &count)]),
+            |time, value| {
+                let latest = if time.is_empty() {
+                    String::new()
+                } else {
+                    crate::l10n::tr("sessions.backgroundReviewLatest", "Latest {time}", &[("time", time)])
+                };
+                let tokens = if value > 0 { format::number(value) } else { String::new() };
+                join(&[&latest, &tokens])
+            },
+            clock,
+        ));
+    }
+    if !bots.is_empty() {
+        let count = bots.len().to_string();
+        grouped.push(session_summary_row(
+            bots,
+            "cursor-grok-bot",
+            "cursor",
+            crate::l10n::tr("sessions.grokBot", "Grok Bot", &[]).to_string(),
+            crate::l10n::tr("sessions.grokBotCount", "{count} activity records", &[("count", &count)]),
+            |time, _| {
+                if time.is_empty() {
+                    String::new()
+                } else {
+                    crate::l10n::tr("sessions.backgroundReviewLatest", "Latest {time}", &[("time", time)])
+                }
+            },
+            clock,
+        ));
+    }
+    sort_rows(&mut grouped, options.order);
+    grouped
 }
 
 fn sort_time_label(session: &Session, clock: Clock) -> String {
@@ -264,7 +1093,9 @@ pub fn filter_by_query(rows: Vec<SessionRow>, query: &str) -> Vec<SessionRow> {
 /// `sessionToolFilter.filterRows`
 pub fn filter_by_tool(rows: Vec<SessionRow>, client: Option<&str>) -> Vec<SessionRow> {
     match client {
-        Some(client) if !client.is_empty() => rows.into_iter().filter(|r| r.client == client).collect(),
+        Some(client) if !client.is_empty() => {
+            rows.into_iter().filter(|r| r.client == client || r.group_rows.iter().any(|m| m.client == client)).collect()
+        }
         _ => rows,
     }
 }
@@ -273,7 +1104,12 @@ pub fn filter_by_tool(rows: Vec<SessionRow>, client: Option<&str>) -> Vec<Sessio
 /// upstream's `order.get(id) ?? -1`). Empty when fewer than two tools are
 /// present: the strip is hidden then.
 pub fn tool_filter_clients(rows: &[SessionRow]) -> Vec<String> {
-    let mut clients: Vec<String> = rows.iter().map(|r| r.client.clone()).collect();
+    let mut clients: Vec<String> = rows
+        .iter()
+        .flat_map(|r| std::iter::once(&r.client).chain(r.group_rows.iter().map(|m| &m.client)))
+        .filter(|c| !c.is_empty())
+        .cloned()
+        .collect();
     clients.sort();
     clients.dedup();
     clients.sort_by(|a, b| {
@@ -300,10 +1136,14 @@ pub struct ToolSubtotal {
 pub fn tool_subtotal(period: &Period, rows: &[SessionRow], client: &str) -> ToolSubtotal {
     let totals = period.clients.get(client).cloned().unwrap_or_else(|| {
         let mut t = Totals::default();
-        for row in rows.iter().filter(|r| r.client == client) {
-            t.tokens += row.value;
-            t.cost_usd += row.cost;
-            t.unpriced += row.unpriced;
+        for row in rows {
+            let members: Vec<&SessionRow> =
+                if row.kind == RowKind::Summary { row.group_rows.iter().collect() } else { vec![row] };
+            for member in members.into_iter().filter(|m| m.kind == RowKind::Session && m.client == client) {
+                t.tokens += member.value;
+                t.cost_usd += member.cost;
+                t.unpriced += member.unpriced;
+            }
         }
         t
     });
@@ -376,13 +1216,22 @@ pub fn bar_fraction(value: u64, max: u64) -> f32 {
 
 // ------------------------------------------------------------------ labels
 
-/// `sessionModelLabel` (no latest-model data yet): the single model, or
-/// "N models".
+/// `sessionModelLabel`: the latest model (`+N` others), else the single
+/// model, else "N models".
 pub fn model_label(session: &Session) -> String {
-    let models: Vec<&String> = session.models.iter().filter(|(_, t)| t.tokens > 0).map(|(m, _)| m).collect();
-    match models.len() {
+    let models: BTreeMap<String, u64> = session.models.iter().map(|(m, t)| (m.clone(), t.tokens)).collect();
+    model_label_from(&models, session.meta.latest_model.as_deref())
+}
+
+pub fn model_label_from(models: &BTreeMap<String, u64>, latest: Option<&str>) -> String {
+    let names: Vec<&String> = models.iter().filter(|(_, t)| **t > 0).map(|(m, _)| m).collect();
+    if let Some(latest) = latest.map(str::trim).filter(|l| !l.is_empty()) {
+        let others = names.iter().filter(|m| m.as_str() != latest).count();
+        return if others > 0 { format!("{latest} +{others}") } else { latest.to_string() };
+    }
+    match names.len() {
         0 => String::new(),
-        1 => models[0].clone(),
+        1 => names[0].clone(),
         n => format!("{n} models"),
     }
 }
@@ -779,6 +1628,141 @@ mod tests {
         assert_eq!(rows[0].activity, "19:55 · 85 calls · 93% · 141 tok/s");
         let audit = rows.iter().find(|r| r.client == "cursor").unwrap();
         assert_eq!(audit.shown_detail(), "audit-warehouse-schema");
+        let listed = list_rows(&demo.today, &ListOptions::new(clock(), SortOrder::Newest));
+        assert_eq!(listed.len(), rows.len());
+    }
+
+    fn child(client: &str, id: &str, parent: &str, tokens: u64, last: i64) -> Session {
+        let mut s = session(client, id, tokens, last);
+        s.meta.parent_session_id = parent.into();
+        s
+    }
+
+    #[test]
+    fn latest_model_and_effort_label_rows() {
+        let mut s = session("claude", "x", 100, NOW);
+        s.models.insert("model-b".into(), Totals { tokens: 40, ..Default::default() });
+        s.meta.latest_model = Some("model-b".into());
+        s.meta.reasoning_effort = Some("high".into());
+        assert_eq!(model_label(&s), "model-b +1");
+        let rows = list_rows(&period(vec![s]), &ListOptions::new(clock(), SortOrder::Newest));
+        assert_eq!(rows[0].name, "Claude · model-b +1 · high");
+        assert_eq!(rows[0].model_metadata_label(), "model-b +1 · high");
+        // Latest first, then heaviest; no claimed model closes the list.
+        assert_eq!(rows[0].model_tooltip[0], TooltipEntry::Full("Last used: model-b".into()));
+        assert_eq!(rows[0].model_tooltip[1], TooltipEntry::Row("model-a".into(), "100".into(), "71%".into()));
+        let mut cursor = session("cursor", "c", 10, NOW);
+        cursor.meta.reasoning_effort = Some("high".into());
+        let rows = list_rows(&period(vec![cursor]), &ListOptions::new(clock(), SortOrder::Newest));
+        assert_eq!(rows[0].shown_effort(), None, "effort is a Claude / Codex setting");
+    }
+
+    #[test]
+    fn subagents_fold_under_their_parent() {
+        let parent = session("claude", "root", 500, NOW - HOUR);
+        let kid = child("claude", "kid", "root", 200, NOW);
+        let orphan = child("claude", "lost", "gone", 50, NOW - 2 * HOUR);
+        let other = session("codex", "solo", 100, NOW - 3 * HOUR);
+        let rows = list_rows(&period(vec![parent, kid, orphan, other]), &ListOptions::new(clock(), SortOrder::Newest));
+        assert_eq!(rows.len(), 3);
+        let group = &rows[0];
+        assert_eq!(group.kind, RowKind::Summary);
+        assert_eq!(group.key, "session-group:subagents:claude:root");
+        assert!(group.subagent_group);
+        assert_eq!(group.value, 700);
+        assert_eq!(group.sort_time, NOW, "a group sorts by its newest member");
+        assert_eq!(group.subagent_count_label, "1 subagents");
+        assert_eq!(group.group_rows.len(), 2);
+        assert_eq!(group.group_rows[0].group_role, Some("main"));
+        assert_eq!(group.group_rows[1].key, "claude:kid");
+        assert!(group.interactive());
+        // The orphan stays a row of its own, labelled as a subagent.
+        let lost = rows.iter().find(|r| r.key == "claude:lost").unwrap();
+        assert!(lost.subagent);
+        assert!(lost.subtitle.starts_with("Subagent · "), "{}", lost.subtitle);
+        // Search finds a folded child through its group.
+        assert_eq!(filter_by_query(rows.clone(), "kid").len(), 1);
+        assert_eq!(filter_by_tool(rows.clone(), Some("claude")).len(), 2);
+        let sub = tool_subtotal(&Period::default(), &rows, "claude");
+        assert_eq!(sub.tokens, 750);
+    }
+
+    #[test]
+    fn reviews_and_grok_bots_get_one_row_each() {
+        let mut review = session("codex", "rev", 30, NOW - HOUR);
+        review.meta.session_kind = "background-review".into();
+        let mut review2 = session("codex", "rev2", 20, NOW);
+        review2.meta.session_kind = "background-review".into();
+        let bot = session("cursor", "sand-subagent-1", 40, NOW - 2 * HOUR);
+        let mut bot_model = session("cursor", "b2", 10, NOW - 3 * HOUR);
+        bot_model.models.insert("grok-bot-x".into(), Totals { tokens: 10, ..Default::default() });
+        let rows = list_rows(
+            &period(vec![review, review2, bot, bot_model, session("claude", "c", 5, NOW - 4 * HOUR)]),
+            &ListOptions::new(clock(), SortOrder::Newest),
+        );
+        let reviews = rows.iter().find(|r| r.key == "session-group:codex-auto-review").unwrap();
+        assert_eq!(reviews.name, "Codex Auto Review");
+        assert_eq!(reviews.detail, "2 background runs");
+        assert_eq!(reviews.subtitle, "Latest 19:55 · 20", "the newest run's tokens");
+        assert_eq!(reviews.value, 50);
+        let bots = rows.iter().find(|r| r.key == "session-group:cursor-grok-bot").unwrap();
+        assert_eq!(bots.detail, "2 activity records");
+        assert_eq!(rows.len(), 3);
+    }
+
+    #[test]
+    fn live_facts_drive_state_and_gauges() {
+        let s = session("claude", "x", 10, NOW - 60_000);
+        let mut live = LiveFactsMap::new();
+        live.insert(
+            "claude:x".into(),
+            LiveFacts {
+                context_tokens: 75,
+                context_window: 100,
+                prompt_cache: Some((NOW - 60_000, 300)),
+                ..Default::default()
+            },
+        );
+        let mut options = ListOptions::new(clock(), SortOrder::Newest);
+        options.live = &live;
+        let p = period(vec![s]);
+        let row = &list_rows(&p, &options)[0];
+        assert_eq!(row.activity_state, ActivityState::Running);
+        assert_eq!(row.context.map(|c| c.percent_used), Some(75));
+        assert_eq!(row.prompt_cache.map(|c| c.2), Some(4));
+        live.get_mut("claude:x").unwrap().turn_ended = Some(true);
+        let mut options = ListOptions::new(clock(), SortOrder::Newest);
+        options.live = &live;
+        assert_eq!(list_rows(&p, &options)[0].activity_state, ActivityState::Ended);
+        assert!(next_status_change_at(&p, &live, NOW) > NOW);
+    }
+
+    #[test]
+    fn remote_devices_need_a_named_other_device() {
+        let dev = SourceDevice { device_id: "m1".into(), name: "M1".into(), ..Default::default() };
+        assert!(remote_session_device(Some(&dev), "me").is_some());
+        assert!(remote_session_device(Some(&dev), "m1").is_none());
+        assert!(remote_session_device(Some(&dev), "").is_none());
+    }
+
+    #[test]
+    fn archive_keeps_latest_model_and_effort() {
+        let mut s = session("codex", "x", 10, NOW);
+        s.meta.latest_model = Some("gpt-5.5".into());
+        s.meta.reasoning_effort = Some("high".into());
+        let json = crate::archive::session_to_json(&s);
+        assert_eq!(json["latestModel"], "gpt-5.5");
+        assert_eq!(json["reasoningEffort"], "high");
+        let back = crate::archive::session_from_json(&json, None).unwrap();
+        assert_eq!(back.meta.latest_model.as_deref(), Some("gpt-5.5"));
+        assert_eq!(back.meta.reasoning_effort.as_deref(), Some("high"));
+        // A metadata miss on the same observation keeps the saved settings…
+        let miss = session("codex", "x", 10, NOW);
+        let kept = crate::archive::with_retained_settings(&miss, Some(&back)).unwrap();
+        assert_eq!(kept.meta.reasoning_effort.as_deref(), Some("high"));
+        // …a newer observation is never filled.
+        let newer = session("codex", "x", 10, NOW + 1);
+        assert!(crate::archive::with_retained_settings(&newer, Some(&back)).is_none());
     }
 
     #[test]

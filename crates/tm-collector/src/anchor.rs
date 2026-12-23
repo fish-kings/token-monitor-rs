@@ -314,6 +314,10 @@ fn session_to_json(s: &Session) -> Value {
     }
     out.insert("timedOutputTokens".into(), json!(s.timed_output_tokens));
     out.insert("timedDurationMs".into(), json!(s.timed_duration_ms));
+    // The scan's own parent link (`applyTokscaleSessionMetadata`).
+    if !s.meta.parent_session_id.is_empty() {
+        out.insert("parentSessionId".into(), json!(s.meta.parent_session_id));
+    }
     Value::Object(out)
 }
 
@@ -340,6 +344,7 @@ fn session_from_json(v: &Value) -> Session {
         timed_output_tokens: n("timedOutputTokens"),
         timed_duration_ms: n("timedDurationMs"),
         archived: false,
+        meta: tm_core::sessions::SessionMeta { parent_session_id: s("parentSessionId"), ..Default::default() },
     }
 }
 

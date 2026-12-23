@@ -158,6 +158,9 @@ pub struct Session {
     /// Replayed from the session archive: its source files are gone
     /// (`archived: true` upstream; presentation only, never persisted).
     pub archived: bool,
+    /// Session metadata beyond accounting: latest model, reasoning effort,
+    /// kind, native id, parent links, source device (`sessionMetadata.js`).
+    pub meta: crate::sessions::SessionMeta,
 }
 
 impl Session {
@@ -470,6 +473,15 @@ fn normalize_model_for_client(value: &str, client: Option<&str>) -> Option<Strin
     Some(normalized)
 }
 
+/// `normalizeLatestModel`: a session's latest model, spelled like its
+/// per-model keys (at most 256 characters).
+pub fn normalize_latest_model(value: &str, client: &str) -> Option<String> {
+    if value.len() > 256 {
+        return None;
+    }
+    normalize_model_for_client(value, Some(client))
+}
+
 fn detect_model(obj: &Map<String, Value>, client: Option<&str>) -> Option<String> {
     let value = ["model", "modelName", "model_name", "deployment", "engine"]
         .iter()
@@ -606,6 +618,14 @@ fn add_row(
                 (a, b) => a.or(b),
             };
             session.last_active_ms = session.last_active_ms.max(meta.last_active_ms);
+            // `applyTokscaleSessionMetadata`: a subagent / review names the
+            // session that started it, in the same client's id space.
+            if session.meta.parent_session_id.is_empty()
+                && !meta.parent_session_id.is_empty()
+                && meta.parent_session_id != session.session_id
+            {
+                session.meta.parent_session_id = meta.parent_session_id.clone();
+            }
         }
     }
 }
@@ -614,6 +634,7 @@ struct SessionMeta {
     title: String,
     first_active_ms: Option<i64>,
     last_active_ms: Option<i64>,
+    parent_session_id: String,
 }
 
 /// `workspaceKey` → absolute path from the report's `workspaces` list.
@@ -644,6 +665,7 @@ fn session_metadata(report: &Value) -> BTreeMap<String, SessionMeta> {
                 title: first_string(s, &["title", "sessionTitle", "session_title"]),
                 first_active_ms: s.get("firstActiveMs").and_then(Value::as_i64),
                 last_active_ms: s.get("lastActiveMs").and_then(Value::as_i64),
+                parent_session_id: first_string(s, &["parentSessionId", "parent_session_id"]),
             };
             Some((format!("{client}:{id}"), meta))
         })
@@ -781,6 +803,7 @@ impl Session {
         self.last_active_ms = self.last_active_ms.max(other.last_active_ms);
         self.timed_output_tokens += other.timed_output_tokens;
         self.timed_duration_ms += other.timed_duration_ms;
+        self.meta.fill_from(&other.meta);
     }
 
     /// One session of [`apply_period_delta`]. Text fields keep the retained
@@ -826,6 +849,7 @@ impl Session {
             timed_output_tokens: n(b.timed_output_tokens, f.timed_output_tokens, a.timed_output_tokens),
             timed_duration_ms: n(b.timed_duration_ms, f.timed_duration_ms, a.timed_duration_ms),
             archived: false,
+            meta: crate::sessions::SessionMeta::delta(&b.meta, &f.meta),
         }
     }
 }

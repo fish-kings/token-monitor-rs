@@ -32,8 +32,9 @@
 //! links need (Cursor usage events, OMP session headers) live in
 //! `tm-collector`'s store and are passed in.
 //!
-//! Not ported here: retained `latestModel` / `reasoningEffort` settings
-//! (WP2 adds those session fields).
+//! Sessions keep their `latestModel` / `reasoningEffort` settings; a
+//! metadata miss on an unchanged observation retains the saved values
+//! (`sessionWithRetainedSettings`).
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -605,7 +606,7 @@ impl SessionArchive {
                     }));
                 }
             }
-            for observation in observations {
+            for mut observation in observations {
                 let has_usage = has_session_usage(&observation);
                 if is_reasonix_synthetic(&observation.client, &observation.session_id, "") {
                     continue;
@@ -647,6 +648,9 @@ impl SessionArchive {
                     _ => true,
                 };
                 let previous = self.sessions.get(&key).and_then(|e| e.periods[pi].as_ref());
+                if let Some(retained) = with_retained_settings(&observation, previous) {
+                    observation = Cow::Owned(retained);
+                }
                 if same_window && previous == Some(observation.as_ref()) {
                     // A later confirmation is ordering evidence even when the
                     // saved zero is unchanged: persist its clock only.
@@ -674,6 +678,7 @@ impl SessionArchive {
                 if let Some(client) = normalize_client_name(&stored.client) {
                     stored.client = client;
                 }
+                stored.meta = archived_meta(&stored);
                 entry.periods[pi] = Some(stored);
                 entry.windows[pi] = Some(Window {
                     captured_ms: now.ms,
@@ -821,9 +826,56 @@ fn should_apply(kind: PeriodKind, entry: &Entry, now: &Stamp) -> bool {
     }
 }
 
+/// `sessionWithRetainedSettings`: a title/catalog miss on an unchanged
+/// observation is not a new turn, so the saved `latestModel` /
+/// `reasoningEffort` stay; a newer observation is never filled.
+pub fn with_retained_settings(session: &Session, previous: Option<&Session>) -> Option<Session> {
+    let previous = previous?;
+    let at = session.last_active_ms?;
+    if previous.last_active_ms != Some(at) {
+        return None;
+    }
+    let model = session.meta.latest_model.is_none() && previous.meta.latest_model.is_some();
+    let effort = crate::sessions::is_reasoning_effort_client(&session.client)
+        && session.meta.reasoning_effort.is_none()
+        && previous.meta.reasoning_effort.is_some();
+    if !model && !effort {
+        return None;
+    }
+    let mut out = session.clone();
+    if model {
+        out.meta.latest_model.clone_from(&previous.meta.latest_model);
+    }
+    if effort {
+        out.meta.reasoning_effort.clone_from(&previous.meta.reasoning_effort);
+    }
+    Some(out)
+}
+
+/// The metadata an archive row keeps (`latestModel`, `reasoningEffort`,
+/// `sessionKind`); links and provenance are re-derived on every scan.
+fn archived_meta(session: &Session) -> crate::sessions::SessionMeta {
+    crate::sessions::SessionMeta {
+        latest_model: session.meta.latest_model.clone(),
+        reasoning_effort: if crate::sessions::is_reasoning_effort_client(&session.client) {
+            session.meta.reasoning_effort.clone()
+        } else {
+            None
+        },
+        session_kind: session.meta.session_kind.clone(),
+        ..Default::default()
+    }
+}
+
 /// Add one archived session to a period (`addArchivedSession`).
 fn add_archived_session(period: &mut Period, key: &str, session: &Session) -> bool {
-    if period.sessions.contains_key(key) || is_reasonix_synthetic(&session.client, &session.session_id, "") {
+    if let Some(live) = period.sessions.get_mut(key) {
+        if let Some(retained) = with_retained_settings(live, Some(session)) {
+            *live = retained;
+        }
+        return false;
+    }
+    if is_reasonix_synthetic(&session.client, &session.session_id, "") {
         return false;
     }
     add_totals(&mut period.totals, &session.totals);
@@ -1271,7 +1323,7 @@ pub fn session_to_json(session: &Session) -> Value {
         "projectId": session.project_key,
         "projectLabel": session.project_label,
         "title": session.title,
-        "sessionKind": "",
+        "sessionKind": session.meta.session_kind,
         "models": models,
         "modelCosts": model_costs,
         "providers": session.providers,
@@ -1286,6 +1338,14 @@ pub fn session_to_json(session: &Session) -> Value {
     }
     if !session.project_path.is_empty() {
         obj.insert("projectPath".into(), json!(session.project_path));
+    }
+    if let Some(model) = &session.meta.latest_model {
+        obj.insert("latestModel".into(), json!(model));
+    }
+    if crate::sessions::is_reasoning_effort_client(&session.client)
+        && let Some(effort) = &session.meta.reasoning_effort
+    {
+        obj.insert("reasoningEffort".into(), json!(effort));
     }
     out
 }
@@ -1359,6 +1419,11 @@ pub fn session_from_json(value: &Value, fallback_key: Option<&str>) -> Option<Se
         })
         .unwrap_or_default();
     let when = |key: &str| obj.get(key).and_then(Value::as_str).and_then(iso_to_ms);
+    let reasoning_effort = if crate::sessions::is_reasoning_effort_client(&client) {
+        crate::session_live::normalize_reasoning_effort(obj.get("reasoningEffort").and_then(Value::as_str))
+    } else {
+        None
+    };
     Some(Session {
         client,
         session_id,
@@ -1375,6 +1440,17 @@ pub fn session_from_json(value: &Value, fallback_key: Option<&str>) -> Option<Se
         timed_output_tokens: uint(obj.get("timedOutputTokens")),
         timed_duration_ms: uint(obj.get("timedDurationMs")),
         archived: false,
+        meta: crate::sessions::SessionMeta {
+            latest_model: obj
+                .get("latestModel")
+                .and_then(Value::as_str)
+                .filter(|m| m.len() <= 256)
+                .map(|m| m.trim().to_string())
+                .filter(|m| !m.is_empty()),
+            reasoning_effort,
+            session_kind: text(obj.get("sessionKind")),
+            ..Default::default()
+        },
     })
 }
 

@@ -1,14 +1,28 @@
-//! Sessions view and Session Details (upstream `renderer/sessionRows.js`,
-//! `sessionToolFilter.js`, `breakdownSearch.js`, `sessionDetail.js` and the
-//! session parts of `renderer/app.js`: `renderRows`, `updateRow`,
-//! `renderSessionToolSubtotal`, `renderSessionPager`, `renderSessionDetail`).
+//! Sessions view, the session group page and Session Details (upstream
+//! `renderer/sessionRows.js`, `sessionToolFilter.js`, `breakdownSearch.js`,
+//! `sessionDetail.js` and the session parts of `renderer/app.js`:
+//! `renderRows`, `updateRow`, `updateRowContext`, `updateRowLive`,
+//! `renderSessionToolSubtotal`, `renderSessionPager`,
+//! `renderSessionGroupDetail`, `sessionGroupRunNode`, `renderSessionDetail`,
+//! `exchangeNode`, `turnNode`, `sessionDetailGhostNodes`).
 //!
-//! Pure presentation rules live in `tm_core::sessions`; this file draws them.
+//! Pure presentation rules live in `tm_core::sessions`; transcript reading in
+//! `tm_collector::session_detail`; live evidence (turn state, context,
+//! prompt cache) in `tm_collector::session_activity`. This file draws them.
+//!
+//! `sessionContextMetric` and `sessionTitlesEnabled` use their upstream
+//! defaults (`used`, on) until the settings model carries them (M11).
+
+use std::collections::HashSet;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
-use tm_core::sessions::{self as rules, Clock, SessionRow, SortOrder};
+use tm_collector::session_detail::{self as detail_api, DetailPeriod, ExchangeRow, SessionDetail, TurnRow};
+use tm_core::session_live::{ActivityState, ContextReading, LiveFactsMap};
+use tm_core::sessions::{self as rules, Clock, ListOptions, RowKind, SessionRow, SortOrder, TooltipEntry};
 use tm_core::usage::Session;
 use tm_core::{PeriodKind, catalog, format};
 
@@ -17,12 +31,42 @@ use crate::assets::{brand_icon, ui_icon};
 use crate::i18n::{t, t_with};
 use crate::theme::{self, alpha};
 use crate::ui::{empty_message, tabular_nums, vendor_fill};
+use crate::views::limits::nodes::Entry;
+use crate::views::limits::render::with_tooltip;
 
-/// The session Session Details is showing (`state.openSession`).
+/// `sessionContextMetric` default (`used`).
+const SHOW_CONTEXT_USED: bool = true;
+/// `sessionTitlesEnabled` default.
+const SESSION_TITLES_ENABLED: bool = true;
+/// How often the live evidence is re-read while a session surface is open.
+const LIVE_READ_MS: u64 = 2000;
+/// `SESSION_DETAIL_GHOST_ROWS`
+const DETAIL_GHOST_ROWS: usize = 4;
+
+/// The page Sessions is showing over its list (`state.openSession`): a
+/// session's Details or a group page.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OpenSession {
+    /// The `Period.sessions` key, or a group row's key.
     pub key: String,
     pub period: PeriodKind,
+    /// A group page (`renderSessionGroupDetail`).
+    pub group: bool,
+    /// The group page a member's Details returns to (`returnTo`).
+    pub return_to: Option<String>,
+    /// A group run's model/time heading (`request.title`).
+    pub heading: Option<String>,
+    /// Named-group members follow the session's own title.
+    pub title_follows: bool,
+}
+
+/// One Details transcript read (`state.openSession.detail`).
+struct DetailLoad {
+    key: String,
+    period: PeriodKind,
+    loading: bool,
+    detail: Option<SessionDetail>,
+    _task: Option<Task<()>>,
 }
 
 #[derive(Default)]
@@ -41,6 +85,17 @@ pub struct SessionsState {
     pub open_session: Option<OpenSession>,
     /// The id the copy button last copied (shows ✓ until the page changes).
     copied: Option<String>,
+    /// Live session evidence by key (shared with Home).
+    pub live: Rc<LiveFactsMap>,
+    live_reading: bool,
+    live_read_at: Option<Instant>,
+    /// The pending repaint for the next state change (`nextChangeAt`).
+    status_wake: Option<(i64, Task<()>)>,
+    detail: Option<DetailLoad>,
+    /// `state.detailSort === 'tokens'`
+    detail_by_tokens: bool,
+    /// Expanded exchanges on the open Details page.
+    expanded: HashSet<String>,
 }
 
 /// The local UTC offset for clock labels.
@@ -48,10 +103,12 @@ fn utc_offset_secs() -> i32 {
     chrono::Local::now().offset().local_minus_utc()
 }
 
+fn now_ms() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
+}
+
 fn clock() -> Clock {
-    let now_ms =
-        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
-    Clock { now_ms, utc_offset_secs: utc_offset_secs() }
+    Clock { now_ms: now_ms(), utc_offset_secs: utc_offset_secs() }
 }
 
 /// The rows the list shows, plus what the chrome around it needs.
@@ -64,15 +121,122 @@ struct ListModel {
     tool_rows: Vec<SessionRow>,
 }
 
+/// `sessionModelTooltipEntries` → the detail tooltip's rows.
+fn tooltip_entries(entries: &[TooltipEntry]) -> Vec<Entry> {
+    entries
+        .iter()
+        .map(|e| match e {
+            TooltipEntry::Full(text) => Entry::full(text.clone()),
+            TooltipEntry::Row(a, b, c) => Entry::row(&[a, b, c]),
+        })
+        .collect()
+}
+
+/// `setSessionTooltip`: the context size, then the cache estimate.
+fn status_tooltip(context: Option<&ContextReading>, cache_minutes: Option<i64>) -> Vec<Entry> {
+    let mut entries = Vec::new();
+    if let Some(c) = context.filter(|c| c.context_tokens > 0 && c.context_window > 0) {
+        entries.push(Entry::full(format!(
+            "{} / {}",
+            tm_core::device::compact_tokens(c.context_tokens),
+            tm_core::device::compact_tokens(c.context_window)
+        )));
+    }
+    if let Some(minutes) = cache_minutes {
+        entries.push(Entry::full(t_with("session.cacheEstimateTooltip", &[("minutes", &minutes.to_string())])));
+    }
+    entries
+}
+
 impl TokenMonitor {
-    fn sessions_open_session(&self) -> Option<(&OpenSession, Option<&Session>)> {
-        let open = self.sessions.open_session.as_ref()?;
-        Some((open, self.current_period().sessions.get(&open.key)))
+    /// Re-read live session evidence at most every [`LIVE_READ_MS`]
+    /// (`refreshSessionActivity` + the transcript turn readers).
+    pub(crate) fn refresh_session_live(&mut self, cx: &mut Context<Self>) {
+        let state = &self.sessions;
+        if state.live_reading || state.live_read_at.is_some_and(|at| at.elapsed() < Duration::from_millis(LIVE_READ_MS))
+        {
+            return;
+        }
+        // Demo data names no real transcripts.
+        if self.tokscale.is_none() {
+            return;
+        }
+        let Some(roots) = tm_collector::session_activity::Roots::from_env() else { return };
+        let mut seen = HashSet::new();
+        let queries: Vec<tm_collector::session_activity::SessionQuery> = [PeriodKind::Today, PeriodKind::Month]
+            .into_iter()
+            .chain(std::iter::once(self.period))
+            .flat_map(|kind| self.summary.period(kind).sessions.iter())
+            .filter(|(key, s)| {
+                !s.archived
+                    && tm_core::session_live::is_session_activity_client(&s.client)
+                    && seen.insert((*key).clone())
+            })
+            .map(|(key, s)| tm_collector::session_activity::SessionQuery {
+                key: key.clone(),
+                client: s.client.clone(),
+                session_id: s.session_id.clone(),
+                last_used_ms: s.last_active_ms.or(s.first_active_ms).unwrap_or(0),
+            })
+            .collect();
+        self.sessions.live_reading = true;
+        self.sessions.live_read_at = Some(Instant::now());
+        let now = now_ms();
+        let task = cx
+            .background_executor()
+            .spawn(async move { tm_collector::session_activity::read_live_facts(&roots, &queries, now) });
+        cx.spawn(async move |this, cx| {
+            let facts = task.await;
+            this.update(cx, |this, cx| {
+                this.sessions.live_reading = false;
+                if *this.sessions.live != facts {
+                    this.sessions.live = Rc::new(facts);
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Repaint when a session's state changes on its own (a running window
+    /// or lease ends, a cache minute ticks: `nextSessionStatusChangeAt`),
+    /// and keep the live evidence fresh while the surface is shown.
+    pub(crate) fn schedule_session_status(&mut self, next_at: i64, cx: &mut Context<Self>) {
+        let now = now_ms();
+        let live_at = if self.tokscale.is_some() { now + LIVE_READ_MS as i64 } else { 0 };
+        let at = [next_at, live_at].into_iter().filter(|v| *v > now).min().unwrap_or(0);
+        if at == 0 {
+            self.sessions.status_wake = None;
+            return;
+        }
+        if self.sessions.status_wake.as_ref().is_some_and(|(pending, _)| *pending <= at && *pending > now) {
+            return;
+        }
+        let delay = Duration::from_millis((at - now).max(16) as u64);
+        let task = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(delay).await;
+            this.update(cx, |this, cx| {
+                this.sessions.status_wake = None;
+                cx.notify();
+            })
+            .ok();
+        });
+        self.sessions.status_wake = Some((at, task));
+    }
+
+    fn session_list_options(&self) -> ListOptions<'_> {
+        let mut options = ListOptions::new(clock(), self.sessions.sort);
+        options.live = &self.sessions.live;
+        options.history = vec![&self.summary.today, &self.summary.month, &self.summary.all_time];
+        options.titles_enabled = SESSION_TITLES_ENABLED;
+        options
     }
 
     /// `renderRows` for the session breakdown.
     fn sessions_list_model(&mut self) -> ListModel {
-        let rows = rules::rows_for_period(&self.aliased_period(), clock(), self.sessions.sort);
+        let period = self.aliased_period().into_owned();
+        let rows = rules::list_rows(&period, &self.session_list_options());
         let tools = rules::tool_filter_clients(&rows);
         // `sessionToolFilter.render`: a filter whose tool left the list resets.
         if let Some(filter) = &self.sessions.tool_filter
@@ -88,8 +252,11 @@ impl TokenMonitor {
     }
 
     pub(crate) fn render_sessions(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        if self.sessions.open_session.is_some() {
-            return self.render_session_detail(cx);
+        self.refresh_session_live(cx);
+        let next = rules::next_status_change_at(self.current_period(), &self.sessions.live, now_ms());
+        self.schedule_session_status(next, cx);
+        if let Some(open) = self.sessions.open_session.clone() {
+            return if open.group { self.render_session_group(&open, cx) } else { self.render_session_detail(cx) };
         }
         let model = self.sessions_list_model();
         let page = rules::page(model.rows.len(), self.sessions.page, rules::PAGE_SIZE);
@@ -126,7 +293,7 @@ impl TokenMonitor {
                     visible
                         .into_iter()
                         .enumerate()
-                        .map(|(i, row)| self.render_session_row(page.start + i, row, max, cx))
+                        .map(|(i, row)| self.render_session_row(page.start + i, row, max, None, cx))
                         .collect::<Vec<_>>(),
                 )
                 .into_any_element()
@@ -153,16 +320,103 @@ impl TokenMonitor {
             .into_any_element()
     }
 
-    /// `.row.session-row`
-    fn render_session_row(&self, index: usize, row: SessionRow, max: u64, cx: &mut Context<Self>) -> AnyElement {
-        let interactive = row.detail_available();
+    /// Open a session's Details and start reading its transcript.
+    fn open_session_detail(&mut self, open: OpenSession, cx: &mut Context<Self>) {
+        self.sessions.copied = None;
+        self.sessions.expanded.clear();
+        let period = open.period;
+        let key = open.key.clone();
+        self.sessions.open_session = Some(open);
+        self.load_session_detail(&key, period, cx);
+        cx.notify();
+    }
+
+    /// `openSessionDetail` → `readSessionDetailForPlatform` off the UI thread.
+    fn load_session_detail(&mut self, key: &str, period: PeriodKind, cx: &mut Context<Self>) {
+        let session = self.current_period().sessions.get(key).cloned();
+        let (client, id) = match &session {
+            Some(s) => (s.client.clone(), s.session_id.clone()),
+            None => {
+                let (c, id) = key.split_once(':').unwrap_or(("", key));
+                (c.to_string(), id.to_string())
+            }
+        };
+        let cost = session.as_ref().map_or(0.0, |s| s.totals.cost_usd);
+        let detail_period = match period {
+            PeriodKind::Today => DetailPeriod::Today,
+            PeriodKind::Month => DetailPeriod::Month,
+            PeriodKind::AllTime => DetailPeriod::Total,
+            range => match self.summary.range_windows.get(&range) {
+                Some((start, end)) => DetailPeriod::Range(start.clone(), end.clone()),
+                None => DetailPeriod::Total,
+            },
+        };
+        let demo = self.tokscale.is_none();
+        let roots = tm_collector::session_activity::Roots::from_env();
+        let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+        let task = cx.background_executor().spawn(async move {
+            if demo {
+                // Demo data names no transcripts: a fixed demo conversation.
+                return session.map(|s| demo_detail(&s)).unwrap_or_default();
+            }
+            match (roots, home) {
+                (Some(roots), Some(home)) => {
+                    detail_api::read_session_detail(&roots, &home, &client, &id, &detail_period, cost)
+                }
+                _ => SessionDetail::default(),
+            }
+        });
+        let key_owned = key.to_string();
+        let wait = cx.spawn(async move |this, cx| {
+            let detail = task.await;
+            this.update(cx, |this, cx| {
+                if let Some(load) = this.sessions.detail.as_mut()
+                    && load.key == key_owned
+                {
+                    load.loading = false;
+                    load.detail = Some(detail);
+                    cx.notify();
+                }
+            })
+            .ok();
+        });
+        self.sessions.detail =
+            Some(DetailLoad { key: key.to_string(), period, loading: true, detail: None, _task: Some(wait) });
+    }
+
+    fn close_session_page(&mut self, cx: &mut Context<Self>) {
+        let return_to = self.sessions.open_session.as_ref().and_then(|o| o.return_to.clone());
+        let period = self.sessions.open_session.as_ref().map_or(self.period, |o| o.period);
+        self.sessions.copied = None;
+        self.sessions.detail = None;
+        self.sessions.open_session = return_to.map(|key| OpenSession {
+            key,
+            period,
+            group: true,
+            return_to: None,
+            heading: None,
+            title_follows: false,
+        });
+        cx.notify();
+    }
+
+    /// `.row.session-row` (and `.session-group-run` inside a group page).
+    fn render_session_row(
+        &self,
+        index: usize,
+        row: SessionRow,
+        max: u64,
+        group: Option<(&str, bool)>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let interactive = row.interactive();
         let vendor = catalog::client(&row.client);
         let fill = vendor_fill(&row.client);
-        let subtitle = row.display_subtitle(vendor.is_none());
-        let detail = row.shown_detail().to_string();
+        let shows_icon = vendor.is_some() && self.settings.show_tool_icons;
         let fraction = rules::bar_fraction(row.value, max);
-        let key = row.key.clone();
-        let group: SharedString = format!("session-row-{index}").into();
+        let group_tag = group.map_or("session-row", |_| "session-group-run");
+        let group_name: SharedString = format!("{group_tag}-{index}").into();
+        let now = now_ms();
 
         // `.row-mark`: the tool's icon, or a coloured dot without one.
         let mark = match vendor.filter(|_| self.settings.show_tool_icons) {
@@ -180,14 +434,175 @@ impl TokenMonitor {
                 .text_size(theme::ts(10.))
                 .line_height(theme::ts(12.))
                 .text_color(theme::muted())
+                .min_w_0()
                 .truncate()
                 .child(text)
         };
 
+        // `updateRow`'s model / effort metadata node inside the title or
+        // subtitle (`sessionModelMetadataNode`).
+        let metadata_label = row.model_metadata_label();
+        let has_metadata = row.model_tooltip.len() > 1 || row.shown_effort().is_some();
+        let subtitle_text = row.display_subtitle(!shows_icon);
+        let subtitle_shows_model =
+            has_metadata && !metadata_label.is_empty() && subtitle_text.ends_with(&metadata_label);
+        let title_shows_model =
+            has_metadata && !metadata_label.is_empty() && !subtitle_shows_model && row.name.ends_with(&metadata_label);
+        let id_base = format!("{group_tag}-{index}");
+        let with_metadata = |text: &str, id: &str| -> AnyElement {
+            let start = text.len() - metadata_label.len();
+            let model_el = div().id(SharedString::from(format!("{id}-models"))).child(row.model_label.clone());
+            let model_el = if row.model_tooltip.len() > 1 {
+                with_tooltip(model_el, tooltip_entries(&row.model_tooltip), None, false)
+            } else {
+                model_el
+            };
+            div()
+                .flex()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .child(text[..start].to_string())
+                .when(!row.model_label.is_empty(), |el| el.child(model_el))
+                .when_some(row.shown_effort().map(str::to_string), |el, effort| {
+                    el.when(!row.model_label.is_empty(), |el| el.child(" · ")).child(effort)
+                })
+                .into_any_element()
+        };
+        let title_el: AnyElement = if title_shows_model {
+            div()
+                .text_color(theme::text())
+                .min_w_0()
+                .child(with_metadata(&row.name, &format!("{id_base}-title")))
+                .into_any_element()
+        } else {
+            div().text_color(theme::text()).truncate().child(row.name.clone()).into_any_element()
+        };
+        let subtitle_el: Option<AnyElement> =
+            (!subtitle_text.is_empty() || !row.subagent_count_label.is_empty()).then(|| {
+                let text_el = if subtitle_shows_model {
+                    with_metadata(&subtitle_text, &format!("{id_base}-subtitle"))
+                } else {
+                    div().min_w_0().truncate().child(subtitle_text.clone()).into_any_element()
+                };
+                let count = (!row.subagent_count_label.is_empty()).then(|| {
+                    let sep = if subtitle_text.is_empty() { "" } else { " · " };
+                    div().flex_none().child(format!("{sep}{}", row.subagent_count_label))
+                });
+                div()
+                    .flex()
+                    .min_w_0()
+                    .text_size(theme::ts(10.))
+                    .line_height(theme::ts(12.))
+                    .text_color(theme::muted())
+                    .child(text_el)
+                    .children(count)
+                    .into_any_element()
+            });
+        // A confirmed remote source adds its own line (`.row-device`).
+        let remote =
+            rules::remote_session_device(row.source_device.as_ref(), &self.local_device_id().unwrap_or_default())
+                .cloned();
+        let detail = row.shown_detail().to_string();
+
+        // `.row-live`: a green dot while running, the attention mark while
+        // waiting; quiet rows show nothing.
+        let live_mark: Option<AnyElement> = match row.activity_state {
+            ActivityState::Running => Some(
+                div()
+                    .absolute()
+                    .top(px(8.))
+                    .left(px(6.))
+                    .size(px(8.))
+                    .rounded_full()
+                    .bg(theme::glass())
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(div().size(px(5.)).rounded_full().bg(theme::success()))
+                    .into_any_element(),
+            ),
+            ActivityState::Waiting => Some(
+                svg()
+                    .absolute()
+                    .top(px(6.))
+                    .left(px(4.))
+                    .size(px(10.))
+                    .path(ui_icon("actions", "attention"))
+                    .text_color(theme::orange())
+                    .into_any_element(),
+            ),
+            _ => None,
+        };
+
+        // `.row-context`: the context gauge while the session is live, else
+        // the prompt-cache estimate.
+        let status = row.status_row();
+        let cache_minutes = status.prompt_cache.map(|c| c.2);
+        let gauge: Option<AnyElement> = match (status.context, cache_minutes) {
+            (Some(context), _) => {
+                let percent = if SHOW_CONTEXT_USED { context.percent_used } else { context.percent_left };
+                let tone = match context.tone {
+                    "low" => Some(theme::orange()),
+                    "caution" => Some(theme::yellow()),
+                    _ => None,
+                };
+                let el = div()
+                    .id(SharedString::from(format!("{id_base}-context")))
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(4.))
+                    .text_size(theme::ts(9.))
+                    .line_height(theme::ts(9.9))
+                    .text_color(tone.unwrap_or(theme::muted()))
+                    .child(
+                        div()
+                            .w(px(20.))
+                            .h(px(3.))
+                            .flex_none()
+                            .rounded(px(2.))
+                            .overflow_hidden()
+                            .bg(alpha(theme::sunken_rgb(), 0.46))
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(relative(percent as f32 / 100.))
+                                    .rounded(px(2.))
+                                    .bg(tone.unwrap_or(alpha(theme::line_rgb(), 0.55))),
+                            ),
+                    )
+                    .child(
+                        div().min_w(px(16.)).text_right().font_features(tabular_nums()).child(format!("{percent}%")),
+                    );
+                Some(with_tooltip(el, status_tooltip(Some(&context), cache_minutes), None, false).into_any_element())
+            }
+            (None, Some(minutes)) => {
+                let el = div()
+                    .id(SharedString::from(format!("{id_base}-cache")))
+                    .text_size(theme::ts(9.))
+                    .line_height(theme::ts(9.9))
+                    .text_color(theme::muted())
+                    .child(t_with("session.cacheEstimate", &[("minutes", &minutes.to_string())]));
+                Some(
+                    with_tooltip(el, status_tooltip(status.context_snapshot.as_ref(), Some(minutes)), None, false)
+                        .into_any_element(),
+                )
+            }
+            _ => None,
+        };
+
+        let key = row.key.clone();
+        let session_group = row.session_group.clone();
+        let parent = group.map(|(k, named)| (k.to_string(), named));
+        let row_name = row.name.clone();
+        let detail_available = row.detail_available();
+        let _ = now;
+
         div()
-            .id(SharedString::from(format!("session-row-{index}")))
+            .id(SharedString::from(id_base.clone()))
             .test_support()
-            .group(group.clone())
+            .group(group_name.clone())
             .relative()
             .flex()
             .flex_col()
@@ -206,12 +621,44 @@ impl TokenMonitor {
                             .right(px(-6.))
                             .bottom(px(3.))
                             .rounded(px(8.))
-                            .group_hover(group.clone(), |s| s.bg(alpha(theme::overlay_rgb(), 0.06))),
+                            .group_hover(group_name.clone(), |s| s.bg(alpha(theme::overlay_rgb(), 0.06))),
                     )
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.sessions.open_session = Some(OpenSession { key: key.clone(), period: this.period });
-                        this.sessions.copied = None;
-                        cx.notify();
+                        let period = this.sessions.open_session.as_ref().map_or(this.period, |o| o.period);
+                        if let Some(group) = &session_group
+                            && parent.is_none()
+                        {
+                            let _ = group;
+                            this.sessions.copied = None;
+                            this.sessions.open_session = Some(OpenSession {
+                                key: key.clone(),
+                                period,
+                                group: true,
+                                return_to: None,
+                                heading: None,
+                                title_follows: false,
+                            });
+                            cx.notify();
+                            return;
+                        }
+                        if !detail_available {
+                            return;
+                        }
+                        let (return_to, named) = match &parent {
+                            Some((k, named)) => (Some(k.clone()), *named),
+                            None => (None, false),
+                        };
+                        this.open_session_detail(
+                            OpenSession {
+                                key: key.clone(),
+                                period,
+                                group: false,
+                                return_to: return_to.clone(),
+                                heading: return_to.as_ref().map(|_| row_name.clone()),
+                                title_follows: named,
+                            },
+                            cx,
+                        );
                     }))
             })
             .child(
@@ -223,19 +670,31 @@ impl TokenMonitor {
                     .text_size(theme::ts(12.))
                     .child(
                         // `.row-name`
-                        div().flex().flex_1().min_w_0().items_start().gap(px(7.)).child(mark).child(
-                            // `.row-label`
-                            div()
-                                .flex()
-                                .flex_col()
-                                .flex_1()
-                                .min_w_0()
-                                .gap(px(1.))
-                                .child(div().text_color(theme::text()).truncate().child(row.name.clone()))
-                                .when(!subtitle.is_empty(), |el| el.child(line(subtitle)))
-                                .when(!row.activity.is_empty(), |el| el.child(line(row.activity.clone())))
-                                .when(!detail.is_empty(), |el| el.child(line(detail).opacity(0.84))),
-                        ),
+                        div()
+                            .relative()
+                            .flex()
+                            .flex_1()
+                            .min_w_0()
+                            .items_start()
+                            .gap(px(7.))
+                            .child(mark)
+                            .children(live_mark)
+                            .child(
+                                // `.row-label`
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap(px(1.))
+                                    .child(title_el)
+                                    .children(subtitle_el)
+                                    .when(!row.activity.is_empty(), |el| el.child(line(row.activity.clone())))
+                                    .when_some(remote, |el, device| {
+                                        el.child(line(device.name.clone()).line_height(theme::ts(12.)))
+                                    })
+                                    .when(!detail.is_empty(), |el| el.child(line(detail).opacity(0.84))),
+                            ),
                     )
                     .child(
                         // `.row-metrics`
@@ -259,7 +718,8 @@ impl TokenMonitor {
                                     .line_height(theme::ts(11.))
                                     .text_color(theme::muted())
                                     .child(row_cost(row.cost, row.unpriced)),
-                            ),
+                            )
+                            .children(gauge),
                     ),
             )
             .child(
@@ -554,44 +1014,24 @@ impl TokenMonitor {
             .into_any_element()
     }
 
-    // ---------------------------------------------------------------- detail
+    // ---------------------------------------------------------------- pages
 
-    /// `renderSessionDetail`: the head, the session id and source, then the
-    /// session's models (transcript exchanges need the session reader).
-    fn render_session_detail(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let Some((open, session)) = self.sessions_open_session() else {
-            return div().into_any_element();
-        };
-        let key = open.key.clone();
-        let (client, raw_id) = match session {
-            Some(s) => (s.client.clone(), s.session_id.clone()),
-            None => {
-                let (c, id) = key.split_once(':').unwrap_or(("", key.as_str()));
-                (c.to_string(), id.to_string())
-            }
-        };
-        let title = session.map(|s| rules::title_for_display(&s.client, &s.title)).unwrap_or_default();
-        let id_label = rules::detail_id_label(&client, &raw_id);
-        let lines = session.map(rules::model_lines).unwrap_or_default();
-        let copied = self.sessions.copied.as_deref() == Some(id_label.as_str());
-
-        // `.detail-head` > `.detail-back`
-        let back = div()
+    /// `.detail-back`: the chevron and either the page heading or the
+    /// destination it returns to.
+    fn render_detail_back(&self, heading: String, back_label: String, cx: &mut Context<Self>) -> AnyElement {
+        let titled = !heading.is_empty();
+        div()
             .id("session-detail-back")
             .test_support()
             .flex()
             .items_center()
             .gap(px(4.))
             .min_w_0()
-            .when(!title.is_empty(), |el| el.flex_1())
+            .when(titled, |el| el.flex_1())
             .text_color(theme::muted())
             .cursor_pointer()
             .hover(|s| s.text_color(theme::text()))
-            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                this.sessions.open_session = None;
-                this.sessions.copied = None;
-                cx.notify();
-            }))
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.close_session_page(cx)))
             .child(
                 svg()
                     .path(ui_icon("actions", "chevron-down"))
@@ -600,13 +1040,207 @@ impl TokenMonitor {
                     .text_color(theme::muted())
                     .with_transformation(Transformation::rotate(percentage(0.25))),
             )
-            .child(div().flex_1().min_w_0().truncate().child(if title.is_empty() {
-                t("views.session").to_string()
+            .child(
+                div().flex_1().min_w_0().truncate().when(titled, |el| el.text_color(theme::text())).child(if titled {
+                    heading
+                } else {
+                    back_label
+                }),
+            )
+            .into_any_element()
+    }
+
+    /// The group row a page key names, from the current list.
+    fn session_group_row(&self, key: &str) -> Option<SessionRow> {
+        let period = self.aliased_period().into_owned();
+        rules::list_rows(&period, &self.session_list_options()).into_iter().find(|r| r.key == key)
+    }
+
+    /// `renderSessionGroupDetail`
+    fn render_session_group(&mut self, open: &OpenSession, cx: &mut Context<Self>) -> AnyElement {
+        let Some(summary) = self.session_group_row(&open.key) else {
+            // The group left the list: back to Sessions.
+            self.sessions.open_session = None;
+            return self.render_sessions(cx);
+        };
+        let label =
+            if summary.name.is_empty() { t("sessions.backgroundReviews").to_string() } else { summary.name.clone() };
+        let head = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_between()
+            .gap(px(8.))
+            .text_size(theme::ts(12.))
+            .child(self.render_detail_back(label, String::new(), cx));
+        let mut body = div()
+            .id("session-detail")
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .gap(px(7.))
+            .overflow_y_scroll()
+            .mx(px(-6.))
+            .pt(px(5.))
+            .px(px(6.))
+            .text_size(theme::ts(12.));
+        let rows = summary.group_rows.clone();
+        if rows.is_empty() {
+            body = body.child(detail_note(t("detailEmpty").to_string()));
+        } else {
+            // `.session-group-overview`
+            let count = if summary.subagent_group {
+                t("dashboard.stat.totalTokens").to_string()
+            } else if summary.group_detail.is_empty() {
+                summary.detail.clone()
             } else {
-                title
-            }));
-        let head =
-            div().flex().flex_none().items_center().justify_between().gap(px(8.)).text_size(theme::ts(12.)).child(back);
+                summary.group_detail.clone()
+            };
+            body = body.child(
+                div()
+                    .flex()
+                    .items_baseline()
+                    .justify_between()
+                    .gap(px(8.))
+                    .pt(px(4.))
+                    .pb(px(6.))
+                    .text_size(theme::ts(10.))
+                    .text_color(theme::muted())
+                    .child(div().min_w_0().truncate().child(count))
+                    .child(div().flex_none().text_color(theme::text()).font_features(tabular_nums()).child(format!(
+                        "{} · {}",
+                        format::number(summary.value),
+                        format::cost_label(summary.cost, summary.unpriced)
+                    ))),
+            );
+            let max = rows.iter().map(|r| r.value).max().unwrap_or(0).max(1);
+            let named = summary.subagent_group || summary.session_group.as_deref() == Some("cursor-grok-bot");
+            let group_key = summary.key.clone();
+            let run = |this: &Self, i: usize, row: SessionRow, cx: &mut Context<Self>| {
+                this.render_session_row(i, group_run(row, &summary, named), max, Some((&group_key, named)), cx)
+            };
+            let heading = |text: String, first: bool| {
+                div()
+                    .mt(px(if first { 0. } else { 8. }))
+                    .mb(px(2.))
+                    .text_size(theme::ts(10.))
+                    .text_color(theme::muted())
+                    .child(text)
+            };
+            if summary.subagent_group {
+                let (main, children): (Vec<SessionRow>, Vec<SessionRow>) =
+                    rows.into_iter().partition(|r| r.group_role == Some("main"));
+                body = body.child(heading(t("sessions.mainSession").to_string(), true));
+                let mut index = 0;
+                for row in main {
+                    body = body.child(run(self, index, row, cx));
+                    index += 1;
+                }
+                if !children.is_empty() {
+                    body =
+                        body.child(heading(format!("{} · {}", t("sessions.subagent"), summary.subagent_count), false));
+                    for row in children {
+                        body = body.child(run(self, index, row, cx));
+                        index += 1;
+                    }
+                }
+            } else {
+                for (i, row) in rows.into_iter().enumerate() {
+                    body = body.child(run(self, i, row, cx));
+                }
+            }
+        }
+        div().flex_1().min_h_0().flex().flex_col().gap(px(8.)).child(head).child(body).into_any_element()
+    }
+
+    fn sessions_open_session(&self) -> Option<(&OpenSession, Option<&Session>)> {
+        let open = self.sessions.open_session.as_ref()?;
+        Some((open, self.current_period().sessions.get(&open.key)))
+    }
+
+    /// `renderSessionDetail`: the head, the session id and source, then the
+    /// transcript's exchanges (ghost rows while it is read).
+    fn render_session_detail(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let Some((open, session)) = self.sessions_open_session() else {
+            return div().into_any_element();
+        };
+        let open = open.clone();
+        let key = open.key.clone();
+        let (client, raw_id) = match session {
+            Some(s) => (s.client.clone(), s.session_id.clone()),
+            None => {
+                let (c, id) = key.split_once(':').unwrap_or(("", key.as_str()));
+                (c.to_string(), id.to_string())
+            }
+        };
+        let source = session.and_then(|s| s.meta.source_device.clone());
+        // `sessionDetailTitle`: a group run keeps its heading unless it
+        // follows the session.
+        let title = match (&open.heading, open.title_follows) {
+            (Some(heading), false) => heading.clone(),
+            _ if !SESSION_TITLES_ENABLED => String::new(),
+            _ => session.map(|s| rules::title_for_display(&s.client, &s.title)).unwrap_or_default(),
+        };
+        let back_label = match &open.return_to {
+            Some(group) => self
+                .session_group_row(group)
+                .map(|g| g.name)
+                .unwrap_or_else(|| t("sessions.backgroundReviews").to_string()),
+            None => t("views.session").to_string(),
+        };
+        // Reload when the period changed under an open page.
+        if self.sessions.detail.as_ref().is_none_or(|d| d.key != key || d.period != open.period) {
+            self.load_session_detail(&key, open.period, cx);
+        }
+        let load = self.sessions.detail.as_ref();
+        let loading = load.is_some_and(|l| l.loading);
+        let detail = load.and_then(|l| l.detail.clone());
+        let canonical = detail.as_ref().filter(|d| d.found).map(|d| d.canonical_session_id.clone()).unwrap_or_default();
+        let id_label = if client == "codex" && !canonical.is_empty() {
+            canonical
+        } else {
+            rules::detail_id_label(&client, &raw_id)
+        };
+        let copied = self.sessions.copied.as_deref() == Some(id_label.as_str());
+        let rows =
+            detail.as_ref().map(|d| detail_api::exchange_rows(d, self.sessions.detail_by_tokens)).unwrap_or_default();
+
+        let mut head = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_between()
+            .gap(px(8.))
+            .text_size(theme::ts(12.))
+            .child(self.render_detail_back(title, back_label, cx));
+        if !loading && detail.as_ref().is_some_and(|d| d.found && d.error.is_none()) && !rows.is_empty() {
+            // `.detail-sort`
+            head = head.child(
+                div()
+                    .id("session-detail-sort")
+                    .test_support()
+                    .flex_none()
+                    .px(px(8.))
+                    .py(px(2.))
+                    .my(px(-4.))
+                    .border_1()
+                    .border_color(alpha(theme::overlay_rgb(), 0.12))
+                    .rounded(px(8.))
+                    .text_size(theme::ts(11.))
+                    .text_color(theme::muted())
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.sessions.detail_by_tokens = !this.sessions.detail_by_tokens;
+                        cx.notify();
+                    }))
+                    .child(if self.sessions.detail_by_tokens {
+                        crate::i18n::t("sortMostTokens").to_string()
+                    } else {
+                        crate::i18n::t("sortNewest").to_string()
+                    }),
+            );
+        }
 
         let mut body = div()
             .id("session-detail")
@@ -614,7 +1248,6 @@ impl TokenMonitor {
             .min_h_0()
             .flex()
             .flex_col()
-            .gap(px(6.))
             .overflow_y_scroll()
             .text_size(theme::ts(12.));
         if !id_label.is_empty() {
@@ -647,84 +1280,338 @@ impl TokenMonitor {
                     ),
             );
         }
-        // `.detail-session-source`: everything we collect is this machine's.
-        body = body.child(
-            div()
-                .text_size(theme::ts(10.))
-                .text_color(theme::readable_muted())
-                .child(t("settings.sync.panel.thisDevice")),
-        );
+        // `.detail-session-source`: a remote device, this device, or unknown.
+        let local_id = self.local_device_id().unwrap_or_default();
+        if !local_id.is_empty() || source.is_some() {
+            let remote = rules::remote_session_device(source.as_ref(), &local_id);
+            let text = match (remote, &source) {
+                (Some(device), _) => device.name.clone(),
+                (None, Some(s)) if s.device_id == local_id => t("settings.sync.panel.thisDevice").to_string(),
+                (None, None) => t("settings.sync.panel.thisDevice").to_string(),
+                _ => t("session.sourceUnknown").to_string(),
+            };
+            body = body.child(div().text_size(theme::ts(10.)).text_color(theme::readable_muted()).child(text));
+        }
 
-        if session.is_none() || lines.is_empty() {
-            // `detailEmpty`
-            body = body
-                .child(div().py(px(16.)).px(px(4.)).text_center().text_color(theme::muted()).child(t("detailEmpty")));
+        if loading || detail.is_none() {
+            body = body.child(detail_ghosts());
+        } else if let Some(error) = detail.as_ref().and_then(|d| d.error) {
+            body = body.child(detail_note(
+                t(if error == "line-too-large" { "detailRecordTooLarge" } else { "detailReadFailed" }).to_string(),
+            ));
+        } else if detail.as_ref().is_some_and(|d| !d.found) {
+            body = body.child(detail_note(t("detailNotFound").to_string()));
+        } else if rows.is_empty() {
+            body = body.child(detail_note(t("detailEmpty").to_string()));
         } else {
-            let max = lines.iter().map(|l| l.tokens).max().unwrap_or(0);
-            let fill = theme::blue(); // `--blue`
-            for line in lines {
-                let fraction = rules::bar_fraction(line.tokens, max);
-                // `.detail-exchange`
-                body = body.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.))
-                        .py(px(6.))
-                        .border_b_1()
-                        .border_dashed()
-                        .border_color(theme::row_divider())
-                        .child(
-                            div()
-                                .flex()
-                                .items_start()
-                                .gap(px(8.))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .gap(px(2.))
-                                        .child(div().text_color(theme::text()).truncate().child(line.model))
-                                        .child(
-                                            div()
-                                                .text_size(theme::ts(10.))
-                                                .text_color(theme::muted())
-                                                .child(line.split),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .flex_none()
-                                        .items_end()
-                                        .font_features(tabular_nums())
-                                        .child(div().text_color(theme::text()).child(format::number(line.tokens)))
-                                        .child(
-                                            div()
-                                                .text_size(theme::ts(10.))
-                                                .text_color(theme::muted())
-                                                .child(line.cost_label),
-                                        ),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .w_full()
-                                .h(px(3.))
-                                .rounded(px(3.))
-                                .overflow_hidden()
-                                .bg(alpha(theme::sunken_rgb(), 0.46))
-                                .child(div().h_full().w(relative(fraction)).rounded(px(3.)).bg(fill)),
-                        ),
-                );
+            if detail.as_ref().is_some_and(|d| d.token_data_unavailable) {
+                body = body.child(detail_note(t("detailTokenDataUnavailable").to_string()));
+            }
+            let max = rows.iter().map(|r| r.value).max().unwrap_or(0).max(1);
+            for (i, row) in rows.into_iter().enumerate() {
+                let expanded = self.sessions.expanded.contains(&row.key);
+                body = body.child(self.render_exchange(i, row, max, expanded, cx));
             }
         }
 
         div().flex_1().min_h_0().flex().flex_col().gap(px(8.)).child(head).child(body).into_any_element()
     }
+
+    /// `exchangeNode`
+    fn render_exchange(
+        &self,
+        index: usize,
+        row: ExchangeRow,
+        max: u64,
+        expanded: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let key = row.key.clone();
+        let fraction = rules::bar_fraction(row.value, max);
+        let title = div()
+            .flex()
+            .min_w_0()
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .when(row.is_prompt, |el| {
+                el.child(div().flex_none().text_color(rgb(0xbda5f5)).child(t("roleYou").to_string()))
+                    .child(div().flex_none().text_color(theme::muted()).child(" › "))
+            })
+            .child(div().min_w_0().truncate().text_color(theme::text()).child(row.title.clone()));
+        let value =
+            if row.tokens_available { format::number(row.value) } else { t("detailTokenUnavailable").to_string() };
+        let cost = if row.tokens_available { format::cost_label(row.cost, 0) } else { String::new() };
+        div()
+            .id(SharedString::from(format!("session-exchange-{index}")))
+            .flex()
+            .flex_col()
+            .py(px(6.))
+            .border_b_1()
+            .border_dashed()
+            .border_color(theme::row_divider())
+            .child(
+                // `.detail-ex-head`
+                div()
+                    .id(SharedString::from(format!("session-exchange-head-{index}")))
+                    .test_support()
+                    .flex()
+                    .items_start()
+                    .gap(px(8.))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        if !this.sessions.expanded.remove(&key) {
+                            this.sessions.expanded.insert(key.clone());
+                        }
+                        cx.notify();
+                    }))
+                    .child(
+                        svg()
+                            .path(ui_icon("actions", "chevron-down"))
+                            .size(px(12.))
+                            .mt(px(2.))
+                            .flex_none()
+                            .text_color(theme::muted())
+                            .when(!expanded, |s| s.with_transformation(Transformation::rotate(percentage(0.75)))),
+                    )
+                    .child(
+                        div().flex().flex_col().flex_1().min_w_0().gap(px(2.)).child(title).child(
+                            div().text_size(theme::ts(10.)).text_color(theme::muted()).child(row.subtitle.clone()),
+                        ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_none()
+                            .items_end()
+                            .font_features(tabular_nums())
+                            .child(div().text_color(theme::text()).child(value))
+                            .child(div().text_size(theme::ts(10.)).text_color(theme::muted()).child(cost)),
+                    ),
+            )
+            .child(
+                div()
+                    .mt(px(4.))
+                    .ml(px(20.))
+                    .h(px(3.))
+                    .rounded(px(3.))
+                    .overflow_hidden()
+                    .bg(alpha(theme::sunken_rgb(), 0.46))
+                    .child(div().h_full().w(relative(fraction)).rounded(px(3.)).bg(theme::blue())),
+            )
+            .when(expanded, |el| {
+                // `.detail-turns`
+                el.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .mt(px(4.))
+                        .mb(px(4.))
+                        .ml(px(20.))
+                        .pl(px(12.))
+                        .border_l_2()
+                        .border_color(alpha(theme::overlay_rgb(), 0.08))
+                        .children(row.turns.into_iter().map(render_turn)),
+                )
+            })
+            .into_any_element()
+    }
+}
+
+/// `sessionGroupRunNode`'s member presentation.
+fn group_run(row: SessionRow, summary: &SessionRow, named: bool) -> SessionRow {
+    let title = if named {
+        row.name.clone()
+    } else {
+        let parts = [row.model_metadata_label(), rules::compact_time(row.sort_time, clock())];
+        let joined = parts.into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
+        if joined.is_empty() { t("sessions.backgroundReviews").to_string() } else { joined }
+    };
+    let mut member = SessionRow { name: title, ..row };
+    if summary.subagent_group {
+        member.subtitle = [member.client_label.clone(), member.model_metadata_label()]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" · ");
+        member.activity = member.activity_summary.clone();
+    }
+    member.kind = RowKind::Session;
+    member
+}
+
+/// `turnNode`
+fn render_turn(turn: TurnRow) -> AnyElement {
+    let tk = turn.tokens;
+    let cache = tk.cache_read + tk.cache_write;
+    let mut split = format!(
+        "in {} · out {} · cache {}",
+        format::number(tk.input),
+        format::number(tk.output),
+        format::number(cache)
+    );
+    if tk.reasoning > 0 {
+        split.push_str(&format!(" · reason {}", format::number(tk.reasoning)));
+    }
+    let available = turn.tokens_available;
+    div()
+        .flex()
+        .items_start()
+        .justify_between()
+        .gap(px(8.))
+        .py(px(4.))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .min_w_0()
+                .gap(px(1.))
+                .child(div().text_color(theme::muted()).child(format!("AI {}", turn.label)))
+                .child(div().text_size(theme::ts(10.)).text_color(theme::muted()).child(if available {
+                    split
+                } else {
+                    t("detailTokenUnavailable").to_string()
+                }))
+                .when(!turn.tools.is_empty(), |el| {
+                    el.child(
+                        div().text_size(theme::ts(10.)).text_color(theme::muted()).child(format!("⊢ {}", turn.tools)),
+                    )
+                }),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_none()
+                .items_end()
+                .font_features(tabular_nums())
+                .child(div().text_color(theme::text()).child(if available {
+                    format::number(turn.value)
+                } else {
+                    t("detailTokenUnavailable").to_string()
+                }))
+                .child(div().text_size(theme::ts(10.)).text_color(theme::muted()).child(if available {
+                    format::cost_label(turn.cost, 0)
+                } else {
+                    String::new()
+                })),
+        )
+        .into_any_element()
+}
+
+/// `.detail-note`
+fn detail_note(text: String) -> AnyElement {
+    div().py(px(16.)).px(px(4.)).text_center().text_color(theme::muted()).child(text).into_any_element()
+}
+
+/// `sessionDetailGhostNodes`: the loading line over ghost exchanges.
+fn detail_ghosts() -> AnyElement {
+    let bar = |w: f32, h: f32| div().w(px(w)).h(px(h)).rounded(px(3.)).bg(alpha(theme::line_rgb(), 0.10));
+    let mut list = div().flex().flex_col().mt(px(6.));
+    for _ in 0..DETAIL_GHOST_ROWS {
+        list = list.child(
+            div()
+                .flex()
+                .flex_col()
+                .py(px(6.))
+                .border_b_1()
+                .border_dashed()
+                .border_color(theme::row_divider())
+                .child(
+                    div()
+                        .flex()
+                        .items_start()
+                        .gap(px(8.))
+                        .child(div().size(px(12.)).flex_none().opacity(0.35))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .flex_1()
+                                .gap(px(6.))
+                                .py(px(2.))
+                                .child(bar(150., 9.))
+                                .child(bar(90., 7.)),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .items_end()
+                                .gap(px(6.))
+                                .py(px(2.))
+                                .child(bar(44., 9.))
+                                .child(bar(30., 7.)),
+                        ),
+                )
+                .child(div().mt(px(4.)).ml(px(20.)).h(px(3.)).rounded(px(3.)).bg(alpha(theme::line_rgb(), 0.06))),
+        );
+    }
+    div()
+        .flex()
+        .flex_col()
+        .child(div().py(px(8.)).text_size(theme::ts(11.)).text_color(theme::muted()).child(t("detailLoading")))
+        .child(list)
+        .into_any_element()
+}
+
+/// A demo conversation for `TOKEN_MONITOR_DEMO` (no transcripts exist):
+/// the session's tokens split over three prompts, each one reply per model.
+fn demo_detail(session: &Session) -> SessionDetail {
+    use detail_api::{Exchange, Tokens, Turn};
+    let last = session.last_active_ms.unwrap_or(0);
+    let iso = |ms: i64| {
+        chrono::DateTime::from_timestamp_millis(ms)
+            .map(|d| d.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+            .unwrap_or_default()
+    };
+    let prompts =
+        ["Plan the change and list the files it touches", "Implement it and run the tests", "Fix the failing test"];
+    let shares = [0.2, 0.5, 0.3];
+    let t = &session.totals;
+    let mut exchanges = Vec::new();
+    for (i, (prompt, share)) in prompts.iter().zip(shares).enumerate() {
+        let part = |v: u64| (v as f64 * share).round() as u64;
+        let tokens = Tokens::new(
+            part(t.tokens.saturating_sub(t.cache_read + t.cache_write + t.output)),
+            part(t.output),
+            part(t.cache_read),
+            part(t.cache_write),
+            0,
+        );
+        let at = iso(last - (prompts.len() - i) as i64 * 7 * 60_000);
+        let turns: Vec<Turn> = (0..(i + 2))
+            .map(|n| {
+                let div = (i + 2) as u64;
+                Turn {
+                    timestamp: at.clone(),
+                    tokens: Tokens::new(
+                        tokens.input / div,
+                        tokens.output / div,
+                        tokens.cache_read / div,
+                        tokens.cache_write / div,
+                        0,
+                    ),
+                    tokens_available: true,
+                    tools: if n == 0 { vec!["Read".into(), "Grep".into()] } else { vec!["Edit".into()] },
+                    cost: t.cost_usd * share / div as f64,
+                    ..Default::default()
+                }
+            })
+            .collect();
+        exchanges.push(Exchange {
+            prompt_preview: prompt.to_string(),
+            started_at: at.clone(),
+            ended_at: at,
+            turn_count: turns.len(),
+            tools: vec!["Read".into(), "Grep".into(), "Edit".into()],
+            tokens,
+            tokens_available: true,
+            cost: t.cost_usd * share,
+            turns,
+        });
+    }
+    SessionDetail { found: true, exchanges, ..Default::default() }
 }
 
 /// `updateRow`'s `.row-cost`: an unpriced remainder reads `+ ?`.
@@ -742,7 +1629,7 @@ impl TokenMonitor {
     }
 
     /// `#sessionSortToggle` + `#sessionSearchToggle` on the total cost row;
-    /// both hide while Session Details is open.
+    /// both hide while Session Details or a group page is open.
     pub(crate) fn sessions_total_actions(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         if self.sessions.open_session.is_some() {
             return None;
