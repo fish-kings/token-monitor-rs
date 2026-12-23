@@ -203,6 +203,10 @@ impl TokenMonitor {
                 .justify_center()
                 .text_size(theme::ts(10.))
                 .truncate()
+                // GPUI clips rectangularly: the pressed fill follows the capsule.
+                .when(crate::native::glass_chrome::active(), |el| {
+                    if mode == ShareBy::Tool { el.rounded_l(px(999.)) } else { el.rounded_r(px(999.)) }
+                })
                 .cursor_pointer()
                 .map(|el| {
                     if pressed {
@@ -231,6 +235,7 @@ impl TokenMonitor {
             .border_color(alpha(theme::line_rgb(), 0.18))
             .rounded(px(7.))
             .bg(alpha(theme::overlay_rgb(), theme::control_alpha()))
+            .map(|el| crate::native::glass_chrome::capsule(el, false))
             .child(option("project-breakdown-tools", t("views.tool"), ShareBy::Tool))
             .child(option("project-breakdown-models", t("views.model"), ShareBy::Model))
     }
