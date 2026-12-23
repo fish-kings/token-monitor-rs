@@ -1217,14 +1217,43 @@ impl Panel<'_> {
         let unit = t(if rate.burn { "edgeDock.rate.burnUnit" } else { "edgeDock.rate.speedUnit" });
         let state = self.state.clone();
         let toggle = self.state.clone();
-        // `.notch-rate-probe`: the widest compact readings reserve the
-        // value's width, so ordinary changes don't squeeze the tabs.
+        // `.notch-rate-probe` + `reserveStatus()`: the widest compact readings
+        // size an invisible copy of the reading; the live reading sits over it,
+        // right-aligned (`justify-content: flex-end`), so ordinary changes
+        // never squeeze the tabs.
         let probes = [0.01, 0.99, 999., 9999., 88888., 99999., 999999., 9999999., 99999999., 999999999.]
             .into_iter()
-            .map(|v| div().h(px(0.)).overflow_hidden().invisible().child(rate_text(v)));
+            .map(|v| div().h(px(0.)).overflow_hidden().child(rate_text(v)));
+        let reading = |value: AnyElement| {
+            div()
+                .flex()
+                .items_center()
+                .gap(self.px(6.))
+                .child(
+                    svg()
+                        .path(crate::assets::ui_icon("actions", "zap"))
+                        .size(self.px(12.))
+                        .flex_none()
+                        .text_color(if idle { ink.faint } else { ink.text }),
+                )
+                .child(value)
+                .child(div().child(unit.clone()))
+        };
+        let sizer = reading(div().flex().flex_col().children(probes).into_any_element()).invisible();
+        let live = reading(
+            div()
+                .text_color(if idle { ink.muted } else { ink.text })
+                .child(rate.rate.map_or("—".into(), rate_text))
+                .into_any_element(),
+        )
+        .absolute()
+        .top_0()
+        .bottom_0()
+        .right_0();
         div()
             .flex()
             .items_center()
+            .justify_end()
             .gap(self.px(10.))
             .text_size(self.px(11.))
             .text_color(ink.muted)
@@ -1234,31 +1263,12 @@ impl Panel<'_> {
                 div()
                     .id("notch-rate")
                     .test_support()
+                    .relative()
                     .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .gap(self.px(6.))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(move |_, _, cx| toggle.update(cx, |s, cx| s.toggle_rate_mode(cx)))
-                    .child(
-                        svg().path(crate::assets::ui_icon("actions", "zap")).size(self.px(12.)).text_color(if idle {
-                            ink.faint
-                        } else {
-                            ink.text
-                        }),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .child(
-                                div()
-                                    .text_color(if idle { ink.muted } else { ink.text })
-                                    .child(rate.rate.map_or("—".into(), rate_text)),
-                            )
-                            .children(probes),
-                    )
-                    .child(div().child(unit)),
+                    .child(sizer)
+                    .child(live),
             )
             .when(refresh, |el| {
                 el.child(div().w(px(1.)).h(self.px(12.)).bg(ink.rule())).child(

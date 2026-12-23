@@ -86,6 +86,20 @@ pub struct SessionArchiveHook {
     omp_root: PathBuf,
     /// `codexLocalSessionKeys`: sessions whose source keeps its own ledger.
     source_keys: Mutex<Option<SourceKeys>>,
+    /// `usageTransform` `lastUpdate` (for the diagnostic report).
+    last_update: Mutex<ArchiveUpdate>,
+}
+
+/// The last capture's outcome (`{ at, durationMs, failureCode }`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ArchiveUpdate {
+    /// Epoch ms of the last finished capture.
+    pub at: Option<i64>,
+    pub duration_ms: Option<u64>,
+    /// `archive-write-failed` after a failed capture.
+    pub failure_code: Option<&'static str>,
+    /// Captures that failed (`onCaptureFailure`), ever.
+    pub failures: u64,
 }
 
 type SourceKeys = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
@@ -108,6 +122,7 @@ impl SessionArchiveHook {
             cursor_events: crate::archive::CursorUsageEvents::new(crate::archive::CursorUsageEvents::default_dir()),
             omp_root: omp_root(),
             source_keys: Mutex::new(None),
+            last_update: Mutex::new(ArchiveUpdate::default()),
         }
     }
 
@@ -121,11 +136,29 @@ impl SessionArchiveHook {
             cursor_events: crate::archive::CursorUsageEvents::new(crate::archive::CursorUsageEvents::default_dir()),
             omp_root: omp_root(),
             source_keys: Mutex::new(None),
+            last_update: Mutex::new(ArchiveUpdate::default()),
         }
     }
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// `getArchiveState()`: (loaded, retained session count, last update).
+    pub fn archive_state(&self) -> (bool, Option<usize>, ArchiveUpdate) {
+        let update = lock(&self.last_update).clone();
+        match lock(&self.store).as_ref() {
+            Some(store) => (true, Some(store.archive().sessions.len()), update),
+            None => (false, None, update),
+        }
+    }
+
+    fn finish_capture(&self, started: std::time::Instant, failed: bool) {
+        let mut u = lock(&self.last_update);
+        u.at = Some(chrono::Utc::now().timestamp_millis());
+        u.duration_ms = Some(started.elapsed().as_millis() as u64);
+        u.failure_code = failed.then_some("archive-write-failed");
+        u.failures += u64::from(failed);
     }
 
     /// Sessions another ledger owns (the Codex Dots hook's session keys):
@@ -213,6 +246,7 @@ impl CollectorHook for SessionArchiveHook {
     fn after_scan(&self, tick: &TickInfo, summary: &mut UsageSummary) {
         let now = stamp_at(&tick.collected_at);
         let kind = if tick.kind == TickKind::Full { ScanKind::Full } else { ScanKind::Watch };
+        let started = std::time::Instant::now();
         self.with_store(|store| {
             let source_archived_keys =
                 lock(&self.source_keys).as_ref().map(|f| f().into_iter().collect()).unwrap_or_default();
@@ -223,9 +257,11 @@ impl CollectorHook for SessionArchiveHook {
             };
             if let Err(error) = store.capture(&record, &now) {
                 // A failed write must not publish a half-updated projection.
+                self.finish_capture(started, true);
                 log(&format!("session archive write failed: {error:#}"));
                 return;
             }
+            self.finish_capture(started, false);
             let full = (kind == ScanKind::Full).then_some(&summary.all_time);
             let forks = match store.link_legacy_rows(full, now.ms, &self.cursor_events, &self.omp_root) {
                 Ok(forks) => forks,

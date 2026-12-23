@@ -432,6 +432,8 @@ impl TokenMonitor {
             while let Ok(event) = events.recv().await {
                 let alive = this
                     .update(cx, |this, cx| {
+                        // M8d: the collector's diagnostic state + journal.
+                        crate::diagnostics::observe_collector(&event, this.settings.sync.hub_mode.id());
                         match event {
                             CollectorEvent::Preview { summary, full_scan_at } => {
                                 if !matches!(this.data, DataState::Loading) {

@@ -100,6 +100,8 @@ enum Command {
     Demand(String, bool),
     Started(u64, u64),
     Done(u64, ProbeOutcome),
+    /// `getDiagnostics()` for the diagnostic report.
+    Diagnostics(async_channel::Sender<crate::runtime::RuntimeDiagnostics>),
     Stop,
 }
 
@@ -183,6 +185,13 @@ impl LimitsService {
         let _ = self.tx.send(Command::Demand(owner.to_string(), demanded));
     }
 
+    /// `getDiagnostics()`: answered from the runtime thread.
+    pub fn diagnostics(&self) -> async_channel::Receiver<crate::runtime::RuntimeDiagnostics> {
+        let (tx, rx) = async_channel::bounded(1);
+        let _ = self.tx.send(Command::Diagnostics(tx));
+        rx
+    }
+
     pub fn stop(&self) {
         let _ = self.tx.send(Command::Stop);
     }
@@ -248,6 +257,9 @@ fn run(
             Ok(Command::Stop) | Err(RecvTimeoutError::Disconnected) => {
                 runtime.stop();
                 break;
+            }
+            Ok(Command::Diagnostics(reply)) => {
+                let _ = reply.try_send(runtime.diagnostics());
             }
             Ok(Command::Refresh(scope, reason, reply)) => {
                 let before = runtime.last_sequence();

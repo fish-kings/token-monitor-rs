@@ -489,15 +489,20 @@ impl TokenMonitor {
             SyncEvent::Stats(stats) => {
                 self.notify_sync_content_stats(&stats, cx);
                 self.sync.hub_stats = Some(stats);
+                crate::diagnostics::note_hub_stats();
                 self.recompose_sync_stats();
             }
             SyncEvent::Connected => {
+                let was = self.sync.stream_connected;
                 self.sync.stream_connected = true;
                 self.sync.stream_failure = None;
+                self.note_stream_status(was, true);
             }
             SyncEvent::Offline(failure) => {
+                let was = self.sync.stream_connected;
                 self.sync.stream_connected = false;
                 self.sync.stream_failure = Some(failure);
+                self.note_stream_status(was, false);
             }
             SyncEvent::Uploaded { ok, at } => {
                 self.sync.upload_failed = !ok;
@@ -522,6 +527,7 @@ impl TokenMonitor {
                 self.set_sync_content_context(content::context("host", &url, secret.as_deref(), &device), cx);
                 self.sync.runtime = Some(Runtime::Host { handle, listener, demo_path });
                 self.sync.hub_stats = Some(stats);
+                crate::diagnostics::note_hub_stats();
                 self.publish_local_device(false);
                 self.recompose_sync_stats();
             }
@@ -556,6 +562,7 @@ impl TokenMonitor {
                 self.sync.runtime = Some(Runtime::Icloud(*started));
                 if let Some(stats) = stats {
                     self.sync.hub_stats = Some(stats);
+                    crate::diagnostics::note_hub_stats();
                 }
                 self.publish_local_device(false);
             }
@@ -886,6 +893,7 @@ impl TokenMonitor {
         let mut stats = tm_sync::aggregate::aggregate_devices(&records, DEFAULT_STALE_AFTER_MS, now_ms());
         stats["staleAfterMs"] = json!(DEFAULT_STALE_AFTER_MS);
         self.sync.hub_stats = Some(stats);
+        crate::diagnostics::note_hub_stats();
     }
 
     /// A new collection or limits snapshot: refresh the local record, queue

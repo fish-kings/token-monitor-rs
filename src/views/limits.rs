@@ -514,7 +514,19 @@ impl TokenMonitor {
                                         this.limits.probing = probes.len();
                                         this.limits.refresh.probes = probes;
                                     }
-                                    RuntimeEvent::RetryScheduled { .. } => return,
+                                    // M8d: `limits-retry-scheduled` in the diagnostic journal.
+                                    RuntimeEvent::RetryScheduled { provider, .. } => {
+                                        crate::diagnostics::journal::record(
+                                            crate::diagnostics::journal::Event {
+                                                subsystem: "limits",
+                                                code: "limits-retry-scheduled",
+                                                provider: Some(&provider),
+                                                ..Default::default()
+                                            },
+                                            this.settings.sync.hub_mode.id(),
+                                        );
+                                        return;
+                                    }
                                 }
                             }
                         }
@@ -568,6 +580,11 @@ impl TokenMonitor {
     /// `#limitsPanel` (`renderLimits`): one row per provider in order; a
     /// provider with several accounts is a group of account rows; a provider
     /// still waiting for its first reading keeps its last row shape.
+    /// M8d: the runtime's `getDiagnostics()` (`None` without a runtime).
+    pub(crate) fn limits_diagnostics(&self) -> Option<async_channel::Receiver<tm_limits::runtime::RuntimeDiagnostics>> {
+        self.limits.service.as_ref().map(LimitsService::diagnostics)
+    }
+
     pub(crate) fn render_limits(&mut self, cx: &mut Context<Self>) -> AnyElement {
         if !self.settings.limits_enabled || self.settings.limit_providers.as_ref().is_some_and(|list| list.is_empty()) {
             return empty_message(t("settings.views.limitsUnavailable"));

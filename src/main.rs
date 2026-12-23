@@ -1,6 +1,7 @@
 mod app;
 mod assets;
 mod dashboard;
+mod diagnostics;
 mod discord_rpc;
 mod edge_dock;
 mod export;

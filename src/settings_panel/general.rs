@@ -48,6 +48,8 @@ impl TokenMonitor {
             .child(self.render_app_update_card(cx))
             // M8d: Integrations (`src/discord_rpc/`).
             .child(self.render_integrations_card(cx).mt(px(10.)))
+            // M8d: the About card's Diagnostics (`src/diagnostics/panel.rs`).
+            .child(self.render_diagnostics_card(cx).mt(px(10.)))
     }
 
     /// `#startupGroup`: disabled (with its "packaged builds" note) where no
