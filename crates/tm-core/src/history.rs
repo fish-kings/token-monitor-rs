@@ -16,6 +16,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+/// A History breakdown (`perClient` / `perModel`) in insertion order, like
+/// upstream's plain objects (the first contribution that names a client or
+/// model places it).
+pub type BucketMap = indexmap::IndexMap<String, Bucket>;
+
 use serde_json::{Map, Value};
 
 use crate::PeriodKind;
@@ -136,8 +141,8 @@ pub struct Day {
     /// `unclassifiedTokens`; `tokenComponentsAvailable` is `unclassified == 0`.
     pub unclassified: u64,
     pub active_time_ms: u64,
-    pub per_client: BTreeMap<String, Bucket>,
-    pub per_model: BTreeMap<String, Bucket>,
+    pub per_client: BucketMap,
+    pub per_model: BucketMap,
     /// 0–4 heatmap buckets against the window's max (`computeIntensities`).
     pub token_intensity: u8,
     pub cost_intensity: u8,
@@ -177,8 +182,8 @@ pub struct Month {
     pub cost: f64,
     pub unpriced: u64,
     pub active_time_ms: u64,
-    pub per_client: BTreeMap<String, Bucket>,
-    pub per_model: BTreeMap<String, Bucket>,
+    pub per_client: BucketMap,
+    pub per_model: BucketMap,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -422,7 +427,7 @@ fn apply_component_summary(summary: Option<&Value>, day: &Day) -> Option<Applied
     let summary = summary?.as_object()?;
     let exact = summary.get("tokenComponentsAvailable") == Some(&Value::Bool(true));
     let totals = component_values(Some(&Value::Object(summary.clone())), day.tokens, exact)?;
-    let map = |key: &str, buckets: &BTreeMap<String, Bucket>| -> Option<BTreeMap<String, Components>> {
+    let map = |key: &str, buckets: &BucketMap| -> Option<BTreeMap<String, Components>> {
         let source = summary.get(key).and_then(Value::as_object);
         buckets
             .iter()
@@ -931,6 +936,18 @@ mod tests {
     }
 
     #[test]
+    fn breakdowns_keep_contribution_order() {
+        let g = parse_graph(&json!({ "contributions": [{ "date": "2026-12-10", "clients": [
+            { "client": "zed", "modelId": "z-model", "tokens": { "input": 1 } },
+            { "client": "amp", "modelId": "a-model", "tokens": { "input": 1 } },
+            { "client": "zed", "modelId": "m-model", "tokens": { "input": 1 } }
+        ] }] }));
+        let d = &g.contributions[0];
+        assert_eq!(d.per_client.keys().collect::<Vec<_>>(), ["zed", "amp"]);
+        assert_eq!(d.per_model.keys().collect::<Vec<_>>(), ["z-model", "a-model", "m-model"]);
+    }
+
+    #[test]
     fn parses_graph_rows() {
         let g = parse_graph(&graph_fixture());
         assert_eq!(g.contributions.len(), 2);
@@ -1001,7 +1018,7 @@ mod tests {
     }
 
     fn day(date: &str, tokens: u64, active: u64) -> Day {
-        let mut per_model = BTreeMap::new();
+        let mut per_model = BucketMap::new();
         per_model.insert("m".to_string(), Bucket { tokens, ..Default::default() });
         Day {
             date: date.into(),

@@ -349,11 +349,11 @@ fn add_bucket(target: &mut Bucket, b: &Bucket) {
     target.unclassified += b.unclassified;
 }
 
-fn fold_buckets(map: &mut BTreeMap<String, Bucket>, r: &AliasResolver) {
+fn fold_buckets(map: &mut crate::history::BucketMap, r: &AliasResolver) {
     if !map.keys().any(|m| r.resolve(m) != *m) {
         return;
     }
-    let mut out: BTreeMap<String, Bucket> = BTreeMap::new();
+    let mut out = crate::history::BucketMap::new();
     for (m, b) in std::mem::take(map) {
         add_bucket(out.entry(r.resolve(&m)).or_default(), &b);
     }
@@ -361,7 +361,7 @@ fn fold_buckets(map: &mut BTreeMap<String, Bucket>, r: &AliasResolver) {
 }
 
 /// `favoriteModel` of grouped per-model totals (first max wins).
-fn grouped_leader<'a>(rows: impl Iterator<Item = &'a BTreeMap<String, Bucket>>) -> Option<String> {
+fn grouped_leader<'a>(rows: impl Iterator<Item = &'a crate::history::BucketMap>) -> Option<String> {
     let mut totals: BTreeMap<String, u64> = BTreeMap::new();
     for row in rows {
         for (m, b) in row {

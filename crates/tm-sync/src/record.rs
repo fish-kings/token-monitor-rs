@@ -175,7 +175,7 @@ fn history_bucket(bucket: &Bucket, client: bool, components: bool) -> Value {
     Value::Object(b)
 }
 
-fn history_buckets(map: &BTreeMap<String, Bucket>, client: bool, components: bool) -> Value {
+fn history_buckets(map: &tm_core::history::BucketMap, client: bool, components: bool) -> Value {
     Value::Object(map.iter().map(|(k, v)| (k.clone(), history_bucket(v, client, components))).collect())
 }
 

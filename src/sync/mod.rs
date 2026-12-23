@@ -28,6 +28,7 @@
 pub mod content;
 pub mod coordinator;
 pub mod demo;
+pub mod fixed_ranges;
 pub mod host;
 pub mod icloud;
 pub mod period;
@@ -145,6 +146,11 @@ enum SyncEvent {
     /// The iCloud record under the current id is visible; these former
     /// identities were tombstoned.
     RetiredPublished(Vec<String>),
+    /// Fixed ranges read for the stats identified by `key`.
+    FixedRanges {
+        key: String,
+        resolved: Box<fixed_ranges::Resolved>,
+    },
     /// A device removal finished (`deleteDeviceFromCurrentSync`).
     DeviceRemoved {
         id: String,
@@ -184,6 +190,12 @@ pub struct SyncState {
     pub host_secret: Option<Secret>,
     /// The latest local device record (uploaded / ingested).
     pub local_record: Option<Value>,
+    /// `publishRanges` memo for the hosted Hub.
+    host_ranges: Arc<fixed_ranges::HostRangePublisher>,
+    /// Remote fixed-range reads (`createFixedRangeReadCache`).
+    range_cache: Arc<Mutex<tm_sync::synced_fixed_period::FixedRangeReadCache>>,
+    /// The resolution in flight or applied: `(key, result)`.
+    range_resolution: Option<(String, Option<fixed_ranges::Resolved>)>,
     pub last_upload_at: Option<i64>,
     pub upload_failed: bool,
     pub save_error: Option<&'static str>,
@@ -314,7 +326,13 @@ impl TokenMonitor {
             client_status: (!self.client_status.is_empty()).then(|| serde_json::json!(self.client_status)),
             client_health: self.client_health.clone(),
         };
-        Some(tm_sync::record::device_record(&self.summary, &ctx))
+        let mut record = tm_sync::record::device_record(&self.summary, &ctx);
+        // `composeNativeRanges`: local only; payloads keep them off the wire.
+        if let Some((ranges, windows)) = fixed_ranges::native_ranges(&self.summary) {
+            record["nativeRanges"] = ranges;
+            record["nativeRangeWindows"] = windows;
+        }
+        Some(record)
     }
 
     /// (Re)start the runtime for the saved mode (`applyHubMode`).
@@ -436,6 +454,12 @@ impl TokenMonitor {
 
     fn handle_sync_event(&mut self, event: SyncEvent, cx: &mut Context<Self>) {
         match event {
+            SyncEvent::FixedRanges { key, resolved } => {
+                if self.sync.range_resolution.as_ref().is_some_and(|(k, _)| *k == key) {
+                    self.apply_fixed_ranges(&resolved);
+                    self.sync.range_resolution = Some((key, Some(*resolved)));
+                }
+            }
             SyncEvent::Stats(stats) => {
                 self.notify_sync_content_stats(&stats, cx);
                 self.sync.hub_stats = Some(stats);
@@ -861,14 +885,25 @@ impl TokenMonitor {
             Some(Runtime::Client { scheduler, .. }) => scheduler.enqueue(record, None, limits_only),
             Some(Runtime::Host { handle, .. }) => {
                 let handle = handle.clone();
-                let mut summary = record;
-                if let Some(sessions) = summary["allTime"].get_mut("sessions") {
-                    *sessions = json!({});
-                }
+                let summary = record;
+                let content = self.sync.content.clone();
+                let publisher = self.sync.host_ranges.clone();
                 let generation = self.sync.generation;
                 let sender = self.sync.sender.clone();
                 std::thread::spawn(move || {
-                    let ok = handle.ingest(&summary).is_ok();
+                    // `embeddedHubWorker.ingest`: the wire payload, then the
+                    // native ranges in-process (`publishRanges`).
+                    let (titles, title_generation) = content.map_or((false, None), |c| c.upload_permission());
+                    let options = tm_sync::payload::PayloadOptions {
+                        sync_session_titles: titles,
+                        session_title_sync_generation: title_generation,
+                        ..Default::default()
+                    };
+                    let payload = tm_sync::payload::sync_payload(&summary, &options);
+                    let ok = handle.ingest(&payload).is_ok();
+                    if ok {
+                        publisher.publish(&handle, &summary, titles, title_generation);
+                    }
                     if let Some(sender) = sender {
                         let _ = sender.send_blocking((generation, SyncEvent::Uploaded { ok, at: now_ms() }));
                     }
@@ -939,8 +974,68 @@ impl TokenMonitor {
         self.sync.limits = stats.get("limits").filter(|l| l.is_object()).map(LimitsSummary::from_value);
         let ranges = self.synced_history_ranges(&stats, now);
         self.sync.ranges = ranges.iter().map(|(k, rows)| (*k, coordinator::merged_fallback_period(rows))).collect();
-        self.sync.range_devices = ranges;
+        self.sync.range_devices = ranges.clone();
         self.sync.stats = Some(stats);
+        self.resolve_fixed_ranges(ranges, now);
+    }
+
+    /// `resolveSyncedPeriodForStats`: published fixed ranges (and paged
+    /// Today/Month sessions) replace the History fallback once read. Reads
+    /// run on a background thread; an unchanged key reuses the last result.
+    fn resolve_fixed_ranges(&mut self, fallback: BTreeMap<PeriodKind, Vec<Value>>, now: i64) {
+        let Some(stats) = self.sync.stats.as_ref() else { return };
+        let today = tm_collector::graph::local_today_key();
+        let local = self.sync.local_record.as_ref();
+        let Some(key) = fixed_ranges::resolution_key(stats, local, self.week_starts_on, &today) else {
+            self.sync.range_resolution = None;
+            return;
+        };
+        match &self.sync.range_resolution {
+            Some((k, Some(resolved))) if *k == key => {
+                let resolved = resolved.clone();
+                self.apply_fixed_ranges(&resolved);
+                return;
+            }
+            Some((k, None)) if *k == key => return,
+            _ => {}
+        }
+        let reader = match &self.sync.runtime {
+            Some(Runtime::Client { endpoint, .. }) => fixed_ranges::RangeReader::Client {
+                transport: tm_sync::client::default_transport(),
+                endpoint: endpoint.clone(),
+            },
+            Some(Runtime::Host { handle, .. }) => fixed_ranges::RangeReader::Host(handle.clone()),
+            Some(Runtime::Icloud(started)) => fixed_ranges::RangeReader::Icloud(started.runtime.clone()),
+            None => return,
+        };
+        let Some(sender) = self.sync.sender.clone() else { return };
+        self.sync.range_resolution = Some((key.clone(), None));
+        let (stats, local) = (stats.clone(), local.cloned());
+        let cache = self.sync.range_cache.clone();
+        let generation = self.sync.generation;
+        let week_starts_on = self.week_starts_on;
+        std::thread::spawn(move || {
+            let resolved =
+                fixed_ranges::resolve(&stats, local.as_ref(), &fallback, &reader, &cache, now, week_starts_on);
+            let _ = sender.send_blocking((generation, SyncEvent::FixedRanges { key, resolved: Box::new(resolved) }));
+        });
+    }
+
+    fn apply_fixed_ranges(&mut self, resolved: &fixed_ranges::Resolved) {
+        for (kind, (period, rows)) in &resolved.ranges {
+            self.sync.ranges.insert(*kind, period::period_from_json(period));
+            self.sync.range_devices.insert(*kind, rows.clone());
+        }
+        if let Some(summary) = self.sync.summary.as_mut() {
+            for (kind, paged) in &resolved.sessions {
+                let sessions = period::period_from_json(paged).sessions;
+                match kind {
+                    PeriodKind::Today => summary.today.sessions = sessions,
+                    PeriodKind::Month => summary.month.sessions = sessions,
+                    _ => {}
+                }
+            }
+        }
     }
 
     /// `rendererAllTimeSessions`: uploads carry no all-time session detail,

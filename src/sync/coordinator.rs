@@ -4,8 +4,6 @@
 //! synced range (Yesterday, This week, Last 7/30 days) derived from every
 //! device's History when no device published the range itself.
 
-use std::collections::BTreeMap;
-
 use serde_json::{Value, json};
 use tm_core::PeriodKind;
 use tm_core::history::{Bucket, Day, History};
@@ -118,7 +116,7 @@ fn bucket(value: &Value) -> Bucket {
     }
 }
 
-fn buckets(value: Option<&Value>) -> BTreeMap<String, Bucket> {
+fn buckets(value: Option<&Value>) -> tm_core::history::BucketMap {
     value.and_then(Value::as_object).into_iter().flatten().map(|(k, v)| (k.clone(), bucket(v))).collect()
 }
 
