@@ -363,6 +363,8 @@ pub fn period_to_json(p: &Period) -> Value {
         "totals": totals_to_json(&p.totals),
         "timedOutputTokens": p.timed_output_tokens,
         "timedDurationMs": p.timed_duration_ms,
+        "timedTokens": p.timed_tokens,
+        "modelThroughput": (!p.model_throughput_unknown).then(|| tm_core::usage::throughput_map_to_json(&p.model_throughput)),
         "clients": totals_map_to_json(&p.clients),
         "models": totals_map_to_json(&p.models),
         "clientModels": Value::Object(p.client_models.iter().map(|(k, m)| (k.clone(), totals_map_to_json(m))).collect()),
@@ -376,6 +378,10 @@ pub fn period_from_json(v: &Value) -> Option<Period> {
         totals: obj.get("totals").map(totals_from_json).unwrap_or_default(),
         timed_output_tokens: obj.get("timedOutputTokens").and_then(Value::as_u64).unwrap_or(0),
         timed_duration_ms: obj.get("timedDurationMs").and_then(Value::as_u64).unwrap_or(0),
+        timed_tokens: obj.get("timedTokens").and_then(Value::as_u64).unwrap_or(0),
+        model_throughput: tm_core::usage::throughput_map_from_json(obj.get("modelThroughput")),
+        // Anchors written before throughput attribution lack the map.
+        model_throughput_unknown: !obj.contains_key("modelThroughput"),
         clients: totals_map_from_json(obj.get("clients")),
         models: totals_map_from_json(obj.get("models")),
         client_models: obj

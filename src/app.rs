@@ -114,6 +114,8 @@ pub struct TokenMonitor {
     pub(crate) update_card: crate::updater::pill::CardState,
     /// `window.innerWidth` of the last frame (popover sizing).
     pub(crate) viewport_width: f32,
+    /// The in-window Dashboard (M8a, `src/dashboard/`).
+    pub(crate) dashboard: crate::dashboard::DashboardState,
 }
 
 /// `normalizePeriodTabOrder`: unique known ids, at least three (else the
@@ -214,6 +216,7 @@ impl TokenMonitor {
             screen_ui_suspended: false,
             update_card: Default::default(),
             viewport_width: 340.,
+            dashboard: crate::dashboard::DashboardState::default(),
         };
         this.sync_shell_settings();
         this.ensure_visible_period();
@@ -357,7 +360,12 @@ impl TokenMonitor {
         force_full_scan: bool,
         cx: &mut Context<Self>,
     ) -> (Task<()>, CollectorHandle, Option<Arc<SessionArchiveHook>>) {
-        let options = tm_collector::CollectOptions { native_ranges: true, week_starts_on, ..settings.collect.clone() };
+        let options = tm_collector::CollectOptions {
+            native_ranges: true,
+            week_starts_on,
+            daily_session_sync: crate::sync::daily_session_sync(&settings.sync),
+            ..settings.collect.clone()
+        };
         let data_dir = crate::settings::shared_data_dir();
         let mut config =
             RuntimeConfig::new(options.clone(), &settings.collection_mode, settings.collection_interval_ms)
@@ -1350,7 +1358,38 @@ impl TokenMonitor {
                             .when_some(view.milestone(), |el, m| {
                                 el.child(div().text_size(ts(9.)).opacity(0.6).child(m))
                             })
-                    })),
+                    }))
+                    // `.view-switcher-menu-separator` + the Dashboard launcher.
+                    .child(div().h(px(1.)).mx(px(6.)).my(px(4.)).bg(alpha(theme::line_rgb(), 0.12)))
+                    .child(
+                        div()
+                            .id("view-dashboard")
+                            .test_support()
+                            .h(px(28.))
+                            .px(px(8.))
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .rounded(px(7.))
+                            .map(crate::native::glass_chrome::menu_item)
+                            .text_size(ts(11.))
+                            .text_color(theme::muted())
+                            .cursor_pointer()
+                            .hover(|s| s.bg(alpha(theme::overlay_rgb(), 0.06)))
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                this.view_menu_open = false;
+                                this.open_dashboard(window, cx);
+                            }))
+                            .child(
+                                svg()
+                                    .path(ui_icon("actions", "external-link"))
+                                    .size(px(13.))
+                                    .flex_none()
+                                    .opacity(0.78)
+                                    .text_color(theme::muted()),
+                            )
+                            .child(div().flex_1().child(t("dashboard.menuLabel"))),
+                    ),
             ),
         )
     }
@@ -1379,6 +1418,12 @@ impl Render for TokenMonitor {
         // M7d: while collapsed, the main window is the floating bubble.
         if let Some(pill) = crate::floating_bubble::collapsed_root(cx) {
             return pill;
+        }
+        // M8a: the Dashboard renders in the main window.
+        if self.dashboard.open {
+            let dashboard = self.render_dashboard(window, cx);
+            crate::shell::end_rows_frame(window);
+            return dashboard;
         }
         let body: AnyElement =
             if self.settings_open { self.render_settings_panel(cx) } else { self.render_view_body(cx) };

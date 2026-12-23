@@ -228,6 +228,21 @@ impl TokenMonitor {
                     return;
                 }
                 let b = window.bounds();
+                // M8a: while the Dashboard fills the window, its size is
+                // `dashboardWindowBounds`.
+                if this.dashboard.open {
+                    let next = crate::settings::window::SavedBounds {
+                        x: Some(f64::from(b.origin.x)),
+                        y: Some(f64::from(b.origin.y)),
+                        width: f64::from(b.size.width),
+                        height: f64::from(b.size.height),
+                    };
+                    if this.settings.dashboard.window_bounds != Some(next) {
+                        this.settings.dashboard.window_bounds = Some(next);
+                        this.save_settings();
+                    }
+                    return;
+                }
                 let prev = this.settings.window.window_bounds;
                 let (width, height) = (f64::from(b.size.width), f64::from(b.size.height));
                 let next = if this.settings.window.tray_mode {
@@ -400,8 +415,12 @@ impl TokenMonitor {
                 }
                 self.show_main_window(window, cx);
             }
-            // The Dashboard renders in the main window (M8).
-            TrayEvent::OpenDashboard => self.show_main_window(window, cx),
+            // `openDashboardFromTray`: the Dashboard renders in the main window (M8a).
+            TrayEvent::OpenDashboard => {
+                if !self.screen_ui_suspended {
+                    self.open_dashboard(window, cx);
+                }
+            }
             TrayEvent::SetTrayContent(value) => {
                 self.settings.window.tray_content = crate::settings::window::normalize_tray_content(&value).into();
                 self.window_settings_changed(window, cx);

@@ -180,6 +180,12 @@ fn window_rank(provider: &str, window: &LimitWindow) -> usize {
 impl TokenMonitor {
     /// `homeLimitRows`: accounts sorted by their lowest remaining share.
     fn home_limit_rows(&self, now: i64, compact: bool) -> Vec<AccountRow> {
+        self.limit_account_rows(now, compact, ACCOUNT_LIMIT, "")
+    }
+
+    /// `homeLimitRows`, or the Dashboard's quota list (M8a: every account,
+    /// least remaining first unless `dashboardQuotaProviderOrder` sets one).
+    fn limit_account_rows(&self, now: i64, compact: bool, limit: usize, order: &str) -> Vec<AccountRow> {
         let icons = self.settings.show_tool_icons;
         let used = self.settings.show_limit_used;
         let ordered = ordered_limit_providers(self.displayed_limits(), self.settings.limit_providers.as_deref());
@@ -249,8 +255,14 @@ impl TokenMonitor {
                 ));
             }
         }
-        rows.sort_by(|(ia, a), (ib, b)| a.lowest.total_cmp(&b.lowest).then(ia.cmp(ib)));
-        rows.into_iter().take(ACCOUNT_LIMIT).map(|(_, row)| row).collect()
+        let custom: Vec<&str> = order.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
+        if custom.is_empty() {
+            rows.sort_by(|(ia, a), (ib, b)| a.lowest.total_cmp(&b.lowest).then(ia.cmp(ib)));
+        } else {
+            let rank = |p: &str| custom.iter().position(|c| *c == p).unwrap_or(usize::MAX);
+            rows.sort_by(|(ia, a), (ib, b)| rank(a.provider).cmp(&rank(b.provider)).then(ia.cmp(ib)));
+        }
+        rows.into_iter().take(limit).map(|(_, row)| row).collect()
     }
 
     /// `renderHomeLimitModule`: the rows layout, or a classic one
@@ -271,8 +283,23 @@ impl TokenMonitor {
             let body = classic_limits_body(rows, icons, mode == "bars", used, self.limits.prefs.show_home_limit_bars);
             return self.home_module_shell("limits", "home.limits", View::Limits, heading, body, cx);
         }
-        let count = rows.len();
         let highlight = self.limits.prefs.show_home_limit_bars;
+        let body = self.limit_rows_body(rows, highlight, cx);
+        self.home_module_shell("limits", "home.limits", View::Limits, heading, body, cx)
+    }
+
+    /// The Dashboard's Limits card body (`renderQuotas`, which draws Home's
+    /// `.home-module-limits` rows): `None` when no account has a reading.
+    pub(crate) fn dashboard_limits_body(&self, highlight: bool, order: &str, cx: &mut Context<Self>) -> Option<Div> {
+        let rows = self.limit_account_rows(now_ms(), false, usize::MAX, order);
+        (!rows.is_empty()).then(|| self.limit_rows_body(rows, highlight, cx))
+    }
+
+    /// The `rows` layout's accounts and window lines.
+    fn limit_rows_body(&self, rows: Vec<AccountRow>, highlight: bool, cx: &mut Context<Self>) -> Div {
+        let icons = self.settings.show_tool_icons;
+        let used = self.settings.show_limit_used;
+        let count = rows.len();
         let mut motion = self.limits.home_motion.borrow_mut();
         motion.begin();
         let mut rolls = self.limits.home_rolls.borrow_mut();
@@ -312,7 +339,7 @@ impl TokenMonitor {
         drop(motion);
         drop(rolls);
         self.schedule_home_limit_frames(animating, cx);
-        self.home_module_shell("limits", "home.limits", View::Limits, heading, body, cx)
+        body
     }
 }
 
@@ -331,7 +358,7 @@ impl TokenMonitor {
             cx.background_executor().timer(std::time::Duration::from_millis(16)).await;
             let _ = this.update(cx, |this, cx| {
                 *this.limits.home_frame_task.borrow_mut() = None;
-                if this.view == View::Home {
+                if this.view == View::Home || this.dashboard.open {
                     cx.notify();
                 }
             });

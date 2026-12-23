@@ -402,7 +402,13 @@ impl AppearanceSettings {
     /// the Windows backdrop.
     fn sync_native_material(&self, scheme: Scheme, window: &mut Window) -> NativeMaterialState {
         #[allow(unused_mut)]
-        let mut state = glass::sync_window_material(window, &self.material_options(scheme));
+        // M8a: while the Dashboard fills the main window, its backdrop
+        // (`dashboardMaterialSettings`) replaces the widget's.
+        let dashboard = crate::dashboard::material_source(self);
+        let source = dashboard.as_ref().unwrap_or(self);
+        let mut options = source.material_options(scheme);
+        options.opaque = dashboard.is_some() && crate::dashboard::backdrop_solid();
+        let mut state = glass::sync_window_material(window, &options);
         // Driver builds: `TOKEN_MONITOR_FORCE_LIQUID_GLASS=1` publishes a Liquid
         // Glass material where AppKit has none (macOS < 26), so the chrome
         // restyle over it can be verified; the native glass layer is not drawn.
@@ -415,7 +421,7 @@ impl AppearanceSettings {
             state.liquid_glass_supported = true;
         }
         #[cfg(windows)]
-        if let Some(applied) = glass::sync_windows_backdrop(window, self.system_glass, &self.windows_backdrop) {
+        if let Some(applied) = glass::sync_windows_backdrop(window, source.system_glass, &source.windows_backdrop) {
             *windows_backdrop_cell().write().unwrap() =
                 (if applied.fallback { glass::WINDOWS_BACKDROP_ACRYLIC } else { applied.mode }, applied.fallback);
         }

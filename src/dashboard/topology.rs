@@ -1,0 +1,781 @@
+//! Live Neural Flow: devices → workspaces → sessions (`buildTopologyGraph`
+//! in `dashboardModel.js`, `renderTopology` / `layoutTopologyLinks` in
+//! `dashboard.js`, the travelling light of `topologyBeams.js`).
+//!
+//! The columns are laid out here rather than measured from the DOM: each
+//! card has a fixed height (`.topo-node` padding, title, sub line and mini
+//! bar), so the ports the rails join are known before paint.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use gpui_kit::prelude::*;
+use gpui_kit::*;
+use tm_core::session_live::ActivityState;
+
+use super::ui;
+use super::work::Overview;
+use super::{Drawer, Tip, compact, cost};
+use crate::app::TokenMonitor;
+use crate::i18n::t;
+use crate::theme::{self, alpha, ts};
+use crate::ui::tabular_nums;
+
+/// `--topo-dur`
+const FLOW_MS: f32 = 2900.;
+/// `TOPOLOGY_HOP_DELAY`
+const HOP_DELAY: [f32; 2] = [0.16, 0.62];
+/// `TRAVEL_END` / `BEAM_END` (`topologyBeams.js`).
+const TRAVEL_END: f32 = 0.22;
+const BEAM_END: f32 = 0.25;
+/// Card heights: `.topo-node` (8px padding, border, title, 4px gaps, sub,
+/// mini bar) and the endpoint card (no bar).
+const NODE_H: f32 = 57.;
+const END_H: f32 = 50.;
+const NODE_GAP: f32 = 8.;
+const HEAD_H: f32 = 18.;
+const COL_MAX: f32 = 292.;
+
+#[derive(Debug, Clone)]
+struct DeviceNode {
+    id: String,
+    name: String,
+    icon: &'static str,
+    tokens: u64,
+    share: f64,
+    active: usize,
+    stale: bool,
+    sub: String,
+    tool_colors: Vec<Rgba>,
+}
+
+#[derive(Debug, Clone)]
+struct HubNode {
+    id: String,
+    name: String,
+    general: bool,
+    tokens: u64,
+    cost: f64,
+    unpriced: u64,
+    active: usize,
+    marks: Vec<(String, Option<f64>)>,
+    tool_colors: Vec<Rgba>,
+    key: String,
+}
+
+#[derive(Debug, Clone)]
+struct EndNode {
+    id: String,
+    hub: String,
+    title: String,
+    client: String,
+    state: ActivityState,
+    tokens: u64,
+    cost: f64,
+    unpriced: u64,
+    sub: String,
+    context: Option<u32>,
+}
+
+#[derive(Debug, Clone)]
+struct Edge {
+    from: usize,
+    to: usize,
+    hop: usize,
+    active: bool,
+    color: Rgba,
+    share: f32,
+}
+
+#[derive(Debug, Clone, Default)]
+struct Graph {
+    devices: Vec<DeviceNode>,
+    hubs: Vec<HubNode>,
+    ends: Vec<EndNode>,
+    edges: Vec<Edge>,
+}
+
+fn live(state: ActivityState) -> bool {
+    matches!(state, ActivityState::Running | ActivityState::Waiting)
+}
+
+/// `buildTopologyGraph(overview)` in session mode.
+fn build_graph(o: &Overview, local_id: &str) -> Graph {
+    let mut machines = o.machines.clone();
+    machines.sort_by(|a, b| {
+        b.active_sessions.cmp(&a.active_sessions).then(b.tokens.cmp(&a.tokens)).then_with(|| a.name.cmp(&b.name))
+    });
+    let mut devices: Vec<DeviceNode> = machines
+        .iter()
+        .take(32)
+        .map(|m| DeviceNode {
+            id: m.device_id.clone(),
+            name: m.name.clone(),
+            icon: m.kind.icon_path(),
+            tokens: m.tokens,
+            share: if o.fleet_mode { m.share } else { 1. },
+            active: m.active_sessions,
+            stale: m.stale,
+            sub: String::new(),
+            tool_colors: Vec::new(),
+        })
+        .collect();
+    if devices.is_empty() && (o.tokens > 0 || !o.sessions.is_empty()) {
+        devices.push(DeviceNode {
+            id: "local".into(),
+            name: "Local".into(),
+            icon: tm_core::device::DeviceKind::Desktop.icon_path(),
+            tokens: o.tokens,
+            share: 1.,
+            active: o.sessions.iter().filter(|s| live(s.activity_state)).count(),
+            stale: false,
+            sub: String::new(),
+            tool_colors: Vec::new(),
+        });
+    }
+    if devices.is_empty() {
+        return Graph::default();
+    }
+    // `deviceCardProject`: the latest session's workspace.
+    for d in devices.iter_mut() {
+        d.sub = o.workspaces.first().map(|w| w.name.clone()).unwrap_or_default();
+    }
+    let single_local = devices.len() == 1;
+    let ids: Vec<String> = devices.iter().map(|d| d.id.clone()).collect();
+    let device_of = |source: Option<&tm_core::sessions::SourceDevice>| -> Option<usize> {
+        match source {
+            Some(d) if d.ambiguous => None,
+            Some(d) => ids.iter().position(|x| *x == d.device_id),
+            None if single_local => Some(0),
+            None => ids.iter().position(|x| x == local_id),
+        }
+    };
+
+    // Hubs ranked by live activity, then volume.
+    let ws_by_key: BTreeMap<&str, &super::work::Workspace> = o.workspaces.iter().map(|w| (w.key.as_str(), w)).collect();
+    let mut hubs: BTreeMap<String, HubNode> = BTreeMap::new();
+    let mut session_tokens: BTreeMap<String, u64> = BTreeMap::new();
+    let mut link_colors: BTreeMap<(usize, String), BTreeSet<u32>> = BTreeMap::new();
+    let mut link_tokens: BTreeMap<(usize, String), u64> = BTreeMap::new();
+    let mut device_tools: BTreeMap<usize, BTreeMap<String, usize>> = BTreeMap::new();
+    let to_hex = |c: Rgba| ((c.r * 255.) as u32) << 16 | ((c.g * 255.) as u32) << 8 | (c.b * 255.) as u32;
+    for s in &o.sessions {
+        let members: Vec<&tm_core::sessions::SessionRow> =
+            if s.group_rows.is_empty() { vec![s] } else { s.group_rows.iter().collect() };
+        let mut counted = BTreeSet::new();
+        for m in members {
+            let key = tm_core::projects::canonical_project_key(&m.project_label);
+            if key.is_empty() {
+                continue;
+            }
+            let hub_id = format!("ws:{key}");
+            let ws = ws_by_key.get(key.as_str());
+            let hub = hubs.entry(hub_id.clone()).or_insert_with(|| HubNode {
+                id: hub_id.clone(),
+                name: ws.map(|w| w.name.clone()).unwrap_or_else(|| m.project_label.trim().to_string()),
+                general: false,
+                tokens: ws.map(|w| w.tokens).unwrap_or(0),
+                cost: ws.map(|w| w.cost).unwrap_or(0.),
+                unpriced: ws.map(|w| w.unpriced).unwrap_or(0),
+                active: 0,
+                marks: ws.map(|w| w.marks.clone()).unwrap_or_default(),
+                tool_colors: Vec::new(),
+                key: key.clone(),
+            });
+            *session_tokens.entry(hub_id.clone()).or_default() += m.value;
+            if ws.is_none() {
+                hub.tokens += m.value;
+                hub.cost += m.cost;
+                hub.unpriced += m.unpriced;
+            }
+            let dev = device_of(m.source_device.as_ref());
+            if let Some(d) = dev {
+                *link_tokens.entry((d, hub_id.clone())).or_default() += m.value;
+            }
+            if live(m.activity_state) {
+                let color = ui::display_color(ui::client_color(super::model::canonical_client(&m.client)));
+                if !hub.tool_colors.contains(&color) {
+                    hub.tool_colors.push(color);
+                }
+                if let Some(d) = dev {
+                    link_colors.entry((d, hub_id.clone())).or_default().insert(to_hex(color));
+                    *device_tools.entry(d).or_default().entry(m.client.clone()).or_default() += 1;
+                }
+                if counted.insert(hub_id.clone()) {
+                    hub.active += 1;
+                }
+            }
+        }
+    }
+    for ws in &o.workspaces {
+        let id = format!("ws:{}", ws.key);
+        hubs.entry(id.clone()).or_insert_with(|| HubNode {
+            id,
+            name: ws.name.clone(),
+            general: ws.name.trim().is_empty(),
+            tokens: ws.tokens,
+            cost: ws.cost,
+            unpriced: ws.unpriced,
+            active: 0,
+            marks: ws.marks.clone(),
+            tool_colors: Vec::new(),
+            key: ws.key.clone(),
+        });
+    }
+    let mut hubs: Vec<HubNode> = hubs.into_values().collect();
+    hubs.sort_by(|a, b| {
+        b.active
+            .cmp(&a.active)
+            .then(b.tokens.cmp(&a.tokens))
+            .then(session_tokens.get(&b.id).cmp(&session_tokens.get(&a.id)))
+    });
+    hubs.truncate(32);
+    for (i, d) in devices.iter_mut().enumerate() {
+        let mut tools: Vec<(String, usize)> = device_tools.remove(&i).unwrap_or_default().into_iter().collect();
+        tools.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        d.tool_colors = tools.iter().map(|(c, _)| ui::display_color(ui::client_color(c))).take(3).collect();
+    }
+
+    let ends: Vec<EndNode> = o
+        .sessions
+        .iter()
+        .filter_map(|s| {
+            let key = tm_core::projects::canonical_project_key(&s.project_label);
+            let hub = format!("ws:{key}");
+            let visible = !key.is_empty() && hubs.iter().any(|h| h.id == hub);
+            (key.is_empty() || visible).then(|| EndNode {
+                id: s.key.clone(),
+                hub: if visible { hub } else { String::new() },
+                title: s.name.clone(),
+                client: s.client.clone(),
+                state: s.activity_state,
+                tokens: s.value,
+                cost: s.cost,
+                unpriced: s.unpriced,
+                sub: {
+                    let model = if s.model_label.is_empty() {
+                        s.latest_model.clone().unwrap_or_default()
+                    } else {
+                        s.model_label.clone()
+                    };
+                    [model, s.shown_effort().unwrap_or_default().to_string()]
+                        .into_iter()
+                        .filter(|p| !p.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(" · ")
+                },
+                context: s.context.as_ref().map(|c| c.percent_used),
+            })
+        })
+        .take(40)
+        .collect();
+
+    let mut edges = Vec::new();
+    for ((d, hub_id), tokens) in &link_tokens {
+        let Some(h) = hubs.iter().position(|h| &h.id == hub_id) else { continue };
+        let colors = link_colors.get(&(*d, hub_id.clone()));
+        let active = colors.is_some();
+        let color = colors
+            .and_then(|c| c.iter().next())
+            .map(|hex| rgb(*hex))
+            .unwrap_or_else(|| hubs[h].tool_colors.first().copied().unwrap_or(theme::accent()));
+        let dev_tokens = devices[*d].tokens.max(1);
+        edges.push(Edge {
+            from: *d,
+            to: h,
+            hop: 1,
+            active,
+            color,
+            share: (*tokens as f32 / dev_tokens as f32).min(1.),
+        });
+    }
+    for (i, e) in ends.iter().enumerate() {
+        let Some(h) = hubs.iter().position(|h| h.id == e.hub) else { continue };
+        let hub_tokens = hubs[h].tokens.max(1);
+        edges.push(Edge {
+            from: h,
+            to: i,
+            hop: 2,
+            active: live(e.state),
+            color: ui::display_color(ui::client_color(&e.client)),
+            share: (e.tokens as f32 / hub_tokens as f32).min(1.),
+        });
+    }
+    Graph { devices, hubs, ends, edges }
+}
+
+/// A rail: curve, colour, width, live, hop, dimmed, phase offset.
+type Link = ([(f32, f32); 4], Rgba, f32, bool, usize, bool, f32);
+
+/// Column geometry: x, width of each column and the node tops.
+struct Layout {
+    cols: [(f32, f32); 3],
+    tops: [Vec<f32>; 3],
+    height: f32,
+}
+
+fn layout(width: f32, viewport: f32, counts: [usize; 3]) -> Layout {
+    // `column-gap: clamp(32px, 4.2vw, 60px)`; `0.95fr 0.98fr 1.18fr`.
+    let gap = (viewport * 0.042).clamp(32., 60.);
+    let inner = (width - 2. * gap).max(0.);
+    let fr = [0.95, 0.98, 1.18];
+    let total: f32 = fr.iter().sum();
+    let w: Vec<f32> = fr.iter().map(|f| inner * f / total).collect();
+    let cols = [(0., w[0]), (w[0] + gap, w[1]), (w[0] + w[1] + 2. * gap, w[2])];
+    let heights = [NODE_H, NODE_H, END_H];
+    let mut col_h = [0f32; 3];
+    let mut fitted = [0usize; 3];
+    for i in 0..3 {
+        // `.dash-topo-col-scroll { max-height: 292px }`: cards past it are
+        // scrolled off; here they are not drawn.
+        let mut h = 0.;
+        let mut n = 0;
+        while n < counts[i] {
+            let next = h + if n > 0 { NODE_GAP } else { 0. } + heights[i];
+            if next > COL_MAX - 12. && n > 0 {
+                break;
+            }
+            h = next;
+            n += 1;
+        }
+        col_h[i] = h + 12.;
+        fitted[i] = n;
+    }
+    let height = col_h.iter().copied().fold(214f32, f32::max) + HEAD_H;
+    let tops = std::array::from_fn(|i| {
+        let start = HEAD_H + ((height - HEAD_H) - col_h[i]) / 2. + 6.;
+        (0..fitted[i]).map(|n| start + n as f32 * (heights[i] + NODE_GAP)).collect()
+    });
+    Layout { cols, tops, height }
+}
+
+/// A point on the cubic link at `t`.
+fn bezier(p: [(f32, f32); 4], t: f32) -> (f32, f32) {
+    let u = 1. - t;
+    let a = u * u * u;
+    let b = 3. * u * u * t;
+    let c = 3. * u * t * t;
+    let d = t * t * t;
+    (a * p[0].0 + b * p[1].0 + c * p[2].0 + d * p[3].0, a * p[0].1 + b * p[1].1 + c * p[2].1 + d * p[3].1)
+}
+
+impl TokenMonitor {
+    /// `#dashTopology`
+    pub(super) fn render_dashboard_topology(
+        &mut self,
+        o: &Overview,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let local = self.local_device_id().unwrap_or_default();
+        let graph = build_graph(o, &local);
+        let width = self.dashboard.topology_width.get().max(400.);
+        let l = layout(width, self.viewport_width, [graph.devices.len(), graph.hubs.len(), graph.ends.len()]);
+        let icons = self.settings.show_tool_icons;
+        let reduced = theme::reduce_motion();
+        let stagger = self.settings.dashboard.flow_mode == "stagger";
+        let tooltips = self.settings.dashboard.show_flow_tooltips;
+        let focus = self.dashboard.topology_focus.clone();
+        let any_active = graph.edges.iter().any(|e| e.active);
+        let elapsed = self.dashboard.flow_epoch.elapsed().as_millis() as f32;
+        if any_active && !reduced {
+            // Keep the light moving (`requestAnimationFrame`).
+            super::request_frame(cx);
+        }
+
+        // Related nodes for the hover focus (`topologyLineage`).
+        let related: Option<BTreeSet<String>> = focus.as_ref().map(|f| {
+            let mut set: BTreeSet<String> = [f.clone()].into();
+            for e in &graph.edges {
+                let (a, b) = if e.hop == 1 {
+                    (format!("device:{}", graph.devices[e.from].id), format!("hub:{}", graph.hubs[e.to].id))
+                } else {
+                    (format!("hub:{}", graph.hubs[e.from].id), format!("endpoint:{}", graph.ends[e.to].id))
+                };
+                if &a == f || &b == f {
+                    set.insert(a);
+                    set.insert(b);
+                }
+            }
+            set
+        });
+
+        // Ports: device out (right edge), hub in/out, endpoint in.
+        let port = |col: usize, idx: usize, out: bool| -> Option<(f32, f32)> {
+            let top = *l.tops[col].get(idx)?;
+            let h = if col == 2 { END_H } else { NODE_H };
+            let (x, w) = l.cols[col];
+            Some((if out { x + w } else { x }, top + h / 2.))
+        };
+        let mut links: Vec<Link> = Vec::new();
+        // `assignTopologyFlowPhases`: staggered mode offsets each workspace's
+        // connected path so separate workflows do not pulse in unison.
+        let hub_count = graph.hubs.len().max(1) as f32;
+        for e in &graph.edges {
+            let (p1, p2, keys) = if e.hop == 1 {
+                (
+                    port(0, e.from, true),
+                    port(1, e.to, false),
+                    (format!("device:{}", graph.devices[e.from].id), format!("hub:{}", graph.hubs[e.to].id)),
+                )
+            } else {
+                (
+                    port(1, e.from, true),
+                    port(2, e.to, false),
+                    (format!("hub:{}", graph.hubs[e.from].id), format!("endpoint:{}", graph.ends[e.to].id)),
+                )
+            };
+            let (Some(p1), Some(p2)) = (p1, p2) else { continue };
+            let dx = ((p2.0 - p1.0) * 0.48).max(24.);
+            let curve = [p1, (p1.0 + dx, p1.1), (p2.0 - dx, p2.1), p2];
+            let dimmed = related.as_ref().is_some_and(|r| !(r.contains(&keys.0) && r.contains(&keys.1)));
+            let hub = if e.hop == 1 { e.to } else { e.from };
+            let phase = if stagger { hub as f32 / hub_count } else { 0. };
+            links.push((curve, e.color, 1.15 + e.share.clamp(0., 1.) * 0.85, e.active, e.hop, dimmed, phase));
+        }
+        let width_cell = self.dashboard.topology_width.clone();
+        let rails = canvas(
+            move |bounds, _, _| {
+                width_cell.set(f32::from(bounds.size.width));
+            },
+            move |bounds, _, window, _| {
+                let o = bounds.origin;
+                let at = |p: (f32, f32)| point(o.x + px(p.0), o.y + px(p.1));
+                for (curve, color, sw, active, hop, dimmed, offset) in &links {
+                    let mut b = PathBuilder::stroke(px(*sw));
+                    b.move_to(at(curve[0]));
+                    b.cubic_bezier_to(at(curve[3]), at(curve[1]), at(curve[2]));
+                    let mut c = *color;
+                    c.a = if *dimmed {
+                        0.06
+                    } else if *active {
+                        0.22
+                    } else {
+                        0.17
+                    };
+                    if let Ok(path) = b.build() {
+                        window.paint_path(path, c);
+                    }
+                    if !*active || reduced || *dimmed {
+                        continue;
+                    }
+                    // `topologyBeams.js`: a pulse travels the rail in the first
+                    // `TRAVEL_END` of the cycle, offset by its hop.
+                    let phase = (elapsed / FLOW_MS - HOP_DELAY[hop - 1] - offset).rem_euclid(1.);
+                    if phase > BEAM_END {
+                        continue;
+                    }
+                    let head = (phase / TRAVEL_END).min(1.);
+                    let fade =
+                        if phase > TRAVEL_END { 1. - (phase - TRAVEL_END) / (BEAM_END - TRAVEL_END) } else { 1. };
+                    let tail = (head - 0.28).max(0.);
+                    let steps = 14;
+                    for i in 0..steps {
+                        let t0 = tail + (head - tail) * i as f32 / steps as f32;
+                        let t1 = tail + (head - tail) * (i + 1) as f32 / steps as f32;
+                        let (a, b2) = (bezier(*curve, t0), bezier(*curve, t1));
+                        let mut seg = PathBuilder::stroke(px(sw + 0.9));
+                        seg.move_to(at(a));
+                        seg.line_to(at(b2));
+                        let mut col = *color;
+                        col.a = 0.9 * fade * (i + 1) as f32 / steps as f32;
+                        if let Ok(path) = seg.build() {
+                            window.paint_path(path, col);
+                        }
+                    }
+                }
+            },
+        )
+        .absolute()
+        .inset_0();
+
+        let mut nodes: Vec<AnyElement> = Vec::new();
+        let max_hub = graph.hubs.iter().map(|h| h.tokens).max().unwrap_or(1).max(1);
+        let node_shell = |key: String,
+                          col: usize,
+                          idx: usize,
+                          active: bool,
+                          accent: Rgba,
+                          cx: &mut Context<Self>|
+         -> Option<Stateful<Div>> {
+            let top = *l.tops[col].get(idx)?;
+            let (x, w) = l.cols[col];
+            let dimmed = related.as_ref().is_some_and(|r| !r.contains(&key));
+            let hover_key = key.clone();
+            Some(
+                div()
+                    .id(SharedString::from(format!("topo-{key}")))
+                    .absolute()
+                    .left(px(x))
+                    .top(px(top))
+                    .w(px(w))
+                    .h(px(if col == 2 { END_H } else { NODE_H }))
+                    .flex()
+                    .flex_col()
+                    .justify_center()
+                    .gap(px(4.))
+                    .py(px(8.))
+                    .px(px(11.))
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(if active { alpha(theme::line_rgb(), 0.16) } else { ui::card_border() })
+                    .bg(if active { alpha(theme::overlay_rgb(), 0.05) } else { ui::card_bg() })
+                    .cursor_pointer()
+                    .when(dimmed, |el| el.opacity(0.42))
+                    .hover(|s| s.bg(alpha(theme::overlay_rgb(), 0.06)))
+                    .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                        if *hovered {
+                            this.dashboard.topology_focus = Some(hover_key.clone());
+                        } else if this.dashboard.topology_focus.as_deref() == Some(hover_key.as_str()) {
+                            this.dashboard.topology_focus = None;
+                        }
+                        cx.notify();
+                    }))
+                    // `.topo-port`s
+                    .when(col > 0, |el| el.child(port_dot(true, active, accent)))
+                    .when(col < 2, |el| el.child(port_dot(false, active, accent))),
+            )
+        };
+        for (i, d) in graph.devices.iter().enumerate() {
+            let accent = d.tool_colors.first().copied().unwrap_or(theme::success());
+            let id = d.id.clone();
+            let Some(shell) = node_shell(format!("device:{}", d.id), 0, i, d.active > 0, accent, cx) else { break };
+            nodes.push(
+                shell
+                    .when(d.stale, |el| el.opacity(0.6))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.dashboard.drawer = Some(Drawer::Machine { id: id.clone() });
+                        cx.notify();
+                    }))
+                    .child(top_row(
+                        svg()
+                            .path(d.icon)
+                            .size(px(12.))
+                            .flex_none()
+                            .text_color(theme::text())
+                            .opacity(0.78)
+                            .into_any_element(),
+                        d.name.clone(),
+                        compact(d.tokens as f64),
+                    ))
+                    .child(sub_row(
+                        div().truncate().child(d.sub.clone()).into_any_element(),
+                        if d.active > 0 {
+                            crate::i18n::t_with("dashboard.fleet.activeAgents", &[("count", &d.active.to_string())])
+                                .to_string()
+                        } else {
+                            String::new()
+                        },
+                    ))
+                    .child(mini_bar(d.share.min(1.) as f32, theme::accent()))
+                    .when(d.active > 0, |el| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .top(relative(0.12))
+                                .bottom(relative(0.12))
+                                .right(px(-1.))
+                                .w(px(2.))
+                                .rounded_full()
+                                .bg(accent)
+                                .opacity(0.7),
+                        )
+                    })
+                    .into_any_element(),
+            );
+        }
+        for (i, h) in graph.hubs.iter().enumerate() {
+            let accent = h.tool_colors.first().copied().unwrap_or(theme::accent());
+            let key = h.key.clone();
+            let Some(shell) = node_shell(format!("hub:{}", h.id), 1, i, h.active > 0, accent, cx) else { break };
+            let title = if h.general { t("dashboard.topology.generalWorkspace").to_string() } else { h.name.clone() };
+            nodes.push(
+                shell
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.dashboard.drawer = Some(Drawer::Workspace { key: key.clone() });
+                        cx.notify();
+                    }))
+                    .child(top_row(
+                        svg()
+                            .path(crate::assets::ui_icon("views", "project-row"))
+                            .size(px(12.))
+                            .flex_none()
+                            .text_color(theme::text())
+                            .opacity(0.78)
+                            .into_any_element(),
+                        title,
+                        compact(h.tokens as f64),
+                    ))
+                    .child(sub_row(
+                        super::work::client_marks(&h.marks, icons, false).into_any_element(),
+                        cost(h.cost, h.unpriced),
+                    ))
+                    .child(mini_bar((h.tokens as f32 / max_hub as f32).clamp(0.04, 1.), accent))
+                    .into_any_element(),
+            );
+        }
+        for (i, e) in graph.ends.iter().enumerate() {
+            let accent = ui::display_color(ui::client_color(&e.client));
+            let key = e.id.clone();
+            let tip_key = format!("endpoint:{}", e.id);
+            let tip = Tip {
+                head: Some(e.title.clone()),
+                rows: vec![
+                    (Some(accent), tm_core::catalog::client_label(&e.client), compact(e.tokens as f64)),
+                    (None, t("dashboard.heatmap.cost").to_string(), cost(e.cost, e.unpriced)),
+                ],
+                subs: if e.sub.is_empty() { Vec::new() } else { vec![e.sub.clone()] },
+            };
+            let Some(shell) = node_shell(tip_key.clone(), 2, i, live(e.state), accent, cx) else { break };
+            let right = match e.context {
+                Some(p) => format!("{p}%"),
+                None => cost(e.cost, e.unpriced),
+            };
+            nodes.push(
+                div()
+                    .child(
+                        shell
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.dashboard.drawer = Some(Drawer::Session { key: key.clone() });
+                                cx.notify();
+                            }))
+                            .when(tooltips, |el| {
+                                el.on_mouse_move(cx.listener(move |this, _: &MouseMoveEvent, window, cx| {
+                                    if this.dashboard.hover.as_ref().is_none_or(|(k, _)| k != &tip_key) {
+                                        this.set_dashboard_hover(true, &tip_key, tip.clone(), window, cx);
+                                    }
+                                }))
+                            })
+                            .child(top_row(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .flex_none()
+                                    .child(ui::client_mark(&e.client, 12., icons))
+                                    .when(live(e.state), |el| {
+                                        el.child(
+                                            svg()
+                                                .path(crate::assets::ui_icon("actions", "spinner"))
+                                                .size(px(9.))
+                                                .text_color(theme::text())
+                                                .opacity(0.8),
+                                        )
+                                    })
+                                    .into_any_element(),
+                                e.title.clone(),
+                                compact(e.tokens as f64),
+                            ))
+                            .child(sub_row(div().truncate().child(e.sub.clone()).into_any_element(), right)),
+                    )
+                    .into_any_element(),
+            );
+        }
+
+        let head = |col: usize, label: &str, count: String| {
+            let (x, w) = l.cols[col];
+            div()
+                .absolute()
+                .left(px(x))
+                .w(px(w))
+                .top(px(((l.height - HEAD_H) - l.tops[col].len() as f32 * 0.).max(0.) * 0.))
+                .flex()
+                .justify_between()
+                .px(px(3.))
+                .text_size(ts(9.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme::readable_muted())
+                .opacity(0.72)
+                .child(t(label).to_uppercase())
+                .child(count)
+        };
+        let col_top = |col: usize| l.tops[col].first().copied().unwrap_or(HEAD_H + 6.) - HEAD_H - 6.;
+        let conversations = o.conversations.map(|c| c.to_string()).unwrap_or_else(|| graph.ends.len().to_string());
+        div()
+            .id("dash-topology")
+            .relative()
+            .flex_1()
+            .min_h(px(296.))
+            .flex()
+            .items_center()
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .h(px(l.height))
+                    .child(rails)
+                    .child(head(0, "dashboard.topology.colDevices", graph.devices.len().to_string()).mt(px(col_top(0))))
+                    .child(head(1, "dashboard.topology.colWorkspaces", graph.hubs.len().to_string()).mt(px(col_top(1))))
+                    .child(head(2, "dashboard.topology.colSessions", conversations).mt(px(col_top(2))))
+                    .children(nodes),
+            )
+            .into_any_element()
+    }
+}
+
+/// `.topo-port`: a 5.5px terminal on the card edge, lit while live.
+fn port_dot(input: bool, live: bool, accent: Rgba) -> Div {
+    let dot = div()
+        .absolute()
+        .top(relative(0.5))
+        .mt(px(-2.75))
+        .size(px(5.5))
+        .rounded_full()
+        .border_1()
+        .border_color(if live { accent } else { alpha(theme::line_rgb(), 0.28) })
+        .bg(if live { accent } else { alpha(theme::line_rgb(), 0.14) });
+    if input { dot.left(px(-3.)) } else { dot.right(px(-3.)) }
+}
+
+/// `.topo-node-top`
+fn top_row(icon: AnyElement, title: String, value: String) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(7.))
+        .min_w_0()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .min_w_0()
+                .child(icon)
+                .child(div().min_w_0().truncate().text_size(ts(11.5)).font_weight(FontWeight::SEMIBOLD).child(title)),
+        )
+        .child(
+            div()
+                .flex_none()
+                .text_size(ts(11.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .font_features(tabular_nums())
+                .opacity(0.9)
+                .child(value),
+        )
+}
+
+/// `.topo-node-sub`
+fn sub_row(left: AnyElement, right: String) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(6.))
+        .min_w_0()
+        .text_size(ts(10.))
+        .text_color(theme::readable_muted())
+        .font_features(tabular_nums())
+        .child(div().min_w_0().overflow_hidden().child(left))
+        .child(div().flex_none().child(right))
+}
+
+/// `.topo-mini-bar`
+fn mini_bar(fraction: f32, color: Rgba) -> Div {
+    div()
+        .w_full()
+        .h(px(2.5))
+        .rounded_full()
+        .bg(alpha(theme::overlay_rgb(), 0.06))
+        .overflow_hidden()
+        .child(div().h_full().w(relative(fraction.clamp(0., 1.))).rounded_full().bg(color))
+}

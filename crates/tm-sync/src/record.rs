@@ -108,6 +108,10 @@ pub fn period_json(period: &Period, include_sessions: bool) -> Value {
     p.insert("outputTokens".into(), js_number(t.output as f64));
     p.insert("timedOutputTokens".into(), js_number(period.timed_output_tokens as f64));
     p.insert("timedDurationMs".into(), js_number(period.timed_duration_ms as f64));
+    p.insert("timedTokens".into(), js_number(period.timed_tokens as f64));
+    if !period.model_throughput_unknown {
+        p.insert("modelThroughput".into(), tm_core::usage::throughput_map_to_json(&period.model_throughput));
+    }
     p.insert("clients".into(), token_map(&period.clients, |c| c.tokens as f64));
     p.insert("clientCosts".into(), token_map(&period.clients, |c| round6(c.cost_usd)));
     p.insert("clientCacheReads".into(), token_map(&period.clients, |c| c.cache_read as f64));

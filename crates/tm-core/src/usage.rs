@@ -188,10 +188,73 @@ pub struct Period {
     pub totals: Totals,
     pub timed_output_tokens: u64,
     pub timed_duration_ms: u64,
+    /// `timedTokens`: every token bucket of the messages that carried a
+    /// duration (the TPM numerator).
+    pub timed_tokens: u64,
+    /// `modelThroughput`: the timing counters by model (live per-model rates).
+    pub model_throughput: BTreeMap<String, Throughput>,
+    /// `modelThroughput` absent: attribution unknown (stays unknown through
+    /// merges, as upstream's `addPeriodInto`).
+    pub model_throughput_unknown: bool,
     pub clients: BTreeMap<String, Totals>,
     pub models: BTreeMap<String, Totals>,
     pub client_models: BTreeMap<String, BTreeMap<String, Totals>>,
     pub sessions: BTreeMap<String, Session>,
+}
+
+/// `{ timedTokens, timedOutputTokens, timedDurationMs }` of one model.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Throughput {
+    pub timed_tokens: u64,
+    pub timed_output_tokens: u64,
+    pub timed_duration_ms: u64,
+}
+
+impl Throughput {
+    pub fn add(&mut self, o: &Throughput) {
+        self.timed_tokens += o.timed_tokens;
+        self.timed_output_tokens += o.timed_output_tokens;
+        self.timed_duration_ms += o.timed_duration_ms;
+    }
+}
+
+const TIMED_TOKEN_KEYS: &[&str] = &["timedTokens", "timed_tokens"];
+
+/// `modelThroughput` as JSON (`{ model: { timedTokens, … } }`).
+pub fn throughput_map_to_json(map: &BTreeMap<String, Throughput>) -> Value {
+    Value::Object(
+        map.iter()
+            .map(|(k, c)| {
+                (
+                    k.clone(),
+                    serde_json::json!({
+                        "timedTokens": c.timed_tokens,
+                        "timedOutputTokens": c.timed_output_tokens,
+                        "timedDurationMs": c.timed_duration_ms,
+                    }),
+                )
+            })
+            .collect(),
+    )
+}
+
+/// `normalizeModelThroughput`'s per-entry read: entries missing a counter
+/// are skipped.
+pub fn throughput_map_from_json(value: Option<&Value>) -> BTreeMap<String, Throughput> {
+    let Some(map) = value.and_then(Value::as_object) else { return BTreeMap::new() };
+    map.iter()
+        .filter_map(|(k, c)| {
+            let n = |f: &str| c.get(f).map(as_number).map(round_nonneg);
+            Some((
+                k.clone(),
+                Throughput {
+                    timed_tokens: n("timedTokens")?,
+                    timed_output_tokens: n("timedOutputTokens")?,
+                    timed_duration_ms: n("timedDurationMs")?,
+                },
+            ))
+        })
+        .collect()
 }
 
 impl Period {
@@ -564,8 +627,24 @@ fn add_row(
     let model = detect_model(row, c);
     let duration = timed_duration(row);
     period.totals.add(&values);
+    let timed_out = timed_output(row, values.output, duration, c);
+    let timed_tokens = row
+        .get("performance")
+        .and_then(Value::as_object)
+        .map(|p| round_nonneg(first_number(p, TIMED_TOKEN_KEYS)))
+        .unwrap_or(0);
     period.timed_duration_ms += duration;
-    period.timed_output_tokens += timed_output(row, values.output, duration, c);
+    period.timed_output_tokens += timed_out;
+    period.timed_tokens += timed_tokens;
+    if let Some(model) = &model
+        && duration > 0
+    {
+        period.model_throughput.entry(model.clone()).or_default().add(&Throughput {
+            timed_tokens,
+            timed_output_tokens: timed_out,
+            timed_duration_ms: duration,
+        });
+    }
 
     if let Some(client) = &client
         && (values.tokens > 0 || values.cost > 0.0)
@@ -860,6 +939,16 @@ impl Period {
         self.totals.add_totals(&other.totals);
         self.timed_output_tokens += other.timed_output_tokens;
         self.timed_duration_ms += other.timed_duration_ms;
+        self.timed_tokens += other.timed_tokens;
+        if other.model_throughput_unknown {
+            self.model_throughput_unknown = true;
+            self.model_throughput.clear();
+        }
+        if !self.model_throughput_unknown {
+            for (model, counters) in &other.model_throughput {
+                self.model_throughput.entry(model.clone()).or_default().add(counters);
+            }
+        }
         for (client, totals) in &other.clients {
             self.clients.entry(client.clone()).or_default().add_totals(totals);
         }
@@ -916,6 +1005,24 @@ pub fn apply_period_delta(base: &Period, fresh_today: &Period, anchor_today: &Pe
             anchor_today.timed_output_tokens,
         ),
         timed_duration_ms: n(base.timed_duration_ms, fresh_today.timed_duration_ms, anchor_today.timed_duration_ms),
+        timed_tokens: n(base.timed_tokens, fresh_today.timed_tokens, anchor_today.timed_tokens),
+        model_throughput: map_delta(
+            &base.model_throughput,
+            &fresh_today.model_throughput,
+            &anchor_today.model_throughput,
+            |b, f, a| {
+                let d = Throughput::default();
+                let (b, f, a) = (b.unwrap_or(&d), f.unwrap_or(&d), a.unwrap_or(&d));
+                Throughput {
+                    timed_tokens: n(b.timed_tokens, f.timed_tokens, a.timed_tokens),
+                    timed_output_tokens: n(b.timed_output_tokens, f.timed_output_tokens, a.timed_output_tokens),
+                    timed_duration_ms: n(b.timed_duration_ms, f.timed_duration_ms, a.timed_duration_ms),
+                }
+            },
+        ),
+        model_throughput_unknown: base.model_throughput_unknown
+            || fresh_today.model_throughput_unknown
+            || anchor_today.model_throughput_unknown,
         clients: map_delta(&base.clients, &fresh_today.clients, &anchor_today.clients, Totals::delta),
         models: map_delta(&base.models, &fresh_today.models, &anchor_today.models, Totals::delta),
         client_models: map_delta(

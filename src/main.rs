@@ -1,5 +1,6 @@
 mod app;
 mod assets;
+mod dashboard;
 mod edge_dock;
 mod floating_bubble;
 mod i18n;

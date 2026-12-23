@@ -128,6 +128,8 @@ pub struct Settings {
     /// App updates (`appUpdate`, `automaticAppUpdates`, `appUpdateRepo`; M7d,
     /// `rs-settings.json` only, see [`crate::updater::settings`]).
     pub app_update: crate::updater::settings::AppUpdateSettings,
+    /// Dashboard (`dashboard*`, M8a, see [`crate::dashboard::settings`]).
+    pub dashboard: crate::dashboard::settings::DashboardSettings,
     /// `modelAliases`: `{ alias: canonical }` (normalized on use).
     pub model_aliases: Value,
     /// `modelAliasGrouping`: `off` | `duplicates` | `prefix`.
@@ -222,6 +224,7 @@ impl Default for Settings {
             notch: crate::notch::settings::NotchSettings::default(),
             floating_bubble: crate::floating_bubble::settings::FloatingBubbleSettings::default(),
             app_update: crate::updater::settings::AppUpdateSettings::default(),
+            dashboard: crate::dashboard::settings::DashboardSettings::default(),
             model_aliases: Value::Object(Map::new()),
             model_alias_grouping: "off".into(),
             separate_qoder_clients: false,
@@ -250,6 +253,7 @@ impl Settings {
         let mut merged = upstream.clone().unwrap_or_default();
         let sync = sync::SyncSettings::from_json(&overlay);
         let window_bounds = window::bounds_from(&overlay);
+        let dashboard_bounds = crate::dashboard::settings::DashboardSettings::from_json(&overlay).window_bounds;
         let bubble_bounds = crate::floating_bubble::settings::bounds_from(&overlay);
         let app_update = crate::updater::settings::AppUpdateSettings::from_overlay(&overlay);
         for (key, value) in overlay {
@@ -258,6 +262,7 @@ impl Settings {
         let mut settings = Self::from_json(&Value::Object(merged));
         settings.sync = sync;
         settings.window.window_bounds = window_bounds;
+        settings.dashboard.window_bounds = dashboard_bounds;
         settings.floating_bubble.bounds = bubble_bounds;
         settings.app_update = app_update;
         settings.source = upstream.map(|_| upstream_path);
@@ -379,6 +384,7 @@ impl Settings {
             settings.edge_dock = crate::edge_dock::settings::EdgeDockSettings::from_json(map);
             settings.notch = crate::notch::settings::NotchSettings::from_json(map);
             settings.floating_bubble = crate::floating_bubble::settings::FloatingBubbleSettings::from_json(saved);
+            settings.dashboard = crate::dashboard::settings::DashboardSettings::from_json(map);
         }
         settings.period_month_mode =
             tm_core::PeriodKind::month_mode(str_of("periodMonthMode").unwrap_or("month")).id().to_string();
@@ -526,6 +532,7 @@ impl Settings {
         self.notch.write_json(out);
         self.floating_bubble.write_json(out);
         self.app_update.write_json(out);
+        self.dashboard.write_json(out);
     }
 
     /// Write `rs-settings.json` (never the upstream `settings.json`).

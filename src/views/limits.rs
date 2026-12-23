@@ -533,7 +533,9 @@ impl TokenMonitor {
     pub(crate) fn sync_limits_demand(&mut self) {
         let home =
             self.view == View::Home && !self.settings.hidden_home_modules.split(',').any(|m| m.trim() == "limits");
-        let wants = (self.view == View::Limits || home) && !self.settings_open;
+        // M8a: the in-window Dashboard's Limits card.
+        let dashboard = self.dashboard.open && self.settings.dashboard.show_quotas;
+        let wants = ((self.view == View::Limits || home) && !self.settings_open) || dashboard;
         // `renderBreakdownChange`: bars grow from zero on the way in.
         let on_view = self.view == View::Limits && !self.settings_open;
         if on_view && !self.limits.on_view {

@@ -1,8 +1,8 @@
 //! Trends view: the daily/monthly token bars and activity stat cards
 //! (upstream `renderTrends`, `bindTrendTooltip` and `trendsGhostNodes` in
 //! `renderer/app.js`, `usageCharts.sparklinePreview`, `.trends-*` in
-//! `styles.css`). The full heatmap/candle charts live in the Dashboard window
-//! (later milestone); clicking the chart would open it, so it is inert here.
+//! `styles.css`). Clicking the chart or the ↗ hint opens the Dashboard
+//! (rendered in the main window, `src/dashboard/`).
 //!
 //! History comes from the resident collector (`tm_collector::runtime`):
 //! a full graph on startup and every six hours (or after a Full scan, a
@@ -121,6 +121,7 @@ impl TokenMonitor {
                             .opacity(0.75)
                             .text_size(theme::ts(13.))
                             .cursor_pointer()
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.open_dashboard(window, cx)))
                             .child("↗"),
                     ),
             )
@@ -265,6 +266,8 @@ impl TokenMonitor {
             .px(px(4.))
             .cursor_pointer()
             .when(hovered.is_some(), |el| el.bg(alpha(theme::overlay_rgb(), 0.05)))
+            // `.trends-spark` click opens the Dashboard (M8a, in-window).
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.open_dashboard(window, cx)))
             .child(div().size_full().flex().children(columns.collect::<Vec<_>>()))
     }
 }
