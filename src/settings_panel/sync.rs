@@ -1041,7 +1041,14 @@ impl TokenMonitor {
             .pt(px(1.))
             .map(|el| match picker {
                 Some(picker) => el.child(div().flex().min_w_0().child(picker)),
-                None => el.child(node_title(title)),
+                // `#syncConnectionEndpoint` (`bindHoverMarquee`)
+                None => el.child(
+                    crate::shell::marquee("sync-connection-endpoint", title)
+                        .text_size(theme::ts(12.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .line_height(relative(1.4))
+                        .text_color(theme::text()),
+                ),
             })
             .child(
                 // `.sync-node-meta`

@@ -7629,6 +7629,7 @@ dependencies = [
  "getrandom 0.3.4",
  "gpui-kit",
  "iana-time-zone",
+ "image",
  "libc",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",

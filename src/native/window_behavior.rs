@@ -139,6 +139,14 @@ mod imp {
                 behavior |= MOVE_TO_ACTIVE_SPACE;
             }
             let _: () = msg_send![&*ns, setCollectionBehavior: behavior];
+            let applied: usize = msg_send![&*ns, collectionBehavior];
+            eprintln!(
+                "[space] tray_mode={tray_mode} collectionBehavior={applied:#x} (all-spaces={} move-to-active={} transient={} fullscreen-aux={})",
+                applied & CAN_JOIN_ALL_SPACES != 0,
+                applied & MOVE_TO_ACTIVE_SPACE != 0,
+                applied & TRANSIENT != 0,
+                applied & FULL_SCREEN_AUXILIARY != 0
+            );
         }
     }
 
@@ -155,12 +163,18 @@ mod imp {
             if center.is_null() {
                 return;
             }
-            for (name, locked) in [("com.apple.screenIsLocked", true), ("com.apple.screenIsUnlocked", false)] {
+            // `TOKEN_MONITOR_RS_SCREEN_LOCK_PREFIX` swaps `com.apple` for a
+            // private prefix so the path can be exercised without locking
+            // the screen or telling every other app it was locked.
+            let prefix = std::env::var("TOKEN_MONITOR_RS_SCREEN_LOCK_PREFIX").unwrap_or_else(|_| "com.apple".into());
+            for (name, locked) in
+                [(format!("{prefix}.screenIsLocked"), true), (format!("{prefix}.screenIsUnlocked"), false)]
+            {
                 let tx = tx.clone();
                 let block = RcBlock::new(move |_note: *mut AnyObject| {
                     let _ = tx.try_send(locked);
                 });
-                let name = NSString::from_str(name);
+                let name = NSString::from_str(&name);
                 let nil: *mut AnyObject = std::ptr::null_mut();
                 let observer: *mut AnyObject =
                     msg_send![center, addObserverForName: &*name, object: nil, queue: nil, usingBlock: &*block];

@@ -176,7 +176,7 @@ impl TokenMonitor {
                                 // `.row-mark.dot`
                                 div().size(px(8.)).flex_none().rounded_full().bg(fill).into_any_element()
                             })
-                            .child(crate::shell::marquee(format!("tool-title-{id}"), label).flex_1()),
+                            .child(div().min_w_0().truncate().child(label)),
                     )
                     .child(
                         // `.row-metrics`
@@ -186,19 +186,12 @@ impl TokenMonitor {
                             .items_end()
                             .gap(px(2.))
                             .flex_none()
-                            .child(
-                                crate::shell::detail_token_toggle(
-                                    div()
-                                        .text_color(theme::text())
-                                        .font_features(tabular_nums())
-                                        .child(crate::shell::row_number(
-                                            &format!("tool:{id}"),
-                                            totals.tokens,
-                                            theme::ts(12.),
-                                        )),
-                                    SharedString::from(format!("tool-tokens-{id}")),
+                            .child(crate::shell::detail_token_toggle(
+                                div().text_color(theme::text()).font_features(tabular_nums()).child(
+                                    crate::shell::row_number(&format!("tool:{id}"), totals.tokens, theme::ts(12.)),
                                 ),
-                            )
+                                SharedString::from(format!("tool-tokens-{id}")),
+                            ))
                             .child(
                                 div()
                                     .text_size(theme::ts(10.))
@@ -234,8 +227,16 @@ impl TokenMonitor {
             ToolDetailMode::Tokens => {
                 let parts = TokenBreakdown::from_totals(totals);
                 let (hit, miss) = parts.input_percentages();
-                rows.push((t("dashboard.tooltip.inputCacheHit"), crate::shell::detail_tokens(parts.cache_read), Some(hit)));
-                rows.push((t("dashboard.tooltip.inputCacheMiss"), crate::shell::detail_tokens(parts.cache_miss), Some(miss)));
+                rows.push((
+                    t("dashboard.tooltip.inputCacheHit"),
+                    crate::shell::detail_tokens(parts.cache_read),
+                    Some(hit),
+                ));
+                rows.push((
+                    t("dashboard.tooltip.inputCacheMiss"),
+                    crate::shell::detail_tokens(parts.cache_miss),
+                    Some(miss),
+                ));
                 rows.push((t("dashboard.tooltip.output"), crate::shell::detail_tokens(parts.output), None));
             }
             ToolDetailMode::Models => {

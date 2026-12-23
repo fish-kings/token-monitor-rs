@@ -16,6 +16,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use gpui_kit::prelude::*;
 use gpui_kit::*;
 
 use crate::notch::number_roll::{self, Rolls};
@@ -200,12 +201,22 @@ fn marquee_update(key: &SharedString, f: impl FnOnce(&mut MarqueeState)) {
     });
 }
 
-/// `bindHoverMarquee(element)`: a single-line label clipped at its box
-/// (`text-overflow: clip`); hovering an overflowing label slides it left to
-/// its end after 240ms at a readable 100 px/s (`duration = max(240,
-/// distance * 10)`), and leaving puts it back. Reduce Motion keeps it still.
+/// `.has-overflow-fade`'s mask width.
+const FADE_PX: f32 = 24.;
+/// The fade is drawn as this many clipped copies of the label, each one
+/// step more transparent (`mask-image: linear-gradient(to right, #000
+/// calc(100% - 24px), transparent)` without knowing the background).
+const FADE_STEPS: usize = 8;
+
+/// `bindHoverMarquee(element)` (upstream `overflowText.js`, enabled in the
+/// Sessions view, session detail and Home's session rows): a single-line
+/// label clipped at its box (`text-overflow: clip`) whose overflowing end
+/// fades out over 24px; hovering slides it left to its end after 240ms at
+/// a readable 100 px/s (`duration = max(240, distance * 10)`), and leaving
+/// puts it back. Reduce Motion keeps it still (the fade stays).
 pub fn marquee(key: impl Into<SharedString>, text: impl Into<SharedString>) -> Stateful<Div> {
     let key: SharedString = key.into();
+    let text: SharedString = text.into();
     let state = MARQUEES.with(|m| m.borrow().get(&key).copied().unwrap_or_default());
     let distance = (state.inner - state.outer).max(0.);
     let offset = match state.hovered_at {
@@ -220,7 +231,45 @@ pub fn marquee(key: impl Into<SharedString>, text: impl Into<SharedString>) -> S
         }
         _ => 0.,
     };
+    // `has-overflow-fade`: more text past the right edge.
+    let fade = state.outer > FADE_PX && distance - offset > 1.;
+    let visible = if fade {
+        state.outer - FADE_PX
+    } else if state.outer > 0. {
+        state.outer
+    } else {
+        1e6
+    };
     let (k1, k2, k3) = (key.clone(), key.clone(), key.clone());
+    let copy = |from: f32, width: f32, measure: bool| {
+        div().absolute().top_0().left(px(from)).h_full().w(px(width)).overflow_hidden().child(
+            div().absolute().top_0().left(px(-offset - from)).whitespace_nowrap().child(text.clone()).when(
+                measure,
+                |el| {
+                    let k3 = k3.clone();
+                    el.child(
+                        canvas(
+                            move |bounds, window, _| {
+                                let w = f32::from(bounds.size.width);
+                                let mut changed = false;
+                                marquee_update(&k3, |s| {
+                                    changed = (s.inner - w).abs() > 0.5;
+                                    s.inner = w;
+                                });
+                                if changed {
+                                    window.request_animation_frame();
+                                }
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .size_full(),
+                    )
+                },
+            ),
+        )
+    };
+    let step = FADE_PX / FADE_STEPS as f32;
     div()
         .id(ElementId::Name(format!("marquee-{key}").into()))
         .relative()
@@ -233,24 +282,30 @@ pub fn marquee(key: impl Into<SharedString>, text: impl Into<SharedString>) -> S
         })
         .child(
             canvas(
-                move |bounds, _, _| marquee_update(&k2, |s| s.outer = f32::from(bounds.size.width)),
+                move |bounds, window, _| {
+                    let w = f32::from(bounds.size.width);
+                    let mut changed = false;
+                    marquee_update(&k2, |s| {
+                        changed = (s.outer - w).abs() > 0.5;
+                        s.outer = w;
+                    });
+                    if changed {
+                        window.request_animation_frame();
+                    }
+                },
                 |_, _, _, _| {},
             )
             .absolute()
             .size_full(),
         )
-        .child(
-            div().flex().child(
-                div().relative().flex_none().left(px(-offset)).whitespace_nowrap().child(text.into()).child(
-                    canvas(
-                        move |bounds, _, _| marquee_update(&k3, |s| s.inner = f32::from(bounds.size.width)),
-                        |_, _, _, _| {},
-                    )
-                    .absolute()
-                    .size_full(),
-                ),
-            ),
-        )
+        // An invisible in-flow copy gives the label its natural size (so it
+        // shrinks like a truncated label) and its line height.
+        .child(div().opacity(0.).child(text.clone()))
+        .child(copy(0., visible, true))
+        .children((0..FADE_STEPS).filter(|_| fade).map(|i| {
+            let opacity = 1. - (i as f32 + 0.5) / FADE_STEPS as f32;
+            copy(visible + i as f32 * step, step, false).opacity(opacity)
+        }))
 }
 
 // ------------------------------------------------------------ bar entry
@@ -338,20 +393,43 @@ fn read_regular(path: &std::path::Path, limit: u64) -> std::io::Result<Vec<u8>> 
     std::fs::read(path)
 }
 
-/// `importBackgroundImage(sourcePath)`: validate and store the image (the
-/// Settings button is M11). Written atomically beside the other `rs-*` files.
+/// `MAX_EDGE`: imports are scaled to fit 2000×2000.
+const MAX_EDGE: u32 = 2000;
+
+/// `nativeImage.createFromBuffer` → `resize` (fit `MAX_EDGE`) → `toPNG()`.
+pub fn convert_background_image(bytes: &[u8]) -> std::io::Result<Vec<u8>> {
+    let image = image::load_from_memory(bytes).map_err(|_| std::io::Error::other("Image format is not supported"))?;
+    let (width, height) = (image.width(), image.height());
+    if width == 0 || height == 0 {
+        return Err(std::io::Error::other("Image dimensions are invalid"));
+    }
+    let image = if width > MAX_EDGE || height > MAX_EDGE {
+        let scale = (MAX_EDGE as f64 / width as f64).min(MAX_EDGE as f64 / height as f64);
+        let (w, h) = (((width as f64 * scale).round() as u32).max(1), ((height as f64 * scale).round() as u32).max(1));
+        image.resize_exact(w, h, image::imageops::FilterType::Triangle)
+    } else {
+        image
+    };
+    let mut png = Vec::new();
+    image
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
+    if png.is_empty() || png.len() as u64 > MAX_SAVED_BYTES {
+        return Err(std::io::Error::other("Image is too large after conversion"));
+    }
+    Ok(png)
+}
+
+/// `importBackgroundImage(sourcePath)`: read (≤ 12 MB), decode, fit
+/// 2000px, store as PNG atomically beside the other `rs-*` files (the
+/// Settings button is M11).
 #[allow(dead_code)] // the Settings → Appearance buttons are M11
 pub fn import_background_image(source: &std::path::Path) -> std::io::Result<()> {
     let bytes = read_regular(source, MAX_SOURCE_BYTES)?;
-    if sniff_format(&bytes).is_none() {
-        return Err(std::io::Error::other("Image format is not supported"));
-    }
-    if bytes.len() as u64 > MAX_SAVED_BYTES {
-        return Err(std::io::Error::other("Image is too large after conversion"));
-    }
+    let png = convert_background_image(&bytes)?;
     let destination = background_image_path().ok_or_else(|| std::io::Error::other("no data directory"))?;
     let temporary = destination.with_file_name(format!(".{BACKGROUND_FILE}-{}", std::process::id()));
-    std::fs::write(&temporary, &bytes)?;
+    std::fs::write(&temporary, &png)?;
     let result = std::fs::rename(&temporary, &destination);
     let _ = std::fs::remove_file(&temporary);
     invalidate_background_image();
@@ -449,6 +527,17 @@ mod tests {
         assert!(e(0.0).abs() < 1e-3);
         assert!((e(1.0) - 1.0).abs() < 1e-3);
         assert!(e(0.3) > 0.6, "fast start");
+    }
+
+    #[::core::prelude::v1::test]
+    fn background_is_capped_at_2000px() {
+        let big = image::DynamicImage::new_rgb8(4000, 1000);
+        let mut bytes = Vec::new();
+        big.write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png).unwrap();
+        let png = convert_background_image(&bytes).unwrap();
+        let back = image::load_from_memory(&png).unwrap();
+        assert_eq!((back.width(), back.height()), (2000, 500));
+        assert!(convert_background_image(b"not an image").is_err());
     }
 
     #[::core::prelude::v1::test]

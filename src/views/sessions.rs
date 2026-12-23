@@ -537,14 +537,13 @@ impl TokenMonitor {
                 .into_any_element(),
             None => div().size(px(8.)).mt(px(3.)).flex_none().rounded_full().bg(fill).into_any_element(),
         };
-        let line = |text: String| {
-            div()
+        // `.row-activity` / `.row-device` / `.row-detail` (`bindHoverMarquee`).
+        let line = |key: &str, text: String| {
+            crate::shell::marquee(format!("{group_tag}-{index}-{key}"), text)
                 .text_size(theme::ts(10.))
                 .line_height(theme::ts(12.))
                 .text_color(theme::muted())
                 .min_w_0()
-                .truncate()
-                .child(text)
         };
 
         // `updateRow`'s model / effort metadata node inside the title or
@@ -584,14 +583,20 @@ impl TokenMonitor {
                 .child(with_metadata(&row.name, &format!("{id_base}-title")))
                 .into_any_element()
         } else {
-            div().text_color(theme::text()).truncate().child(row.name.clone()).into_any_element()
+            // `.row-title` (`bindHoverMarquee`)
+            crate::shell::marquee(format!("{id_base}-title"), row.name.clone())
+                .text_color(theme::text())
+                .into_any_element()
         };
         let subtitle_el: Option<AnyElement> =
             (!subtitle_text.is_empty() || !row.subagent_count_label.is_empty()).then(|| {
                 let text_el = if subtitle_shows_model {
                     with_metadata(&subtitle_text, &format!("{id_base}-subtitle"))
                 } else {
-                    div().min_w_0().truncate().child(subtitle_text.clone()).into_any_element()
+                    // `.row-subtitle` / `.session-subtitle-identity` (`bindHoverMarquee`)
+                    crate::shell::marquee(format!("{id_base}-subtitle"), subtitle_text.clone())
+                        .min_w_0()
+                        .into_any_element()
                 };
                 let count = (!row.subagent_count_label.is_empty()).then(|| {
                     let sep = if subtitle_text.is_empty() { "" } else { " · " };
@@ -797,11 +802,13 @@ impl TokenMonitor {
                                     .gap(px(1.))
                                     .child(title_el)
                                     .children(subtitle_el)
-                                    .when(!row.activity.is_empty(), |el| el.child(line(row.activity.clone())))
-                                    .when_some(remote, |el, device| {
-                                        el.child(line(device.name.clone()).line_height(theme::ts(12.)))
+                                    .when(!row.activity.is_empty(), |el| {
+                                        el.child(line("activity", row.activity.clone()))
                                     })
-                                    .when(!detail.is_empty(), |el| el.child(line(detail).opacity(0.84))),
+                                    .when_some(remote, |el, device| {
+                                        el.child(line("device", device.name.clone()).line_height(theme::ts(12.)))
+                                    })
+                                    .when(!detail.is_empty(), |el| el.child(line("detail", detail).opacity(0.84))),
                             ),
                     )
                     .child(
@@ -813,16 +820,18 @@ impl TokenMonitor {
                             .items_end()
                             .min_w(px(66.))
                             .gap(px(2.))
-                            .child(
-crate::shell::detail_token_toggle(
-                                    div()
-                                        .line_height(theme::ts(13.8))
-                                        .text_color(theme::text())
-                                        .font_features(tabular_nums())
-                                        .child(crate::shell::row_number(&format!("session:{}", row.key), row.value, theme::ts(12.))),
-                                    SharedString::from(format!("{id_base}-tokens")),
-                                ),
-                            )
+                            .child(crate::shell::detail_token_toggle(
+                                div()
+                                    .line_height(theme::ts(13.8))
+                                    .text_color(theme::text())
+                                    .font_features(tabular_nums())
+                                    .child(crate::shell::row_number(
+                                        &format!("session:{}", row.key),
+                                        row.value,
+                                        theme::ts(12.),
+                                    )),
+                                SharedString::from(format!("{id_base}-tokens")),
+                            ))
                             .child(
                                 div()
                                     .text_size(theme::ts(10.))
@@ -1152,11 +1161,10 @@ crate::shell::detail_token_toggle(
                     .with_transformation(Transformation::rotate(percentage(0.25))),
             )
             .child(
-                div().flex_1().min_w_0().truncate().when(titled, |el| el.text_color(theme::text())).child(if titled {
-                    heading
-                } else {
-                    back_label
-                }),
+                // `.detail-heading` (`bindHoverMarquee`)
+                crate::shell::marquee("session-detail-heading", if titled { heading } else { back_label })
+                    .flex_1()
+                    .when(titled, |el| el.text_color(theme::text())),
             )
             .into_any_element()
     }
@@ -1401,7 +1409,12 @@ crate::shell::detail_token_toggle(
                 (None, None) => t("settings.sync.panel.thisDevice").to_string(),
                 _ => t("session.sourceUnknown").to_string(),
             };
-            body = body.child(div().text_size(theme::ts(10.)).text_color(theme::readable_muted()).child(text));
+            // `sessionDeviceNode` names a remote device (`bindOverflow`).
+            body = body.child(
+                crate::shell::marquee("session-detail-source", text)
+                    .text_size(theme::ts(10.))
+                    .text_color(theme::readable_muted()),
+            );
         }
 
         if loading || detail.is_none() {
@@ -1448,9 +1461,15 @@ crate::shell::detail_token_toggle(
                 el.child(div().flex_none().text_color(rgb(0xbda5f5)).child(t("roleYou").to_string()))
                     .child(div().flex_none().text_color(theme::muted()).child(" › "))
             })
-            .child(div().min_w_0().truncate().text_color(theme::text()).child(row.title.clone()));
-        let value =
-            if row.tokens_available { crate::shell::detail_tokens(row.value) } else { t("detailTokenUnavailable").to_string() };
+            // `.detail-ex-title` (`bindHoverMarquee`)
+            .child(
+                crate::shell::marquee(format!("session-exchange-{key}"), row.title.clone()).text_color(theme::text()),
+            );
+        let value = if row.tokens_available {
+            crate::shell::detail_tokens(row.value)
+        } else {
+            t("detailTokenUnavailable").to_string()
+        };
         let cost = if row.tokens_available { format::cost_label(row.cost, row.unpriced) } else { String::new() };
         div()
             .id(SharedString::from(format!("session-exchange-{index}")))

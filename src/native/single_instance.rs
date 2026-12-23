@@ -113,18 +113,55 @@ mod imp {
     }
 }
 
+/// Windows (compile-checked only, unverified here): the lock is the same
+/// exclusive file lock (`LockFileEx` through `File::try_lock`); the focus
+/// hand-off is a loopback TCP listener whose port sits in `rs-instance.port`
+/// beside the lock (named pipes need a Win32 binding this crate lacks).
 #[cfg(not(unix))]
 mod imp {
+    use std::io::{Read, Write};
+    use std::net::{Ipv4Addr, TcpListener, TcpStream};
     use std::path::{Path, PathBuf};
+    use std::time::Duration;
 
-    /// Windows: the lock file opened without sharing would be the lock; the
-    /// focus hand-off needs a named pipe. Compile-checked only (unverified).
-    pub fn try_lock(_file: &std::fs::File) -> bool {
-        true
+    fn port_file(socket: &Path) -> PathBuf {
+        socket.with_extension("port")
     }
-    pub fn signal(_socket: &Path) {}
-    pub fn listen(_socket: &Path, _tx: async_channel::Sender<()>) -> Option<PathBuf> {
-        None
+
+    pub fn try_lock(file: &std::fs::File) -> bool {
+        file.try_lock().is_ok()
+    }
+
+    pub fn signal(socket: &Path) {
+        let Some(port) = std::fs::read_to_string(port_file(socket)).ok().and_then(|p| p.trim().parse::<u16>().ok())
+        else {
+            return;
+        };
+        let addr = (Ipv4Addr::LOCALHOST, port).into();
+        if let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_secs(1)) {
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
+            let _ = stream.write_all(b"focus\n");
+        }
+    }
+
+    pub fn listen(socket: &Path, tx: async_channel::Sender<()>) -> Option<PathBuf> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).ok()?;
+        let port = listener.local_addr().ok()?.port();
+        std::fs::write(port_file(socket), port.to_string()).ok()?;
+        std::thread::Builder::new()
+            .name("single-instance".into())
+            .spawn(move || {
+                for mut stream in listener.incoming().flatten() {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+                    let mut buf = [0u8; 16];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    if buf[..n].starts_with(b"focus") && tx.send_blocking(()).is_err() {
+                        break;
+                    }
+                }
+            })
+            .ok()?;
+        Some(port_file(socket))
     }
 }
 

@@ -263,6 +263,7 @@ impl TokenMonitor {
         }
         self.screen_ui_suspended = true;
         self.hide_main_window(window, cx);
+        eprintln!("[screen] screen UI suspended (popover shown: {})", window_behavior::is_shown(window));
         cx.notify();
     }
 

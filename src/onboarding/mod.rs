@@ -165,6 +165,9 @@ pub struct Onboarding {
     liquid_glass: bool,
     system_dark: bool,
     finished: bool,
+    /// `is-magic-exiting`: when the stage started leaving (240ms finish,
+    /// 180ms skip).
+    exiting: Option<(Instant, f32)>,
     menu: Option<Menu>,
     /// `is-entering`: when the current step appeared.
     entered: Instant,
@@ -218,6 +221,7 @@ impl Onboarding {
             liquid_glass,
             system_dark,
             finished: false,
+            exiting: None,
             menu: None,
             entered: Instant::now(),
             seen: Vec::new(),
@@ -312,6 +316,38 @@ impl Onboarding {
             self.entered = Instant::now();
             cx.notify();
         }
+    }
+
+    /// `finishWithMagicExit` / `skipOnboarding`: the stage fades, shrinks
+    /// to 95% and lifts 4px (240ms, 180ms for Skip) before the window goes;
+    /// immediate under Reduce Motion.
+    fn exit_then(&mut self, complete: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.exiting.is_some() || self.finished {
+            return;
+        }
+        let ms = if complete { 240. } else { 180. };
+        if crate::theme::reduce_motion() {
+            if complete {
+                self.complete(window, cx)
+            } else {
+                self.cancel(window, cx, true)
+            }
+            return;
+        }
+        self.exiting = Some((Instant::now(), ms));
+        self.menu = None;
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(ms as u64)).await;
+            let _ =
+                this.update_in(
+                    cx,
+                    |this, window, cx| {
+                        if complete { this.complete(window, cx) } else { this.cancel(window, cx, true) }
+                    },
+                );
+        })
+        .detach();
     }
 
     /// `onboarding:complete` → `onComplete`.
@@ -443,7 +479,10 @@ impl Render for Onboarding {
         let entering = (self.entered.elapsed().as_secs_f32() * 1000. / 280.).clamp(0., 1.);
         let entering =
             if crate::theme::reduce_motion() { 1. } else { crate::shell::cubic_bezier(0.22, 1., 0.36, 1., entering) };
-        if entering < 1.
+        // The Step 2 card stagger runs ~425ms after the step appears.
+        let staggering = self.step == 2 && self.entered.elapsed() < Duration::from_millis(450);
+        if staggering
+            || entering < 1.
             || self.seen.iter().any(|(_, at)| at.elapsed() < Duration::from_millis(600))
             || !self.discovery.complete
         {
@@ -455,11 +494,20 @@ impl Render for Onboarding {
             2 => self.render_presence(ink, cx),
             _ => self.render_look(ink, cx),
         };
+        // `.stage.is-magic-exiting`: opacity 0, scale(0.95) translateY(-4px).
+        let exit = self.exiting.map_or(0., |(at, ms)| {
+            window.request_animation_frame();
+            crate::shell::cubic_bezier(0.22, 1., 0.36, 1., (at.elapsed().as_secs_f32() * 1000. / ms).clamp(0., 1.))
+        });
+        let (inset_x, inset_y) = (WIDTH * 0.025 * exit, HEIGHT * 0.025 * exit);
         // `.stage`
         div()
             .id("onboarding-stage")
             .relative()
             .size_full()
+            .when(exit > 0., |el| {
+                el.opacity(1. - exit).mx(px(inset_x)).mt(px(inset_y - 4. * exit)).mb(px(inset_y + 4. * exit))
+            })
             .flex()
             .flex_col()
             .overflow_hidden()
@@ -605,11 +653,9 @@ impl Onboarding {
                     .items_center()
                     .gap(px(6.))
                     .when(!(step == 3 && self.mode != Mode::Replay), |el| {
-                        el.child(
-                            ghost("onboarding-skip", t("onboarding.action.skip")).on_click(
-                                cx.listener(|this, _: &ClickEvent, window, cx| this.cancel(window, cx, true)),
-                            ),
-                        )
+                        el.child(ghost("onboarding-skip", t("onboarding.action.skip")).on_click(
+                            cx.listener(|this, _: &ClickEvent, window, cx| this.exit_then(false, window, cx)),
+                        ))
                     })
                     .child(
                         // `.primary-btn`
@@ -638,7 +684,7 @@ impl Onboarding {
                                 if this.step < 3 {
                                     this.go_to(this.step + 1, cx);
                                 } else {
-                                    this.complete(window, cx);
+                                    this.exit_then(true, window, cx);
                                 }
                             }))
                             .child(t(primary_key))
@@ -906,8 +952,16 @@ impl Onboarding {
         cards.push(("tray", tray_scene, t("onboarding.presence.tray"), p.tray, true));
         let card_els: Vec<AnyElement> = cards
             .into_iter()
-            .map(|(key, scene, title, on, available)| {
+            .enumerate()
+            .map(|(index, (key, scene, title, on, available))| {
                 let path: SharedString = format!("icons/onboarding/{scene}-{pol}.svg").into();
+                // `cardStaggerIn`: 320ms, 35ms apart, rising 7px.
+                let stagger = if crate::theme::reduce_motion() {
+                    1.
+                } else {
+                    let t = (self.entered.elapsed().as_secs_f32() * 1000. - index as f32 * 35.) / 320.;
+                    crate::shell::cubic_bezier(0.22, 1., 0.36, 1., t.clamp(0., 1.))
+                };
                 div()
                     .id(SharedString::from(format!("presence-{key}")))
                     .test_support()
@@ -921,8 +975,11 @@ impl Onboarding {
                     .bg(alpha(ink.overlay, 0.04))
                     .border_1()
                     .border_color(if on { alpha(ink.accent, 0.78) } else { alpha(ink.overlay, 0.12) })
+                    .top(px(7. * (1. - stagger)))
                     .when(on, |el| el.shadow_md())
-                    .when(!available, |el| el.opacity(0.45))
+                    // `.visual-card:hover`: a stronger edge and a lifted shadow.
+                    .when(!on && available, |el| el.hover(|s| s.border_color(alpha(ink.overlay, 0.26)).shadow_md()))
+                    .opacity(stagger * if available { 1. } else { 0.45 })
                     .when(available, |el| {
                         el.cursor_pointer()
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.toggle_presence(key, cx)))

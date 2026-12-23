@@ -604,7 +604,13 @@ impl TokenMonitor {
             let device = row
                 .remote
                 .as_ref()
-                .map(|d| div().flex_none().max_w(px(90.)).truncate().child(d.name.clone()).into_any_element());
+                // `sessionDeviceNode` (`bindOverflow`)
+                .map(|d| {
+                    crate::shell::marquee(format!("home-session-device-{}", row.key), d.name.clone())
+                        .flex_none()
+                        .max_w(px(90.))
+                        .into_any_element()
+                });
             children.push(
                 div()
                     .id(SharedString::from(format!("home-session-row-{}", row.key)))
@@ -616,7 +622,8 @@ impl TokenMonitor {
                             .gap(px(7.))
                             .child(mark_cell(render_mark(session_mark(&row.client, icons))))
                             .child(state_glyph(row.state))
-                            .child(list_name(row.name))
+                            // `.home-list-name` (`bindHoverMarquee`)
+                            .child(session_list_name(&row.key, row.name))
                             .child(list_value(compact_tokens(row.value))),
                     )
                     .when(!description.is_empty() || status.is_some() || device.is_some(), |el| {
@@ -646,12 +653,11 @@ impl TokenMonitor {
                 .gap(px(7.))
                 .child(mark_cell(render_mark(session_mark(&row.client, icons))))
                 .child(state_glyph(row.state))
-                .child(list_name(row.name).text_color(theme::readable_muted()))
+                .child(session_list_name(&row.key, row.name).text_color(theme::readable_muted()))
                 .children(row.remote.as_ref().map(|d| {
-                    div()
+                    crate::shell::marquee(format!("home-session-device-{}", row.key), d.name.clone())
                         .flex_none()
                         .max_w(px(80.))
-                        .truncate()
                         .text_size(theme::ts(10.))
                         .text_color(theme::readable_muted())
                         .child(d.name.clone())
@@ -828,6 +834,15 @@ fn render_mark(mark: Mark) -> AnyElement {
         Mark::Icon(path) => svg().path(path).size(px(10.)).flex_none().text_color(theme::text()).into_any_element(),
         Mark::Dot(color) => div().size(px(6.)).rounded_full().bg(color).into_any_element(),
     }
+}
+
+/// `.home-list-name` in a `.home-session-row`: the hover marquee.
+fn session_list_name(key: &str, name: impl Into<SharedString>) -> Stateful<Div> {
+    crate::shell::marquee(format!("home-session-name-{key}"), name)
+        .flex_1()
+        .text_size(theme::ts(11.))
+        .line_height(theme::ts(13.2))
+        .text_color(theme::text())
 }
 
 /// `.home-list-name`
