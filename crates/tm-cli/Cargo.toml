@@ -1,0 +1,35 @@
+[package]
+name = "tm-cli"
+description = "Token Monitor CLI (`tm`): the headless Agent, the standalone Hub and Agent + Hub, with terminal dashboards"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[[bin]]
+name = "tm"
+path = "src/main.rs"
+
+[lib]
+name = "tm_cli"
+path = "src/lib.rs"
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+serde_json.workspace = true
+tm-core.workspace = true
+tm-collector.workspace = true
+tm-limits.workspace = true
+tm-sync = { path = "../tm-sync" }
+tm-hub = { path = "../tm-hub" }
+async-channel = "2"
+uuid = { version = "1", features = ["v4"] }
+libc = "0.2"
+iana-time-zone = "0.1"
+unicode-width = "0.2"
+# Terminal dashboards (upstream: Ink) and prompts (upstream: @clack/prompts).
+ratatui = { version = "0.29", default-features = false, features = ["crossterm"] }
+crossterm = "0.28"
+# The request method type of tm-limits' HTTP transport (same build as tm-limits).
+reqwest = { version = "0.12", default-features = false }
+rusqlite = { version = "0.37", features = ["bundled"] }
