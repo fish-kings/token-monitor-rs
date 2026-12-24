@@ -113,6 +113,14 @@ token-monitor-rs/
   - **补漏（GAP_AUDIT.md，M1–M7 共 68 项 A 类）**：Limits 视图各 provider 布局/余额/额度点数/单行刷新等；会话元数据（14 个 provider）、子 agent 分组、等待/结束、上下文与缓存、明细；采集器客户端健康、每日归档、模型别名、Qoder 分组、汇率、Codex Dots；provider 运行时（Claude 网页/CLI、Codex app-server、OpenCode 网页、Antigravity LS 等；CLI 兜底默认关闭——用户决定）；Hub 固定区间、按天会话区间、clientHealth 校验、Hub 额度策略。
   - 验证：`cargo fmt` / clippy 0 警告 / 1085 个测试通过；驱动截图与只读 CGWindowList 核对。
   - 未验证 / 顺延：Liquid Glass 需 macOS 26；Windows/Linux 代码只做类型检查（A7.2）；托盘点击在本机被刘海遮挡只有单测；邮箱遮罩等设置项 → M11；TPM 与实时速率 → M8；打包与小组件构建 → M7.5。
+- **M8：已完成。**
+  - **Dashboard**（主窗口里的普通视图，用户决定；宽度 < 960px 时按上游断点堆叠）：顶栏、设备选择、总览、Live Flow、2D 热力图、额度卡、统计卡、会话/运行中/工作区/设备、归属、拓扑（含回退图、扫光）、Trends（柱/K 线、按工具/模型、每日明细）、抽屉（相关条目、组成员、工作区、设备）、设置弹窗、动画；**3D 活跃天际线**（上游 Canvas 2D 投影移植到 GPUI canvas，拖动旋转/缩放/悬停/点击打开当日抽屉）；Home Trends 热力图模块。
+  - **订阅**：数据模型/费用计算、`rs-subscriptions.json`（首次只读导入上游 settings.json）、Hub/iCloud 同步、订阅视图、Home 模块、设置、编辑器（日历弹窗、自定义颜色）、Dashboard 订阅页、Limits 与边缘停靠的套餐悬停卡。
+  - **实时速率**（tok/s ↔ TPM、按设备/模型）接入托盘、悬浮球、刘海、边缘停靠、底栏、标题、Dashboard；**Status 视图**（上游 4 种状态页格式）；导出；Discord RPC（仅本机 IPC）；诊断（快照、报告裁剪、日志、面板）。
+  - 顺延：Status 排序/隐藏/间隔设置行、背景图导入按钮等设置行 → M11；边缘停靠套餐卡仅单测。
+- **M9：已完成。** `crates/tm-cli` 二进制 `tm`：Agent / Hub / Agent + Hub 角色（`rs-cli-config.json`）、setup/settings 交互、采集运行（扫描超时、只读预览回放、找不到 tokscale 时按上游清单下载并校验 SHA-256）、`tm hub`、标题同步、`tm doctor`、更新检查（本项目 Release）、ratatui 仪表盘；应用与 CLI 共用 `rs-collector-lock.sqlite`（与上游一致：CLI 运行时桌面版拒绝采集）。顺延：`tm update` 安装 → M7.5；不读取上游保存的密钥（隐私规则）。
+- 验证（M8/M9 收尾）：fmt / clippy 0 警告 / 1210 个测试通过。
+- 用户决定（2026-12-24）：M11 不做应用内登录（OAuth/网页/设备码/Cursor 导入），只保留手动粘贴与只读读取本机工具登录。
 - 工具链：GPUI 0.3 依赖 Rust 1.100 才稳定的标准库 API，项目通过 `rust-toolchain.toml` 固定在 1.100，并带上 rustfmt / clippy 组件（`rustfmt.toml` 设定行宽 120）；`cargo clippy --workspace --all-targets --features driver` 无警告。
 
 ## 5. 无法“像素级一致”的地方（提前说明）
