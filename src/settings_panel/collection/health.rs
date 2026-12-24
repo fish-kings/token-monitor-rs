@@ -660,7 +660,8 @@ impl TokenMonitor {
         }
     }
 
-    /// `clientRescans.begin` + `rescanClient`: a forced tick for this tool.
+    /// `clientRescans.begin` + `rescanClient`: a Today tick targeted at this
+/// tool with its self-sync forced (`main.js:8360`, `collector.js:4016–4038`).
     fn begin_rescan(&mut self, id: &str, repair: Option<&'static str>, cx: &mut Context<Self>) {
         let state = &mut self.settings_panel.collection;
         state.rescan_seq += 1;
@@ -675,8 +676,8 @@ impl TokenMonitor {
         };
         match &self.collector {
             Some(collector) if self.client_tracked(id) => {
-                // Self-synced tools need the forced sync of a full scan.
-                collector.refresh(tm_collector::sources::SELF_SYNCED_CLIENTS.contains(&id));
+                // `rescanClient` → `refreshUsageClient(client, { forceSync: true })`.
+                collector.refresh_client(id, true);
             }
             _ => {
                 self.finish_rescan(id, request, failed, cx);

@@ -303,6 +303,11 @@ enum Command {
     /// A client's own source reported new usage (the Codex Dots observer's
     /// `onChange`): a Today tick targeted at it.
     ClientChanged(String),
+    /// `refreshClient(clientId, { forceSync })` (`collector.js:4016–4038`).
+    RefreshClient {
+        client: String,
+        force_sync: bool,
+    },
     PricingChanged,
     AmpDone(u64, Option<AmpSyncResult>),
     Stop,
@@ -365,6 +370,9 @@ struct TickRequest {
     force_history: bool,
     /// Self-synced clients that saw a source event (`sourceSelfSync`).
     source_sync: SyncSelection,
+    /// `forceSelfSync`: syncs to run regardless of the throttle (a full
+    /// scan forces all of them).
+    force_sync: SyncSelection,
 }
 
 impl TickRequest {
@@ -377,6 +385,7 @@ impl TickRequest {
             from_interval: false,
             force_history: false,
             source_sync: SyncSelection::None,
+            force_sync: SyncSelection::None,
         }
     }
 
@@ -386,6 +395,8 @@ impl TickRequest {
         self.from_interval |= other.from_interval;
         self.force_history |= other.force_history;
         self.source_sync = self.source_sync.merge(&other.source_sync);
+        // `pendingForceSelfSync = mergeSelfSyncSelection(...)`
+        self.force_sync = self.force_sync.merge(&other.force_sync);
         self.targets = match (self.targets.take(), other.targets) {
             (Some(mut a), Some(b)) if !a.is_empty() && !b.is_empty() => {
                 a.extend(b);
@@ -462,6 +473,18 @@ impl CollectorHandle {
         Box::new(move || {
             let _ = tx.lock().unwrap_or_else(|e| e.into_inner()).send(Command::ClientChanged(client.clone()));
         })
+    }
+
+    /// `refreshClient(clientId, { forceSync })`: a Today tick targeted at a
+    /// tracked client; `force_sync` forces its self-sync (Settings → re-scan,
+    /// `rescanClient` → `refreshUsageClient(client, { forceSync: true })`,
+    /// `main.js:8360`, `collector.js:4016`). Untracked clients are ignored.
+    pub fn refresh_client(&self, client: &str, force_sync: bool) {
+        let client = client.trim().to_lowercase();
+        if client.is_empty() {
+            return;
+        }
+        let _ = self.commands.send(Command::RefreshClient { client, force_sync });
     }
 
     pub fn stop(&self) {
@@ -702,6 +725,23 @@ impl Control {
                         CollectionMode::Interval => {}
                     }
                 }
+                Some(Command::RefreshClient { client, force_sync })
+                    if self.config.options.clients.iter().any(|c| c.eq_ignore_ascii_case(&client)) =>
+                {
+                    // `runTick('client:<id>', { todayOnly, targetClients,
+                    // forceSelfSync })`: only self-synced clients have a sync
+                    // to force (`collector.js:4031–4037`).
+                    let mut request = TickRequest::new(&format!("client:{client}"), true, Some(vec![client.clone()]));
+                    if force_sync
+                        && crate::sources::SELF_SYNCED_CLIENTS.contains(&client.as_str())
+                        && let Some(kind) = SelfSyncKind::from_id(&client)
+                    {
+                        request.force_sync = SyncSelection::Kinds(vec![kind]);
+                    }
+                    self.request(request);
+                }
+                // `Unsupported targeted usage client`: not tracked.
+                Some(Command::RefreshClient { .. }) => {}
                 Some(Command::PricingChanged) => {
                     let mut request = TickRequest::new("pricing-change", false, None);
                     request.force_history = true;
@@ -1177,7 +1217,7 @@ impl Control {
         let amp = self.amp.clone();
         let amp_snapshot =
             (kind == TickKind::Full && !self.amp_in_flight).then(|| self.amp.as_ref().map(|a| a.snapshot())).flatten();
-        let force_sync = if request.explicit_full { SyncSelection::All } else { SyncSelection::None };
+        let force_sync = if request.explicit_full { SyncSelection::All } else { request.force_sync.clone() };
         // A forced sync satisfies the source events already waiting on it.
         let acknowledged = self.source_queue.acknowledge(&force_sync);
         if !acknowledged.is_empty() {
@@ -1586,6 +1626,18 @@ fn run_history(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn targeted_requests_merge_forced_syncs() {
+        let mut a = TickRequest::new("client:antigravity", true, Some(vec!["antigravity".into()]));
+        a.force_sync = SyncSelection::Kinds(vec![SelfSyncKind::Antigravity]);
+        let b = TickRequest::new("client:claude", true, Some(vec!["claude".into()]));
+        a.merge(b);
+        assert_eq!(a.force_sync, SyncSelection::Kinds(vec![SelfSyncKind::Antigravity]));
+        assert_eq!(a.targets, Some(vec!["antigravity".to_string(), "claude".to_string()]));
+        assert!(a.today_only);
+    }
     #[test]
     fn daily_sessions_need_every_day_and_an_all_time_boundary_before_them() {
         let today = "2026-12-20";
@@ -1601,7 +1653,6 @@ mod tests {
         assert!(daily_sessions_for(None, today, "2024-01-01").is_none());
     }
 
-    use super::*;
     use tm_core::history::Day;
 
     #[test]
