@@ -436,7 +436,9 @@ impl TokenMonitor {
         let kline = self.dashboard.kline;
         let ghost = daily.is_empty() || !has_recorded;
         let width_cell = self.dashboard.chart_width.clone();
-        let w = width_cell.get().max(320.);
+        // The measured chart width (the first frame guesses).
+        let measured = width_cell.get();
+        let w = if measured > 0. { measured.max(160.) } else { 320. };
         let pad = if ghost {
             Pad { top: 10., right: 14., bottom: 24., left: 18. }
         } else {
@@ -485,6 +487,26 @@ impl TokenMonitor {
             Plot::Candles(model::candle_chart(daily, w, CHART_H, 0.4, metric, bucket, pad))
         } else {
             Plot::Bars(model::daily_bars_chart(daily, w, CHART_H, 0.3, metric, pad))
+        };
+        // `animateBarGeometry` tweens, advanced here in render so their
+        // frame requests reach this frame: `(k, x, width)` per bar.
+        let bar_motion: Vec<(f32, f32, f32)> = match &plot {
+            Plot::Bars(m) => m
+                .bars
+                .iter()
+                .enumerate()
+                .map(|(i, bar)| {
+                    let stack_h: f32 = bar.segments.iter().map(|s| s.height).sum();
+                    let anim_h =
+                        super::motion::grow(&format!("trend-h/{}", bar.label), stack_h, i.min(18) as f32 * 12.);
+                    let k = if stack_h > 0. { anim_h / stack_h } else { 1. };
+                    let x = super::motion::follow(&format!("trend-x/{}", bar.label), bar.x, super::motion::DATA_MS);
+                    let bw =
+                        super::motion::follow(&format!("trend-w/{}", bar.label), bar.width, super::motion::DATA_MS);
+                    (k, x, bw)
+                })
+                .collect(),
+            _ => Vec::new(),
         };
         // Hit slots for the hover tooltip.
         let (slots, plot_x, plot_w): (usize, f32, f32) = match &plot {
@@ -662,7 +684,8 @@ impl TokenMonitor {
                         y_axis(window, cx, m.plot, m.max_total);
                         let p = m.plot;
                         line(window, p.0, p.1 + p.3, p.0 + p.2, p.1 + p.3, 1., base_c);
-                        let every = axis_every(m.bars.len());
+                        let every = axis_every(m.bars.len())
+                            .max((m.bars.len() as f32 * 44. / m.plot.2.max(1.)).ceil() as usize);
                         let base_y = p.1 + p.3;
                         let slot = p.2 / m.bars.len().max(1) as f32;
                         for (i, bar) in m.bars.iter().enumerate() {
@@ -681,17 +704,7 @@ impl TokenMonitor {
                             // `animateBarGeometry`: a stack that stays morphs from
                             // its old place and height; a new one grows from the
                             // baseline, staggered 12ms per bar (max 18).
-                            let stack_h: f32 = bar.segments.iter().map(|s| s.height).sum();
-                            let anim_h =
-                                super::motion::grow(&format!("trend-h/{}", bar.label), stack_h, i.min(18) as f32 * 12.);
-                            let k = if stack_h > 0. { anim_h / stack_h } else { 1. };
-                            let bar_x =
-                                super::motion::follow(&format!("trend-x/{}", bar.label), bar.x, super::motion::DATA_MS);
-                            let bar_w = super::motion::follow(
-                                &format!("trend-w/{}", bar.label),
-                                bar.width,
-                                super::motion::DATA_MS,
-                            );
+                            let (k, bar_x, bar_w) = bar_motion.get(i).copied().unwrap_or((1., bar.x, bar.width));
                             let bar = &model::Bar { x: bar_x, width: bar_w, ..bar.clone() };
                             for (j, s) in bar.segments.iter().enumerate() {
                                 let y = base_y - (base_y - s.y) * k;
@@ -725,7 +738,8 @@ impl TokenMonitor {
                     }
                     Plot::Candles(m) => {
                         y_axis(window, cx, m.plot, m.max_val);
-                        let every = axis_every(m.candles.len());
+                        let every = axis_every(m.candles.len())
+                            .max((m.candles.len() as f32 * 44. / m.plot.2.max(1.)).ceil() as usize);
                         for (i, c) in m.candles.iter().enumerate() {
                             if hovered == Some(i) {
                                 rect(window, c.x, m.plot.1, c.width, m.plot.3, 0., alpha(theme::overlay_rgb(), 0.08));
@@ -912,16 +926,19 @@ impl TokenMonitor {
         } else {
             String::new()
         };
-        let cols = |a: AnyElement, b: AnyElement, c: AnyElement, d: AnyElement, e: AnyElement| {
+        // Narrow view: the five columns condense so the amounts stay visible.
+        let narrow = self.dashboard_narrow();
+        let w = |wide: f32, slim: f32| px(if narrow { slim } else { wide });
+        let cols = move |a: AnyElement, b: AnyElement, c: AnyElement, d: AnyElement, e: AnyElement| {
             div()
                 .flex()
                 .items_center()
-                .gap(px(10.))
-                .child(div().w(px(92.)).flex_none().child(a))
-                .child(div().flex_1().min_w(px(110.)).child(b))
-                .child(div().w(px(90.)).flex_none().flex().justify_end().child(c))
-                .child(div().w(px(84.)).flex_none().flex().justify_end().child(d))
-                .child(div().w(px(70.)).flex_none().flex().justify_end().child(e))
+                .gap(px(if narrow { 6. } else { 10. }))
+                .child(div().w(w(92., 40.)).flex_none().child(a))
+                .child(div().flex_1().min_w(w(110., 0.)).overflow_hidden().child(b))
+                .child(div().w(w(90., 50.)).flex_none().flex().justify_end().child(c))
+                .child(div().w(w(84., 58.)).flex_none().flex().justify_end().child(d))
+                .child(div().w(w(70., 38.)).flex_none().flex().justify_end().child(e))
         };
         let txt = |s: String| div().child(s).into_any_element();
         let head = cols(

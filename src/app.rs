@@ -148,7 +148,8 @@ pub(crate) enum RangeSource {
 
 impl TokenMonitor {
     pub fn new(settings: Settings, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let tokscale = if demo_mode_requested() { None } else { Tokscale::locate().map(Arc::new) };
+        // An installed scanner, else the verified pinned build (M9 follow-up).
+        let tokscale = if demo_mode_requested() { None } else { crate::native::scanner::locate().map(Arc::new) };
         let (summary, data) = match tokscale {
             Some(_) => (UsageSummary::default(), DataState::Loading),
             None => (demo::summary(), DataState::Demo),
@@ -234,6 +235,7 @@ impl TokenMonitor {
         this.start_limits(cx);
         this.start_sync(cx);
         this.start_native(window, cx);
+        this.fetch_scanner_if_missing(cx);
         this
     }
 
@@ -556,6 +558,8 @@ impl TokenMonitor {
     /// `setBreakdown`: the Back to Home row shows only when a Home module
     /// opened the view.
     pub(crate) fn set_view(&mut self, view: View, from_home: bool, cx: &mut Context<Self>) {
+        // M8a: picking a view leaves the Dashboard view.
+        self.close_dashboard();
         if view != self.view {
             // `animateChartsOnRender`: the next Trends render grows from zero.
             self.trends.drawn = None;
@@ -727,9 +731,13 @@ impl TokenMonitor {
                                 .when(appearance.show_live_dot, |el| {
                                     el.child(
                                         // `.live-dot`
-                                        div().flex_none().ml(px(5.)).mb(px(2.)).size(px(4.)).rounded_full().bg(
-                                            if live { theme::accent() } else { rgb(0x5b6471) },
-                                        ),
+                                        div()
+                                            .flex_none()
+                                            .ml(px(5.))
+                                            .mb(px(2.))
+                                            .size(px(4.))
+                                            .rounded_full()
+                                            .bg(if live { theme::accent() } else { rgb(0x5b6471) }),
                                     )
                                 }),
                             icon_only,
@@ -1117,7 +1125,8 @@ impl TokenMonitor {
         // M8d `syncLiveTokenRateFooterState`: tool detail / project breakdown
         // footers, the update pill, a hovered utility row or a refresh in
         // flight hide the centred reading.
-        let obscured = (view_footer.is_some() && matches!(self.view, crate::views::View::Tools | crate::views::View::Projects))
+        let obscured = (view_footer.is_some()
+            && matches!(self.view, crate::views::View::Tools | crate::views::View::Projects))
             || update_pill.is_some()
             || self.native_utility_hovered()
             || self.limits.probing > 0;
@@ -1190,7 +1199,7 @@ impl TokenMonitor {
                 let views = this.switcher_views();
                 let next = views
                     .iter()
-                    .position(|v| *v == this.view)
+                    .position(|v| *v == this.view && !this.dashboard.open)
                     .map(|i| views[(i + 1) % views.len()])
                     .or_else(|| views.first().copied());
                 this.view_menu_open = false;
@@ -1230,19 +1239,18 @@ impl TokenMonitor {
                     this.view_switcher_long_press = None;
                 }
             }))
-            .child(svg().path(self.view.icon()).size(px(15.)).flex_none().text_color(if open {
-                theme::text()
-            } else {
-                theme::muted()
-            }))
             .child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(ts(11.))
-                    .line_height(ts(14.))
-                    .child(crate::settings_panel::main_screen::view_label(self.view)),
-            );
+                svg()
+                    .path(if self.dashboard.open { ui_icon("views", "trends") } else { self.view.icon() })
+                    .size(px(15.))
+                    .flex_none()
+                    .text_color(if open { theme::text() } else { theme::muted() }),
+            )
+            .child(div().min_w_0().truncate().text_size(ts(11.)).line_height(ts(14.)).child(if self.dashboard.open {
+                t("dashboard.menuLabel")
+            } else {
+                crate::settings_panel::main_screen::view_label(self.view)
+            }));
         let disclosure = segment("view-switcher-disclosure")
             .test_support()
             .w(px(24.))
@@ -1346,7 +1354,7 @@ impl TokenMonitor {
                     }))
                     .on_hover(cx.listener(|this, hovered: &bool, _, cx| this.view_switcher_hovered(*hovered, cx)))
                     .children(self.switcher_views().into_iter().map(|view| {
-                        let current = view == self.view;
+                        let current = view == self.view && !self.dashboard.open;
                         let ported = view.milestone().is_none();
                         div()
                             .id(SharedString::from(format!("view-{}", view.label())))
@@ -1396,7 +1404,8 @@ impl TokenMonitor {
                             .rounded(px(7.))
                             .map(crate::native::glass_chrome::menu_item)
                             .text_size(ts(11.))
-                            .text_color(theme::muted())
+                            .text_color(if self.dashboard.open { theme::text() } else { theme::muted() })
+                            .when(self.dashboard.open, |el| el.bg(alpha(theme::accent_rgb(), 0.12)))
                             .cursor_pointer()
                             .hover(|s| s.bg(alpha(theme::overlay_rgb(), 0.06)))
                             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
@@ -1405,11 +1414,10 @@ impl TokenMonitor {
                             }))
                             .child(
                                 svg()
-                                    .path(ui_icon("actions", "external-link"))
-                                    .size(px(13.))
+                                    .path(ui_icon("views", "trends"))
+                                    .size(px(14.))
                                     .flex_none()
-                                    .opacity(0.78)
-                                    .text_color(theme::muted()),
+                                    .text_color(if self.dashboard.open { theme::accent() } else { theme::muted() }),
                             )
                             .child(div().flex_1().child(t("dashboard.menuLabel"))),
                     ),
@@ -1442,15 +1450,16 @@ impl Render for TokenMonitor {
         if let Some(pill) = crate::floating_bubble::collapsed_root(cx) {
             return pill;
         }
-        // M8a: the Dashboard renders in the main window.
-        if self.dashboard.open {
-            let dashboard = self.render_dashboard(window, cx);
-            crate::shell::end_rows_frame(window);
-            return dashboard;
-        }
-        let body: AnyElement =
-            if self.settings_open { self.render_settings_panel(cx) } else { self.render_view_body(cx) };
-        let total = (!self.settings_open && self.view_shows_total()).then(|| {
+        // M8a: the Dashboard is a view of the main window (user rule).
+        let dashboard = self.dashboard.open && !self.settings_open;
+        let body: AnyElement = if self.settings_open {
+            self.render_settings_panel(cx)
+        } else if dashboard {
+            self.render_dashboard(window, cx)
+        } else {
+            self.render_view_body(cx)
+        };
+        let total = (!self.settings_open && !dashboard && self.view_shows_total()).then(|| {
             // M8c: the Subscriptions hero takes the TOTAL TOKENS panel's place.
             if self.view == View::Subscriptions {
                 self.render_subscriptions_total(cx)
@@ -1459,7 +1468,7 @@ impl Render for TokenMonitor {
             }
         });
         let subscription_sheet = self.render_subscription_sheet(window, cx);
-        let back_row = (!self.settings_open && self.view != View::Home && self.home_return_visible)
+        let back_row = (!self.settings_open && !dashboard && self.view != View::Home && self.home_return_visible)
             .then(|| self.render_back_row(cx).into_any_element());
         let titlebar = self.render_titlebar(window, cx).into_any_element();
         let footer = self.render_footer(cx).into_any_element();

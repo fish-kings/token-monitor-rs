@@ -798,6 +798,9 @@ impl TokenMonitor {
             SegSize::Sm,
         );
         let by_cost = metric == Metric::Cost;
+        // Narrow view: the name takes the room; the session count stays
+        // in the row's drawer.
+        let narrow = self.dashboard_narrow();
         let sorted = |rows: &[UsageRow]| -> Vec<UsageRow> {
             let mut rows = rows.to_vec();
             if by_cost {
@@ -891,14 +894,18 @@ impl TokenMonitor {
                                         .flex()
                                         .items_center()
                                         .gap(px(7.))
-                                        .flex_basis(relative(0.36))
-                                        .flex_shrink(1.)
-                                        .min_w(px(90.))
+                                        .map(|el| {
+                                            if narrow {
+                                                el.flex_1().min_w_0()
+                                            } else {
+                                                el.flex_basis(relative(0.36)).flex_shrink(1.).min_w(px(90.))
+                                            }
+                                        })
                                         .opacity(0.92)
                                         .overflow_hidden()
                                         .child(mark)
                                         .child(div().min_w_0().truncate().child(r.label.clone()))
-                                        .children(meta.map(|m| {
+                                        .children(meta.filter(|_| !narrow).map(|m| {
                                             div()
                                                 .flex_none()
                                                 .text_size(ts(10.5))
@@ -909,8 +916,9 @@ impl TokenMonitor {
                                 )
                                 .child(
                                     div()
-                                        .flex_1()
-                                        .min_w(px(48.))
+                                        .map(|el| {
+                                            if narrow { el.w(px(44.)).flex_none() } else { el.flex_1().min_w(px(48.)) }
+                                        })
                                         .h(px(5.))
                                         .rounded_full()
                                         .bg(alpha(theme::overlay_rgb(), 0.06))
@@ -928,7 +936,7 @@ impl TokenMonitor {
                                 )
                                 .child(
                                     div()
-                                        .w(px(82.))
+                                        .w(px(if narrow { 58. } else { 82. }))
                                         .flex_none()
                                         .text_right()
                                         .text_size(ts(11.5))
@@ -943,7 +951,7 @@ impl TokenMonitor {
                                 )
                                 .child(
                                     div()
-                                        .w(px(44.))
+                                        .w(px(if narrow { 36. } else { 44. }))
                                         .flex_none()
                                         .text_right()
                                         .text_size(ts(11.))

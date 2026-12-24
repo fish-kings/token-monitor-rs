@@ -16,12 +16,12 @@
 mod drawer;
 pub mod model;
 mod motion;
-mod sweep;
 mod overview;
 mod panel;
 pub mod settings;
 mod skyline;
 pub(crate) mod subscriptions;
+mod sweep;
 mod topology;
 mod trends;
 mod ui;
@@ -35,9 +35,9 @@ use tm_core::PeriodKind;
 use tm_core::usage::Period;
 
 use crate::app::TokenMonitor;
-use crate::assets::{brand_icon, ui_icon};
+use crate::assets::ui_icon;
 use crate::i18n::t;
-use crate::theme::{self, ts};
+use crate::theme;
 
 pub use model::{Axis, Metric};
 
@@ -158,8 +158,6 @@ pub struct DashboardState {
     pub cards_width: std::rc::Rc<std::cell::Cell<f32>>,
     /// The 2D heatmap's grid origin, pitch and cell size of the last frame.
     pub heat_geometry: std::rc::Rc<std::cell::Cell<(Point<Pixels>, f32, f32)>>,
-    /// The widget's size before the Dashboard took the window.
-    pub return_size: Option<Size<Pixels>>,
     /// Data motion start (`state.motion`), for bar/candle entry.
     pub motion_started: Option<std::time::Instant>,
     /// When the Live Flow animation clock started.
@@ -211,7 +209,6 @@ impl Default for DashboardState {
             chart_origin: std::rc::Rc::new(std::cell::Cell::new(px(0.))),
             cards_width: std::rc::Rc::new(std::cell::Cell::new(0.)),
             heat_geometry: std::rc::Rc::new(std::cell::Cell::new((Point::default(), 1., 1.))),
-            return_size: None,
             motion_started: None,
             flow_epoch: std::time::Instant::now(),
             refreshing_until: None,
@@ -313,55 +310,32 @@ pub(crate) fn month_label(ym: &str) -> String {
 }
 
 impl TokenMonitor {
-    /// `dashboard:open` (`createDashboardWindow`): show the Dashboard in the
-    /// main window at its saved (or default) size.
+    /// `dashboard:open`: the Dashboard becomes the main window's view (user
+    /// rule: a normal view, same window and chrome as the others).
     pub(crate) fn open_dashboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.show_main_window(window, cx);
-        if self.dashboard.open {
-            return;
-        }
         self.view_menu_open = false;
         self.settings_open = false;
+        if self.dashboard.open {
+            cx.notify();
+            return;
+        }
         self.dashboard.open = true;
         self.dashboard.motion_started = Some(std::time::Instant::now());
         // `state.motion = 'entry'`: bars, rows and the heatmap play in.
         motion::reset_all();
         self.dashboard.flow_epoch = std::time::Instant::now();
-        // `populatePeriodSelect`: the current selection when visible, else
-        // the default usage range or the first tab.
-        let tabs = self.dashboard_period_tabs();
-        if !tabs.contains(&self.dashboard.period) {
-            let default = self.settings.month_mode();
-            self.dashboard.period = if tabs.contains(&default) { default } else { tabs[0] };
-        }
+        // The Dashboard follows the main window's period tabs.
+        self.dashboard.period = self.period;
         self.dashboard.heatmap_metric = match self.settings.dashboard.heatmap_metric.as_deref() {
             Some("tokens") => Metric::Tokens,
             _ => Metric::Cost,
         };
-        self.dashboard.return_size = Some(window.bounds().size);
-        if !crate::native::driver_session() {
-            let (w, h) = self
-                .settings
-                .dashboard
-                .window_bounds
-                .map(|b| (b.width.max(settings::MIN_WINDOW.0), b.height.max(settings::MIN_WINDOW.1)))
-                .unwrap_or(settings::DEFAULT_WINDOW);
-            // `restoredDashboardBounds`: never larger than the work area.
-            let area = window.display(cx).map(|d| d.visible_bounds().size);
-            let (w, h) = match area {
-                Some(a) => (w.min(f64::from(a.width)), h.min(f64::from(a.height))),
-                None => (w, h),
-            };
-            window.resize(size(px(w as f32), px(h as f32)));
-        } else {
-            window.resize(size(px(settings::DEFAULT_WINDOW.0 as f32), px(settings::DEFAULT_WINDOW.1 as f32)));
-        }
-        self.apply_dashboard_window(window, cx);
         cx.notify();
     }
 
-    /// `dashboard:close`: back to the widget at its previous size.
-    pub(crate) fn close_dashboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Leaves the Dashboard view (another view was picked).
+    pub(crate) fn close_dashboard(&mut self) {
         if !self.dashboard.open {
             return;
         }
@@ -370,24 +344,6 @@ impl TokenMonitor {
         self.dashboard.settings_open = false;
         self.dashboard.device_menu_open = false;
         self.dashboard.hover = None;
-        if let Some(size) = self.dashboard.return_size.take() {
-            window.resize(size);
-        }
-        self.apply_dashboard_window(window, cx);
-        cx.notify();
-    }
-
-    /// `dashboardPeriodTabs(settings)`
-    pub(crate) fn dashboard_period_tabs(&self) -> Vec<PeriodKind> {
-        let s = &self.settings.dashboard;
-        if !s.follow_period_tabs {
-            return s.period_choices().into_iter().filter_map(PeriodKind::from_id).collect();
-        }
-        let order = self.custom_period_tabs();
-        if !order.is_empty() {
-            return order;
-        }
-        vec![PeriodKind::Today, self.settings.month_mode(), PeriodKind::AllTime]
     }
 
     /// The accounting for a Dashboard period: the period, a native range for
@@ -418,14 +374,27 @@ impl TokenMonitor {
     }
 
     /// The Subscriptions tab (`subscriptionsView.js`, M8c: `subscriptions.rs`).
-    pub(crate) fn render_dashboard_subscriptions(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(crate) fn render_dashboard_subscriptions(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         Some(self.render_dashboard_subscriptions_tab(window, cx))
     }
 
     /// `#dashShell`
+    /// The Dashboard view body: its header, then the scrolling pane, with
+    /// its overlays (drawer, settings, tooltip) over the body.
     pub(crate) fn render_dashboard(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         self.ensure_demo_history();
         motion::prune();
+        // The period comes from the main window's tabs.
+        if self.dashboard.period != self.period {
+            self.dashboard.period = self.period;
+            self.dashboard.drawer = None;
+            self.dashboard.hover = None;
+            self.dashboard.motion_started = Some(std::time::Instant::now());
+        }
         let header = self.render_dashboard_header(window, cx);
         let pane = match self.dashboard.tab {
             Tab::Activity => self.render_dashboard_overview(window, cx),
@@ -434,30 +403,14 @@ impl TokenMonitor {
                 self.render_dashboard_subscriptions(window, cx).unwrap_or_else(|| div().flex_1().into_any_element())
             }
         };
-        let background = crate::shell::background_layer(
-            self.settings.appearance.background_image_opacity,
-            theme::glass_rgb(),
-            px(14.),
-        );
-        let solid = self.settings.dashboard.backdrop == "solid";
         div()
-            .id("dash-shell")
+            .id("dash-view")
             .relative()
-            .size_full()
+            .flex_1()
+            .min_h_0()
             .flex()
             .flex_col()
-            .overflow_hidden()
-            .rounded(px(14.))
-            .bg(if solid {
-                gpui_kit::rgb(theme::glass_rgb())
-            } else {
-                crate::settings::appearance::shell_background(theme::glass())
-            })
-            .font_family(theme::ui_font())
-            .text_size(ts(11.))
-            .line_height(relative(1.2))
-            .text_color(theme::text())
-            .children(background)
+            .gap(px(8.))
             .child(header)
             .child(
                 // `.dash-stage`: the scrolling column.
@@ -467,53 +420,34 @@ impl TokenMonitor {
                         .w_full()
                         .flex()
                         .flex_col()
-                        .gap(px(14.))
-                        .pt(px(5.))
-                        .px(px(22.))
-                        .pb(px(24.))
-                        .max_w(px(1380.))
-                        .mx_auto()
+                        .gap(px(10.))
+                        .pb(px(6.))
                         // `animateSectionReveal` on the first render of a tab.
                         .opacity(motion::reveal(self.dashboard.tab.id()))
                         .child(pane),
                 ),
             )
             .children(self.render_dashboard_overlays(window, cx))
-            // M8c `subscriptionsDrawer.js`: the shared editor as a drawer.
-            .children(self.render_subscription_sheet(window, cx))
+            .map(|el| {
+                // Keep rendering while a motion tween moves.
+                if motion::take_pending() {
+                    request_frame(cx);
+                }
+                el
+            })
             .into_any_element()
     }
 
-    /// `.dash-header`
+    /// Whether the view is narrower than upstream's one-column breakpoint
+    /// (`@media (max-width: 960px)`: the bands stack).
+    pub(crate) fn dashboard_narrow(&self) -> bool {
+        self.viewport_width <= 960.
+    }
+
+    /// `.dash-header` inside the view: the device scope, the
+    /// Overview / Trends / Subscriptions tabs, refresh and settings (the
+    /// period tabs and window buttons are the main window's).
     fn render_dashboard_header(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let draggable = crate::native::window_behavior::profile(&self.settings.dashboard.window_behavior).draggable;
-        let tabs = self.dashboard_period_tabs();
-        let period_off = self.dashboard.tab != Tab::Activity && self.dashboard.tab != Tab::Trends;
-        let period_seg = ui::seg(
-            "dash-period",
-            tabs.iter()
-                .map(|p| {
-                    let p = *p;
-                    let active = p == self.dashboard.period;
-                    ui::SegItem::new(
-                        SharedString::from(format!("dash-period-{}", p.id())),
-                        t(&format!("dashboard.period.{}", p.id())),
-                        active,
-                    )
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        if this.dashboard.period != p {
-                            this.dashboard.drawer = None;
-                            this.dashboard.hover = None;
-                            this.dashboard.period = p;
-                            this.dashboard.motion_started = Some(std::time::Instant::now());
-                            cx.notify();
-                        }
-                    }))
-                })
-                .collect(),
-            ui::SegSize::Md,
-        )
-        .when(period_off, |el| el.opacity(0.).invisible());
         let tab_bar = ui::seg(
             "dash-tabs",
             Tab::ALL
@@ -524,7 +458,6 @@ impl TokenMonitor {
                         t(tab.label_key()),
                         tab == self.dashboard.tab,
                     )
-                    .tab()
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         if this.dashboard.tab != tab {
                             this.dashboard.tab = tab;
@@ -537,28 +470,29 @@ impl TokenMonitor {
                     }))
                 })
                 .collect(),
-            ui::SegSize::Md,
-        );
+            ui::SegSize::Sm,
+        )
+        .flex_wrap();
         let refreshing = self.dashboard.refreshing_until.is_some_and(|u| u > std::time::Instant::now());
         let actions = div()
             .flex()
+            .flex_none()
             .items_center()
-            .justify_end()
-            .gap(px(6.))
+            .gap(px(2.))
             .child(
                 ui::icon_button("dash-refresh")
                     .child(
                         svg()
                             .path(ui_icon("actions", if refreshing { "spinner" } else { "refresh" }))
-                            .size(px(14.))
+                            .size(px(13.))
                             .text_color(theme::text()),
                     )
-                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.refresh_now(cx);
                         this.refresh_limits();
                         this.dashboard.refreshing_until =
                             Some(std::time::Instant::now() + std::time::Duration::from_millis(1400));
-                        cx.spawn_in(window, async move |this, cx| {
+                        cx.spawn(async move |this, cx| {
                             cx.background_executor().timer(std::time::Duration::from_millis(1400)).await;
                             let _ = this.update(cx, |_, cx| cx.notify());
                         })
@@ -568,52 +502,23 @@ impl TokenMonitor {
             )
             .child(
                 ui::icon_button("dash-settings-trigger")
-                    .child(svg().path(ui_icon("actions", "settings")).size(px(14.)).text_color(theme::text()))
+                    .child(svg().path(ui_icon("actions", "settings")).size(px(13.)).text_color(theme::text()))
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.dashboard.settings_open = !this.dashboard.settings_open;
                         this.dashboard.quota_order_open = false;
                         cx.notify();
                     })),
-            )
-            .child(ui::icon_button("dash-min").child("−").on_click(|_, window, _| window.minimize_window()))
-            .child(
-                ui::icon_button("dash-close")
-                    .child("×")
-                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.close_dashboard(window, cx))),
             );
-
-        let brand = div()
-            .flex()
-            .items_center()
-            .gap(px(8.))
-            .min_w_0()
-            .child(
-                svg()
-                    .path(brand_icon("token-monitor"))
-                    .size(px(14.))
-                    .flex_none()
-                    .opacity(0.9)
-                    .text_color(theme::text()),
-            )
-            .children(self.render_dashboard_device_trigger(cx));
         div()
             .id("dash-header")
             .flex_none()
             .flex()
+            .flex_wrap()
             .items_center()
-            .gap(px(10.))
-            .py(px(9.))
-            .px(px(22.))
-            .on_mouse_down(MouseButton::Left, move |event, window, _| {
-                if event.click_count == 2 {
-                    window.titlebar_double_click();
-                } else if draggable {
-                    window.start_window_move();
-                }
-            })
-            .child(div().flex_1().flex_basis(px(0.)).min_w_0().child(brand))
-            .child(div().flex().items_center().gap(px(10.)).min_w_0().child(period_seg).child(tab_bar))
-            .child(div().flex_1().flex_basis(px(0.)).flex().justify_end().child(actions))
+            .gap(px(6.))
+            .child(div().flex_1().min_w_0().flex().items_center().children(self.render_dashboard_device_trigger(cx)))
+            .child(tab_bar)
+            .child(actions)
             .into_any_element()
     }
 }
@@ -646,59 +551,4 @@ pub(crate) fn request_frame(cx: &mut Context<TokenMonitor>) {
         let _ = this.update(cx, |_, cx| cx.notify());
     })
     .detach();
-}
-
-/// The open Dashboard's `dashboardBackdrop` (`None` while it is closed).
-static BACKDROP: std::sync::RwLock<Option<String>> = std::sync::RwLock::new(None);
-
-fn set_backdrop(value: Option<String>) {
-    if let Ok(mut b) = BACKDROP.write() {
-        *b = value;
-    }
-}
-
-/// `dashboardBackdrop === 'solid'` while the Dashboard is open.
-pub(crate) fn backdrop_solid() -> bool {
-    BACKDROP.read().ok().and_then(|b| b.clone()).as_deref() == Some("solid")
-}
-
-/// `dashboardMaterialSettings(source)`: the appearance the main window's
-/// material follows while the Dashboard is open (`None` = the widget's own).
-pub(crate) fn material_source(
-    source: &crate::settings::appearance::AppearanceSettings,
-) -> Option<crate::settings::appearance::AppearanceSettings> {
-    let mode = BACKDROP.read().ok().and_then(|b| b.clone())?;
-    let mut s = source.clone();
-    match mode.as_str() {
-        "inherit" => {}
-        "solid" => s.system_glass = false,
-        other if cfg!(target_os = "macos") => {
-            s.system_glass = true;
-            s.mac_backdrop = other.to_string();
-        }
-        other => {
-            s.system_glass = true;
-            s.windows_backdrop = other.to_string();
-        }
-    }
-    Some(s)
-}
-
-impl TokenMonitor {
-    /// `applyDashboardWindowBehavior` + `syncNativeMaterialVisibility` for
-    /// the Dashboard (or back to the widget's when it closes).
-    pub(crate) fn apply_dashboard_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.dashboard.open {
-            set_backdrop(Some(self.settings.dashboard.backdrop.clone()));
-            crate::native::window_behavior::apply_profile(
-                window,
-                crate::native::window_behavior::profile(&self.settings.dashboard.window_behavior),
-            );
-        } else {
-            set_backdrop(None);
-            self.apply_window_settings(window, cx);
-        }
-        crate::settings::appearance::AppearanceSettings::sync_current_material(window);
-        window.refresh();
-    }
 }

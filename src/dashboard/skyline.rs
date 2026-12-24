@@ -1581,10 +1581,13 @@ impl TokenMonitor {
             .hover(|s| s.opacity(1.))
             .child(color_seg)
             .child(reset);
+        // Narrow view: the hint sits above the HUD instead of beside it.
+        let narrow = self.dashboard_narrow();
         let hint = div()
             .absolute()
             .left(px(2.))
-            .bottom(px(5.))
+            .when(narrow, |el| el.right(px(2.)))
+            .bottom(px(if narrow { 30. } else { 5. }))
             .text_size(ts(9.5))
             .text_color(theme::readable_muted())
             .opacity(hint_opacity)

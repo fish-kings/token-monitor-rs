@@ -417,12 +417,7 @@ impl AppearanceSettings {
     /// the Windows backdrop.
     fn sync_native_material(&self, scheme: Scheme, window: &mut Window) -> NativeMaterialState {
         #[allow(unused_mut)]
-        // M8a: while the Dashboard fills the main window, its backdrop
-        // (`dashboardMaterialSettings`) replaces the widget's.
-        let dashboard = crate::dashboard::material_source(self);
-        let source = dashboard.as_ref().unwrap_or(self);
-        let mut options = source.material_options(scheme);
-        options.opaque = dashboard.is_some() && crate::dashboard::backdrop_solid();
+        let options = self.material_options(scheme);
         let mut state = glass::sync_window_material(window, &options);
         // Driver builds: `TOKEN_MONITOR_FORCE_LIQUID_GLASS=1` publishes a Liquid
         // Glass material where AppKit has none (macOS < 26), so the chrome

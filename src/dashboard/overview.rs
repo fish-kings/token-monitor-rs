@@ -16,7 +16,11 @@ use crate::theme::{self, alpha, ts};
 use crate::ui::tabular_nums;
 
 /// `--dash-primary-cols`: `minmax(0, 1.85fr) minmax(292px, 0.95fr)`.
-fn primary_band(left: AnyElement, right: Option<AnyElement>) -> Div {
+fn primary_band(left: AnyElement, right: Option<AnyElement>, narrow: bool) -> Div {
+    if narrow {
+        // `@media (max-width: 960px)`: one column.
+        return div().flex().flex_col().gap(px(10.)).child(left).children(right);
+    }
     div()
         .flex()
         .gap(px(14.))
@@ -64,25 +68,28 @@ impl TokenMonitor {
         let velocity = show_velocity.then(|| self.render_dashboard_velocity(&o, cx));
         let stage = self.render_dashboard_stage(&o, window, cx);
         let quotas = show_quotas.then(|| self.render_dashboard_quotas(cx));
-        let cards = render_stat_cards(&o, window, self.dashboard.cards_width.clone());
+        let cards = render_stat_cards(&o, window, self.dashboard.cards_width.clone(), self.dashboard_narrow());
         let work = self.render_dashboard_work(&o, cx);
         let attribution = self.render_dashboard_attribution(&o, cx);
+        let narrow = self.dashboard_narrow();
         div()
             .flex()
             .flex_col()
-            .gap(px(14.))
-            .child(primary_band(hero, velocity))
-            .child(primary_band(stage, quotas))
+            .gap(px(if narrow { 10. } else { 14. }))
+            .child(primary_band(hero, velocity, narrow))
+            .child(primary_band(stage, quotas, narrow))
             .child(cards)
-            .child(
+            .child(if narrow {
+                div().flex().flex_col().gap(px(10.)).child(work).child(attribution)
+            } else {
                 // `.dash-lower-band`: two equal columns.
                 div()
                     .flex()
                     .gap(px(14.))
                     .items_stretch()
                     .child(div().flex_1().min_w_0().flex().flex_col().child(work))
-                    .child(div().flex_1().min_w_0().flex().flex_col().child(attribution)),
-            )
+                    .child(div().flex_1().min_w_0().flex().flex_col().child(attribution))
+            })
             .into_any_element()
     }
 
@@ -535,6 +542,7 @@ impl TokenMonitor {
     fn render_dashboard_stage(&mut self, o: &Overview, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let view = self.settings.dashboard.stage_view.clone();
         let is_flow = view == "flow";
+        let narrow = self.dashboard_narrow();
         let views = [
             ("flow", "dashboard.stage.flow"),
             ("3d", "dashboard.stage.activity3d"),
@@ -582,7 +590,9 @@ impl TokenMonitor {
         let meta = (!is_flow && peak > 0).then(|| format!("{}: {}", t("trends.peakDay"), compact(peak as f64)));
         let body: AnyElement = match view.as_str() {
             "flow" => self.render_dashboard_topology(o, window, cx),
-            "3d" => self.render_dashboard_skyline(o, window, cx).unwrap_or_else(|| self.render_dashboard_heatmap(o, cx)),
+            "3d" => {
+                self.render_dashboard_skyline(o, window, cx).unwrap_or_else(|| self.render_dashboard_heatmap(o, cx))
+            }
             _ => self.render_dashboard_heatmap(o, cx),
         };
         ui::glass_card()
@@ -592,12 +602,17 @@ impl TokenMonitor {
             .when(view != "2d", |el| el.min_h(px(368.)))
             .child(
                 ui::section_head()
+                    // Narrow view: the switches wrap under the title.
+                    .when(narrow, |el| el.flex_wrap().gap_y(px(6.)))
                     .child(
                         // The flow stage hides its title visually (`[data-stage="flow"]`).
-                        div().flex().flex_wrap().items_baseline().gap_x(px(10.)).min_w_0().when(!is_flow, |el| {
-                            el.child(ui::section_title(t("dashboard.heatmap.title")))
-                                .children(meta.map(ui::surface_sub))
-                        }),
+                        div().flex().flex_wrap().items_baseline().gap_x(px(10.)).when(!narrow, |el| el.min_w_0()).when(
+                            !is_flow,
+                            |el| {
+                                el.child(ui::section_title(t("dashboard.heatmap.title")))
+                                    .children(meta.map(ui::surface_sub))
+                            },
+                        ),
                     )
                     .child(div().flex().items_center().gap(px(7.)).flex_none().children(metric_seg).child(stage_seg)),
             )
@@ -636,7 +651,11 @@ impl TokenMonitor {
             (0..weeks).map(|col| super::motion::heat_cell(&col.to_string(), col as f32 / span)).collect();
         let entry_alpha: Vec<f32> = cells.iter().map(|c| column_alpha.get(c.col).copied().unwrap_or(1.)).collect();
         let months = heat.month_labels.clone();
-        let gap = 3f32;
+        // Narrow view: the whole year still fits (smaller cells, tighter gap).
+        let narrow = self.dashboard_narrow();
+        let gap = if narrow { 1.5f32 } else { 3. };
+        let min_cell = if narrow { 2. } else { 8. };
+        let last_pitch = self.dashboard.heat_geometry.get().1;
         let hovered = self.dashboard.hover.as_ref().and_then(|(k, _)| k.strip_prefix("heat:").map(str::to_string));
         let geometry = self.dashboard.heat_geometry.clone();
         let paint_geometry = geometry.clone();
@@ -644,7 +663,7 @@ impl TokenMonitor {
             |_, _, _| {},
             move |bounds, _, window, cx| {
                 let avail = f32::from(bounds.size.width) - 4.;
-                let cell = ((avail - weeks as f32 * gap) / weeks as f32).clamp(8., 20.);
+                let cell = ((avail - weeks as f32 * gap) / weeks as f32).clamp(min_cell, 20.);
                 let pitch = cell + gap;
                 let grid_w = weeks as f32 * pitch - gap;
                 let ox = bounds.origin.x + px(((f32::from(bounds.size.width) - grid_w) / 2.).max(0.));
@@ -685,7 +704,8 @@ impl TokenMonitor {
             },
         )
         .w_full()
-        .h(px(7. * 23. + 24.));
+        // Seven rows at the last frame's pitch (wide: up to 20px cells).
+        .h(px(if narrow && last_pitch > 1. { 7. * last_pitch + 24. } else { 7. * 23. + 24. }));
         let summary = (insights.active_days > 0).then(|| {
             let avg =
                 if cost_metric { cost_compact(insights.daily_avg_cost, 0) } else { compact(insights.daily_avg_tokens) };
@@ -902,7 +922,12 @@ fn heat_legend() -> Div {
 }
 
 /// `#dashCards` (`statsCards(summary)` + `statsCardsHtml`).
-fn render_stat_cards(o: &Overview, window: &Window, width: std::rc::Rc<std::cell::Cell<f32>>) -> AnyElement {
+fn render_stat_cards(
+    o: &Overview,
+    window: &Window,
+    width: std::rc::Rc<std::cell::Cell<f32>>,
+    narrow: bool,
+) -> AnyElement {
     let s = &o.summary;
     let cards: [(&str, String); 8] = [
         ("dashboard.stat.totalTokens", compact(s.total_tokens as f64)),
@@ -951,6 +976,9 @@ fn render_stat_cards(o: &Overview, window: &Window, width: std::rc::Rc<std::cell
         .child(canvas(move |b, _, _| measure_cell.set(f32::from(b.size.width)), |_, _, _, _| {}).absolute().inset_0())
         .flex_none()
         .flex()
+        // Narrow: two per row; the favourite model and messages take a row
+        // each so the model name is not cut.
+        .when(narrow, |el| el.flex_wrap().gap_y(px(12.)))
         .py(px(13.))
         .rounded(px(14.))
         .border_1()
@@ -960,6 +988,7 @@ fn render_stat_cards(o: &Overview, window: &Window, width: std::rc::Rc<std::cell
             div()
                 .relative()
                 .map(|el| match columns.get(i) {
+                    _ if narrow => el.flex_none().w(relative(if i >= 6 { 1. } else { 0.5 })),
                     Some(w) if total > 0. => el.w(px(*w)).flex_none(),
                     _ => el.flex_1(),
                 })
@@ -999,7 +1028,7 @@ fn render_stat_cards(o: &Overview, window: &Window, width: std::rc::Rc<std::cell
                         .text_color(theme::readable_muted())
                         .child(t(key)),
                 )
-                .when(i + 1 < count, |el| {
+                .when(i + 1 < count && (!narrow || (i < 6 && i % 2 == 0)), |el| {
                     el.child(
                         div()
                             .absolute()

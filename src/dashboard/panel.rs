@@ -6,9 +6,7 @@
 
 use gpui_kit::prelude::*;
 use gpui_kit::*;
-use tm_core::PeriodKind;
 
-use super::settings::PERIODS;
 use super::ui::{self, SegItem, SegSize};
 use super::work::Overview;
 use super::{Drawer, compact};
@@ -275,7 +273,7 @@ impl TokenMonitor {
             .map(|(id, name, icon, tokens, share, sub)| item(id, name, Some(sub), Some(icon), tokens, Some(share), cx))
             .collect();
         deferred(
-            div().absolute().top(px(40.)).left(px(40.)).child(
+            div().absolute().top(px(34.)).left_0().child(
                 popup()
                     .id("dash-device-menu")
                     .occlude()
@@ -300,58 +298,11 @@ impl TokenMonitor {
 
     /// `#dashSettings`
     fn render_dashboard_settings(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let narrow = self.dashboard_narrow();
         let s = self.settings.dashboard.clone();
         let body: AnyElement = if self.dashboard.quota_order_open {
             self.render_quota_order(cx)
         } else {
-            let follow = s.follow_period_tabs;
-            let displayed: Vec<String> = if follow {
-                self.dashboard_period_tabs().iter().map(|p| p.id().to_string()).collect()
-            } else {
-                s.period_choices().into_iter().map(String::from).collect()
-            };
-            let visible = s.period_choices();
-            let chips = div().flex().flex_wrap().gap(px(5.)).children(PERIODS.iter().map(|p| {
-                let p: &'static str = p;
-                let selected = displayed.iter().any(|d| d == p);
-                let disabled = follow || (selected && visible.len() == 1);
-                div()
-                    .id(SharedString::from(format!("dash-period-choice-{p}")))
-                    .test_support()
-                    .py(px(4.))
-                    .px(px(9.))
-                    .rounded(px(7.))
-                    .border_1()
-                    .text_size(ts(11.))
-                    .border_color(if selected { alpha(theme::accent_rgb(), 0.4) } else { theme::line() })
-                    .bg(if selected { alpha(theme::accent_rgb(), 0.12) } else { alpha(theme::overlay_rgb(), 0.03) })
-                    .text_color(if selected { theme::accent() } else { theme::text() })
-                    .when(disabled, |el| el.opacity(0.5))
-                    .when(!disabled, |el| el.cursor_pointer())
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        if disabled {
-                            return;
-                        }
-                        let d = &mut this.settings.dashboard;
-                        let mut list: Vec<String> = d.period_choices().into_iter().map(String::from).collect();
-                        if let Some(i) = list.iter().position(|x| x == p) {
-                            list.remove(i);
-                        } else {
-                            list.push(p.to_string());
-                        }
-                        d.visible_periods = super::settings::normalize_visible_periods(&serde_json::json!(list));
-                        if d.visible_periods.len() == PERIODS.len() {
-                            d.visible_periods.clear();
-                        }
-                        this.save_settings();
-                        let tabs = this.dashboard_period_tabs();
-                        if !tabs.contains(&this.dashboard.period) {
-                            this.dashboard.period = tabs.first().copied().unwrap_or(PeriodKind::Today);
-                        }
-                        cx.notify();
-                    }))
-                    .child(t(&format!("dashboard.period.{p}")))
-            }));
             let toggle = |id: &'static str,
                           label: SharedString,
                           on: bool,
@@ -360,10 +311,6 @@ impl TokenMonitor {
                 settings_row(label).child(switch(id, on).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     apply(&mut this.settings.dashboard, !on);
                     this.save_settings();
-                    let tabs = this.dashboard_period_tabs();
-                    if !tabs.contains(&this.dashboard.period) {
-                        this.dashboard.period = tabs.first().copied().unwrap_or(PeriodKind::Today);
-                    }
                     cx.notify();
                 })))
             };
@@ -392,39 +339,11 @@ impl TokenMonitor {
                     .max_w(px(170.)),
                 )
             };
-            // `renderDashboardBackdrop`
-            let mut backdrops: Vec<(&'static str, SharedString)> = vec![
-                ("inherit", t("settings.edgeDock.macBackdropInherit")),
-                ("solid", t("dashboard.settings.backdropSolid")),
-            ];
-            if cfg!(target_os = "macos") {
-                backdrops.push(("vibrancy", t("settings.appearance.macBackdropVibrancy")));
-                if crate::settings::appearance::native_material().liquid_glass_supported {
-                    backdrops.push(("liquid-glass", t("settings.appearance.macBackdropLiquidGlass")));
-                    backdrops.push(("liquid-glass-clear", t("settings.appearance.macBackdropLiquidGlassClear")));
-                }
-            } else if cfg!(target_os = "windows") {
-                backdrops.push(("acrylic", t("settings.appearance.windowsBackdropAcrylic")));
-                backdrops.push(("mica", t("settings.appearance.windowsBackdropMica")));
-                backdrops.push(("mica-alt", t("settings.appearance.windowsBackdropMicaAlt")));
-                backdrops.push(("accent", t("settings.appearance.windowsBackdropAccent")));
-            }
             div()
                 .flex()
                 .flex_col()
                 .gap(px(10.))
                 .child(div().text_size(ts(13.)).font_weight(FontWeight::SEMIBOLD).child(t("dashboard.settings.title")))
-                .child(
-                    group(t("periodRange.tabsTitle"))
-                        .child(toggle(
-                            "dash-follow-periods",
-                            t("dashboard.settings.followPeriods"),
-                            follow,
-                            |d, v| d.follow_period_tabs = v,
-                            cx,
-                        ))
-                        .child(chips),
-                )
                 .child(
                     group(t("dashboard.tab.activity"))
                         .child(toggle(
@@ -498,41 +417,12 @@ impl TokenMonitor {
                             cx,
                         )),
                 )
-                .child(
-                    group(t("settings.appearance.title"))
-                        .child(select(
-                            "dash-window-behavior",
-                            t("settings.display.windowBehavior"),
-                            vec![
-                                ("floating", t("settings.windowBehavior.floating")),
-                                ("normal", t("settings.windowBehavior.normal")),
-                                ("desktop", t("settings.windowBehavior.desktop")),
-                            ],
-                            s.window_behavior.clone(),
-                            |this, v, window, cx| {
-                                this.settings.dashboard.window_behavior = v.into();
-                                dashboard_setting_saved(this, window, cx);
-                            },
-                            cx,
-                        ))
-                        .child(select(
-                            "dash-backdrop",
-                            t("dashboard.settings.backdrop"),
-                            backdrops,
-                            s.backdrop.clone(),
-                            |this, v, window, cx| {
-                                this.settings.dashboard.backdrop = v.into();
-                                dashboard_setting_saved(this, window, cx);
-                            },
-                            cx,
-                        )),
-                )
                 .child(div().child(ui::seg(
                     "dash-open-app-settings",
                     vec![SegItem::new("dash-open-app-settings-btn", t("dashboard.settings.openApp"), false).on_click(
                         cx.listener(|this, _: &ClickEvent, window, cx| {
-                            // `dashboard:openAppSettings`: back to the widget's settings.
-                            this.close_dashboard(window, cx);
+                            // `dashboard:openAppSettings`: the app's settings panel.
+                            this.dashboard.settings_open = false;
                             this.open_settings_panel(window, cx);
                         }),
                     )],
@@ -541,12 +431,13 @@ impl TokenMonitor {
                 .into_any_element()
         };
         deferred(
-            div().absolute().top(px(44.)).right(px(22.)).child(
+            // Under the header, as wide as the view allows.
+            div().absolute().top(px(34.)).right_0().when(narrow, |el| el.left_0().bottom_0()).child(
                 popup()
                     .id("dash-settings")
                     .occlude()
-                    .w(px(330.))
-                    .max_h(px(600.))
+                    .when(!narrow, |el| el.w(px(330.)).max_h(px(600.)))
+                    .when(narrow, |el| el.max_h_full())
                     .overflow_y_scroll()
                     .p(px(14.))
                     .text_size(ts(11.5))
@@ -721,6 +612,7 @@ impl TokenMonitor {
 
     /// `#dashDrawer` (`openDrawer` → attribution / usage / session / day).
     fn render_drawer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let narrow = self.dashboard_narrow();
         let Some(drawer) = self.dashboard.drawer.clone() else { return div().into_any_element() };
         let super::drawer::DrawerContent { title, subtitle, icon, sections } =
             self.dashboard_drawer_content(&drawer, cx);
@@ -744,10 +636,11 @@ impl TokenMonitor {
                         .test_support()
                         .occlude()
                         .absolute()
-                        .top(px(48.))
-                        .right(px(14.))
-                        .bottom(px(14.))
-                        .w(px(410.))
+                        .top(px(if narrow { 0. } else { 48. }))
+                        .right(px(if narrow { 0. } else { 14. }))
+                        .bottom(px(if narrow { 0. } else { 14. }))
+                        .when(narrow, |el| el.left_0())
+                        .when(!narrow, |el| el.w(px(410.)))
                         .rounded(px(14.))
                         .flex()
                         .flex_col()
@@ -890,7 +783,7 @@ fn render_tooltip(tip: super::Tip, at: Point<Pixels>, window: &Window) -> AnyEle
 
 /// Save a Dashboard setting edit and apply it to the open window.
 fn dashboard_setting_saved(this: &mut TokenMonitor, window: &mut Window, cx: &mut Context<TokenMonitor>) {
+    let _ = window;
     this.save_settings();
-    this.apply_dashboard_window(window, cx);
     cx.notify();
 }

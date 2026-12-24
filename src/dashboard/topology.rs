@@ -31,6 +31,13 @@ const BEAM_END: f32 = 0.25;
 /// mini bar) and the endpoint card (no bar).
 const NODE_H: f32 = 57.;
 const END_H: f32 = 50.;
+/// The narrow view's extra line (title over value).
+const NARROW_LINE: f32 = 17.;
+
+/// A card's height in `col` (narrow cards stack the value under the title).
+fn node_h(col: usize, narrow: bool) -> f32 {
+    (if col == 2 { END_H } else { NODE_H }) + if narrow { NARROW_LINE } else { 0. }
+}
 const NODE_GAP: f32 = 8.;
 const HEAD_H: f32 = 18.;
 const COL_MAX: f32 = 292.;
@@ -421,13 +428,16 @@ struct Layout {
 
 fn layout(width: f32, viewport: f32, counts: [usize; 3]) -> Layout {
     // `column-gap: clamp(32px, 4.2vw, 60px)`; `0.95fr 0.98fr 1.18fr`.
-    let gap = (viewport * 0.042).clamp(32., 60.);
+    // `@media (max-width: 960px) { .dash-topo-canvas { column-gap: 24px } }`;
+    // the main window's width condenses it further so three columns fit.
+    let gap = if viewport <= 960. { (width * 0.06).clamp(12., 24.) } else { (viewport * 0.042).clamp(32., 60.) };
     let inner = (width - 2. * gap).max(0.);
     let fr = [0.95, 0.98, 1.18];
     let total: f32 = fr.iter().sum();
     let w: Vec<f32> = fr.iter().map(|f| inner * f / total).collect();
     let cols = [(0., w[0]), (w[0] + gap, w[1]), (w[0] + w[1] + 2. * gap, w[2])];
-    let heights = [NODE_H, NODE_H, END_H];
+    let narrow = viewport <= 960.;
+    let heights = [node_h(0, narrow), node_h(1, narrow), node_h(2, narrow)];
     // `.dash-topo-col-scroll { max-height: 292px; padding: 6px 8px;
     // overflow-y: auto }`: every card is laid out; the window scrolls.
     let content: [f32; 3] = std::array::from_fn(|i| {
@@ -500,7 +510,9 @@ impl TokenMonitor {
     ) -> AnyElement {
         let local = self.local_device_id().unwrap_or_default();
         let graph = build_graph(o, &local);
-        let width = self.dashboard.topology_width.get().max(400.);
+        let measured = self.dashboard.topology_width.get();
+        let width = if measured > 0. { measured } else { 400. };
+        let narrow = self.dashboard_narrow();
         let mut l = layout(width, self.viewport_width, [graph.devices.len(), graph.hubs.len(), graph.ends.len()]);
         // `animateListSnapshot(els.topology, …)` (dashboard.js:2986): cards
         // slide to their new places and the rails follow the moving ports
@@ -580,7 +592,7 @@ impl TokenMonitor {
         // Ports follow their scrolled card and fade out past the window.
         let port = |col: usize, idx: usize, out: bool| -> Option<(f32, f32, f32)> {
             let top = *l.tops[col].get(idx)?;
-            let h = if col == 2 { END_H } else { NODE_H };
+            let h = node_h(col, narrow);
             let (x, w) = l.cols[col];
             let (win_top, win_h) = l.windows[col];
             let y = win_top + top - scroll[col] + h / 2.;
@@ -689,7 +701,7 @@ impl TokenMonitor {
                           workspace: Vec<Rgba>,
                           cx: &mut Context<Self>|
          -> Option<ui::IconButton> {
-            let h = if col == 2 { END_H } else { NODE_H };
+            let h = node_h(col, narrow);
             let top = *l.tops[col].get(idx)? - scroll[col];
             let (_, w) = l.cols[col];
             let fade = edge_fade(top, h, scroll[col], l.windows[col].1, l.content[col])
@@ -718,7 +730,7 @@ impl TokenMonitor {
                     .justify_center()
                     .gap(px(4.))
                     .py(px(8.))
-                    .px(px(11.))
+                    .px(px(if narrow { 7. } else { 11. }))
                     .rounded(px(10.))
                     .border_1()
                     // `.topo-node.is-active`: an accent-tinted border.
@@ -791,6 +803,7 @@ impl TokenMonitor {
                         }
                     }))
                     .child(top_row(
+                        narrow,
                         svg()
                             .path(d.icon)
                             .size(px(12.))
@@ -857,6 +870,7 @@ impl TokenMonitor {
                         cx.notify();
                     }))
                     .child(top_row(
+                        narrow,
                         if tools_mode {
                             ui::client_mark(&h.key, 12., icons)
                         } else {
@@ -916,6 +930,7 @@ impl TokenMonitor {
                                 }))
                             })
                             .child(top_row(
+                                narrow,
                                 div()
                                     .flex()
                                     .items_center()
@@ -1084,7 +1099,28 @@ fn accent_rgb(c: Rgba) -> u32 {
 }
 
 /// `.topo-node-top`
-fn top_row(icon: AnyElement, title: String, value: String) -> Div {
+fn top_row(narrow: bool, icon: AnyElement, title: String, value: String) -> Div {
+    let value = div()
+        .flex_none()
+        .text_size(ts(11.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .font_features(tabular_nums())
+        .opacity(0.9)
+        .child(value);
+    if narrow {
+        // Too narrow for title and value side by side: two lines.
+        return div()
+            .flex()
+            .flex_col()
+            .gap(px(3.))
+            .min_w_0()
+            .child(
+                div().flex().items_center().gap(px(6.)).min_w_0().child(icon).child(
+                    div().min_w_0().truncate().text_size(ts(11.5)).font_weight(FontWeight::SEMIBOLD).child(title),
+                ),
+            )
+            .child(value);
+    }
     div()
         .flex()
         .items_center()
@@ -1100,15 +1136,7 @@ fn top_row(icon: AnyElement, title: String, value: String) -> Div {
                 .child(icon)
                 .child(div().min_w_0().truncate().text_size(ts(11.5)).font_weight(FontWeight::SEMIBOLD).child(title)),
         )
-        .child(
-            div()
-                .flex_none()
-                .text_size(ts(11.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .font_features(tabular_nums())
-                .opacity(0.9)
-                .child(value),
-        )
+        .child(value)
 }
 
 /// `.topo-node-sub`

@@ -32,12 +32,6 @@ impl SegItem {
         Self { id: id.into(), label: label.into(), active, tab: false, on_click: None }
     }
 
-    /// `.dash-tab`: `4.5px 12px`.
-    pub fn tab(mut self) -> Self {
-        self.tab = true;
-        self
-    }
-
     pub fn on_click(mut self, f: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> Self {
         self.on_click = Some(Box::new(f));
         self

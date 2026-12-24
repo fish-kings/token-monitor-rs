@@ -87,6 +87,22 @@ thread_local! {
     static LIST_TOPS: RefCell<HashMap<String, ListTops>> = RefCell::new(HashMap::new());
 }
 
+thread_local! {
+    /// A tween moved this render: the view asks for another render.
+    static PENDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether a tween is still moving (cleared by reading). The Dashboard
+/// re-renders on it: a repaint alone does not re-run the view's render.
+pub fn take_pending() -> bool {
+    PENDING.with(|p| p.replace(false))
+}
+
+fn moving() {
+    PENDING.with(|p| p.set(true));
+    crate::shell::request_frame();
+}
+
 fn reduced() -> bool {
     crate::theme::reduce_motion()
 }
@@ -115,7 +131,7 @@ fn tween(key: &str, to: f32, first: Option<f32>, duration_ms: f32, delay_ms: f32
         }
         let progress = entry.progress();
         if progress < 1. {
-            crate::shell::request_frame();
+            moving();
         }
         entry.value()
     })
@@ -311,6 +327,18 @@ mod tests {
             origin: gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(y)),
             size: gpui_kit::size(gpui_kit::px(10.), gpui_kit::px(20.)),
         }
+    }
+
+    #[::core::prelude::v1::test]
+    fn entry_tweens_advance() {
+        reset_all();
+        let a = grow("g", 10., 0.);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let b = grow("g", 10., 0.);
+        assert!(b > a, "{a} -> {b}");
+        let h0 = heat_cell("c", 0.);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(heat_cell("c", 0.) > h0);
     }
 
     #[::core::prelude::v1::test]

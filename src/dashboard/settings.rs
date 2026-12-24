@@ -12,10 +12,6 @@ use crate::settings::window::SavedBounds;
 /// `PERIODS` order.
 pub const PERIODS: [&str; 7] = ["today", "yesterday", "week", "last7", "last30", "month", "allTime"];
 
-/// `DEFAULT_DASHBOARD_WINDOW` / `DASHBOARD_WINDOW_LIMITS` (`main.js`).
-pub const DEFAULT_WINDOW: (f64, f64) = (1180., 760.);
-pub const MIN_WINDOW: (f64, f64) = (720., 520.);
-
 #[derive(Debug, Clone, PartialEq)]
 pub struct DashboardSettings {
     /// `dashboardHeatmapMetric`: `cost` | `tokens` | `None` (follow the
@@ -227,14 +223,6 @@ impl DashboardSettings {
         out.insert("dashboardHighlightLowLimits".into(), json!(self.highlight_low_limits));
         out.insert("dashboardQuotaProviderOrder".into(), json!(self.quota_provider_order));
     }
-
-    /// `dashboardPeriodChoices(settings)`
-    pub fn period_choices(&self) -> Vec<&'static str> {
-        if self.visible_periods.is_empty() {
-            return PERIODS.to_vec();
-        }
-        PERIODS.iter().copied().filter(|p| self.visible_periods.iter().any(|v| v == p)).collect()
-    }
 }
 
 #[cfg(test)]
@@ -263,7 +251,6 @@ mod tests {
         assert_eq!(s.heatmap_metric.as_deref(), Some("tokens"));
         assert_eq!(s.quota_provider_order, "codex,claude");
         assert_eq!(s.window_bounds.map(|b| b.width), Some(900.));
-        assert_eq!(s.period_choices(), vec!["today", "month"]);
         let mut out = Map::new();
         s.write_json(&mut out);
         assert_eq!(DashboardSettings::from_json(&out), s);
