@@ -1181,6 +1181,7 @@ impl TokenMonitor {
         let content = self.sync.content.get_or_insert_with(|| content::Content::new(crate::app::demo_mode_requested()));
         // `getLocalValue('modelAliases')` reads the current settings.
         content.set_local_aliases(&self.settings.model_aliases, &self.settings.model_alias_grouping);
+        content.set_local_pricing(&self.settings.collection.pricing_value());
         content
     }
 
@@ -1193,6 +1194,10 @@ impl TokenMonitor {
             return;
         }
         for (kind, value) in applied {
+            if kind == "customPricing" {
+                self.apply_shared_custom_pricing(&value, cx);
+                continue;
+            }
             if kind != "modelAliases" {
                 continue;
             }

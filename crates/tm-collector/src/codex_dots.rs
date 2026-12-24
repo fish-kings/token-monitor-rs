@@ -695,6 +695,9 @@ pub struct CodexDotsHook {
     source: Mutex<Option<observer::LocalUsageSource>>,
     /// `onChange`: the observer recorded usage → a Codex Today tick.
     wake: std::sync::Arc<Mutex<Option<Wake>>>,
+    /// `codexDotsVisible` (default on): off keeps the ledger out of the
+    /// periods (`collector.js` skips `readLocalUsageView`).
+    visible: bool,
 }
 
 impl CodexDotsHook {
@@ -725,7 +728,14 @@ impl CodexDotsHook {
             keys: Mutex::new(Vec::new()),
             source: Mutex::new(source),
             wake,
+            visible: true,
         }
+    }
+
+    /// `codexDotsVisible`: whether the ledger's usage joins Codex's periods.
+    pub fn with_visible(mut self, visible: bool) -> Self {
+        self.visible = visible;
+        self
     }
 
     /// What the observer's `onChange` runs (the collector's client tick).
@@ -744,7 +754,7 @@ impl CodexDotsHook {
     }
 
     fn view(&self, summary: &UsageSummary, now: DateTime<Local>) -> Option<LocalUsageView> {
-        if !self.options.clients.iter().any(|c| c == "codex") {
+        if !self.visible || !self.options.clients.iter().any(|c| c == "codex") {
             return None;
         }
         let rows = self.store.rows().ok()?;

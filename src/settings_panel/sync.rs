@@ -832,14 +832,9 @@ impl TokenMonitor {
                 let server_titles = flag("serverTitlesEnabled");
                 for (index, kind) in kinds.into_iter().enumerate() {
                     let on = enabled(kind);
-                    // Custom pricing has no setting in the rewrite yet (B17, M11).
-                    let supported_here = kind != "customPricing";
                     let disabled = busy
                         || identity.is_empty()
-                        || (!on
-                            && (!available
-                                || !supported_here
-                                || (kind == "sessionTitles" && (!server_titles || cleanup_pending))));
+                        || (!on && (!available || (kind == "sessionTitles" && (!server_titles || cleanup_pending))));
                     let (title, desc) = match kind {
                         "sessionTitles" => (
                             "sessionTitles",
@@ -1453,6 +1448,20 @@ impl TokenMonitor {
                 }))
                 .into_any_element()
         });
+        // `#secretPasteButton`: the clipboard's text, trimmed, into the field.
+        let paste = icon_button("sync-secret-paste", ui_icon("sync", "copy"), 26.).test_support().on_click(
+            cx.listener(|this, _: &ClickEvent, window, cx| {
+                let text = cx.read_from_clipboard().and_then(|item| item.text()).unwrap_or_default();
+                let text = text.trim().to_string();
+                if text.is_empty() {
+                    return;
+                }
+                if let Some(input) = this.settings_panel.sync.secret.clone() {
+                    input.update(cx, |state, cx| state.set_value(text, window, cx));
+                }
+            }),
+        );
+        let trailing = div().flex().items_center().gap(px(6.)).child(paste).children(clear).into_any_element();
         let profiles = self.settings.sync.hub_profiles.len();
         let active = self.settings.sync.active_hub_profile_id.clone();
         let remove_hub = (editing && !panel.adding && profiles >= 2 && !active.is_empty()).then(|| {
@@ -1469,7 +1478,7 @@ impl TokenMonitor {
                 .child(field(t("settings.sync.hubName"), panel.profile_name.as_ref(), None))
                 .child(field(t("settings.sync.hubUrl"), panel.hub_url.as_ref(), None))
                 .child(
-                    field(t("settings.sync.secret"), panel.secret.as_ref(), clear)
+                    field(t("settings.sync.secret"), panel.secret.as_ref(), Some(trailing))
                         .child(div().flex().justify_end().child(secret_status)),
                 );
         }

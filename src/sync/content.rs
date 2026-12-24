@@ -10,8 +10,9 @@
 //! like upstream's `getLocalValue`/`applyLocalValue`: the app mirrors its
 //! settings into [`Content::set_local_aliases`], and a Hub document the
 //! runtime applies is queued for the UI thread ([`Content::take_applied`]).
-//! Custom pricing has no setting in the rewrite yet (the pricing form is
-//! GAP_AUDIT B17, milestone M11), so that kind reports itself unavailable.
+//! Custom pricing (`customModelPricing`) is mirrored the same way
+//! ([`Content::set_local_pricing`]); local edits of either shared group go
+//! to the Hub first ([`Content::publish_patch`], `publishPatch`).
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -50,6 +51,8 @@ pub struct AppHost {
     transport: SharedTransport,
     /// `{modelAliases, modelAliasGrouping}` as the settings hold them.
     aliases: Arc<Mutex<Value>>,
+    /// `customModelPricing` as the settings hold it.
+    pricing: Arc<Mutex<Value>>,
     /// Shared documents applied by the runtime, for the UI thread.
     applied: Arc<Mutex<Vec<(String, Value)>>>,
 }
@@ -88,16 +91,21 @@ impl SyncContentHost for AppHost {
     fn local_value(&self, kind: &str) -> Value {
         match kind {
             "modelAliases" => self.aliases.lock().map(|a| a.clone()).unwrap_or(Value::Null),
-            // No custom pricing setting yet (B17, M11).
+            "customPricing" => self.pricing.lock().map(|p| p.clone()).unwrap_or(Value::Null),
             _ => Value::Null,
         }
     }
 
     fn apply_local_value(&self, kind: &str, value: Value) -> anyhow::Result<()> {
-        if kind != "modelAliases" || !value.is_object() {
-            anyhow::bail!("{kind} is not available in this build");
+        match kind {
+            "modelAliases" if value.is_object() => {
+                *self.aliases.lock().map_err(|_| anyhow::anyhow!("poisoned"))? = value.clone();
+            }
+            "customPricing" if value.is_array() => {
+                *self.pricing.lock().map_err(|_| anyhow::anyhow!("poisoned"))? = value.clone();
+            }
+            _ => anyhow::bail!("{kind} is not available in this build"),
         }
-        *self.aliases.lock().map_err(|_| anyhow::anyhow!("poisoned"))? = value.clone();
         self.applied.lock().map_err(|_| anyhow::anyhow!("poisoned"))?.push((kind.to_string(), value));
         Ok(())
     }
@@ -130,6 +138,7 @@ pub struct Content {
     pub runtime: Arc<Mutex<Runtime>>,
     context: Arc<Mutex<Value>>,
     aliases: Arc<Mutex<Value>>,
+    pricing: Arc<Mutex<Value>>,
     applied: Arc<Mutex<Vec<(String, Value)>>>,
 }
 
@@ -139,17 +148,40 @@ impl Content {
         let context = Arc::new(Mutex::new(Value::Null));
         let aliases = Arc::new(Mutex::new(json!({ "modelAliases": {}, "modelAliasGrouping": "off" })));
         let applied = Arc::new(Mutex::new(Vec::new()));
+        let pricing = Arc::new(Mutex::new(json!([])));
         let host = AppHost {
             context: context.clone(),
             state_path: (!demo).then(crate::settings::shared_data_dir).flatten().map(|d| d.join(STATE_FILE)),
             memory: Mutex::new(Value::Null),
             transport: tm_sync::client::default_transport(),
             aliases: aliases.clone(),
+            pricing: pricing.clone(),
             applied: applied.clone(),
         };
         let store = (!demo).then(crate::views::limits::credential_store).flatten();
         let runtime = SyncContentRuntime::new(host, store.map(|s| SyncContentCredentialQueue::new(StaticStore(s))));
-        Content { runtime: Arc::new(Mutex::new(runtime)), context, aliases, applied }
+        Content { runtime: Arc::new(Mutex::new(runtime)), context, aliases, pricing, applied }
+    }
+
+    /// `getLocalValue('customPricing')`: mirror the settings.
+    pub fn set_local_pricing(&self, pricing: &Value) {
+        if let Ok(mut p) = self.pricing.lock() {
+            *p = pricing.clone();
+        }
+    }
+
+    /// `publishPatch(patch, base)`: push an edit of an enabled shared group
+    /// (`modelAliases` / `modelAliasGrouping` / `customModelPricing`) before
+    /// it is applied locally. Blocking; `Err(code)` (`conflict`,
+    /// `hub_changed`, `unreachable`, …) keeps the local value unchanged.
+    pub fn publish_patch(&self, patch: &Value, base: &Value) -> Result<(), String> {
+        let mut runtime = self.lock();
+        let before = runtime.status()["identity"].clone();
+        runtime.publish_patch(patch, base).map_err(|e| e.code)?;
+        if runtime.status()["identity"] != before {
+            return Err("hub_changed".into());
+        }
+        Ok(())
     }
 
     /// `getLocalValue('modelAliases')`: mirror the settings.
@@ -238,13 +270,17 @@ mod tests {
         let runtime = content.lock();
         let host = runtime.host();
         assert_eq!(host.local_value("modelAliases")["modelAliasGrouping"], "prefix");
-        assert_eq!(host.local_value("customPricing"), Value::Null);
-        assert!(host.apply_local_value("customPricing", json!([])).is_err());
+        assert_eq!(host.local_value("customPricing"), json!([]));
+        assert!(host.apply_local_value("customPricing", json!({})).is_err());
+        host.apply_local_value("customPricing", json!([{ "modelId": "m", "inputPerM": 1 }])).unwrap();
+        assert_eq!(host.local_value("customPricing")[0]["modelId"], "m");
         let remote = json!({ "modelAliases": { "c4": "claude-4" }, "modelAliasGrouping": "off" });
         host.apply_local_value("modelAliases", remote.clone()).unwrap();
         assert_eq!(host.local_value("modelAliases"), remote);
         drop(runtime);
-        assert_eq!(content.take_applied(), vec![("modelAliases".to_string(), remote)]);
+        let applied = content.take_applied();
+        assert_eq!(applied.len(), 2);
+        assert_eq!(applied[1], ("modelAliases".to_string(), remote));
         assert!(content.take_applied().is_empty());
     }
 }

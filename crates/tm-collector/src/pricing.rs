@@ -13,7 +13,17 @@
 //! usage + History refreshes — the engine compares [`pricing_revision`] with
 //! the revision stored in its anchor.
 //!
-//! Writing `custom-pricing.json` (managed model overrides) is M8.
+//! Writing custom pricing (M11): the app's `customModelPricing` overrides go
+//! to the rewrite's own `<data dir>/rs-tokscale-config/custom-pricing.json`
+//! ([`apply_rs_custom_pricing`]), never to tokscale's shared
+//! `custom-pricing.json` (which the installed app manages). That file is the
+//! read-only seed: its models (hand-authored or the installed app's) are
+//! copied and the rewrite's overrides win per model id. tokscale reads only
+//! `<TOKSCALE_CONFIG_DIR>/custom-pricing.json`, so the rewrite's scanner runs
+//! with `TOKSCALE_CONFIG_DIR` pointed at that directory, whose other entries
+//! link back to the real config dir (catalogs, caches and locks stay
+//! shared). Without overrides nothing is written and tokscale keeps its own
+//! directory.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -161,7 +171,18 @@ pub fn pricing_revision_for(config_dir: &Path, custom_pricing: &Path, binary: Op
 /// default tokscale config dir. Cheap (stats + one small file read).
 pub fn pricing_revision(tokscale: &Tokscale) -> String {
     let dir = crate::tokscale_config::tokscale_config_dir();
-    pricing_revision_for(&dir, &dir.join("custom-pricing.json"), Some(tokscale.path()))
+    pricing_revision_for(&dir, &effective_custom_pricing_path(tokscale), Some(tokscale.path()))
+}
+
+/// The `custom-pricing.json` this binary's runs read: the rewrite's own file
+/// when its environment redirects `TOKSCALE_CONFIG_DIR`, else tokscale's.
+pub fn effective_custom_pricing_path(tokscale: &Tokscale) -> PathBuf {
+    tokscale
+        .extra_env()
+        .into_iter()
+        .find(|(k, v)| k == CONFIG_DIR_ENV && !v.is_empty())
+        .map(|(_, dir)| PathBuf::from(dir).join(CUSTOM_PRICING_FILE))
+        .unwrap_or_else(crate::tokscale_config::custom_pricing_path)
 }
 
 // ---------------------------------------------------------------------------
@@ -500,6 +521,181 @@ pub fn read_custom_pricing(path: &Path) -> BTreeMap<String, CustomPricingEntry> 
         .collect()
 }
 
+/// `normalizeCustomPricingSetting` back to the settings shape (unset rates
+/// omitted, as `JSON.stringify` drops `undefined`).
+pub fn custom_pricing_setting_value(entries: &[CustomPricingEntry]) -> Value {
+    Value::Array(
+        entries
+            .iter()
+            .map(|e| {
+                let mut m = Map::new();
+                m.insert("modelId".into(), json!(e.model_id));
+                for (key, v) in [
+                    ("inputPerM", e.input_per_m),
+                    ("outputPerM", e.output_per_m),
+                    ("cacheReadPerM", e.cache_read_per_m),
+                    ("cacheWritePerM", e.cache_write_per_m),
+                    ("cacheWrite1hPerM", e.cache_write_1h_per_m),
+                ] {
+                    if let Some(v) = v {
+                        m.insert(key.into(), json!(v));
+                    }
+                }
+                Value::Object(m)
+            })
+            .collect(),
+    )
+}
+
+/// `customPricingForm.hasUsableBasePrice`: every set rate finite and ≥ 0,
+/// and an input or output rate present.
+pub fn has_usable_base_price(entry: &CustomPricingEntry) -> bool {
+    let rates = [
+        entry.input_per_m,
+        entry.output_per_m,
+        entry.cache_read_per_m,
+        entry.cache_write_per_m,
+        entry.cache_write_1h_per_m,
+    ];
+    rates.iter().flatten().all(|v| v.is_finite() && *v >= 0.0)
+        && (entry.input_per_m.is_some() || entry.output_per_m.is_some())
+}
+
+/// `customPricingForm.upsertOverride`: replace the entry with the same
+/// model id in place, else append.
+pub fn upsert_override(list: &[CustomPricingEntry], entry: CustomPricingEntry) -> Vec<CustomPricingEntry> {
+    let mut out = list.to_vec();
+    match out.iter_mut().find(|e| e.model_id == entry.model_id) {
+        Some(slot) => *slot = entry,
+        None => out.push(entry),
+    }
+    out
+}
+
+/// `customPricingForm.removeOverride`.
+pub fn remove_override(list: &[CustomPricingEntry], model_id: &str) -> Vec<CustomPricingEntry> {
+    list.iter().filter(|e| e.model_id != model_id).cloned().collect()
+}
+
+/// `toPerMillion`: a per-token rate as USD / 1M, six decimals.
+pub fn to_per_million(value: Option<f64>) -> Option<f64> {
+    let v = value.filter(|v| v.is_finite())?;
+    Some(((v * 1e6) * 1e6).round() / 1e6)
+}
+
+/// The variable tokscale resolves its config dir from.
+pub const CONFIG_DIR_ENV: &str = "TOKSCALE_CONFIG_DIR";
+/// The file name tokscale reads overrides from (inside its config dir).
+pub const CUSTOM_PRICING_FILE: &str = "custom-pricing.json";
+/// The rewrite's own tokscale config dir, under its data dir.
+pub const RS_CONFIG_DIR: &str = "rs-tokscale-config";
+
+/// Seed models (the read-only shared file) with the managed ones on top.
+/// Other top-level fields of the seed (`provider_overrides`, …) are kept.
+pub fn merge_seed(seed: Option<&Value>, managed: &Map<String, Value>) -> Value {
+    let mut doc = seed.and_then(Value::as_object).cloned().unwrap_or_default();
+    let mut models = doc.get("models").and_then(Value::as_object).cloned().unwrap_or_default();
+    for (id, model) in managed {
+        models.insert(id.clone(), model.clone());
+    }
+    doc.insert("models".into(), Value::Object(models));
+    Value::Object(doc)
+}
+
+/// `applyCustomPricing` for the rewrite. Writes
+/// `<data_dir>/rs-tokscale-config/custom-pricing.json` (seeded from
+/// `<real_config_dir>/custom-pricing.json`, which is only read) and mirrors
+/// the real config dir's other entries as links. `Ok(Some(dir))` is the
+/// directory to pass as `TOKSCALE_CONFIG_DIR`; `Ok(None)` when there are no
+/// overrides (the rewrite's file is removed and tokscale keeps its own dir).
+pub fn apply_rs_custom_pricing(
+    setting: &Value,
+    data_dir: &Path,
+    real_config_dir: &Path,
+) -> std::io::Result<Option<PathBuf>> {
+    let managed = build_tokscale_models(&normalize_custom_pricing_setting(setting));
+    let rs_dir = data_dir.join(RS_CONFIG_DIR);
+    let rs_file = rs_dir.join(CUSTOM_PRICING_FILE);
+    if managed.is_empty() {
+        return match std::fs::remove_file(&rs_file) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(None),
+        };
+    }
+    if rs_dir == real_config_dir {
+        return Err(std::io::Error::other("rewrite pricing dir equals the tokscale config dir"));
+    }
+    std::fs::create_dir_all(&rs_dir)?;
+    mirror_config_dir(&rs_dir, real_config_dir)?;
+    let seed = std::fs::read(real_config_dir.join(CUSTOM_PRICING_FILE))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .filter(Value::is_object);
+    let doc = merge_seed(seed.as_ref(), &managed);
+    let bytes = serde_json::to_vec_pretty(&doc).map_err(std::io::Error::other)?;
+    let tmp = rs_dir.join(format!(".{CUSTOM_PRICING_FILE}.{}.tmp", std::process::id()));
+    std::fs::write(&tmp, &bytes)?;
+    if let Err(e) = std::fs::rename(&tmp, &rs_file) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(Some(rs_dir))
+}
+
+/// Link every entry of the real tokscale config dir (except its
+/// `custom-pricing.json`) into `rs_dir`, so a redirected tokscale shares the
+/// catalogs, caches and locks; `cache/` is created first so catalog
+/// downloads land in the shared dir. Dangling links are dropped.
+fn mirror_config_dir(rs_dir: &Path, real: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(real.join("cache"))?;
+    if let Ok(entries) = std::fs::read_dir(rs_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let is_link = std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink());
+            if is_link && std::fs::metadata(&path).is_err() {
+                let _ = remove_link(&path);
+            }
+        }
+    }
+    for entry in std::fs::read_dir(real)?.flatten() {
+        let name = entry.file_name();
+        if name == CUSTOM_PRICING_FILE || name.to_string_lossy().starts_with(".custom-pricing") {
+            continue;
+        }
+        let link = rs_dir.join(&name);
+        if std::fs::symlink_metadata(&link).is_ok() {
+            continue;
+        }
+        let target = entry.path();
+        let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
+        make_link(&target, &link, is_dir)?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn make_link(target: &Path, link: &Path, _is_dir: bool) -> std::io::Result<()> {
+    std::os::unix::fs::symlink(target, link)
+}
+
+#[cfg(windows)]
+fn make_link(target: &Path, link: &Path, is_dir: bool) -> std::io::Result<()> {
+    if is_dir {
+        std::os::windows::fs::symlink_dir(target, link)
+    } else {
+        std::os::windows::fs::symlink_file(target, link)
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn make_link(_: &Path, _: &Path, _: bool) -> std::io::Result<()> {
+    Err(std::io::Error::other("links unsupported"))
+}
+
+fn remove_link(path: &Path) -> std::io::Result<()> {
+    std::fs::remove_file(path).or_else(|_| std::fs::remove_dir(path))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -591,5 +787,57 @@ mod tests {
         assert_eq!(read["a"].input_per_m, Some(3.0));
         assert_eq!(read["d"].cache_write_1h_per_m, Some(2.0));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rs_custom_pricing_keeps_the_seed_read_only() {
+        let root = tmp("rs-apply");
+        let real = root.join("tokscale");
+        let data = root.join("data");
+        std::fs::create_dir_all(real.join("antigravity-cache")).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        let seed = r#"{"models":{"hand":{"input_cost_per_million_tokens":1},"a":{"input_cost_per_million_tokens":9}},"provider_overrides":[]}"#;
+        std::fs::write(real.join(CUSTOM_PRICING_FILE), seed).unwrap();
+        let setting = json!([{ "modelId": "a", "inputPerM": 2, "outputPerM": 4 }]);
+        let dir = apply_rs_custom_pricing(&setting, &data, &real).unwrap().expect("redirect");
+        assert_eq!(dir, data.join(RS_CONFIG_DIR));
+        assert_eq!(std::fs::read_to_string(real.join(CUSTOM_PRICING_FILE)).unwrap(), seed, "seed untouched");
+        let written: Value = serde_json::from_slice(&std::fs::read(dir.join(CUSTOM_PRICING_FILE)).unwrap()).unwrap();
+        assert_eq!(written["models"]["a"][KEY_INPUT], json!(2.0));
+        assert_eq!(written["models"]["hand"][KEY_INPUT], json!(1));
+        assert_eq!(written["provider_overrides"], json!([]));
+        assert!(dir.join("antigravity-cache").exists(), "real entries linked");
+        assert!(dir.join("cache").exists());
+        assert!(real.join("cache").is_dir());
+        // A second apply is idempotent; clearing the overrides removes only ours.
+        assert!(apply_rs_custom_pricing(&setting, &data, &real).unwrap().is_some());
+        assert_eq!(apply_rs_custom_pricing(&json!([]), &data, &real).unwrap(), None);
+        assert!(!dir.join(CUSTOM_PRICING_FILE).exists());
+        assert_eq!(std::fs::read_to_string(real.join(CUSTOM_PRICING_FILE)).unwrap(), seed);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn form_helpers_follow_upstream() {
+        let a = CustomPricingEntry { model_id: "a".into(), input_per_m: Some(1.0), ..Default::default() };
+        let b = CustomPricingEntry { model_id: "b".into(), output_per_m: Some(0.0), ..Default::default() };
+        let list = upsert_override(std::slice::from_ref(&a), b.clone());
+        assert_eq!(list.len(), 2);
+        let a2 = CustomPricingEntry { input_per_m: Some(3.0), ..a.clone() };
+        assert_eq!(upsert_override(&list, a2.clone())[0], a2);
+        assert_eq!(remove_override(&list, "a"), vec![b.clone()]);
+        assert!(has_usable_base_price(&b));
+        assert!(!has_usable_base_price(&CustomPricingEntry {
+            model_id: "c".into(),
+            cache_read_per_m: Some(1.0),
+            ..Default::default()
+        }));
+        assert!(!has_usable_base_price(&CustomPricingEntry { input_per_m: Some(-1.0), ..a.clone() }));
+        assert_eq!(to_per_million(Some(3e-6)), Some(3.0));
+        assert_eq!(to_per_million(Some(3.75e-7)), Some(0.375));
+        assert_eq!(to_per_million(None), None);
+        let value = custom_pricing_setting_value(&[b]);
+        assert_eq!(value, json!([{ "modelId": "b", "outputPerM": 0.0 }]));
+        assert_eq!(normalize_custom_pricing_setting(&value).len(), 1);
     }
 }

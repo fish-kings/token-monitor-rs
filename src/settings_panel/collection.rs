@@ -5,18 +5,29 @@
 //! buttons and drags to reorder (`clientDisplayOrder`), which the Tools view
 //! applies (`tm_core::client_prefs`).
 //!
-//! The health drill-down shows the Source group's custom scan paths
-//! (`customScanPaths`: add with a folder picker, remove); the Data retention
-//! card toggles and clears the session archive; the WSL card exists on
-//! Windows only. Not ported here: the rest of the health drill-down (source
-//! probes, sync status, repair) and model pricing (M8); the export card is
-//! `crate::export::card`.
+//! Every row opens the health drill-down (`health`: source probes and custom
+//! scan paths, collection state with Qoder's per-edition controls and Codex
+//! Dots, usage, notes, re-scan / repair / reveal). Qoder and Qoder CN share
+//! one row (`qoderDisplay`). The status pill follows `clientStatusTag`
+//! (attention overrides it; untracked rows say Has data / Detected). The
+//! Data retention card toggles and clears the session archive; the WSL card
+//! and its panel exist on Windows only; the Models & pricing card is
+//! `models`; the export card is `crate::export::card`.
 
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use tm_collector::graph::HISTORY_INTERVAL_VALUES_MS;
 use tm_core::catalog::{self, Vendor};
 use tm_core::client_prefs;
+
+mod health;
+mod models;
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, Weak};
+
+use tm_collector::hooks::WslHook;
+use tm_collector::runtime::CollectorHook;
 
 use super::FullScan;
 use super::controls::{
@@ -32,6 +43,77 @@ use crate::theme::{self, alpha};
 /// `KNOWN_CLIENTS`: every catalog client id, in display order.
 pub fn known_clients() -> Vec<&'static str> {
     catalog::CLIENTS.iter().map(|v| v.id).collect()
+}
+
+/// The Collection section's per-visit state.
+#[derive(Default)]
+pub struct CollectionPanelState {
+    /// `state.clientRescans`
+    rescans: BTreeMap<String, health::Rescan>,
+    rescan_seq: u64,
+    /// `state.clientSources`: per client, the probe for one snapshot.
+    sources: BTreeMap<String, health::SourceCache>,
+    /// Probes in flight (client → key).
+    sources_pending: BTreeMap<String, String>,
+    /// `state.untrackedWithData` and the key it was probed for.
+    untracked_detected: Vec<String>,
+    untracked_key: String,
+    /// `antigravityAcpDisclosureOpen`
+    acp_open: bool,
+    /// `probeWslState` (Windows): `ok`, `not-running`, `not-installed`.
+    wsl_probe: Option<&'static str>,
+    /// Model aliases and custom pricing (`models`).
+    models: models::ModelsState,
+}
+
+/// The running collector's WSL hook, for the WSL panel's detected /
+/// with-data lists (`wslStatus`).
+static WSL_HOOK: Mutex<Option<Weak<WslHook>>> = Mutex::new(None);
+
+/// Remember the WSL hook the collector runs with.
+pub(crate) fn register_wsl_hook(hook: Arc<WslHook>) -> Arc<dyn CollectorHook> {
+    *WSL_HOOK.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::downgrade(&hook));
+    hook
+}
+
+fn wsl_observation() -> Option<tm_collector::client_health::WslObservation> {
+    let hook = WSL_HOOK.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.upgrade()?;
+    hook.wsl_observation()
+}
+
+/// The settings list's row ids: Qoder CN folds onto the Qoder row.
+fn row_ids(order: &[String]) -> Vec<String> {
+    client_prefs::qoder_display_preference(&order.join(","), false)
+        .split(',')
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .collect()
+}
+
+/// `qoderDisplay.orderCommit`: the drop decided on grouped rows, persisted
+/// with both real ids.
+fn qoder_order_commit(order: &[String], order_value: &str, pinned_value: &str, id: &str) -> (String, String) {
+    let known = known_clients();
+    let group_known: Vec<&str> = known.iter().copied().filter(|c| *c != "qodercn").collect();
+    let fold = |v: &str| client_prefs::qoder_display_preference(v, false);
+    let grouped: Vec<String> = fold(&order.join(",")).split(',').filter(|s| !s.is_empty()).map(String::from).collect();
+    let id = if id == "qodercn" { "qoder" } else { id };
+    let (next_order, next_pinned) =
+        client_prefs::order_commit(&grouped, &group_known, &fold(order_value), &fold(pinned_value), id);
+    if next_pinned.is_empty() {
+        let expanded: Vec<String> = next_order.split(',').filter(|s| !s.is_empty()).map(String::from).collect();
+        return (client_prefs::qoder_expand_order(&expanded).join(","), String::new());
+    }
+    // A pin reshuffle: restore the original pin members of each group.
+    let pinned = client_prefs::normalize_selected(pinned_value, &known);
+    let members: Vec<String> = next_pinned
+        .split(',')
+        .flat_map(|group| {
+            pinned.iter().filter(move |p| (if p.as_str() == "qodercn" { "qoder" } else { p.as_str() }) == group)
+        })
+        .cloned()
+        .collect();
+    (order_value.to_string(), members.join(","))
 }
 
 /// The tracked-tools row being dragged (also its drag preview).
@@ -72,7 +154,19 @@ pub fn list_text_matches(text: &str, query: &str) -> bool {
 }
 
 impl TokenMonitor {
+    /// Called when the settings panel opens.
+    pub(crate) fn open_collection_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings_panel.collection.untracked_key.clear();
+        self.probe_wsl(cx);
+        self.open_models_settings(window, cx);
+    }
+
     pub(crate) fn render_collection_section(&mut self, cx: &mut Context<Self>) -> Div {
+        self.settle_rescans(cx);
+        self.ensure_untracked_probe(cx);
+        if let Some(open) = self.settings_panel.health_open {
+            self.ensure_client_sources(open, false, cx);
+        }
         div()
             .flex()
             .flex_col()
@@ -84,6 +178,7 @@ impl TokenMonitor {
             .child(self.render_data_retention(cx).mt(px(10.)))
             // M8d: `.settings-export-block`.
             .child(self.render_data_export(cx).mt(px(10.)))
+            .child(self.render_models_card(cx).mt(px(10.)))
     }
 
     /// `#wslScanRow` (Windows only): `wslScanEnabled`.
@@ -93,15 +188,20 @@ impl TokenMonitor {
             this.settings.wsl_scan_enabled = !this.settings.wsl_scan_enabled;
             this.save_settings();
             this.restart_collector(cx);
+            this.probe_wsl(cx);
             cx.notify();
         }));
-        page_card().child(group_header("WSL")).child(
-            settings_item(t("settings.collection.wslScan"), toggle, false)
-                .mt(px(4.))
-                .min_h(px(34.))
-                .py(px(3.))
-                .child(item_desc(t("settings.collection.wslScanDesc"))),
-        )
+        let panel = self.render_wsl_panel(cx);
+        page_card()
+            .child(group_header("WSL"))
+            .child(
+                settings_item(t("settings.collection.wslScan"), toggle, false)
+                    .mt(px(4.))
+                    .min_h(px(34.))
+                    .py(px(3.))
+                    .child(item_desc(t("settings.collection.wslScanDesc"))),
+            )
+            .children(panel)
     }
 
     /// `.session-archive-settings`: `sessionUsageArchiveEnabled`, the
@@ -237,12 +337,24 @@ impl TokenMonitor {
         let query = self.settings_panel.tool_query.clone();
         let filtering = !query.trim().is_empty();
         let tracked_ids = self.settings.collect.clients.clone();
-        let is_tracked = |id: &str| tracked_ids.iter().any(|c| c == id);
-        let matches = |v: &Vendor| list_text_matches(&format!("{} {}", v.label, v.id), &query);
+        // `clientRowTracked`: Qoder's row counts when either edition is.
+        let is_tracked = |id: &str| {
+            if id == "qoder" {
+                let (all, mixed) = client_prefs::qoder_tracking_state(&tracked_ids);
+                all || mixed
+            } else {
+                tracked_ids.iter().any(|c| c == id)
+            }
+        };
+        let qoder_text = format!("Qoder Qoder CN qodercn {}", t("settings.tools.qoder.global"));
+        let matches = |v: &Vendor| {
+            let text = if v.id == "qoder" { qoder_text.clone() } else { format!("{} {}", v.label, v.id) };
+            list_text_matches(&text, &query)
+        };
         // `toolPreferenceRows`: every tool in display order (custom order, or
         // pinned first then catalog order), split into tracked and not.
         let ordered: Vec<&'static Vendor> =
-            self.client_display_ids().iter().filter_map(|id| catalog::client(id)).collect();
+            row_ids(&self.client_display_ids()).iter().filter_map(|id| catalog::client(id)).collect();
         let tracked: Vec<&'static Vendor> = ordered.iter().copied().filter(|v| is_tracked(v.id)).collect();
         let untracked: Vec<&'static Vendor> = ordered.iter().copied().filter(|v| !is_tracked(v.id)).collect();
         let any_match = ordered.iter().any(|v| matches(v));
@@ -427,27 +539,33 @@ impl TokenMonitor {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let id = vendor.id;
-        let custom_source = tm_collector::scan_paths::CUSTOM_SCAN_CLIENT_IDS.contains(&id);
-        let health_open = custom_source && self.settings_panel.health_open == Some(id);
+        let qoder = id == "qoder";
+        let members = health::panel_ids(id);
+        // Every row has the disclosure: tracked tools read the health
+        // snapshot, the others an on-demand source view.
+        let health_open = self.settings_panel.health_open == Some(id);
         let known = known_clients();
-        let hidden = client_prefs::normalize_selected(&self.settings.hidden_clients, &known).iter().any(|h| h == id);
-        let pinned = client_prefs::normalize_selected(&self.settings.pinned_clients, &known).iter().any(|p| p == id);
-        let has_data = self.summary.all_time.clients.get(id).is_some_and(|t| t.tokens > 0);
+        let hidden_set = client_prefs::normalize_selected(&self.settings.hidden_clients, &known);
+        let pinned_set = client_prefs::normalize_selected(&self.settings.pinned_clients, &known);
+        let hidden = members.iter().all(|m| hidden_set.iter().any(|h| h == m));
+        let pinned = members.iter().any(|m| pinned_set.iter().any(|p| p == m));
+        let (qoder_all, qoder_mixed) = client_prefs::qoder_tracking_state(&self.settings.collect.clients);
         let ink = if tracked { theme::text() } else { theme::muted() };
         let group = SharedString::from(format!("tool-pref-{id}"));
-        // `clientStatusTag`: a dot while collecting, words otherwise.
-        let status: Option<AnyElement> = tracked.then(|| {
-            if has_data {
+        let status = self.client_status_tag(id, tracked, qoder_mixed).map(|(key, tone)| {
+            // A healthy client is a dot; every other state keeps its words.
+            if tone == health::Tone::Ok && key != "settings.tools.qoder.partial" {
                 div().size(px(6.)).flex_none().rounded_full().bg(theme::success()).into_any_element()
             } else {
                 div()
                     .flex_none()
-                    .max_w(px(96.))
+                    .max_w(px(if tracked { 96. } else { 132. }))
                     .truncate()
                     .ml(px(2.))
                     .text_size(theme::ts(9.5))
-                    .text_color(theme::muted())
-                    .child(t("settings.tools.status.waiting"))
+                    .text_color(tone.color())
+                    .when(tone == health::Tone::Muted, |el| el.opacity(0.72))
+                    .child(t(key))
                     .into_any_element()
             }
         });
@@ -509,9 +627,12 @@ impl TokenMonitor {
                         false,
                     )
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        // `onClientVisibilityToggle`
-                        this.settings.hidden_clients =
-                            client_prefs::toggle_hidden(&this.settings.hidden_clients, &known_clients(), id);
+                        // `onClientVisibilityToggle` / `onQoderPreferenceToggle`
+                        this.settings.hidden_clients = if qoder {
+                            toggle_group(&this.settings.hidden_clients, true)
+                        } else {
+                            client_prefs::toggle_hidden(&this.settings.hidden_clients, &known_clients(), id)
+                        };
                         this.save_settings();
                         cx.notify();
                     })),
@@ -519,8 +640,11 @@ impl TokenMonitor {
                 .child(action(format!("tool-pin-{id}"), ui_icon("actions", "pin"), pinned, true).on_click(cx.listener(
                     move |this, _: &ClickEvent, _, cx| {
                         // `onClientPinnedToggle`: pins replace a custom order.
-                        this.settings.pinned_clients =
-                            client_prefs::toggle_pinned(&this.settings.pinned_clients, &known_clients(), id);
+                        this.settings.pinned_clients = if qoder {
+                            toggle_group(&this.settings.pinned_clients, false)
+                        } else {
+                            client_prefs::toggle_pinned(&this.settings.pinned_clients, &known_clients(), id)
+                        };
                         this.settings.client_display_order.clear();
                         this.save_settings();
                         cx.notify();
@@ -552,14 +676,19 @@ impl TokenMonitor {
                     .min_h(px(28.))
                     .id(SharedString::from(format!("tool-health-{id}")))
                     .test_support()
-                    .when(custom_source, |el| {
-                        el.cursor_pointer().on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            let open = this.settings_panel.health_open == Some(id);
-                            this.settings_panel.health_open = if open { None } else { Some(id) };
-                            cx.notify();
-                        }))
-                    })
-                    .child(div().w(px(12.)).flex_none().when(custom_source, |el| {
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        let open = this.settings_panel.health_open == Some(id);
+                        this.settings_panel.health_open = if open { None } else { Some(id) };
+                        if !open {
+                            // `setClientHealthExpanded(id, { refreshPlaceholder })`
+                            let force =
+                                id == "antigravity" || health::health_entry(this.client_health.as_ref(), id).is_none();
+                            this.ensure_client_sources(id, force, cx);
+                        }
+                        cx.notify();
+                    }))
+                    .child(div().w(px(12.)).flex_none().map(|el| {
                         // `.tool-health-disclosure`
                         el.child(
                             svg()
@@ -585,11 +714,31 @@ impl TokenMonitor {
             )
             .children(actions)
             .children(status)
-            .child(div().ml(px(2.)).h(px(22.)).flex().items_center().child(
-                switch(SharedString::from(format!("tool-track-{id}")), tracked, false).on_click(
-                    cx.listener(move |this, _: &ClickEvent, _, cx| this.set_client_tracked(id, !tracked, cx)),
+            .child(
+                div().ml(px(2.)).h(px(22.)).flex().items_center().child(
+                    // Qoder: on when both editions are tracked (mixed reads half on).
+                    switch(
+                        SharedString::from(format!("tool-track-{id}")),
+                        if qoder { qoder_all } else { tracked },
+                        false,
+                    )
+                    .when(qoder && qoder_mixed, |el| el.opacity(0.7))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        if qoder {
+                            // `onQoderTrackingToggle`
+                            let (all, _) = client_prefs::qoder_tracking_state(&this.settings.collect.clients);
+                            let mut clients = client_prefs::qoder_set_tracked(&this.settings.collect.clients, !all);
+                            clients.sort_by_key(|c| catalog::display_index(c));
+                            this.settings.collect.clients = clients;
+                            this.save_settings();
+                            this.restart_collector(cx);
+                            cx.notify();
+                        } else {
+                            this.set_client_tracked(id, !tracked, cx)
+                        }
+                    })),
                 ),
-            ));
+            );
         let row = match index {
             Some(index) => row
                 .cursor_grab()
@@ -604,125 +753,52 @@ impl TokenMonitor {
         if !health_open {
             return row;
         }
-        div().flex().flex_col().min_w_0().child(row).child(self.render_custom_sources(id, cx)).into_any_element()
+        div().flex().flex_col().min_w_0().child(row).child(self.render_health_panel(id, cx)).into_any_element()
     }
 
-    /// The health drill-down's Source group, custom paths only
-    /// (`clientHealthGroup` for `source`): Add path, then each custom root
-    /// with its remove button.
-    fn render_custom_sources(&self, id: &'static str, cx: &mut Context<Self>) -> Div {
-        let paths: Vec<String> = self
-            .settings
-            .custom_scan_paths
-            .get(id)
-            .and_then(serde_json::Value::as_array)
-            .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
-            .unwrap_or_default();
-        let home = std::env::var("HOME").unwrap_or_default();
-        let friendly = |dir: &str| match dir.strip_prefix(&home) {
-            Some(rest) if !home.is_empty() => format!("~{rest}"),
-            _ => dir.to_string(),
-        };
-        let add = div()
-            .id(SharedString::from(format!("tool-health-add-source-{id}")))
-            .test_support()
-            .h(px(18.))
-            .pl(px(4.))
-            .pr(px(5.))
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(px(2.))
-            .border_1()
-            .border_color(alpha(theme::line_rgb(), 0.18))
-            .rounded(px(5.))
-            .text_size(theme::ts(9.))
-            .text_color(theme::muted())
-            .cursor_pointer()
-            .hover(|s| s.text_color(theme::text()).border_color(theme::line_strong()))
-            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.add_custom_scan_path(id, cx)))
-            .child("+")
-            .child(t("settings.tools.health.addCustomSource"));
-        let error =
-            self.settings_panel.custom_path_errors.get(id).map(|key| div().text_color(theme::red()).child(t(key)));
-        let chips = paths.into_iter().map(|dir| {
-            let label = friendly(&dir);
-            let remove_dir = dir.clone();
-            // `.tool-health-check-row`: the path chip and its remove button.
-            div()
-                .flex()
-                .items_center()
-                .gap(px(2.))
-                .min_w_0()
-                .child(
-                    div()
-                        .min_w_0()
-                        .px(px(4.))
-                        .py(px(1.))
-                        .border_1()
-                        .border_color(Rgba { a: 0.28, ..theme::success() })
-                        .rounded(px(4.))
-                        .text_size(theme::ts(9.))
-                        .text_color(theme::success())
-                        .truncate()
-                        .child(label),
-                )
-                .child(
-                    div()
-                        .id(SharedString::from(format!("tool-health-remove-source-{id}-{dir}")))
-                        .size(px(16.))
-                        .flex()
-                        .flex_none()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(4.))
-                        .text_size(theme::ts(10.))
-                        .text_color(theme::muted())
-                        .cursor_pointer()
-                        .hover(|s| s.text_color(theme::red()))
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            this.remove_custom_scan_path(id, &remove_dir, cx)
-                        }))
-                        .child("×"),
-                )
+    /// The row's status: `attention` first, Qoder's partial / all, then
+    /// `clientStatusTag`; untracked rows say Has data / Detected.
+    fn client_status_tag(&self, id: &str, tracked: bool, qoder_mixed: bool) -> Option<(&'static str, health::Tone)> {
+        use health::Tone;
+        let members = health::panel_ids(id);
+        if !tracked {
+            let usage = |m: &str| {
+                [&self.summary.today, &self.summary.month, &self.summary.all_time]
+                    .iter()
+                    .any(|p| p.clients.get(m).is_some_and(|t| t.tokens > 0 || t.cost_usd > 0.0))
+            };
+            if members.iter().any(|m| usage(m)) {
+                return Some(("settings.tools.status.hasData", Tone::Neutral));
+            }
+            let detected = &self.settings_panel.collection.untracked_detected;
+            if members.iter().any(|m| detected.iter().any(|d| d == m)) {
+                return Some(("settings.tools.status.detected", Tone::Muted));
+            }
+            return None;
+        }
+        let health = self.client_health.as_ref();
+        let attention = members.iter().any(|m| {
+            self.settings.collect.clients.iter().any(|c| c == m)
+                && health::health_entry(health, m).and_then(|e| e.get("overall")).and_then(|o| o.as_str())
+                    == Some("attention")
         });
-        // `.tool-health-inner` > `.tool-health-group`
-        div()
-            .mt(px(2.))
-            .mb(px(4.))
-            .ml(px(18.))
-            .px(px(8.))
-            .pt(px(7.))
-            .pb(px(6.))
-            .rounded(px(6.))
-            .bg(alpha(theme::line_rgb(), 0.05))
-            .child(
-                div()
-                    .flex()
-                    .gap(px(8.))
-                    .py(px(5.))
-                    .text_size(theme::ts(10.))
-                    .line_height(relative(1.35))
-                    .child(
-                        div()
-                            .w(px(58.))
-                            .flex_none()
-                            .text_color(theme::muted())
-                            .font_weight(FontWeight::MEDIUM)
-                            .child(t("settings.tools.health.source")),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(3.))
-                            .min_w_0()
-                            .flex_1()
-                            .child(div().flex().child(add))
-                            .children(error)
-                            .children(chips),
-                    ),
-            )
+        if attention {
+            return Some(("settings.tools.status.attention", Tone::Warn));
+        }
+        if id == "qoder" {
+            return Some((
+                if qoder_mixed { "settings.tools.qoder.partial" } else { "settings.tools.qoder.all" },
+                Tone::Ok,
+            ));
+        }
+        match self.client_status.get(id).copied().unwrap_or("waiting") {
+            "active" => Some(("settings.tools.status.active", Tone::Ok)),
+            // Antigravity's cache appears only once the app has been opened.
+            "missing" if id == "antigravity" => Some(("settings.tools.status.openApp", Tone::Setup)),
+            "missing" => Some(("settings.tools.status.missing", Tone::Muted)),
+            "waiting" => Some(("settings.tools.status.waiting", Tone::Neutral)),
+            _ => None,
+        }
     }
 
     /// `addCustomScanPath`: pick a folder, append it, track the tool.
@@ -820,9 +896,19 @@ impl TokenMonitor {
     /// tracked group): the drop becomes a pin reshuffle or an explicit order
     /// (`clientPreferenceRowDrag.mirrorOrder` + `clientDisplayOrderCommit`).
     fn reorder_client(&mut self, id: &str, target: usize, cx: &mut Context<Self>) {
-        let full = self.client_display_ids();
-        let tracked: Vec<String> =
-            full.iter().filter(|c| self.settings.collect.clients.iter().any(|t| t == *c)).cloned().collect();
+        let full = row_ids(&self.client_display_ids());
+        let clients = &self.settings.collect.clients;
+        let tracked: Vec<String> = full
+            .iter()
+            .filter(|c| {
+                if c.as_str() == "qoder" {
+                    client_prefs::QODER_IDS.iter().any(|q| clients.iter().any(|t| t == q))
+                } else {
+                    clients.iter().any(|t| t == *c)
+                }
+            })
+            .cloned()
+            .collect();
         let Some(from) = tracked.iter().position(|c| c == id) else { return };
         let target = target.min(tracked.len().saturating_sub(1));
         if from == target {
@@ -832,13 +918,8 @@ impl TokenMonitor {
         let item = moved.remove(from);
         moved.insert(target, item);
         let merged = client_prefs::merge_subset_order(&full, &moved);
-        let (order, pinned) = client_prefs::order_commit(
-            &merged,
-            &known_clients(),
-            &self.settings.client_display_order,
-            &self.settings.pinned_clients,
-            id,
-        );
+        let (order, pinned) =
+            qoder_order_commit(&merged, &self.settings.client_display_order, &self.settings.pinned_clients, id);
         self.settings.client_display_order = order;
         self.settings.pinned_clients = pinned;
         self.save_settings();
@@ -1022,8 +1103,28 @@ impl TokenMonitor {
     }
 }
 
+/// `onQoderPreferenceToggle`: both editions hidden / pinned together
+/// (`hidden`: remove when both are set; pins: remove when either is).
+fn toggle_group(value: &str, hidden: bool) -> String {
+    let known = known_clients();
+    let mut set = client_prefs::normalize_selected(value, &known);
+    let has = |s: &Vec<String>, id: &str| s.iter().any(|x| x == id);
+    let remove = if hidden {
+        client_prefs::QODER_IDS.iter().all(|id| has(&set, id))
+    } else {
+        client_prefs::QODER_IDS.iter().any(|id| has(&set, id))
+    };
+    for id in client_prefs::QODER_IDS {
+        set.retain(|x| x != id);
+        if !remove {
+            set.push(id.to_string());
+        }
+    }
+    set.join(",")
+}
+
 /// `.settings-list-icon`: the brand mark in one colour, else the initial.
-fn list_icon(vendor: &Vendor, size: f32, color: Rgba) -> AnyElement {
+pub(super) fn list_icon(vendor: &Vendor, size: f32, color: Rgba) -> AnyElement {
     if vendor.icon.is_empty() {
         return div()
             .size(px(size))
@@ -1112,5 +1213,18 @@ mod tests {
         assert!(list_text_matches("Claude claude", "  CLAU "));
         assert!(list_text_matches("Hermes Agent hermes", ""));
         assert!(!list_text_matches("Codex codex", "claude"));
+    }
+
+    #[::core::prelude::v1::test]
+    fn qoder_rows_fold_and_group_preferences() {
+        assert_eq!(row_ids(&["codex".into(), "qodercn".into(), "qoder".into()]), ["codex", "qoder"]);
+        assert_eq!(toggle_group("codex", true), "codex,qoder,qodercn");
+        assert_eq!(toggle_group("codex,qoder,qodercn", true), "codex");
+        assert_eq!(toggle_group("qodercn", false), "");
+        // An explicit order keeps both real ids together.
+        let order: Vec<String> = ["qoder", "claude"].iter().map(|s| s.to_string()).collect();
+        let (o, p) = qoder_order_commit(&order, "", "", "qoder");
+        assert!(o.starts_with("qoder,qodercn,claude"), "{o}");
+        assert!(p.is_empty());
     }
 }

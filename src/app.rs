@@ -388,12 +388,16 @@ impl TokenMonitor {
         tokscale.set_extra_env(
             tm_collector::scan_paths::extra_dirs_env_for(&settings.custom_scan_paths, &scan_ctx)
                 .map(|(k, v)| vec![(k.to_string(), v)])
-                .unwrap_or_default(),
+                .unwrap_or_default()
+                .into_iter()
+                .chain(crate::settings::collection::custom_pricing_env(settings))
+                .collect(),
         );
         config.extra_fingerprint = tm_collector::scan_paths::custom_scan_paths_fingerprint(&settings.custom_scan_paths);
         let mut hooks: Vec<Arc<dyn CollectorHook>> = Vec::new();
         if cfg!(windows) && settings.wsl_scan_enabled {
-            hooks.push(Arc::new(WslHook::new(tokscale.clone(), options.clone())));
+            let wsl = Arc::new(WslHook::new(tokscale.clone(), options.clone()));
+            hooks.push(crate::settings_panel::register_wsl_hook(wsl));
         }
         // Session metadata (WP2) before the archive captures latestModel / effort.
         hooks.push(Arc::new(tm_collector::session_metadata::SessionMetadataHook::default()));
@@ -413,7 +417,8 @@ impl TokenMonitor {
                 tokscale.clone(),
                 options.clone(),
                 settings.codex_dots_enabled,
-            ));
+            )
+            .with_visible(settings.collection.codex_dots_visible));
             hooks.push(dots.clone());
             dots_hook = Some(dots.clone());
             if settings.session_archive_enabled {
