@@ -533,9 +533,14 @@ impl SurfaceView {
                 // `appendLiveRate`: the figure toggles tok/s ↔ TPM.
                 let toggle = self.dock.clone();
                 let now = chrono::Utc::now().timestamp_millis();
-                card.child(crate::live_rate::card::render("edge-dock-live-rate", details, history, now, s, move |_, cx| {
-                    toggle.update(cx, |d, cx| d.toggle_rate_mode(cx))
-                }))
+                card.child(crate::live_rate::card::render(
+                    "edge-dock-live-rate",
+                    details,
+                    history,
+                    now,
+                    s,
+                    move |_, cx| toggle.update(cx, |d, cx| d.toggle_rate_mode(cx)),
+                ))
             }
             CardBody::CacheHit { rate, detail } => card
                 .child(div().text_size(px(20. * s)).font_weight(FontWeight::SEMIBOLD).child(rate.clone()))

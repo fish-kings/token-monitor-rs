@@ -533,17 +533,13 @@ impl TokenMonitor {
                     .items_center()
                     .justify_between()
                     .gap(px(8.))
-                    .child(
-                        div()
-                            .text_size(ts(12.))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(theme::text())
-                            .child(if key == SUBSCRIPTION_PICKER {
-                                t("subscriptions.appearance.customColor")
-                            } else {
-                                t(&format!("settings.appearance.color.{key}"))
-                            }),
-                    )
+                    .child(div().text_size(ts(12.)).font_weight(FontWeight::BOLD).text_color(theme::text()).child(
+                        if key == SUBSCRIPTION_PICKER {
+                            t("subscriptions.appearance.customColor")
+                        } else {
+                            t(&format!("settings.appearance.color.{key}"))
+                        },
+                    ))
                     .child(
                         div()
                             .w(px(22.))

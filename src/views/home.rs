@@ -23,10 +23,10 @@ use crate::ui::{tabular_nums, vendor_fill};
 use crate::views::View;
 use crate::views::devices::{local_device, now_ms, you_badge};
 
-#[path = "home_limits.rs"]
-mod home_limits;
 #[path = "home_heatmap.rs"]
 mod home_heatmap;
+#[path = "home_limits.rs"]
+mod home_limits;
 
 const KNOWN_MODULES: [&str; 7] = ["limits", "tool", "model", "session", "device", "trends", "subscriptions"];
 /// `HOME_GHOST_ROWS`.
@@ -283,7 +283,14 @@ impl TokenMonitor {
                 "trends" => Some(self.home_trends_module(loading, cx)),
                 // M8c `renderHomeSubscriptionsModule`: nothing until a record exists.
                 "subscriptions" => self.render_home_subscriptions(3, cx).map(|(meta, body)| {
-                    self.home_module_shell("subscriptions", "home.subscriptions", View::Subscriptions, Some(meta), body, cx)
+                    self.home_module_shell(
+                        "subscriptions",
+                        "home.subscriptions",
+                        View::Subscriptions,
+                        Some(meta),
+                        body,
+                        cx,
+                    )
                 }),
                 _ => None,
             };
