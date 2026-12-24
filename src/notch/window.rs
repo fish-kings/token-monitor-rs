@@ -652,6 +652,8 @@ impl NotchState {
         if let Some(n) = &native {
             n.set_alpha(0.0);
             n.set_ignores_mouse(true);
+            // `hasShadow: false` (`controller.js` `createWindow`).
+            n.set_has_shadow(false);
             n.prepare();
         }
         self.window = Some(handle);
@@ -861,6 +863,11 @@ fn open_window(state: Entity<NotchState>, cx: &mut Context<NotchState>) {
     let view_state = state.clone();
     let task = gpui_kit::open_window(options, cx, move |window, cx| {
         window.set_window_title("Notch Panel");
+        // Borderless and shadowless before the first frame attaches the material.
+        super::screen::make_borderless(window);
+        if let Some(native) = NativeWindow::of(window) {
+            native.set_has_shadow(false);
+        }
         cx.new(|cx| super::view::NotchView::new(view_state, cx))
     });
     let weak = state.downgrade();
@@ -868,7 +875,6 @@ fn open_window(state: Entity<NotchState>, cx: &mut Context<NotchState>) {
         let Ok((handle, _view)) = task.await else { return };
         let native = handle
             .update(cx, |_, window, _| {
-                super::screen::make_borderless(window);
                 (NativeWindow::of(window), super::blur::ShellWindow::of(window), super::native::NativeWave::of(window))
             })
             .ok();

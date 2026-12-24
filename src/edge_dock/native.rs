@@ -235,11 +235,37 @@ mod imp {
             }
         }
 
-        /// A borderless, shadowless surface that never activates the app and
-        /// stays on every Space (upstream `keepStationaryAcrossSpaces`).
+        /// Drop the titled style GPUI gives a `titlebar: None` window
+        /// (`Titled | FullSizeContentView`): its theme frame draws the
+        /// rounded window rim, a rectangular system shadow and a titlebar
+        /// material over the whole bounds. Upstream's panels (`frame: false`,
+        /// `roundedCorners: false`, `controller.js` `createSurface`) are
+        /// borderless, so only the masked material and the shadow traced
+        /// from its alpha show. Called before the first render, so the
+        /// material is attached to the final frame view.
+        pub fn make_borderless(&self) {
+            unsafe {
+                // Borderless | NonactivatingPanel | FullSizeContentView
+                let mask: usize = (1 << 7) | (1 << 15);
+                let current: usize = msg_send![&*self.0, styleMask];
+                if current != mask {
+                    let _: () = msg_send![&*self.0, setStyleMask: mask];
+                }
+            }
+        }
+
+        /// `win.setHasShadow(on)`
+        pub fn set_has_shadow(&self, on: bool) {
+            unsafe {
+                let _: () = msg_send![&*self.0, setHasShadow: on];
+            }
+        }
+
+        /// A non-activating surface that stays on every Space (upstream
+        /// `keepStationaryAcrossSpaces`). The shadow is left to the
+        /// material (`hasShadow: macMaterial`), which sets it on build.
         pub fn prepare(&self) {
             unsafe {
-                let _: () = msg_send![&*self.0, setHasShadow: false];
                 let _: () = msg_send![&*self.0, setOpaque: false];
                 // CanJoinAllSpaces | Stationary | FullScreenAuxiliary | IgnoresCycle
                 let behavior: usize = 1 | (1 << 4) | (1 << 8) | (1 << 6);
@@ -279,6 +305,8 @@ mod imp {
         pub fn set_frame(&self, _: Rect) {}
         pub fn set_alpha(&self, _: f64) {}
         pub fn set_ignores_mouse(&self, _: bool) {}
+        pub fn make_borderless(&self) {}
+        pub fn set_has_shadow(&self, _: bool) {}
         pub fn prepare(&self) {}
     }
 }

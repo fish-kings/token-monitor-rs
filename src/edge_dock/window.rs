@@ -819,6 +819,9 @@ fn open_surface(dock: Entity<DockState>, surface: Surface, cx: &mut Context<Dock
     let view_dock = dock.clone();
     let task = gpui_kit::open_window(options, cx, move |window, cx| {
         window.set_window_title(surface_title(surface));
+        if let Some(native) = NativeWindow::of(window) {
+            native.make_borderless();
+        }
         cx.new(|cx| super::view::SurfaceView::new(view_dock, surface, cx))
     });
     let weak = dock.downgrade();
