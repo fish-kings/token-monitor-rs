@@ -12,6 +12,8 @@
 //! - `syncSegIndicator` (dashboard.js:467): the pill slides between buttons
 //!   (`--segment-motion: 220ms cubic-bezier(0.32, 1.18, 0.48, 1)`).
 //!
+//! - CSS `transition`s of single properties: [`transition`].
+//!
 //! Every tween follows Reduce Motion and asks for frames while it moves.
 
 use std::cell::RefCell;
@@ -77,11 +79,77 @@ impl Tween {
     }
 }
 
+/// A CSS `transition: <property> <duration> ease` on one property. A new
+/// target starts from the value shown now; turning back before the end
+/// takes only the share of the duration already travelled (CSS Transitions
+/// "faster reversing of interrupted transitions").
+#[derive(Debug, Clone, Copy)]
+struct Transition {
+    from: f32,
+    to: f32,
+    start: Instant,
+    duration_ms: f32,
+    /// `reversing-adjusted start value` / `reversing shortening factor`.
+    reversing_from: f32,
+    shortening: f32,
+    touched: Instant,
+}
+
+impl Transition {
+    fn settled(value: f32, now: Instant) -> Self {
+        Transition {
+            from: value,
+            to: value,
+            start: now,
+            duration_ms: 0.,
+            reversing_from: value,
+            shortening: 1.,
+            touched: now,
+        }
+    }
+
+    /// The eased progress at `now` and whether it still runs.
+    fn progress(&self, now: Instant) -> (f32, bool) {
+        let elapsed = now.saturating_duration_since(self.start).as_secs_f32() * 1000.;
+        if elapsed >= self.duration_ms {
+            return (1., false);
+        }
+        // `ease`
+        (crate::shell::cubic_bezier(0.25, 0.1, 0.25, 1., elapsed / self.duration_ms), true)
+    }
+
+    fn value(&self, now: Instant) -> f32 {
+        let (p, running) = self.progress(now);
+        if running { self.from + (self.to - self.from) * p } else { self.to }
+    }
+
+    fn retarget(&mut self, to: f32, duration_ms: f32, now: Instant) {
+        if (self.to - to).abs() <= 1e-4 {
+            return;
+        }
+        let (p, running) = self.progress(now);
+        let from = self.value(now);
+        let reversing = running && (self.reversing_from - to).abs() <= 1e-4;
+        let shortening =
+            if reversing { (p * self.shortening + (1. - self.shortening)).abs().clamp(0., 1.) } else { 1. };
+        *self = Transition {
+            from,
+            to,
+            start: now,
+            duration_ms: duration_ms * shortening,
+            reversing_from: if reversing { self.to } else { from },
+            shortening,
+            touched: now,
+        };
+    }
+}
+
 /// A list's keys and row tops of the last frame.
 type ListTops = (Vec<String>, Vec<f32>);
 
 thread_local! {
     static TWEENS: RefCell<HashMap<String, Tween>> = RefCell::new(HashMap::new());
+    static TRANSITIONS: RefCell<HashMap<String, Transition>> = RefCell::new(HashMap::new());
     /// `syncSegIndicator`: each seg's button bounds of the last frame.
     static SEG_BOUNDS: RefCell<HashMap<String, Vec<Bounds<Pixels>>>> = RefCell::new(HashMap::new());
     /// Each animated list's row tops of the last frame (relative to the
@@ -160,6 +228,30 @@ pub fn follow(key: &str, value: f32, duration_ms: f32) -> f32 {
     tween(&format!("follow:{key}"), value, None, duration_ms, 0., false)
 }
 
+/// The shown value of a property with a CSS `transition` of `duration_ms`
+/// (`ease`) whose computed value is `to`. The first sight of `key` shows
+/// `to` at once, as a new element does.
+pub fn transition(key: &str, to: f32, duration_ms: f32) -> f32 {
+    let now = Instant::now();
+    let (value, running) = TRANSITIONS.with(|t| {
+        let mut map = t.borrow_mut();
+        if !map.contains_key(key) {
+            map.insert(key.to_string(), Transition::settled(to, now));
+        }
+        let entry = map.get_mut(key).expect("inserted above");
+        if reduced() {
+            *entry = Transition::settled(to, now);
+        }
+        entry.retarget(to, duration_ms, now);
+        entry.touched = now;
+        (entry.value(now), entry.progress(now).1)
+    });
+    if running {
+        moving();
+    }
+    value
+}
+
 /// A row's vertical offset while it slides from its old place
 /// (`translateY(oldTop - newTop)` → `none`): add it to the row's top.
 pub fn slide(key: &str, top: f32) -> f32 {
@@ -207,6 +299,7 @@ pub fn reset(prefix: &str) {
 /// Forgets everything (the Dashboard opens with entry motion).
 pub fn reset_all() {
     TWEENS.with(|t| t.borrow_mut().clear());
+    TRANSITIONS.with(|t| t.borrow_mut().clear());
     SEG_BOUNDS.with(|b| b.borrow_mut().clear());
     LIST_TOPS.with(|l| l.borrow_mut().clear());
     APPLIED.with(|a| a.borrow_mut().clear());
@@ -215,6 +308,7 @@ pub fn reset_all() {
 /// Drops tweens not drawn for a while (rows that left).
 pub fn prune() {
     TWEENS.with(|t| t.borrow_mut().retain(|_, tw| tw.touched.elapsed().as_secs_f32() < 2.));
+    TRANSITIONS.with(|t| t.borrow_mut().retain(|_, tr| tr.touched.elapsed().as_secs_f32() < 2.));
 }
 
 /// One row's motion this frame: a vertical offset and an opacity.
@@ -393,6 +487,47 @@ mod tests {
         let h0 = heat_cell("c", 0.);
         std::thread::sleep(std::time::Duration::from_millis(300));
         assert!(heat_cell("c", 0.) > h0);
+    }
+
+    /// Scrolling a Live Flow column moves its cards under a still pointer:
+    /// the hover focus drops for the frame or two an 8px gap is under it,
+    /// then lands on the next card. The dimmed cards of the other columns
+    /// must ease through that, never jump to full opacity and back.
+    #[::core::prelude::v1::test]
+    fn a_focus_gap_during_scroll_does_not_flash() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + std::time::Duration::from_millis(ms);
+        let mut tr = Transition::settled(0.24, t0);
+        let mut last = 0.24;
+        let mut peak = 0f32;
+        for ms in (0..400).step_by(16) {
+            // The gap is under the pointer for two frames.
+            tr.retarget(if (32..64).contains(&ms) { 1. } else { 0.24 }, 180., at(ms));
+            let v = tr.value(at(ms));
+            assert!((v - last).abs() < 0.2, "jump {last} -> {v} at {ms}ms");
+            peak = peak.max(v);
+            last = v;
+        }
+        assert!(peak < 0.6, "flashed to {peak}");
+        assert_eq!(last, 0.24);
+    }
+
+    #[::core::prelude::v1::test]
+    fn an_interrupted_transition_reverses_in_the_time_travelled() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + std::time::Duration::from_millis(ms);
+        let mut tr = Transition::settled(1., t0);
+        tr.retarget(0.24, 180., t0);
+        assert_eq!(tr.value(t0), 1.);
+        let mid = tr.value(at(60));
+        assert!(mid < 1. && mid > 0.24);
+        tr.retarget(1., 180., at(60));
+        assert_eq!(tr.value(at(60)), mid);
+        assert!(tr.duration_ms < 180.);
+        assert_eq!(tr.value(at(240)), 1.);
+        // A settled one takes the whole duration again.
+        tr.retarget(0.24, 180., at(300));
+        assert_eq!(tr.duration_ms, 180.);
     }
 
     #[::core::prelude::v1::test]

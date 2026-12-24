@@ -147,6 +147,13 @@ pub struct DashboardState {
     pub hover_at: Point<Pixels>,
     /// The topology node under the pointer (`applyTopologyFocus`).
     pub topology_focus: Option<String>,
+    /// The pending flow tooltip (its 350ms delay); dropped to cancel it.
+    pub topology_tip_timer: Option<Task<()>>,
+    /// `state.flowTooltipWarmUntil`: a tooltip just closed by leaving its
+    /// card, so the next card's opens at once.
+    pub topology_tip_warm_until: Option<std::time::Instant>,
+    /// Which scroller the current wheel gesture belongs to.
+    pub topology_latch: topology::ScrollLatch,
     /// Each topology column's native scroller (devices, workspaces,
     /// sessions): `.dash-topo-col-scroll { overflow-y: auto }`.
     pub topology_scroll: [ScrollHandle; 3],
@@ -206,6 +213,9 @@ impl Default for DashboardState {
             hover: None,
             hover_at: Point::default(),
             topology_focus: None,
+            topology_tip_timer: None,
+            topology_tip_warm_until: None,
+            topology_latch: Default::default(),
             topology_scroll: Default::default(),
             topology_scroll_seen: Default::default(),
             topology_width: std::rc::Rc::new(std::cell::Cell::new(0.)),
@@ -420,18 +430,29 @@ impl TokenMonitor {
             .child(header)
             .child(
                 // `.dash-stage`: the scrolling column.
-                div().id("dash-stage").test_support().flex_1().min_h_0().overflow_y_scroll().child(
-                    // `.dash-pane`
-                    div()
-                        .w_full()
-                        .flex()
-                        .flex_col()
-                        .gap(px(10.))
-                        .pb(px(6.))
-                        // `animateSectionReveal` on the first render of a tab.
-                        .opacity(motion::reveal(self.dashboard.tab.id()))
-                        .child(pane),
-                ),
+                div()
+                    .id("dash-stage")
+                    .test_support()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    // A wheel no topology column took scrolls the page, and
+                    // the rest of its gesture does too.
+                    .on_scroll(cx.listener(|this, event: &ScrollEvent, _, _| {
+                        this.dashboard.topology_latch.page(event, std::time::Instant::now());
+                    }))
+                    .child(
+                        // `.dash-pane`
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .gap(px(10.))
+                            .pb(px(6.))
+                            // `animateSectionReveal` on the first render of a tab.
+                            .opacity(motion::reveal(self.dashboard.tab.id()))
+                            .child(pane),
+                    ),
             )
             .children(self.render_dashboard_overlays(window, cx))
             .map(|el| {

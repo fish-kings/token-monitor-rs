@@ -91,6 +91,9 @@ struct Edge {
     active: bool,
     color: Rgba,
     share: f32,
+    /// `deviceIds` of a workspace -> session edge: the devices the session
+    /// ran on (indexes into `Graph::devices`).
+    devices: Vec<usize>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -281,9 +284,27 @@ fn build_graph(o: &Overview, local_id: &str) -> Graph {
         .take(40)
         .collect();
 
+    // The devices of each session's members in its own workspace.
+    let end_devices: BTreeMap<String, Vec<usize>> = o
+        .sessions
+        .iter()
+        .map(|s| {
+            let hub = tm_core::projects::canonical_project_key(&s.project_label);
+            let members = if s.group_rows.is_empty() { std::slice::from_ref(s) } else { s.group_rows.as_slice() };
+            let set: BTreeSet<usize> = members
+                .iter()
+                .filter(|m| tm_core::projects::canonical_project_key(&m.project_label) == hub)
+                .filter_map(|m| device_of(m.source_device.as_ref()))
+                .collect();
+            (s.key.clone(), set.into_iter().collect())
+        })
+        .collect();
+
     let mut edges = Vec::new();
     for ((d, hub_id), tokens) in &link_tokens {
-        let Some(h) = hubs.iter().position(|h| &h.id == hub_id) else { continue };
+        let Some(h) = hubs.iter().position(|h| &h.id == hub_id) else {
+            continue;
+        };
         let colors = link_colors.get(&(*d, hub_id.clone()));
         let active = colors.is_some();
         let color = colors
@@ -298,10 +319,13 @@ fn build_graph(o: &Overview, local_id: &str) -> Graph {
             active,
             color,
             share: (*tokens as f32 / dev_tokens as f32).min(1.),
+            devices: Vec::new(),
         });
     }
     for (i, e) in ends.iter().enumerate() {
-        let Some(h) = hubs.iter().position(|h| h.id == e.hub) else { continue };
+        let Some(h) = hubs.iter().position(|h| h.id == e.hub) else {
+            continue;
+        };
         let hub_tokens = hubs[h].tokens.max(1);
         edges.push(Edge {
             from: h,
@@ -310,6 +334,7 @@ fn build_graph(o: &Overview, local_id: &str) -> Graph {
             active: live(e.state),
             color: ui::display_color(ui::client_color(&e.client)),
             share: (e.tokens as f32 / hub_tokens as f32).min(1.),
+            devices: end_devices.get(&e.id).cloned().unwrap_or_default(),
         });
     }
     Graph { tools: false, devices, hubs, ends, edges }
@@ -391,12 +416,15 @@ fn tools_graph(o: &Overview, devices: Vec<DeviceNode>) -> Graph {
             active: false,
             color: hubs[h].tool_colors[0],
             share: t as f32 / max as f32,
+            devices: Vec::new(),
         });
     }
     // `hubToEnd`: each tool's models.
     for (h, tool) in o.tools.iter().filter(|r| r.tokens > 0).take(32).enumerate() {
         for (model, tokens) in &tool.models {
-            let Some(e) = ends.iter().position(|e| &e.id == model) else { continue };
+            let Some(e) = ends.iter().position(|e| &e.id == model) else {
+                continue;
+            };
             let total = ends[e].tokens.max(1);
             edges.push(Edge {
                 from: h,
@@ -405,15 +433,148 @@ fn tools_graph(o: &Overview, devices: Vec<DeviceNode>) -> Graph {
                 active: false,
                 color: ui::display_color(ui::model_color(model)),
                 share: (*tokens as f32 / total as f32).min(1.),
+                devices: Vec::new(),
             });
         }
     }
     Graph { tools: true, devices, hubs, ends, edges }
 }
 
-/// A rail: curve, colour, width, live, hop, dimmed, phase offset, port
-/// visibility, lit by the hover focus.
-type Link = ([(f32, f32); 4], Rgba, f32, bool, usize, bool, f32, f32, bool);
+impl Graph {
+    /// A node's key: `kind:id`.
+    fn key(&self, col: usize, idx: usize) -> String {
+        match col {
+            0 => format!("device:{}", self.devices[idx].id),
+            1 => format!("hub:{}", self.hubs[idx].id),
+            _ => format!("endpoint:{}", self.ends[idx].id),
+        }
+    }
+
+    /// `topologyLineage(graph, kind, id)` (dashboard.js:2492): the nodes
+    /// (`(column, index)`) and edges on the focused node's whole path. A
+    /// device reaches its sessions through its workspaces, a session its
+    /// devices. Both
+    /// are empty when the node is gone.
+    fn lineage(&self, focus: &str) -> (BTreeSet<(usize, usize)>, BTreeSet<usize>) {
+        let (mut nodes, mut edges) = (BTreeSet::new(), BTreeSet::new());
+        let counts = [self.devices.len(), self.hubs.len(), self.ends.len()];
+        let Some((col, idx)) =
+            (0..3).flat_map(|c| (0..counts[c]).map(move |i| (c, i))).find(|&(c, i)| self.key(c, i) == focus)
+        else {
+            return (nodes, edges);
+        };
+        nodes.insert((col, idx));
+        let hop = |n: usize| self.edges.iter().enumerate().filter(move |(_, e)| e.hop == n);
+        match col {
+            0 => {
+                for (i, e) in hop(1).filter(|(_, e)| e.from == idx) {
+                    edges.insert(i);
+                    nodes.insert((1, e.to));
+                }
+                for (i, e) in hop(2) {
+                    if nodes.contains(&(1, e.from)) && (self.tools || e.devices.contains(&idx)) {
+                        edges.insert(i);
+                        nodes.insert((2, e.to));
+                    }
+                }
+            }
+            1 => {
+                for (i, e) in hop(1).filter(|(_, e)| e.to == idx) {
+                    edges.insert(i);
+                    nodes.insert((0, e.from));
+                }
+                for (i, e) in hop(2).filter(|(_, e)| e.from == idx) {
+                    edges.insert(i);
+                    nodes.insert((2, e.to));
+                }
+            }
+            _ => {
+                let mut hubs: BTreeMap<usize, &[usize]> = BTreeMap::new();
+                for (i, e) in hop(2).filter(|(_, e)| e.to == idx) {
+                    edges.insert(i);
+                    nodes.insert((1, e.from));
+                    hubs.insert(e.from, &e.devices);
+                }
+                for (i, e) in hop(1) {
+                    if hubs.get(&e.to).is_some_and(|d| self.tools || d.contains(&e.from)) {
+                        edges.insert(i);
+                        nodes.insert((0, e.from));
+                    }
+                }
+            }
+        }
+        (nodes, edges)
+    }
+}
+
+/// Who scrolls for a wheel gesture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Scroller {
+    Column(usize),
+    Page,
+}
+
+/// Chromium's scroll latching: the scroller that takes a gesture's first
+/// movement keeps the whole gesture (momentum included), even at its end
+/// or when another scroller moves under the pointer. A new gesture starts
+/// with the fingers touching down, or after 500ms without a wheel.
+#[derive(Debug, Default)]
+pub struct ScrollLatch {
+    owner: Option<Scroller>,
+    last: Option<std::time::Instant>,
+}
+
+impl ScrollLatch {
+    fn begin(&mut self, event: &ScrollEvent, now: std::time::Instant) {
+        let idle = self.last.is_none_or(|l| now.saturating_duration_since(l).as_millis() > 500);
+        if idle || event.touch_phase == TouchPhase::Started {
+            self.owner = None;
+        }
+        self.last = Some(now);
+    }
+
+    /// The gesture's scroller for a wheel over column `col`, which can
+    /// (`movable`) or cannot move that way.
+    fn column(&mut self, col: usize, movable: bool, event: &ScrollEvent, now: std::time::Instant) -> Option<Scroller> {
+        self.begin(event, now);
+        if self.owner.is_none() && movable {
+            self.owner = Some(Scroller::Column(col));
+        }
+        self.owner
+    }
+
+    /// A wheel reached the page.
+    pub(super) fn page(&mut self, event: &ScrollEvent, now: std::time::Instant) {
+        self.begin(event, now);
+        if self.owner.is_none() && !event.delta.pixel_delta(px(1.)).y.is_zero() {
+            self.owner = Some(Scroller::Page);
+        }
+    }
+}
+
+/// A rail as drawn this frame.
+struct Link {
+    curve: [(f32, f32); 4],
+    color: Rgba,
+    /// `stroke-width` and the painted alpha (`opacity` x `stroke-opacity`).
+    width: f32,
+    alpha: f32,
+    /// The travelling light on a live rail.
+    beam: Option<Beam>,
+}
+
+struct Beam {
+    hop: usize,
+    /// Its phase offset, its rail's own width and `vis * edgeAlpha(id)`.
+    offset: f32,
+    width: f32,
+    alpha: f32,
+}
+
+/// `.topo-edge` / `.topo-edge-base` / `.topo-node` opacity transitions, and
+/// the node's border and background.
+const FOCUS_MS: f32 = 180.;
+const CARD_MS: f32 = 170.;
 
 /// Column geometry: x and width of each column, each card's top inside its
 /// scroller's content, and the scroller window (top, height) in the canvas.
@@ -576,22 +737,11 @@ impl TokenMonitor {
             phase.map(|p| (elapsed / FLOW_MS - p).rem_euclid(1.))
         };
 
-        // Related nodes for the hover focus (`topologyLineage`).
-        let related: Option<BTreeSet<String>> = focus.as_ref().map(|f| {
-            let mut set: BTreeSet<String> = [f.clone()].into();
-            for e in &graph.edges {
-                let (a, b) = if e.hop == 1 {
-                    (format!("device:{}", graph.devices[e.from].id), format!("hub:{}", graph.hubs[e.to].id))
-                } else {
-                    (format!("hub:{}", graph.hubs[e.from].id), format!("endpoint:{}", graph.ends[e.to].id))
-                };
-                if &a == f || &b == f {
-                    set.insert(a);
-                    set.insert(b);
-                }
-            }
-            set
-        });
+        // The hover focus (`applyTopologyFocus`): everything off the hovered
+        // card's path dims, over 180ms. While a column scrolls the card
+        // under the pointer keeps changing, with gaps between; the
+        // transition is what keeps the other columns from flashing.
+        let related = focus.as_ref().map(|f| graph.lineage(f));
 
         // Ports: device out (right edge), hub in/out, endpoint in.
         // Ports follow their scrolled card and fade out past the window.
@@ -606,35 +756,47 @@ impl TokenMonitor {
         let mut links: Vec<Link> = Vec::new();
         // `assignTopologyFlowPhases`: staggered mode offsets each workspace's
         // connected path so separate workflows do not pulse in unison.
-        let focused = related.is_some();
-        for e in &graph.edges {
-            let (p1, p2, keys) = if e.hop == 1 {
-                (
-                    port(0, e.from, true),
-                    port(1, e.to, false),
-                    (format!("device:{}", graph.devices[e.from].id), format!("hub:{}", graph.hubs[e.to].id)),
-                )
-            } else {
-                (
-                    port(1, e.from, true),
-                    port(2, e.to, false),
-                    (format!("hub:{}", graph.hubs[e.from].id), format!("endpoint:{}", graph.ends[e.to].id)),
-                )
+        for (i, e) in graph.edges.iter().enumerate() {
+            let (a, b) = if e.hop == 1 { (0, 1) } else { (1, 2) };
+            let (Some((x1, y1, v1)), Some((x2, y2, v2))) = (port(a, e.from, true), port(b, e.to, false)) else {
+                continue;
             };
-            let (Some((x1, y1, v1)), Some((x2, y2, v2))) = (p1, p2) else { continue };
             let vis = v1.min(v2);
-            if vis <= 0. {
+            let lit = related.as_ref().is_some_and(|(_, edges)| edges.contains(&i));
+            let dim = if related.is_some() && !lit { 0.12 } else { 1. };
+            let id = format!("topo-edge:{}->{}", graph.key(a, e.from), graph.key(b, e.to));
+            // `.topo-edge { opacity: var(--edge-vis); transition: opacity
+            // 180ms }`; `.topo-edge-base { transition: stroke-opacity 180ms,
+            // stroke-width 180ms }`.
+            let rail = 1.15 + e.share.clamp(0., 1.) * 0.85;
+            let opacity = super::motion::transition(&format!("{id}/o"), vis * dim, FOCUS_MS);
+            let stroke = if lit {
+                0.86
+            } else if e.active {
+                0.22
+            } else {
+                0.17
+            };
+            let stroke = super::motion::transition(&format!("{id}/s"), stroke, FOCUS_MS);
+            let width = super::motion::transition(&format!("{id}/w"), if lit { 2.1 } else { rail }, FOCUS_MS);
+            // `.is-offscreen { visibility: hidden }`
+            if vis <= 0.01 {
                 continue;
             }
-            let (p1, p2) = ((x1, y1), (x2, y2));
-            let dx = ((p2.0 - p1.0) * 0.48).max(24.);
-            let curve = [p1, (p1.0 + dx, p1.1), (p2.0 - dx, p2.1), p2];
-            let dimmed = related.as_ref().is_some_and(|r| !(r.contains(&keys.0) && r.contains(&keys.1)));
-            let hub = if e.hop == 1 { e.to } else { e.from };
-            let phase = hub_phase(hub);
-            // `[data-focus] .topo-edge[data-related] .topo-edge-base`: 2.1px.
-            let sw = if focused && !dimmed { 2.1 } else { 1.15 + e.share.clamp(0., 1.) * 0.85 };
-            links.push((curve, e.color, sw, e.active, e.hop, dimmed, phase, vis, focused && !dimmed));
+            let dx = ((x2 - x1) * 0.48).max(24.);
+            let phase = hub_phase(if e.hop == 1 { e.to } else { e.from });
+            links.push(Link {
+                curve: [(x1, y1), (x1 + dx, y1), (x2 - dx, y2), (x2, y2)],
+                color: e.color,
+                width,
+                alpha: opacity * stroke,
+                beam: (e.active && !reduced).then_some(Beam {
+                    hop: e.hop,
+                    offset: phase,
+                    width: rail,
+                    alpha: vis * dim,
+                }),
+            });
         }
         let width_cell = self.dashboard.topology_width.clone();
         let rails = canvas(
@@ -644,31 +806,17 @@ impl TokenMonitor {
             move |bounds, _, window, _| {
                 let o = bounds.origin;
                 let at = |p: (f32, f32)| point(o.x + px(p.0), o.y + px(p.1));
-                for (curve, color, sw, active, hop, dimmed, offset, vis, lit) in &links {
-                    let mut b = PathBuilder::stroke(px(*sw));
+                for Link { curve, color, width, alpha, beam } in &links {
+                    let mut b = PathBuilder::stroke(px(*width));
                     b.move_to(at(curve[0]));
                     b.cubic_bezier_to(at(curve[3]), at(curve[1]), at(curve[2]));
-                    let mut c = *color;
-                    // Focus: related rails at 0.86, the rest at 12% of their
-                    // own opacity.
-                    c.a = if *lit {
-                        0.86
-                    } else if *dimmed {
-                        (if *active { 0.22 } else { 0.17 }) * 0.12
-                    } else if *active {
-                        0.22
-                    } else {
-                        0.17
-                    } * vis;
                     if let Ok(path) = b.build() {
-                        window.paint_path(path, c);
+                        window.paint_path(path, Rgba { a: *alpha, ..*color });
                     }
-                    if !*active || reduced || *dimmed {
-                        continue;
-                    }
+                    let Some(beam) = beam else { continue };
                     // `topologyBeams.js`: a pulse travels the rail in the first
                     // `TRAVEL_END` of the cycle, offset by its hop.
-                    let phase = (elapsed / FLOW_MS - HOP_DELAY[hop - 1] - offset).rem_euclid(1.);
+                    let phase = (elapsed / FLOW_MS - HOP_DELAY[beam.hop - 1] - beam.offset).rem_euclid(1.);
                     if phase > BEAM_END {
                         continue;
                     }
@@ -681,11 +829,11 @@ impl TokenMonitor {
                         let t0 = tail + (head - tail) * i as f32 / steps as f32;
                         let t1 = tail + (head - tail) * (i + 1) as f32 / steps as f32;
                         let (a, b2) = (bezier(*curve, t0), bezier(*curve, t1));
-                        let mut seg = PathBuilder::stroke(px(sw + 0.9));
+                        let mut seg = PathBuilder::stroke(px(beam.width + 0.9));
                         seg.move_to(at(a));
                         seg.line_to(at(b2));
                         let mut col = *color;
-                        col.a = 0.9 * fade * vis * (i + 1) as f32 / steps as f32;
+                        col.a = 0.9 * fade * beam.alpha * (i + 1) as f32 / steps as f32;
                         if let Ok(path) = seg.build() {
                             window.paint_path(path, col);
                         }
@@ -704,6 +852,8 @@ impl TokenMonitor {
                           active: bool,
                           accent: Rgba,
                           workspace: Vec<Rgba>,
+                          stale: bool,
+                          tip: Option<Tip>,
                           cx: &mut Context<Self>|
          -> Option<ui::IconButton> {
             let h = node_h(col, narrow);
@@ -713,7 +863,18 @@ impl TokenMonitor {
             let (_, w) = l.cols[col];
             let fade = edge_fade(top, h, scroll[col], l.windows[col].1, l.content[col])
                 * col_motion[col].get(idx).map_or(1., |m| m.opacity);
-            let dimmed = related.as_ref().is_some_and(|r| !r.contains(&key));
+            let lit = related.as_ref().is_some_and(|(nodes, _)| nodes.contains(&(col, idx)));
+            // `[data-focus] .topo-node:not([data-related])` over `.is-stale`.
+            let opacity = if related.is_some() && !lit {
+                0.24
+            } else if stale {
+                0.56
+            } else {
+                1.
+            };
+            let opacity = fade * super::motion::transition(&format!("topo-card:{key}/o"), opacity, FOCUS_MS);
+            // `.topo-node:hover, [data-related]`: border, background, ports.
+            let light = super::motion::transition(&format!("topo-card:{key}/h"), if lit { 1. } else { 0. }, CARD_MS);
             let p = if active { cycle(node_phase(col, idx)) } else { None };
             // `.topo-port.is-live` pulses at its hop's moment.
             let (in_pulse, out_pulse) = match (col, p) {
@@ -747,12 +908,15 @@ impl TokenMonitor {
                     } else if active {
                         alpha(accent_rgb(accent), 0.34)
                     } else {
-                        ui::card_border()
+                        mix(ui::card_border(), alpha(theme::line_rgb(), 0.22), light)
                     })
-                    .bg(if active { alpha(theme::overlay_rgb(), 0.05) } else { ui::card_bg() })
+                    .bg(mix(
+                        if active { alpha(theme::overlay_rgb(), 0.05) } else { ui::card_bg() },
+                        alpha(theme::overlay_rgb(), 0.042),
+                        light,
+                    ))
                     .cursor_pointer()
-                    // `[data-focus] .topo-node:not([data-related])`: 0.24.
-                    .when(dimmed || fade < 1., |el| el.opacity(fade * if dimmed { 0.24 } else { 1. }))
+                    .when(opacity < 1., |el| el.opacity(opacity))
                     .children({
                         let s = super::sweep::NodeSweep {
                             column: [
@@ -775,29 +939,28 @@ impl TokenMonitor {
                                 .child(super::sweep::element(s))
                         })
                     })
-                    .hover(|s| s.bg(alpha(theme::overlay_rgb(), 0.06)))
-                    .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                    .on_hover(cx.listener(move |this, hovered: &bool, window, cx| {
                         if *hovered {
-                            this.dashboard.topology_focus = Some(hover_key.clone());
-                        } else if this.dashboard.topology_focus.as_deref() == Some(hover_key.as_str()) {
-                            this.dashboard.topology_focus = None;
+                            this.enter_topology_node(&hover_key, tip.clone(), window, cx);
+                        } else {
+                            this.leave_topology_node(&hover_key, cx);
                         }
-                        cx.notify();
                     }))
                     // `.topo-port`s
-                    .when(col > 0, |el| el.child(port_dot(true, active, accent, in_pulse)))
-                    .when(col < 2, |el| el.child(port_dot(false, active, accent, out_pulse))),
+                    .when(col > 0, |el| el.child(port_dot(true, active, accent, in_pulse, light)))
+                    .when(col < 2, |el| el.child(port_dot(false, active, accent, out_pulse, light))),
             )
         };
         for (i, d) in graph.devices.iter().enumerate() {
             let accent = d.tool_colors.first().copied().unwrap_or(theme::success());
             let id = d.id.clone();
-            let Some(shell) = node_shell(format!("device:{}", d.id), 0, i, d.active > 0, accent, Vec::new(), cx) else {
+            let Some(shell) =
+                node_shell(format!("device:{}", d.id), 0, i, d.active > 0, accent, Vec::new(), d.stale, None, cx)
+            else {
                 break;
             };
             nodes[0].push(
                 shell
-                    .when(d.stale, |el| el.opacity(0.6))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         // Fleet: the card toggles the device scope; one device
                         // opens its drawer (`els.topology` click).
@@ -860,6 +1023,8 @@ impl TokenMonitor {
                 h.active > 0,
                 accent,
                 if h.active > 0 { h.tool_colors.clone() } else { Vec::new() },
+                false,
+                None,
                 cx,
             ) else {
                 break;
@@ -903,7 +1068,6 @@ impl TokenMonitor {
         for (i, e) in graph.ends.iter().enumerate() {
             let accent = ui::display_color(ui::client_color(&e.client));
             let key = e.id.clone();
-            let tip_key = format!("endpoint:{}", e.id);
             let tip = Tip {
                 head: Some(e.title.clone()),
                 rows: vec![
@@ -912,7 +1076,19 @@ impl TokenMonitor {
                 ],
                 subs: if e.sub.is_empty() { Vec::new() } else { vec![e.sub.clone()] },
             };
-            let Some(shell) = node_shell(tip_key.clone(), 2, i, live(e.state), accent, Vec::new(), cx) else { break };
+            let Some(shell) = node_shell(
+                format!("endpoint:{}", e.id),
+                2,
+                i,
+                live(e.state),
+                accent,
+                Vec::new(),
+                false,
+                tooltips.then_some(tip),
+                cx,
+            ) else {
+                break;
+            };
             let right = match e.context {
                 Some(p) => format!("{p}%"),
                 None => cost(e.cost, e.unpriced),
@@ -929,13 +1105,6 @@ impl TokenMonitor {
                                 });
                                 cx.notify();
                             }))
-                            .when(tooltips, |el| {
-                                el.on_mouse_move(cx.listener(move |this, _: &MouseMoveEvent, window, cx| {
-                                    if this.dashboard.hover.as_ref().is_none_or(|(k, _)| k != &tip_key) {
-                                        this.set_dashboard_hover(true, &tip_key, tip.clone(), window, cx);
-                                    }
-                                }))
-                            })
                             .child(top_row(
                                 narrow,
                                 div()
@@ -992,8 +1161,7 @@ impl TokenMonitor {
         let column = |col: usize, cards: Vec<AnyElement>, cx: &mut Context<Self>| {
             let (x, w) = l.cols[col];
             let (top, h) = l.windows[col];
-            let handle = self.dashboard.topology_scroll[col].clone();
-            let seen = self.dashboard.topology_scroll_seen[col].clone();
+            let max: [f32; 3] = std::array::from_fn(|i| l.max_scroll(i));
             div()
                 .id(SharedString::from(format!("dash-topo-col-wrap-{col}")))
                 .absolute()
@@ -1001,21 +1169,11 @@ impl TokenMonitor {
                 .w(px(w + 16.))
                 .top(px(top))
                 .h(px(h))
-                // Runs after the scroller's own wheel handling: a wheel the
-                // column took stays in it, so the page under it holds still
-                // (`overflow-y: auto` chains to the page only from its ends).
-                .on_scroll(cx.listener(move |this, _: &ScrollEvent, _, cx| {
-                    let now = f32::from(handle.offset().y);
-                    let moved = (now - seen.replace(now)).abs() >= 0.01;
-                    if !moved {
-                        return;
-                    }
-                    cx.stop_propagation();
-                    if this.dashboard.hover.as_ref().is_some_and(|(k, _)| k.starts_with("endpoint:")) {
-                        this.dashboard.hover = None;
-                        cx.notify();
-                    }
-                }))
+                // Runs after the scroller's own wheel handling; the page's
+                // runs next unless the gesture belongs to a column.
+                .on_scroll(
+                    cx.listener(move |this, event: &ScrollEvent, _, cx| this.scroll_topology(col, max, event, cx)),
+                )
                 .child(
                     div()
                         .id(SharedString::from(format!("dash-topo-col-{}", ["devices", "hubs", "endpoints"][col])))
@@ -1060,8 +1218,94 @@ impl TokenMonitor {
     }
 }
 
-/// `.topo-port`: a 5.5px terminal on the card edge, lit while live.
-fn port_dot(input: bool, live: bool, accent: Rgba, pulse: f32) -> Div {
+impl TokenMonitor {
+    /// A wheel over topology column `col`, whose scroller has applied it.
+    fn scroll_topology(&mut self, col: usize, max: [f32; 3], event: &ScrollEvent, cx: &mut Context<Self>) {
+        let d = &mut self.dashboard;
+        let set = |d: &super::DashboardState, i: usize, y: f32| {
+            let y = y.clamp(-max[i], 0.);
+            d.topology_scroll[i].set_offset(point(px(0.), px(y)));
+            d.topology_scroll_seen[i].replace(y).clamp(-max[i], 0.) != y
+        };
+        let before = d.topology_scroll_seen[col].get().clamp(-max[col], 0.);
+        let raw = f32::from(d.topology_scroll[col].offset().y);
+        let movable = (raw.clamp(-max[col], 0.) - before).abs() >= 0.01;
+        let moved = match d.topology_latch.column(col, movable, event, std::time::Instant::now()) {
+            Some(Scroller::Column(owner)) => {
+                cx.stop_propagation();
+                if owner == col {
+                    set(d, col, raw)
+                } else {
+                    // The gesture began in another column.
+                    set(d, col, before);
+                    let from = f32::from(d.topology_scroll[owner].offset().y);
+                    set(d, owner, from + raw - before)
+                }
+            }
+            Some(Scroller::Page) | None => {
+                set(d, col, before);
+                false
+            }
+        };
+        if moved {
+            // `if (activeHover?.kind === 'topo') hideTooltip()`: the focus
+            // stays until the pointer is over another card or none.
+            self.hide_topology_tip();
+            cx.notify();
+        }
+    }
+
+    /// `hideTooltip()` for the flow: the open tooltip and a pending one.
+    /// Returns whether one was open.
+    fn hide_topology_tip(&mut self) -> bool {
+        self.dashboard.topology_tip_timer = None;
+        let open = self.dashboard.hover.as_ref().is_some_and(|(k, _)| k.starts_with("endpoint:"));
+        if open {
+            self.dashboard.hover = None;
+        }
+        open
+    }
+
+    /// `previewTopologyNode` (dashboard.js:5993): focus the card's path; its
+    /// tooltip opens after 350ms, or at once when one was just open.
+    fn enter_topology_node(&mut self, key: &str, tip: Option<Tip>, window: &mut Window, cx: &mut Context<Self>) {
+        let warm = self.dashboard.topology_tip_warm_until.take().is_some_and(|t| t > std::time::Instant::now());
+        let warm = self.hide_topology_tip() || warm;
+        self.dashboard.topology_focus = Some(key.to_string());
+        cx.notify();
+        let Some(tip) = tip else { return };
+        if warm {
+            self.set_dashboard_hover(true, key, tip, window, cx);
+            return;
+        }
+        let key = key.to_string();
+        self.dashboard.topology_tip_timer = Some(cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(std::time::Duration::from_millis(350)).await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.dashboard.topology_focus.as_deref() == Some(key.as_str()) {
+                    this.set_dashboard_hover(true, &key, tip, window, cx);
+                }
+            });
+        }));
+    }
+
+    /// `leaveTopologyNode`: only when no other card was entered.
+    fn leave_topology_node(&mut self, key: &str, cx: &mut Context<Self>) {
+        if self.dashboard.topology_focus.as_deref() != Some(key) {
+            return;
+        }
+        self.dashboard.topology_focus = None;
+        if self.hide_topology_tip() {
+            self.dashboard.topology_tip_warm_until =
+                Some(std::time::Instant::now() + std::time::Duration::from_millis(500));
+        }
+        cx.notify();
+    }
+}
+
+/// `.topo-port`: a 5.5px terminal on the card edge, lit while live. `light`
+/// is the hover / related share of an idle port.
+fn port_dot(input: bool, live: bool, accent: Rgba, pulse: f32, light: f32) -> Div {
     // `topoPortEmit` / `HubIn` / `HubOut` / `Arrive`: scale 1.36, the fill
     // 64% towards white, and a glow at the peak.
     let size = 5.5 * (1. + 0.36 * pulse);
@@ -1073,8 +1317,8 @@ fn port_dot(input: bool, live: bool, accent: Rgba, pulse: f32) -> Div {
         .size(px(size))
         .rounded_full()
         .border_1()
-        .border_color(if live { accent } else { alpha(theme::line_rgb(), 0.28) })
-        .bg(if live { fill } else { alpha(theme::line_rgb(), 0.14) })
+        .border_color(if live { accent } else { alpha(theme::line_rgb(), 0.28 + 0.2 * light) })
+        .bg(if live { fill } else { alpha(theme::line_rgb(), 0.14 + 0.15 * light) })
         .when(live && pulse > 0.01, |el| {
             el.shadow(vec![BoxShadow {
                 color: Hsla::from(Rgba { a: 0.76 * pulse, ..accent }),
@@ -1099,6 +1343,16 @@ fn pulse(p: f32, start: f32, peak: f32, end: f32) -> f32 {
     } else {
         smooth((end - p) / (end - peak))
     }
+}
+
+/// `a` to `b` by `t`, as CSS interpolates colours (premultiplied).
+fn mix(a: Rgba, b: Rgba, t: f32) -> Rgba {
+    let alpha = a.a + (b.a - a.a) * t;
+    if alpha <= 0. {
+        return Rgba { a: 0., ..b };
+    }
+    let ch = |x: f32, y: f32| (x * a.a * (1. - t) + y * b.a * t) / alpha;
+    Rgba { r: ch(a.r, b.r), g: ch(a.g, b.g), b: ch(a.b, b.b), a: alpha }
 }
 
 /// `color-mix(in srgb, accent, #fff share)`
@@ -1176,4 +1430,111 @@ fn mini_bar(fraction: f32, color: Rgba) -> Div {
         .bg(alpha(theme::overlay_rgb(), 0.06))
         .overflow_hidden()
         .child(div().h_full().w(relative(fraction.clamp(0., 1.))).rounded_full().bg(color))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn graph() -> Graph {
+        let device = |id: &str| DeviceNode {
+            id: id.into(),
+            name: id.into(),
+            icon: "",
+            tokens: 1,
+            share: 1.,
+            active: 0,
+            stale: false,
+            sub: String::new(),
+            tool_colors: Vec::new(),
+        };
+        let hub = |id: &str| HubNode {
+            id: id.into(),
+            name: id.into(),
+            general: false,
+            tokens: 1,
+            cost: 0.,
+            unpriced: 0,
+            active: 0,
+            marks: Vec::new(),
+            tool_colors: Vec::new(),
+            key: id.into(),
+        };
+        let end = |id: &str| EndNode {
+            id: id.into(),
+            hub: String::new(),
+            title: id.into(),
+            client: String::new(),
+            state: ActivityState::Idle,
+            tokens: 1,
+            cost: 0.,
+            unpriced: 0,
+            sub: String::new(),
+            context: None,
+        };
+        let edge = |hop: usize, from: usize, to: usize, devices: &[usize]| Edge {
+            from,
+            to,
+            hop,
+            active: false,
+            color: rgb(0xffffff),
+            share: 1.,
+            devices: devices.to_vec(),
+        };
+        // d0 -> h0, h1; d1 -> h1; h0 -> e0 (d0); h1 -> e1 (d0), e2 (d1).
+        Graph {
+            tools: false,
+            devices: vec![device("d0"), device("d1")],
+            hubs: vec![hub("h0"), hub("h1")],
+            ends: vec![end("e0"), end("e1"), end("e2")],
+            edges: vec![
+                edge(1, 0, 0, &[]),
+                edge(1, 0, 1, &[]),
+                edge(1, 1, 1, &[]),
+                edge(2, 0, 0, &[0]),
+                edge(2, 1, 1, &[0]),
+                edge(2, 1, 2, &[1]),
+            ],
+        }
+    }
+
+    /// `topologyLineage`: the focus keeps the whole path lit, so hovering a
+    /// device never dims its sessions nor a session its device.
+    #[::core::prelude::v1::test]
+    fn lineage_spans_all_three_columns() {
+        let g = graph();
+        let (nodes, edges) = g.lineage("device:d0");
+        assert_eq!(nodes, [(0, 0), (1, 0), (1, 1), (2, 0), (2, 1)].into());
+        assert_eq!(edges, [0, 1, 3, 4].into());
+        let (nodes, edges) = g.lineage("hub:h1");
+        assert_eq!(nodes, [(0, 0), (0, 1), (1, 1), (2, 1), (2, 2)].into());
+        assert_eq!(edges, [1, 2, 4, 5].into());
+        let (nodes, edges) = g.lineage("endpoint:e2");
+        assert_eq!(nodes, [(0, 1), (1, 1), (2, 2)].into());
+        assert_eq!(edges, [2, 5].into());
+        assert!(g.lineage("hub:gone").0.is_empty());
+    }
+
+    fn wheel(phase: TouchPhase) -> ScrollEvent {
+        ScrollEvent { delta: ScrollDelta::Pixels(point(px(0.), px(-6.))), touch_phase: phase, ..Default::default() }
+    }
+
+    #[::core::prelude::v1::test]
+    fn a_gesture_stays_with_its_scroller() {
+        let t0 = std::time::Instant::now();
+        let at = |ms| t0 + std::time::Duration::from_millis(ms);
+        let mut latch = ScrollLatch::default();
+        // A column takes the gesture and keeps it at its end.
+        assert_eq!(latch.column(1, true, &wheel(TouchPhase::Started), at(0)), Some(Scroller::Column(1)));
+        assert_eq!(latch.column(1, false, &wheel(TouchPhase::Moved), at(16)), Some(Scroller::Column(1)));
+        // Momentum that drifts over another column still belongs to it.
+        assert_eq!(latch.column(2, true, &wheel(TouchPhase::Moved), at(32)), Some(Scroller::Column(1)));
+        // The next gesture at the end chains to the page, which keeps it
+        // when a column that could move passes under the pointer.
+        assert_eq!(latch.column(1, false, &wheel(TouchPhase::Started), at(48)), None);
+        latch.page(&wheel(TouchPhase::Started), at(48));
+        assert_eq!(latch.column(2, true, &wheel(TouchPhase::Moved), at(64)), Some(Scroller::Page));
+        // A mouse wheel has no phases: 500ms of rest ends its gesture.
+        assert_eq!(latch.column(2, true, &wheel(TouchPhase::Moved), at(700)), Some(Scroller::Column(2)));
+    }
 }
