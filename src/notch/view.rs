@@ -12,7 +12,7 @@ use super::data::{
     BREAKDOWN_ROWS, FitItem, LimitColumn, NotchData, PeriodModel, SessionModel, Summary, SummaryItem, allocate_summary,
     breakdown_rows, fit_summary_items, month_long, weekday_narrow,
 };
-use super::geometry::{Slots, metrics as m};
+use super::geometry::{HANDOFF_OUTSET, PANEL_PADDING, Slots, content_clip, handoff_corners, metrics as m};
 use super::number_roll::{self, Rolls};
 use super::window::NotchState;
 use crate::edge_dock::shapes::Cmd;
@@ -21,6 +21,8 @@ use crate::theme;
 
 /// `LIMIT_COLUMNS`
 const LIMIT_COLUMNS: usize = 3;
+/// Opacity steps across the limits strip's 64px edge fade over glass.
+const FADE_SLICES: usize = 16;
 /// `.notch-wave i` heights.
 const WAVE: [f32; 5] = [7., 13., 9., 15., 6.];
 
@@ -1088,11 +1090,14 @@ fn render_body(
     let s = content_scale(frame);
     let z = settings.zoom() as f32 * s;
     let opacity = content_opacity(frame.progress);
-    let pad = (m::OPEN_FLARE as f32 * if attached { 1. } else { 0. } + 24.) * z;
+    // `.is-notch-attached .notch-panel { padding: 0 calc(24px + 18px) }`: the
+    // class follows `geometry.notched`, camera or not, as the shoulders do.
+    let notched = layout.geometry.notched;
+    let flare = if notched { m::OPEN_FLARE as f32 * z } else { 0. };
+    let pad = flare + PANEL_PADDING as f32 * z;
     let band_h = if attached { layout.geometry.height as f32 * s } else { 34. * z };
     let gap_w = if attached { layout.geometry.gap_width as f32 * s } else { 0. };
     let open_w = layout.open.width as f32 * s;
-    let body_h = (frame.header_height + frame.body_height) as f32;
     let entering = view.opened_at.filter(|_| !reduced).map(|at| at.elapsed().as_secs_f32());
     let p = Panel {
         ink,
@@ -1107,12 +1112,8 @@ fn render_body(
         reduced,
         entering,
         inner_width: open_w - 2. * pad,
-        bg: if settings.style == "black" || layout.geometry.notched {
-            rgba(0x000000ff)
-        } else {
-            let g = theme::glass();
-            Rgba { a: g.a.max(0.9), ..g }
-        },
+        black: settings.style == "black",
+        notched,
     };
     let band = div()
         .h(px(band_h))
@@ -1130,20 +1131,22 @@ fn render_body(
                 .child(p.status(settings.refresh_enabled, refreshing)),
         );
     let (pages, moving) = p.pages();
+    let panel_x = frame.body_x as f32 + (frame.body_width as f32 - open_w) / 2.;
+    let clip = content_clip(&frame.commands, panel_x.into(), open_w.into(), flare.into(), z.into());
     let body = div()
         .absolute()
-        .top_0()
-        .left(px(frame.body_x as f32))
-        .w(px(frame.body_width as f32))
-        .h(px(body_h))
+        .top(px(clip.y as f32))
+        .left(px(clip.x as f32))
+        .w(px(clip.width as f32))
+        .h(px(clip.height as f32))
         .overflow_hidden()
         .opacity(opacity)
         .child(
             div()
                 .id("notch-panel")
                 .absolute()
-                .top_0()
-                .left(px((frame.body_width as f32 - open_w) / 2.))
+                .top(px(-clip.y as f32))
+                .left(px(panel_x - clip.x as f32))
                 .w(px(open_w))
                 .h(px(layout.open.height as f32 * s))
                 .px(px(pad))
@@ -1230,8 +1233,11 @@ struct Panel<'a> {
     entering: Option<f32>,
     /// The pages' width inside the panel padding.
     inner_width: f32,
-    /// The shell's fill (the strip's fade ends in it).
-    bg: Rgba,
+    /// The shell is opaque black, so painting black equals masking content
+    /// out; over glass the material has to stay visible.
+    black: bool,
+    /// The shell has shoulders and long corners (`is-notch-attached`).
+    notched: bool,
 }
 
 impl Panel<'_> {
@@ -1815,38 +1821,64 @@ impl Panel<'_> {
                 None => page as f32,
             },
         };
-        let mut row = div().absolute().top_0().h_full().left(px(-position * page_w)).flex();
+        let scrolled = position * page_w;
         let total = if pages > 1 { pages * LIMIT_COLUMNS } else { columns.len() };
-        for i in 0..total {
-            if i > 0 {
-                let rule = if columns.get(i).is_some() { ink.rule() } else { Rgba { a: 0., ..ink.rule() } };
-                row = row
-                    .child(div().w(px(gap / 2.)).flex_none())
-                    .child(div().w(px(1.)).h_full().bg(rule))
-                    .child(div().w(px(gap / 2. - 1.)).flex_none());
+        // The columns that show between `from` and `to` of the strip, laid
+        // out in a box starting at `from`; rules sit mid-gap.
+        let row = |from: f32, to: f32| {
+            let mut row = div().absolute().top_0().left_0().size_full();
+            for (i, column) in columns.iter().enumerate().take(total) {
+                let x = i as f32 * (column_w + gap) - scrolled;
+                if x + column_w < from || x - gap / 2. > to {
+                    continue;
+                }
+                if i > 0 {
+                    let rule = div().absolute().top_0().h_full().w(px(1.)).bg(ink.rule());
+                    row = row.child(rule.left(px(x - gap / 2. - from)));
+                }
+                let cell = div().absolute().top_0().h_full().left(px(x - from)).w(px(column_w));
+                row = row.child(cell.child(self.limit_column(column)));
             }
-            let cell = match columns.get(i) {
-                Some(c) => self.limit_column(c).into_any_element(),
-                None => div().into_any_element(),
-            };
-            row = row.child(div().w(px(column_w)).flex_none().h_full().child(cell));
-        }
+            row
+        };
+        // `.has-after` (`limitPage`, the nearest page, is not the last):
+        // `mask-image: linear-gradient(to right, #000 calc(100% - peek), transparent)`.
+        let fades = pages > 1 && position.round() < (pages - 1) as f32;
+        let sliced = fades && !self.black;
+        let solid = if sliced { self.inner_width - peek } else { self.inner_width };
+        let row_solid = div().absolute().top_0().left_0().h_full().w(px(solid)).overflow_hidden().child(row(0., solid));
         let state = self.state.clone();
         let mut strip =
-            div().id("notch-limits").relative().h(self.px(160.)).w_full().overflow_hidden().child(row).on_scroll(
+            div().id("notch-limits").relative().h(self.px(160.)).w_full().overflow_hidden().child(row_solid).on_scroll(
                 move |e: &ScrollEvent, window, cx| {
                     let d = e.delta.pixel_delta(window.line_height());
                     let (dx, dy) = (-f64::from(f32::from(d.x)), -f64::from(f32::from(d.y)));
                     state.update(cx, |s, cx| s.limits_wheel(dx, dy, pages, cx));
                 },
             );
-        // `.has-after`: the peeking column fades out.
-        if pages > 1 && position < (pages - 1) as f32 {
+        if fades && self.black {
+            let black = rgba(0x000000ff);
             strip = strip.child(div().absolute().top_0().right_0().h_full().w(px(peek)).bg(linear_gradient(
                 90.,
-                linear_color_stop(Rgba { a: 0., ..self.bg }, 0.),
-                linear_color_stop(self.bg, 1.),
+                linear_color_stop(Rgba { a: 0., ..black }, 0.),
+                linear_color_stop(black, 1.),
             )));
+        } else if sliced {
+            // GPUI has no mask images: step the opacity across thin slices.
+            let w = peek / FADE_SLICES as f32;
+            strip = strip.children((0..FADE_SLICES).map(|i| {
+                let x = solid + i as f32 * w;
+                div()
+                    .id(("notch-limits-fade", i))
+                    .absolute()
+                    .top_0()
+                    .left(px(x))
+                    .w(px(w))
+                    .h_full()
+                    .overflow_hidden()
+                    .opacity(1. - (i as f32 + 0.5) / FADE_SLICES as f32)
+                    .child(row(x, x + w))
+            }));
         }
         let mut root = div().relative().size_full().child(strip);
         if pages > 1 {
@@ -1898,22 +1930,55 @@ impl Panel<'_> {
             div().absolute().top_0().left(px(x)).w(px(self.inner_width)).h_full().opacity(opacity).child(el)
         };
         let step = self.inner_width + 40. * z;
-        if let Some(swipe) = &self.view.swipe
-            && let Some((super::window::Lane::Outer, origin, target)) = swipe.destination
-            && origin != target
-            && let (Some(from), Some(to)) = (order.get(origin), order.get(target))
-        {
-            let amount = swipe.amount as f32;
-            let travel = amount.abs().min(1.);
-            let sign = if target > origin { 1. } else { -1. };
-            return (
-                container.child(layer(page(from), -amount * step, 1.)).child(layer(
-                    page(to),
-                    sign * (1. - travel) * step,
-                    1.,
-                )),
-                true,
-            );
+        // `is-handoff`: a swipe clips the pages, and each page, 8px outside
+        // the content, well inside the shell's side walls.
+        let handoff = |layers: Vec<(AnyElement, f32)>| {
+            let out = HANDOFF_OUTSET as f32 * z;
+            let width = self.inner_width + 2. * out;
+            let height = 176. * z;
+            // Attached, the lower corners follow the shell's arc. GPUI clips
+            // to rectangles only: black shells paint the cut-outs black.
+            let corners = (self.notched && self.black).then(|| {
+                let corners = handoff_corners(width.into(), height.into(), z.into());
+                canvas(
+                    |_, _, _| {},
+                    move |b, _, window, _| {
+                        for corner in &corners {
+                            paint_commands(window, b.origin, corner, rgba(0x000000ff), None);
+                        }
+                    },
+                )
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+            });
+            div()
+                .absolute()
+                .top_0()
+                .left(px(-out))
+                .w(px(width))
+                .h_full()
+                .overflow_hidden()
+                .children(layers.into_iter().map(|(el, x)| {
+                    let page = div().absolute().top_0().left(px(out)).w(px(self.inner_width)).h_full().child(el);
+                    div().absolute().top_0().left(px(x)).w(px(width)).h_full().overflow_hidden().child(page)
+                }))
+                .children(corners)
+        };
+        match self.view.swipe.as_ref().and_then(|s| Some((s.amount as f32, s.destination?))) {
+            Some((amount, (super::window::Lane::Outer, origin, target)))
+                if origin != target && order.get(origin).is_some() && order.get(target).is_some() =>
+            {
+                let travel = amount.abs().min(1.);
+                let sign = if target > origin { 1. } else { -1. };
+                let layers =
+                    vec![(page(&order[origin]), -amount * step), (page(&order[target]), sign * (1. - travel) * step)];
+                return (container.child(handoff(layers)), true);
+            }
+            // The strip's own swipe, or a pull past the first or last page.
+            Some(_) => return (container.child(handoff(vec![(page(&self.view.page), 0.)])), true),
+            None => {}
         }
         if let Some((at, previous, forward)) = &self.view.page_motion
             && !self.reduced
@@ -1943,6 +2008,8 @@ impl Panel<'_> {
             self.view.window_pages.iter().find(|(k, _)| *k == c.key).map_or(0, |(_, p)| *p).min(window_pages - 1);
         let readings: Vec<_> = c.windows.iter().skip(wpage * per_page).take(per_page).collect();
         let n = (readings.len() + usize::from(window_pages > 1)).max(1);
+        // `line-height: normal` (about 1.19) unless the rows tighten.
+        let label_line = if n >= 3 { 11.5 } else { 12.5 };
         let (top, gap, value_size, label_size) = match n {
             3 => (14., 8., 24., 10.),
             4 => (10., 4., 20., 10.),
@@ -1955,6 +2022,7 @@ impl Panel<'_> {
             .font_family(theme::display_font())
             .font_weight(FontWeight::SEMIBOLD)
             .text_size(self.px(13.5))
+            .line_height(self.px(16.))
             .whitespace_nowrap()
             .child(mark(&c.provider, 14. * self.z, ink))
             .child(div().flex_shrink(1.).min_w_0().overflow_hidden().text_ellipsis().child(c.name.clone()))
@@ -1966,6 +2034,7 @@ impl Panel<'_> {
                         .font_family(theme::ui_font())
                         .font_weight(FontWeight::MEDIUM)
                         .text_size(self.px(10.))
+                        .line_height(self.px(10.))
                         .text_color(ink.faint)
                         .px(self.px(6.))
                         .py(self.px(3.))
@@ -1976,10 +2045,12 @@ impl Panel<'_> {
             });
         let sub = div()
             .mt(self.px(8.))
+            .flex_none()
             .flex()
             .items_center()
             .gap(self.px(6.))
             .text_size(self.px(10.5))
+            .line_height(self.px(12.5))
             .text_color(ink.faint)
             .whitespace_nowrap()
             .overflow_hidden()
@@ -2046,6 +2117,7 @@ impl Panel<'_> {
                             .child(
                                 div()
                                     .text_size(self.px(label_size))
+                                    .line_height(self.px(label_line))
                                     .text_color(ink.muted)
                                     .whitespace_nowrap()
                                     .overflow_hidden()
@@ -2055,6 +2127,7 @@ impl Panel<'_> {
                             .child(
                                 div()
                                     .text_size(self.px(label_size))
+                                    .line_height(self.px(label_line))
                                     .text_color(ink.faint)
                                     .whitespace_nowrap()
                                     .child(w.reset.clone()),
@@ -2178,9 +2251,15 @@ impl Panel<'_> {
         } else {
             left = left.child(
                 div()
+                    // `margin: 0 -12px 0 -8px` and the same padding: the scroll
+                    // clip leaves room for the rows' own bleed.
                     .id("notch-active-list")
                     .flex_1()
                     .min_h_0()
+                    .ml(self.px(-8.))
+                    .pl(self.px(8.))
+                    .mr(self.px(-12.))
+                    .pr(self.px(12.))
                     .overflow_y_scroll()
                     .flex()
                     .flex_col()
@@ -2269,6 +2348,8 @@ impl Panel<'_> {
                     .id("notch-recent-list")
                     .flex_1()
                     .min_h_0()
+                    .mr(self.px(-12.))
+                    .pr(self.px(12.))
                     .overflow_y_scroll()
                     .flex()
                     .flex_col()

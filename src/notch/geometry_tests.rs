@@ -273,3 +273,74 @@ fn canvas_holds_the_open_outline_and_shadow() {
     assert!(canvas.x < open.x && canvas.right() > open.right() && canvas.bottom() > open.bottom());
     assert_eq!(canvas.y, open.y);
 }
+
+/// `(open, closed, flare)` outlines for a notched or detached shell.
+fn outline(notched: bool, zoom: f64, progress: f64) -> (Vec<Cmd>, f64, f64, f64, f64) {
+    let open_w = (m::OPEN_WIDTH + if notched { 2.0 * m::OPEN_FLARE } else { 0.0 }) * zoom;
+    let gap = 185.0;
+    let closed_w = if notched { gap + 124.0 } else { 110.0 };
+    let from = translate_commands(
+        &notch_commands(closed_w, 32.0, notched, false, 32.0, zoom),
+        100.0 + (open_w - closed_w) / 2.0,
+        0.0,
+    );
+    let to = translate_commands(&notch_commands(open_w, m::OPEN_HEIGHT * zoom, notched, true, 32.0, zoom), 100.0, 0.0);
+    let cmds = interpolate_commands(&from, &to, progress);
+    let width = closed_w + (open_w - closed_w) * progress;
+    let scale = width / open_w * zoom;
+    let flare = if notched { m::OPEN_FLARE * scale } else { 0.0 };
+    (cmds, 100.0 + (open_w - width) / 2.0, width, flare, scale)
+}
+
+#[::core::prelude::v1::test]
+fn content_clip_stays_inside_the_outline_through_the_motion() {
+    for notched in [true, false] {
+        for zoom in [0.8, 1.0, 1.25, 1.5] {
+            for step in 0..=55 {
+                let progress = f64::from(step) / 50.0;
+                let (cmds, x, width, flare, scale) = outline(notched, zoom, progress);
+                let clip = content_clip(&cmds, x, width, flare, scale);
+                let shell = to_polygons(&cmds, 48);
+                assert!(clip.width > 0.0 && clip.height > 0.0, "{notched} {zoom} {progress}");
+                let e = 0.05;
+                for px in [clip.x + e, clip.x + clip.width - e] {
+                    // Detached, the clip's top follows the tabs' own rounding.
+                    let top = if notched { e } else { clip.y + clip.height / 2.0 };
+                    for py in [top, clip.y + clip.height - e] {
+                        assert!(polygons_contain(&shell, px, py), "{notched} {zoom} {progress}: {px},{py}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[::core::prelude::v1::test]
+fn swipe_clip_at_rest_is_inside_the_walls_and_corners() {
+    for (notched, band) in [(true, 32.0), (false, 34.0)] {
+        for zoom in [1.0, 1.25] {
+            let (cmds, x, width, flare, scale) = outline(notched, zoom, 1.0);
+            assert!((scale - zoom).abs() < 1e-9);
+            let shell = to_polygons(&cmds, 48);
+            let band = if notched { band } else { band * zoom };
+            let bottom = band + (6.0 + 176.0) * zoom;
+            let left = x + flare + (PANEL_PADDING - HANDOFF_OUTSET) * zoom;
+            let right = x + width - (left - x);
+            for (px, py) in [(left, band), (right, band), (left, bottom), (right, bottom)] {
+                assert!(polygons_contain(&shell, px, py), "{notched} {zoom}: {px},{py}");
+            }
+            // The open shell's own clip never cuts the pages or the tabs.
+            let clip = content_clip(&cmds, x, width, flare, scale);
+            assert!(clip.y + clip.height >= bottom && clip.y <= 3.0 * zoom);
+            assert!((clip.x - (x + flare + 12.0 * zoom)).abs() < 1e-9);
+        }
+    }
+}
+
+#[::core::prelude::v1::test]
+fn handoff_corners_mirror_the_css_shape() {
+    let [left, right] = handoff_corners(616.0, 176.0, 1.0);
+    assert_eq!(left[0], Cmd::M(0.0, 153.5));
+    assert_eq!(left[1], Cmd::C(0.0, 153.5 + 16.66, 7.84, 178.0, 24.5, 178.0));
+    assert_eq!(right[1], Cmd::C(616.0, 153.5 + 16.66, 616.0 - 7.84, 178.0, 616.0 - 24.5, 178.0));
+}

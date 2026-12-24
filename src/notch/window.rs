@@ -455,6 +455,8 @@ impl NotchState {
         let (cursor, button) =
             scripted_pointer().unwrap_or_else(|| (dock_native::cursor(), dock_native::primary_button_down()));
         self.ctrl.poll(cursor, button, now);
+        #[cfg(feature = "driver")]
+        self.scripted_swipe(cx);
         self.ctrl.advance(now);
         for effect in self.ctrl.take_effects() {
             match effect {
@@ -791,6 +793,26 @@ impl NotchState {
             self.finish_swipe();
         }
         cx.notify();
+    }
+
+    /// Driver builds only: `TOKEN_MONITOR_NOTCH_SWIPE=<file>` holds a swipe at
+    /// the signed amount read from that file on every poll (an empty file
+    /// cancels it), so each offset can be captured.
+    #[cfg(feature = "driver")]
+    fn scripted_swipe(&mut self, cx: &mut Context<Self>) {
+        use super::native::{SwipePhase, SwipeRecord};
+        let Some(path) = std::env::var_os("TOKEN_MONITOR_NOTCH_SWIPE") else { return };
+        let amount = std::fs::read_to_string(path).ok().and_then(|t| t.trim().parse::<f64>().ok());
+        let held = self.view.swipe.as_ref().map(|s| (s.id, s.amount));
+        let (id, amount, phase) = match (amount, held) {
+            (Some(a), Some((_, held))) if a == held => return,
+            (Some(a), Some((id, _))) => (id, a, SwipePhase::Changed),
+            (Some(a), None) => (u64::MAX, a, SwipePhase::Began),
+            (None, Some((id, _))) => (id, 0.0, SwipePhase::Cancelled),
+            (None, None) => return,
+        };
+        let complete = phase == SwipePhase::Cancelled;
+        self.apply_swipe(SwipeRecord { id, amount, phase, complete, x: 0.0, y: 0.0 }, cx);
     }
 
     /// `finishSwipe()`: commit the decided page or account page.

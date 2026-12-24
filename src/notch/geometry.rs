@@ -3,7 +3,7 @@
 //! screen points, Electron-style global space (y down).
 
 use crate::edge_dock::geometry::{Rect, js_round};
-use crate::edge_dock::shapes::{Cmd, bubble_commands};
+use crate::edge_dock::shapes::{Cmd, bubble_commands, to_polygons};
 
 /// `NOTCH_METRICS`
 pub mod metrics {
@@ -277,6 +277,65 @@ pub fn interpolate_commands(from: &[Cmd], to: &[Cmd], progress: f64) -> Vec<Cmd>
 /// Whether two command lists share one topology (`changedShape`).
 pub fn same_topology(a: &[Cmd], b: &[Cmd]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(p, q)| std::mem::discriminant(p) == std::mem::discriminant(q))
+}
+
+/// `.notch-panel { padding: 0 24px }`
+pub const PANEL_PADDING: f64 = 24.0;
+/// `.notch-pages.is-handoff { clip-path: inset(0 -8px) }`: how far a swipe's
+/// clip reaches past the content on either side.
+pub const HANDOFF_OUTSET: f64 = 8.0;
+/// Content never sits further than this outside the panel padding
+/// (`.notch-recent-list { margin-right: -12px }`).
+const BODY_OUTSET: f64 = 12.0;
+/// The tabs' rounded corner starts this far inside the padding.
+const BAND_INSET: f64 = 6.0;
+
+/// The outline's vertical extent at `x`.
+fn vertical_span(polygons: &[Vec<(f64, f64)>], x: f64) -> Option<(f64, f64)> {
+    let mut span: Option<(f64, f64)> = None;
+    for polygon in polygons {
+        for (i, &(bx, by)) in polygon.iter().enumerate() {
+            let (ax, ay) = polygon[(i + polygon.len() - 1) % polygon.len()];
+            if (ax > x) != (bx > x) {
+                let y = ay + (by - ay) * (x - ax) / (bx - ax);
+                let v = span.get_or_insert((y, y));
+                *v = (v.0.min(y), v.1.max(y));
+            }
+        }
+    }
+    span
+}
+
+/// The open content's clip inside the painted outline. Upstream's
+/// `.notch-body { overflow: hidden }` is the outline's bounding box, which
+/// also holds the attached shoulders and the corner cut-outs; this rectangle
+/// lies between the side walls and stops where the lower (and, detached, the
+/// upper) corners reach the content. `panel_x` / `panel_width` are the scaled
+/// panel's box, `flare` its attached shoulder and `zoom` its total scale.
+pub fn content_clip(commands: &[Cmd], panel_x: f64, panel_width: f64, flare: f64, zoom: f64) -> Rect {
+    let polygons = to_polygons(commands, 24);
+    let pad = flare + PANEL_PADDING * zoom;
+    let (x0, x1) = (panel_x + pad - BODY_OUTSET * zoom, panel_x + panel_width - pad + BODY_OUTSET * zoom);
+    let across = |inset: f64| {
+        let a = vertical_span(&polygons, panel_x + inset)?;
+        let b = vertical_span(&polygons, panel_x + panel_width - inset)?;
+        Some((a.0.max(b.0), a.1.min(b.1)))
+    };
+    let top = across(pad + BAND_INSET * zoom).map_or(0.0, |v| v.0);
+    let bottom = across(pad - BODY_OUTSET * zoom).map_or(top, |v| v.1);
+    Rect::new(x0, top, (x1 - x0).max(0.0), (bottom - top).max(0.0))
+}
+
+/// The lower corners an attached swipe clip cuts away (`.is-notch-attached
+/// .notch-pages.is-handoff { clip-path: shape(…) }`): the shell's own corner
+/// arc moved in by 16px. In the clip's box (`width` includes the outsets).
+pub fn handoff_corners(width: f64, height: f64, zoom: f64) -> [Vec<Cmd>; 2] {
+    let (r, a, b) = (24.5 * zoom, 16.66 * zoom, 7.84 * zoom);
+    let (y, foot) = (height - 22.5 * zoom, height + 2.0 * zoom);
+    let corner = |x: &dyn Fn(f64) -> f64| {
+        vec![Cmd::M(x(0.0), y), Cmd::C(x(0.0), y + a, x(b), foot, x(r), foot), Cmd::L(x(0.0), foot), Cmd::Z]
+    };
+    [corner(&|v| v), corner(&|v| width - v)]
 }
 
 /// A SwiftUI-style spring: `response` is the undamped period in seconds and
