@@ -1194,11 +1194,11 @@ impl TokenMonitor {
                             .text_color(theme::text())
                             .child(div().min_w_0().truncate().child(label))
                             .when(resettable, |el| {
-                                el.child(reset_button(SharedString::from(format!("{id}-reset"))).on_click(
-                                    cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                el.child(reset_button(SharedString::from(format!("{id}-reset"))).on_click(cx.listener(
+                                    move |this, _: &ClickEvent, window, cx| {
                                         this.appearance_reset_font(role, window, cx)
-                                    }),
-                                ))
+                                    },
+                                )))
                             }),
                     )
                     .child(div().w(relative(0.57)).flex_none().child(self.appearance_select_meta(
@@ -1713,8 +1713,10 @@ impl TokenMonitor {
         on_pick: impl Fn(&mut Self, &'static str, &mut Window, &mut Context<Self>) + Clone + 'static,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let options: Vec<MetaOption> =
-            options.iter().map(|(v, l)| MetaOption { value: v, label: l.clone(), description: None, font: None }).collect();
+        let options: Vec<MetaOption> = options
+            .iter()
+            .map(|(v, l)| MetaOption { value: v, label: l.clone(), description: None, font: None })
+            .collect();
         self.appearance_select_meta(id, value, options, full, on_pick, cx)
     }
 
@@ -1796,11 +1798,7 @@ impl TokenMonitor {
                     .when_some(option.description.clone(), |el, d| {
                         // `.select-control-option-description`
                         el.child(
-                            div()
-                                .text_size(ts(9.5))
-                                .line_height(relative(1.45))
-                                .text_color(theme::muted())
-                                .child(d),
+                            div().text_size(ts(9.5)).line_height(relative(1.45)).text_color(theme::muted()).child(d),
                         )
                     })
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {

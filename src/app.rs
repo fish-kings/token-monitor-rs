@@ -422,13 +422,15 @@ impl TokenMonitor {
             // `projectSummary`: archived (untracked) clients first, then the
             // Codex Dots ledger, then the session archive.
             hooks.push(Arc::new(tm_collector::client_archive::ClientArchiveHook::in_data_dir(dir, &options.clients)));
-            let dots = Arc::new(tm_collector::codex_dots::CodexDotsHook::in_data_dir(
-                dir,
-                tokscale.clone(),
-                options.clone(),
-                settings.codex_dots_enabled,
-            )
-            .with_visible(settings.collection.codex_dots_visible));
+            let dots = Arc::new(
+                tm_collector::codex_dots::CodexDotsHook::in_data_dir(
+                    dir,
+                    tokscale.clone(),
+                    options.clone(),
+                    settings.codex_dots_enabled,
+                )
+                .with_visible(settings.collection.codex_dots_visible),
+            );
             hooks.push(dots.clone());
             dots_hook = Some(dots.clone());
             if settings.session_archive_enabled {
