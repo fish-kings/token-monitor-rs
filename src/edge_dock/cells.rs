@@ -289,12 +289,37 @@ fn limit_cell(item: &Value, input: &CellInputs, sessions: &[(SessionLine, i64)])
         .filter(|p| p.provider == provider && !hidden.contains(&p.account_key.as_str()))
         .collect();
     // Codex follows the first (local) account unless asked for the lowest;
-    // every other provider headlines its tightest visible account.
-    let active_only = provider == "codex" && item.get("accountMode").and_then(Value::as_str) != Some("lowest");
-    let headline_entries: &[&LimitProvider] = if active_only { &entries[..entries.len().min(1)] } else { &entries };
+    // a third-party `specific` item follows its chosen account; every other
+    // provider headlines its tightest visible account.
+    let mode = item.get("accountMode").and_then(Value::as_str);
+    let active_only = provider == "codex" && mode != Some("lowest");
+    let specific = (provider == "thirdparty" && mode == Some("specific"))
+        .then(|| item.get("accountKey").and_then(Value::as_str).unwrap_or(""));
+    let headline_entries: Vec<&LimitProvider> = match specific {
+        Some(key) => entries.iter().copied().filter(|p| p.account_key == key).collect(),
+        None if active_only => entries[..entries.len().min(1)].to_vec(),
+        None => entries.clone(),
+    };
+    // `accountSummary`: a pinned window (`windowKey`) headlines that window
+    // alone; an Antigravity group pin keeps the group's windows.
+    let pinned = item.get("windowKey").and_then(Value::as_str).unwrap_or("");
+    let group = if provider == "antigravity" && !super::composer::antigravity_key_group(pinned).is_empty() {
+        pinned
+    } else {
+        ""
+    };
     let remaining = headline_entries
         .iter()
-        .flat_map(|p| p.windows.iter())
+        .flat_map(|p| -> Vec<&LimitWindow> {
+            if !group.is_empty() {
+                p.windows.iter().filter(|w| super::composer::antigravity_group_key(w) == group).collect()
+            } else if !pinned.is_empty() {
+                let ok = p.status == tm_core::limits::model::LimitStatus::Ok && !p.stale;
+                super::composer::selected_window(p, pinned, true).filter(|_| ok).into_iter().collect()
+            } else {
+                p.windows.iter().collect()
+            }
+        })
         .filter_map(window_remaining)
         .min_by(|a, b| a.total_cmp(b));
     let shown = remaining.map(|r| if input.show_used { 100.0 - r } else { r });
@@ -596,6 +621,19 @@ mod tests {
         let ids: Vec<String> = build_cells(&i).into_iter().map(|c| c.id).collect();
         assert_eq!(ids, ["limit:grok", "limit:kimi"]);
         assert!(build_cells(&input(&l, &u, Some(&[]))).is_empty());
+    }
+
+    #[::core::prelude::v1::test]
+    fn a_pinned_window_headlines_that_window() {
+        let (l, u) = (limits(), UsageSummary::default());
+        // kimi: session 60% used (40 left), weekly 30% used (70 left).
+        let weekly = tm_core::limits::usage_items::window_key(&l.providers[0].windows[1]);
+        let pinned = [serde_json::json!({ "type": "limit", "provider": "kimi", "windowKey": weekly })];
+        let cell = &build_cells(&input(&l, &u, Some(&pinned)))[0];
+        assert_eq!((cell.value.as_str(), cell.remaining), ("70%", Some(70.0)));
+        // A pin no window answers to shows no reading.
+        let gone = [serde_json::json!({ "type": "limit", "provider": "kimi", "windowKey": "[\"nope\"]" })];
+        assert_eq!(build_cells(&input(&l, &u, Some(&gone)))[0].value, "--");
     }
 
     #[::core::prelude::v1::test]

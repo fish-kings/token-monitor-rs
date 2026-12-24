@@ -214,6 +214,19 @@ mod imp {
 #[cfg(not(target_os = "macos"))]
 mod imp {
     use super::Profile;
+    /// `applyWidgetProfile` on Windows: the topmost band follows the mode,
+    /// then the taskbar keeper re-checks (`applyWindowSettings` →
+    /// `syncTaskbarZOrder`). Unverified: no Windows machine here.
+    #[cfg(target_os = "windows")]
+    pub fn apply_profile(window: &gpui_kit::Window, profile: Profile) {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        let Ok(handle) = HasWindowHandle::window_handle(window) else { return };
+        let RawWindowHandle::Win32(win32) = handle.as_raw() else { return };
+        let hwnd = win32.hwnd.get();
+        super::taskbar::set_topmost(hwnd, profile.always_on_top);
+        super::taskbar::sync(hwnd);
+    }
+    #[cfg(not(target_os = "windows"))]
     pub fn apply_profile(_: &gpui_kit::Window, _: Profile) {}
     pub fn is_shown(_: &gpui_kit::Window) -> bool {
         true
@@ -233,6 +246,356 @@ mod imp {
 }
 
 pub use imp::*;
+
+/// `taskbarZOrderEnabled(settings)`, pushed by `WindowSettings::normalize`
+/// (the first step of every `applyWindowSettings`).
+pub fn set_taskbar_keeper_enabled(enabled: bool) {
+    #[cfg(target_os = "windows")]
+    taskbar::set_enabled(enabled);
+    #[cfg(not(target_os = "windows"))]
+    let _ = enabled;
+}
+
+/// A rectangle as `{ x, y, width, height }` (`windowsTaskbarZOrder.js`).
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Rect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+impl Rect {
+    fn valid(&self) -> bool {
+        [self.x, self.y, self.width, self.height].iter().all(|v| v.is_finite()) && self.width > 0.0 && self.height > 0.0
+    }
+    fn intersects(&self, b: &Rect) -> bool {
+        self.x < b.x + b.width && self.x + self.width > b.x && self.y < b.y + b.height && self.y + self.height > b.y
+    }
+    fn contains(&self, inner: &Rect) -> bool {
+        inner.x >= self.x
+            && inner.y >= self.y
+            && inner.x + inner.width <= self.x + self.width
+            && inner.y + inner.height <= self.y + self.height
+    }
+    fn intersection(&self, b: &Rect) -> Rect {
+        let x = self.x.max(b.x);
+        let y = self.y.max(b.y);
+        Rect {
+            x,
+            y,
+            width: (self.x + self.width).min(b.x + b.width) - x,
+            height: (self.y + self.height).min(b.y + b.height) - y,
+        }
+    }
+}
+
+/// `overlapsReservedArea(bounds, display)`: any part of the window on its
+/// display but outside the work area (a taskbar on any edge) can be covered.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub fn overlaps_reserved_area(bounds: Rect, screen: Rect, work_area: Rect) -> bool {
+    if !bounds.valid() || !screen.valid() || !work_area.valid() || !bounds.intersects(&screen) {
+        return false;
+    }
+    !work_area.contains(&bounds.intersection(&screen))
+}
+
+/// Windows-only: keep an always-on-top widget above the taskbar
+/// (`windowsTaskbarZOrder.js` + `windowsForegroundHook.js`).
+///
+/// One thread owns a message queue: a 250 ms timer re-asserts
+/// (`SetWindowPos(HWND_TOP, SWP_NOACTIVATE)`) while the window overlaps the
+/// area the taskbar reserves, an `EVENT_SYSTEM_FOREGROUND` out-of-context
+/// hook nudges on every foreground change (immediately and again after
+/// 60/200/400/800 ms), and both are released whenever the opt-in is off or
+/// the window stops overlapping, is hidden, minimized or no longer topmost.
+/// The upstream move/show/hide events are replaced by that per-tick check.
+/// Compile-checked only: no Windows machine here.
+#[cfg(target_os = "windows")]
+mod taskbar {
+    use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+
+    const INTERVAL_MS: u32 = 250;
+    const NUDGE_DELAYS_MS: [u32; 4] = [60, 200, 400, 800];
+    const WM_TIMER: u32 = 0x0113;
+    const WM_APP_WAKE: u32 = 0x8000 + 0x71;
+    const PM_NOREMOVE: u32 = 0;
+    const GWL_EXSTYLE: i32 = -20;
+    const WS_EX_TOPMOST: i32 = 0x0000_0008;
+    const HWND_TOP: isize = 0;
+    const HWND_TOPMOST: isize = -1;
+    const HWND_NOTOPMOST: isize = -2;
+    const SWP_NOSIZE: u32 = 0x0001;
+    const SWP_NOMOVE: u32 = 0x0002;
+    const SWP_NOACTIVATE: u32 = 0x0010;
+    const MONITOR_DEFAULTTONULL: u32 = 0;
+    const EVENT_SYSTEM_FOREGROUND: u32 = 0x0003;
+    const WINEVENT_OUTOFCONTEXT: u32 = 0x0000;
+    const WINEVENT_SKIPOWNPROCESS: u32 = 0x0002;
+
+    #[repr(C)]
+    #[derive(Default, Clone, Copy)]
+    struct WinRect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct MonitorInfo {
+        cb_size: u32,
+        rc_monitor: WinRect,
+        rc_work: WinRect,
+        flags: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct Msg {
+        hwnd: isize,
+        message: u32,
+        wparam: usize,
+        lparam: isize,
+        time: u32,
+        pt_x: i32,
+        pt_y: i32,
+    }
+
+    type WinEventProc = unsafe extern "system" fn(isize, u32, isize, i32, i32, u32, u32);
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn SetWindowPos(hwnd: isize, after: isize, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32;
+        fn IsWindow(hwnd: isize) -> i32;
+        fn IsWindowVisible(hwnd: isize) -> i32;
+        fn IsIconic(hwnd: isize) -> i32;
+        fn GetWindowLongW(hwnd: isize, index: i32) -> i32;
+        fn GetWindowRect(hwnd: isize, rect: *mut WinRect) -> i32;
+        fn MonitorFromRect(rect: *const WinRect, flags: u32) -> isize;
+        fn GetMonitorInfoW(monitor: isize, info: *mut MonitorInfo) -> i32;
+        fn SetTimer(hwnd: isize, id: usize, elapse: u32, func: Option<unsafe extern "system" fn()>) -> usize;
+        fn KillTimer(hwnd: isize, id: usize) -> i32;
+        fn GetMessageW(msg: *mut Msg, hwnd: isize, min: u32, max: u32) -> i32;
+        fn PeekMessageW(msg: *mut Msg, hwnd: isize, min: u32, max: u32, remove: u32) -> i32;
+        fn PostThreadMessageW(thread: u32, msg: u32, wparam: usize, lparam: isize) -> i32;
+        fn SetWinEventHook(
+            min: u32,
+            max: u32,
+            module: isize,
+            proc_: Option<WinEventProc>,
+            process: u32,
+            thread: u32,
+            flags: u32,
+        ) -> isize;
+        fn UnhookWinEvent(hook: isize) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentThreadId() -> u32;
+    }
+
+    static ENABLED: AtomicBool = AtomicBool::new(false);
+    static TARGET: AtomicIsize = AtomicIsize::new(0);
+    /// The keeper thread's id once its queue exists (0 before).
+    static THREAD: AtomicU32 = AtomicU32::new(0);
+    static STARTED: AtomicBool = AtomicBool::new(false);
+
+    fn log(message: &str) {
+        if std::env::var("TOKEN_MONITOR_TASKBAR_ZORDER_DEBUG").as_deref() == Ok("1") {
+            eprintln!("[taskbar-zorder] {message}");
+        }
+    }
+
+    pub fn set_topmost(hwnd: isize, on: bool) {
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                if on { HWND_TOPMOST } else { HWND_NOTOPMOST },
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+    }
+
+    pub fn set_enabled(enabled: bool) {
+        ENABLED.store(enabled, Ordering::SeqCst);
+        wake();
+    }
+
+    /// `syncTaskbarZOrder()`: remember the window and let the keeper decide.
+    pub fn sync(hwnd: isize) {
+        TARGET.store(hwnd, Ordering::SeqCst);
+        if ENABLED.load(Ordering::SeqCst) && !STARTED.swap(true, Ordering::SeqCst) {
+            std::thread::Builder::new().name("taskbar-zorder".into()).spawn(run).ok();
+        }
+        wake();
+    }
+
+    fn wake() {
+        let thread = THREAD.load(Ordering::SeqCst);
+        if thread != 0 {
+            unsafe { PostThreadMessageW(thread, WM_APP_WAKE, 0, 0) };
+        }
+    }
+
+    fn to_rect(r: WinRect) -> super::Rect {
+        super::Rect {
+            x: f64::from(r.left),
+            y: f64::from(r.top),
+            width: f64::from(r.right - r.left),
+            height: f64::from(r.bottom - r.top),
+        }
+    }
+
+    /// `shouldKeep(window)`, re-checked on every tick.
+    fn should_keep(hwnd: isize) -> bool {
+        if !ENABLED.load(Ordering::SeqCst) || hwnd == 0 {
+            return false;
+        }
+        unsafe {
+            if IsWindow(hwnd) == 0 || IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
+                return false;
+            }
+            if GetWindowLongW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST == 0 {
+                return false;
+            }
+            let mut rect = WinRect::default();
+            if GetWindowRect(hwnd, &mut rect) == 0 {
+                return false;
+            }
+            let monitor = MonitorFromRect(&rect, MONITOR_DEFAULTTONULL);
+            if monitor == 0 {
+                return false;
+            }
+            let mut info = MonitorInfo { cb_size: std::mem::size_of::<MonitorInfo>() as u32, ..Default::default() };
+            if GetMonitorInfoW(monitor, &mut info) == 0 {
+                return false;
+            }
+            super::overlaps_reserved_area(to_rect(rect), to_rect(info.rc_monitor), to_rect(info.rc_work))
+        }
+    }
+
+    /// Per-thread keeper state: the interval, the hook and pending nudges.
+    #[derive(Default)]
+    struct Keeper {
+        interval: usize,
+        hook: isize,
+        nudges: Vec<usize>,
+    }
+
+    thread_local! {
+        static KEEPER: std::cell::RefCell<Keeper> = std::cell::RefCell::default();
+    }
+
+    fn stop(k: &mut Keeper) {
+        unsafe {
+            if k.interval != 0 {
+                KillTimer(0, k.interval);
+                log("stop");
+            }
+            for id in k.nudges.drain(..) {
+                KillTimer(0, id);
+            }
+            if k.hook != 0 {
+                UnhookWinEvent(k.hook);
+            }
+        }
+        k.interval = 0;
+        k.hook = 0;
+    }
+
+    /// `tick(reason)`: re-assert while the window still needs it.
+    fn tick(k: &mut Keeper, reason: &str) -> bool {
+        let hwnd = TARGET.load(Ordering::SeqCst);
+        if !should_keep(hwnd) {
+            stop(k);
+            return false;
+        }
+        if k.interval == 0 {
+            unsafe {
+                k.hook = SetWinEventHook(
+                    EVENT_SYSTEM_FOREGROUND,
+                    EVENT_SYSTEM_FOREGROUND,
+                    0,
+                    Some(on_foreground),
+                    0,
+                    0,
+                    WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+                );
+                k.interval = SetTimer(0, 0, INTERVAL_MS, None);
+            }
+            log(&format!("start hook={} interval={INTERVAL_MS}ms", if k.hook != 0 { "installed" } else { "none" }));
+        }
+        log(&format!("moveTop {reason}"));
+        unsafe { SetWindowPos(hwnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) };
+        true
+    }
+
+    /// `nudge()`: re-assert now and over the next 800 ms; only the newest
+    /// burst's follow-ups are kept.
+    fn nudge(k: &mut Keeper) {
+        if !tick(k, "foreground+0") {
+            return;
+        }
+        for id in k.nudges.drain(..) {
+            unsafe { KillTimer(0, id) };
+        }
+        for delay in NUDGE_DELAYS_MS {
+            let id = unsafe { SetTimer(0, 0, delay, None) };
+            if id != 0 {
+                k.nudges.push(id);
+            }
+        }
+    }
+
+    unsafe extern "system" fn on_foreground(_: isize, _: u32, _: isize, _: i32, _: i32, _: u32, _: u32) {
+        log("foreground-event");
+        KEEPER.with(|k| {
+            if let Ok(mut k) = k.try_borrow_mut() {
+                nudge(&mut k);
+            }
+        });
+    }
+
+    fn run() {
+        let mut msg = Msg::default();
+        unsafe {
+            // Create the queue before anyone can post to it.
+            PeekMessageW(&mut msg, 0, 0, 0, PM_NOREMOVE);
+            THREAD.store(GetCurrentThreadId(), Ordering::SeqCst);
+        }
+        KEEPER.with(|k| tick(&mut k.borrow_mut(), "sync"));
+        while unsafe { GetMessageW(&mut msg, 0, 0, 0) } > 0 {
+            KEEPER.with(|k| {
+                let mut k = k.borrow_mut();
+                match msg.message {
+                    WM_TIMER if msg.wparam == k.interval => {
+                        tick(&mut k, "tick");
+                    }
+                    WM_TIMER => {
+                        if let Some(at) = k.nudges.iter().position(|id| *id == msg.wparam) {
+                            let id = k.nudges.remove(at);
+                            unsafe { KillTimer(0, id) };
+                            tick(&mut k, "foreground+delay");
+                        }
+                    }
+                    WM_APP_WAKE => {
+                        tick(&mut k, "sync");
+                    }
+                    _ => {}
+                }
+            });
+        }
+    }
+}
 
 /// `restoredBounds(settings.windowBounds)` clamped to the window limits; the
 /// origin is kept only when the rectangle is on a display.
@@ -274,6 +637,22 @@ mod tests {
         w.show_tray_icon = false;
         w.normalize();
         assert_eq!(close_action(&w), CloseAction::CloseWindow);
+    }
+
+    #[::core::prelude::v1::test]
+    fn taskbar_overlap_follows_the_reserved_area() {
+        let r = |x, y, width, height| Rect { x, y, width, height };
+        let screen = r(0.0, 0.0, 1920.0, 1080.0);
+        let work = r(0.0, 0.0, 1920.0, 1040.0);
+        // Inside the work area: the taskbar can never cover it.
+        assert!(!overlaps_reserved_area(r(100.0, 100.0, 340.0, 600.0), screen, work));
+        // Dragged onto a bottom taskbar.
+        assert!(overlaps_reserved_area(r(100.0, 1000.0, 340.0, 60.0), screen, work));
+        // A left taskbar counts too.
+        assert!(overlaps_reserved_area(r(0.0, 100.0, 300.0, 300.0), screen, r(48.0, 0.0, 1872.0, 1080.0)));
+        // Another display entirely, or a degenerate rectangle.
+        assert!(!overlaps_reserved_area(r(2000.0, 100.0, 300.0, 300.0), screen, work));
+        assert!(!overlaps_reserved_area(r(100.0, 1000.0, 0.0, 60.0), screen, work));
     }
 
     #[::core::prelude::v1::test]

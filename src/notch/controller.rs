@@ -264,6 +264,7 @@ impl NotchController {
         let summary_zoom = zoom.min((geometry.height - 8.0) / 20.0);
         let active = self.summary_visible().then_some(self.slots);
         let compact = geometry.gap_width == 0.0;
+        crate::notch::settings_panel::set_notch_rings_capability(compact); // `publishCapabilities`
         let b = display.bounds;
         let max_width = (2.0 * (geometry.center_x - b.x).min(b.x + b.width - geometry.center_x)).floor();
         let shoulder = if geometry.notched { m::RESTING_FLARE } else { 0.0 };

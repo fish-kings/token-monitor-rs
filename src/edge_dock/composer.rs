@@ -11,9 +11,10 @@ use serde_json::{Value, json};
 use super::cells::{connected_providers, default_items};
 use super::settings::{STAT_METRICS, item_id, normalize_items};
 use crate::app::TokenMonitor;
-use crate::i18n::t;
+use crate::i18n::{t, t_with};
 use crate::settings_panel::controls::{SelectOption, inline_options, settings_item, switch};
 use crate::theme::{self, alpha};
+use tm_core::limits::model::{LimitProvider, LimitWindow, WindowKind};
 
 /// `ui`: selection and the open add menu (kept outside the form, which
 /// repaints on every settings save).
@@ -103,6 +104,95 @@ fn item_mark(item: &Value, small: bool) -> AnyElement {
 
 fn id_for(item: &Value) -> String {
     if item.get("type").and_then(Value::as_str) == Some("action") { REFRESH_ID.into() } else { item_id(item) }
+}
+
+/// `antigravityQuotaWindow(window).groupLabel`: "<group> 5-hour" /
+/// "<group> Weekly" windows belong to a model group.
+pub(crate) fn antigravity_group_label(w: &LimitWindow) -> Option<String> {
+    let label = w.label.trim();
+    let lower = label.to_lowercase();
+    let suffix = match w.kind {
+        WindowKind::Session => " 5-hour",
+        WindowKind::Weekly => " weekly",
+        _ => return None,
+    };
+    if !lower.ends_with(suffix) {
+        return None;
+    }
+    let group = label[..label.len() - suffix.len()].trim();
+    (!group.is_empty()).then(|| group.to_string())
+}
+
+/// `antigravityGroupKey(window)`: `["group","<label>"]`, or empty.
+pub(crate) fn antigravity_group_key(w: &LimitWindow) -> String {
+    antigravity_group_label(w).map(|g| json!(["group", g]).to_string()).unwrap_or_default()
+}
+
+/// `antigravityGroupLabel(key)`: the group a stored key names, or empty.
+pub(crate) fn antigravity_key_group(key: &str) -> String {
+    if key.len() > 400 || !key.starts_with("[\"group\",") {
+        return String::new();
+    }
+    match serde_json::from_str::<Value>(key) {
+        Ok(Value::Array(parts)) if parts.len() == 2 => {
+            parts[1].as_str().map(|g| g.trim().to_string()).unwrap_or_default()
+        }
+        _ => String::new(),
+    }
+}
+
+/// `selectableLimitWindows(provider, settings)`: metered windows, minus
+/// Codex's additional limits while those are hidden.
+pub(crate) fn selectable_windows(p: &LimitProvider, show_codex_additional: bool) -> Vec<&LimitWindow> {
+    p.windows
+        .iter()
+        .filter(|w| w.show_meter && !(p.provider == "codex" && w.additional && !show_codex_additional))
+        .collect()
+}
+
+/// `selectedLimitWindow(provider, key)`: the one selectable window a pin
+/// names (an ambiguous legacy key names none).
+pub(crate) fn selected_window<'a>(
+    p: &'a LimitProvider,
+    key: &str,
+    show_codex_additional: bool,
+) -> Option<&'a LimitWindow> {
+    let found: Vec<&LimitWindow> = selectable_windows(p, show_codex_additional)
+        .into_iter()
+        .filter(|w| tm_core::limits::usage_items::window_keys(w).iter().any(|k| k == key))
+        .collect();
+    (found.len() == 1).then(|| found[0])
+}
+
+/// The composer's `windowLabel(record, window)`: Codex's additional limits
+/// by `codexAdditionalWindowLabel`, everything else by
+/// `providerWindowLabel(record, window, 'Quota')`.
+fn composer_window_label(p: &LimitProvider, w: &LimitWindow) -> String {
+    if p.provider == "codex" && w.additional {
+        let name = w.label.trim();
+        let period = match w.kind {
+            WindowKind::Daily => "Daily",
+            WindowKind::Weekly => "Weekly",
+            WindowKind::Billing => "Monthly",
+            WindowKind::Session => "Session",
+        };
+        if name.is_empty() {
+            return period.into();
+        }
+        let matching = p.windows.iter().filter(|c| c.additional && c.label.trim().eq_ignore_ascii_case(name)).count();
+        let display =
+            if name.eq_ignore_ascii_case("gpt-reserve") { "Luna Reserve".to_string() } else { name.to_string() };
+        return if matching > 1 { format!("{display} · {period}") } else { display };
+    }
+    crate::views::limits::nodes::label_of(p, w, "Quota")
+}
+
+/// A `windowChoices` entry: its value, the stored keys it answers to, and
+/// its label.
+struct WindowChoice {
+    value: String,
+    keys: Vec<String>,
+    label: String,
 }
 
 impl TokenMonitor {
@@ -549,6 +639,7 @@ impl TokenMonitor {
                 move |this, cx| this.dock_update_item(&i2, json!({ "showSessions": !show_sessions }), cx),
                 cx,
             ));
+        pane = pane.child(self.dock_window_row(&item, cx));
         if provider == "codex" {
             let mode = if s("accountMode") == "lowest" { "lowest" } else { "active" };
             pane = pane.child(settings_item(
@@ -565,6 +656,48 @@ impl TokenMonitor {
                 ),
                 false,
             ));
+        }
+        if provider == "thirdparty" {
+            let mode = if s("accountMode") == "specific" { "specific" } else { "lowest" };
+            pane = pane.child(settings_item(
+                div().child(t("settings.edgeDock.limitValue")),
+                inline_options(
+                    "edge-dock-composer-thirdparty-mode",
+                    mode,
+                    vec![
+                        SelectOption::new("lowest", t("trayComposer.account.lowest")),
+                        SelectOption::new("specific", t("trayComposer.account.specific")),
+                    ],
+                    |this, value, _, cx| {
+                        let mut change = json!({ "accountMode": value });
+                        if value == "specific" {
+                            let current =
+                                this.dock_effective_items().into_iter().find(|i| item_id(i) == "limit:thirdparty");
+                            let stored = current
+                                .as_ref()
+                                .and_then(|i| i.get("accountKey"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string();
+                            let key = if stored.is_empty() {
+                                current
+                                    .as_ref()
+                                    .and_then(|i| this.dock_headline_accounts(i).first().map(|(k, _)| k.clone()))
+                                    .unwrap_or_default()
+                            } else {
+                                stored
+                            };
+                            change["accountKey"] = json!(key);
+                        }
+                        this.dock_update_item("limit:thirdparty", change, cx)
+                    },
+                    cx,
+                ),
+                false,
+            ));
+            if mode == "specific" {
+                pane = pane.child(self.dock_account_row(&item, cx));
+            }
         }
         // `.edge-dock-composer-accounts`: which accounts the cell shows.
         let accounts: Vec<(String, String, String)> = {
@@ -629,5 +762,189 @@ impl TokenMonitor {
             pane = pane.child(group);
         }
         pane
+    }
+}
+
+impl TokenMonitor {
+    /// `windowChoices(item)`: Antigravity's model groups first, then every
+    /// selectable window of the item's visible accounts. A row hidden from
+    /// the provider's card is not offered, unless it is the current pin.
+    fn dock_window_choices(&self, item: &Value) -> Vec<WindowChoice> {
+        let provider = item.get("provider").and_then(Value::as_str).unwrap_or("");
+        let pinned = item.get("windowKey").and_then(Value::as_str).unwrap_or("");
+        let hidden: Vec<&str> = item
+            .get("hiddenAccounts")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        let prefs = &self.limits.prefs;
+        let mut groups: Vec<WindowChoice> = Vec::new();
+        let mut choices: Vec<WindowChoice> = Vec::new();
+        for record in &self.displayed_limits().providers {
+            if record.provider != provider
+                || (!record.account_key.is_empty() && hidden.contains(&record.account_key.as_str()))
+            {
+                continue;
+            }
+            for w in selectable_windows(record, prefs.show_codex_additional) {
+                let hidden_window = tm_core::limits::usage_items::is_window_hidden(&prefs.hidden_items, provider, w);
+                if provider == "antigravity" {
+                    let group = antigravity_group_key(w);
+                    if !group.is_empty()
+                        && (!hidden_window || group == pinned)
+                        && !groups.iter().any(|g| g.value == group)
+                    {
+                        let label = antigravity_key_group(&group);
+                        groups.push(WindowChoice {
+                            value: group.clone(),
+                            keys: vec![group],
+                            label: t_with("settings.edgeDock.window.group", &[("group", &label)]).to_string(),
+                        });
+                    }
+                }
+                let key = tm_core::limits::usage_items::window_key(w);
+                if key.is_empty() || choices.iter().any(|c| c.value == key) {
+                    continue;
+                }
+                let keys = tm_core::limits::usage_items::window_keys(w);
+                if hidden_window && !keys.iter().any(|k| k == pinned) {
+                    continue;
+                }
+                choices.push(WindowChoice { value: key, keys, label: composer_window_label(record, w) });
+            }
+        }
+        groups.extend(choices);
+        groups
+    }
+
+    /// `windowRow(item)`: which quota the rail cell headlines.
+    fn dock_window_row(&mut self, item: &Value, cx: &mut Context<Self>) -> Div {
+        let provider = item.get("provider").and_then(Value::as_str).unwrap_or("");
+        let pinned = item.get("windowKey").and_then(Value::as_str).unwrap_or("").to_string();
+        let mut choices = vec![WindowChoice {
+            value: String::new(),
+            keys: Vec::new(),
+            label: t("settings.edgeDock.window.auto").to_string(),
+        }];
+        choices.extend(self.dock_window_choices(item));
+        let matching: Vec<&WindowChoice> =
+            if pinned.is_empty() { Vec::new() } else { choices.iter().filter(|c| c.keys.contains(&pinned)).collect() };
+        let selected = if matching.len() == 1 { matching[0].value.clone() } else { pinned.clone() };
+        if !pinned.is_empty() && matching.len() != 1 {
+            let group = antigravity_key_group(&pinned);
+            let label = if group.is_empty() {
+                t("settings.edgeDock.window.unavailable")
+            } else {
+                t_with("settings.edgeDock.window.groupUnavailable", &[("group", &group)])
+            };
+            choices.push(WindowChoice { value: pinned.clone(), keys: Vec::new(), label: label.to_string() });
+        }
+        let title = if provider == "antigravity" { "settings.edgeDock.limitValue" } else { "settings.edgeDock.window" };
+        settings_item(
+            div().child(t(title)),
+            self.render_select(
+                "edge-dock-composer-window",
+                &selected,
+                choices.into_iter().map(|c| SelectOption::new(c.value, c.label)).collect(),
+                |this, value, _, cx| {
+                    let id = ui(|u| u.selected.clone());
+                    this.dock_update_item(&id, json!({ "windowKey": value }), cx);
+                },
+                cx,
+            ),
+            false,
+        )
+    }
+
+    /// `headlineAccountChoices(item)`: the item's visible accounts, as
+    /// `(accountKey, label)`.
+    fn dock_headline_accounts(&self, item: &Value) -> Vec<(String, String)> {
+        let provider = item.get("provider").and_then(Value::as_str).unwrap_or("");
+        let hidden: Vec<&str> = item
+            .get("hiddenAccounts")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        let mask = self.limits.prefs.mask_emails;
+        let mut seen: Vec<String> = Vec::new();
+        self.displayed_limits()
+            .providers
+            .iter()
+            .filter(|p| {
+                p.provider == provider && !p.account_key.is_empty() && !hidden.contains(&p.account_key.as_str())
+            })
+            .filter(|p| {
+                let fresh = !seen.contains(&p.account_key);
+                seen.push(p.account_key.clone());
+                fresh
+            })
+            .map(|p| {
+                let email = if mask {
+                    crate::views::limits::present::mask_email_address(&p.account_email)
+                } else {
+                    p.account_email.clone()
+                };
+                let label = [p.account_name.clone(), email, p.plan_label.clone()]
+                    .into_iter()
+                    .find(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| tm_core::limits::catalog::provider_label(provider).to_string());
+                (p.account_key.clone(), label)
+            })
+            .collect()
+    }
+
+    /// `accountRow(item)`: the third-party account a `specific` cell follows.
+    fn dock_account_row(&mut self, item: &Value, cx: &mut Context<Self>) -> Div {
+        let current = item.get("accountKey").and_then(Value::as_str).unwrap_or("").to_string();
+        let accounts = self.dock_headline_accounts(item);
+        let mut options: Vec<SelectOption> = Vec::new();
+        if !accounts.iter().any(|(k, _)| *k == current) {
+            options.push(SelectOption::new(current.clone(), t("trayComposer.account.none")));
+        }
+        options.extend(accounts.into_iter().map(|(k, label)| SelectOption::new(k, label)));
+        settings_item(
+            div().child(t("trayComposer.account.specificLabel")),
+            self.render_select(
+                "edge-dock-composer-account",
+                &current,
+                options,
+                |this, value, _, cx| {
+                    let id = ui(|u| u.selected.clone());
+                    this.dock_update_item(&id, json!({ "accountKey": value }), cx);
+                },
+                cx,
+            ),
+            false,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn antigravity_groups_round_trip() {
+        let l = tm_core::limits::model::LimitsSummary::from_value(&json!({ "providers": [{
+            "provider": "antigravity", "status": "ok", "windows": [
+                { "kind": "weekly", "label": "Gemini Pro Weekly", "usedPercent": 10 },
+                { "kind": "daily", "label": "Gemini Pro Weekly", "usedPercent": 10 }
+            ]
+        }] }));
+        // Windows come back in kind order: daily, then weekly.
+        let w = &l.providers[0].windows;
+        let (daily, weekly) = (&w[0], &w[1]);
+        assert_eq!(antigravity_group_label(weekly).as_deref(), Some("Gemini Pro"));
+        let key = antigravity_group_key(weekly);
+        assert_eq!(key, r#"["group","Gemini Pro"]"#);
+        assert_eq!(antigravity_key_group(&key), "Gemini Pro");
+        assert_eq!(antigravity_key_group(r#"["id","x"]"#), "");
+        assert_eq!(antigravity_group_key(daily), "");
+        let pin = tm_core::limits::usage_items::window_key(weekly);
+        assert!(selected_window(&l.providers[0], &pin, true).is_some());
     }
 }

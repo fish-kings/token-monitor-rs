@@ -1,15 +1,14 @@
-//! Settings → Window → presence group: the floating-bubble
-//! `.presence-feature` (upstream `index.html` `#floatingBubbleInput` /
-//! `#floatingBubbleOptions`), with the custom-layout composer
-//! (`#floatingBubbleComposer`).
+//! Settings → Window → Bubble page: the floating-bubble rows (upstream
+//! `index.html` `#floatingBubbleOptions`) in the card `displaySettings.js`
+//! builds, with the custom-layout composer (`#floatingBubbleComposer`).
 
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
 use crate::app::TokenMonitor;
 use crate::i18n::t;
-use crate::settings_panel::controls::{OnAct, SelectOption, inline_options, item_title, note, settings_item, switch};
-use crate::theme::{self, alpha};
+use crate::settings_panel::controls::{OnAct, SelectOption, inline_options, item_title, settings_item};
+use crate::settings_panel::window::{CardRow, display_card};
 
 /// `#floatingBubbleContentInput`'s `<option>`s, in its order.
 const CONTENT_OPTIONS: [(&str, &str); 17] = [
@@ -39,23 +38,29 @@ impl TokenMonitor {
         cx.notify();
     }
 
-    /// The floating-bubble `.presence-feature`: its toggle and, while on,
-    /// its options.
-    pub(crate) fn render_floating_bubble_feature(&mut self, cx: &mut Context<Self>) -> Div {
-        let b = self.settings.floating_bubble.clone();
-        let toggle = settings_item(
-            div().child(t("settings.display.floatingBubble")),
-            switch("floating-bubble-switch", b.enabled, false).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                let s = &mut this.settings.floating_bubble;
-                s.enabled = !s.enabled;
-                this.floating_bubble_changed(cx);
-            })),
-            false,
-        );
-        let feature = div().flex().flex_col().child(toggle);
-        if !b.enabled {
-            return feature;
+    /// `#floatingBubbleInput`, now the Bubble page's hero switch.
+    pub(crate) fn toggle_floating_bubble(&mut self, cx: &mut Context<Self>) {
+        let s = &mut self.settings.floating_bubble;
+        s.enabled = !s.enabled;
+        self.floating_bubble_changed(cx);
+    }
+
+    /// The Bubble tile's active summary (`activeSummary('floatingBubble')`):
+    /// the trigger and the content select's label.
+    pub(crate) fn floating_bubble_summary(&self) -> String {
+        let b = &self.settings.floating_bubble;
+        let trigger = if b.trigger == "hover" { "hover" } else { "click" };
+        let mut parts = vec![t(&format!("settings.floatingBubbleTrigger.{trigger}")).to_string()];
+        if let Some((_, key)) = CONTENT_OPTIONS.iter().find(|(v, _)| *v == b.content) {
+            parts.push(t(key).to_string());
         }
+        parts.join(" · ")
+    }
+
+    /// The Bubble page's card (`SURFACES.floatingBubble.cards`): display &
+    /// trigger.
+    pub(crate) fn render_floating_bubble_cards(&mut self, cx: &mut Context<Self>) -> Vec<Div> {
+        let b = self.settings.floating_bubble.clone();
         let reset_trigger = (b.trigger != "click").then_some((
             "reset-floating-bubble-trigger",
             (|this: &mut TokenMonitor, _: &mut Window, cx: &mut Context<TokenMonitor>| {
@@ -101,19 +106,11 @@ impl TokenMonitor {
             ),
             false,
         );
-        // `.presence-feature-body`
-        let body = div()
-            .flex()
-            .flex_col()
-            .gap(px(4.))
-            .pl(px(12.))
-            .border_l_1()
-            .border_color(alpha(theme::line_rgb(), 0.14))
-            .child(note(t("settings.display.floatingBubbleNote")))
-            .child(trigger)
-            .child(content)
+        let composer = self.render_tray_composer(crate::settings_panel::tray_composer::Surface::FloatingBubble, cx);
+        vec![display_card(
+            t("settings.displayModes.group.bubbleDisplay"),
             // `#floatingBubbleComposer`
-            .child(self.render_tray_composer(crate::settings_panel::tray_composer::Surface::FloatingBubble, cx));
-        feature.child(body.mt(px(2.)))
+            vec![CardRow::Item(trigger), CardRow::Item(content), CardRow::Block(div().child(composer))],
+        )]
     }
 }

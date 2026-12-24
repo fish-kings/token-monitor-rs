@@ -45,6 +45,9 @@ pub struct SavedBounds {
 pub struct WindowSettings {
     /// `windowBehavior`: `floating` | `normal` | `desktop`.
     pub window_behavior: String,
+    /// `keepAboveTaskbar` (Windows, floating only): re-assert the widget
+    /// above the taskbar while they overlap (`windowsTaskbarZOrder.js`).
+    pub keep_above_taskbar: bool,
     /// `showTrayIcon` (default on).
     pub show_tray_icon: bool,
     /// `trayMode`: tray-only popover (forced off without a tray icon).
@@ -74,6 +77,7 @@ impl Default for WindowSettings {
             if std::env::var("TOKEN_MONITOR_ALWAYS_ON_TOP").as_deref() == Ok("0") { "normal" } else { "floating" };
         WindowSettings {
             window_behavior: behavior.into(),
+            keep_above_taskbar: false,
             show_tray_icon: true,
             tray_mode: false,
             hide_app_icon: false,
@@ -258,6 +262,7 @@ impl WindowSettings {
             (Some(mode), _) => normalize_window_behavior(mode.as_str().unwrap_or(""), &s.window_behavior).into(),
             (None, None) => s.window_behavior,
         };
+        s.keep_above_taskbar = parse_boolean(get("keepAboveTaskbar"), false);
         // `normalizeTrayModeSettings`: no tray icon → no tray mode / hidden icon.
         s.show_tray_icon = parse_boolean(get("showTrayIcon"), true);
         s.tray_mode = s.show_tray_icon && parse_boolean(get("trayMode"), false);
@@ -273,11 +278,19 @@ impl WindowSettings {
     }
 
     /// Re-apply the tray guard after an edit (`normalizeTrayModeSettings`).
+    /// Runs first in every `applyWindowSettings`, so it also hands the
+    /// taskbar keeper its opt-in (`taskbarZOrderEnabled`).
     pub fn normalize(&mut self) {
         if !self.show_tray_icon {
             self.tray_mode = false;
             self.hide_app_icon = false;
         }
+        crate::native::window_behavior::set_taskbar_keeper_enabled(self.taskbar_z_order_enabled());
+    }
+
+    /// `taskbarZOrderEnabled(settings)`: Windows, floating, opted in.
+    pub fn taskbar_z_order_enabled(&self) -> bool {
+        cfg!(target_os = "windows") && self.window_behavior == "floating" && self.keep_above_taskbar
     }
 
     /// `alwaysOnTop` follows the mode (`normalizeWindowBehaviorSettings`).
@@ -288,6 +301,7 @@ impl WindowSettings {
     pub fn write_json(&self, out: &mut Map<String, Value>) {
         out.insert("windowBehavior".into(), json!(self.window_behavior));
         out.insert("alwaysOnTop".into(), json!(self.always_on_top()));
+        out.insert("keepAboveTaskbar".into(), json!(self.keep_above_taskbar));
         out.insert("showTrayIcon".into(), json!(self.show_tray_icon));
         out.insert("trayMode".into(), json!(self.tray_mode));
         out.insert("hideAppIcon".into(), json!(self.hide_app_icon));
@@ -329,6 +343,13 @@ mod tests {
         assert_eq!(s.window_behavior, "desktop");
         assert_eq!(next_window_behavior("desktop"), "floating");
         assert_eq!(normalize_tray_content("nope"), "tokens");
+        let s = WindowSettings::from_json(&json!({ "keepAboveTaskbar": "on" }));
+        assert!(s.keep_above_taskbar);
+        assert!(!WindowSettings::default().keep_above_taskbar);
+        // Only Windows re-asserts above the taskbar, and only while floating.
+        assert_eq!(s.taskbar_z_order_enabled(), cfg!(target_os = "windows"));
+        let s = WindowSettings::from_json(&json!({ "keepAboveTaskbar": true, "windowBehavior": "normal" }));
+        assert!(!s.taskbar_z_order_enabled());
     }
 
     #[::core::prelude::v1::test]
