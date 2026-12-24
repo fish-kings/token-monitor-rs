@@ -147,6 +147,53 @@ pub(super) fn has_automatic_source(sources: &[AccountSource]) -> bool {
         .any(|s| matches!(s.kind, SourceKind::Cli | SourceKind::Desktop | SourceKind::OAuth | SourceKind::File))
 }
 
+/// `accountsFromReadings` (`limits/automaticAccountList.js:17–60`): the
+/// readings that name an account (or answer ok), one per account key (a
+/// fresh reading wins), minus `represented` keys; Claude keeps only its
+/// OAuth / CLI lanes (line 22).
+pub(super) fn accounts_from_readings<'a>(
+    id: &str,
+    readings: &[&'a LimitProvider],
+    represented: &[String],
+) -> Vec<&'a LimitProvider> {
+    let mut keyed: Vec<&LimitProvider> = Vec::new();
+    for row in readings.iter().copied().filter(|r| {
+        r.provider == id
+            && r.status != LimitStatus::NotConfigured
+            && !represented.contains(&r.account_key)
+            && (!r.account_key.is_empty() || r.status == LimitStatus::Ok)
+            && (id != "claude" || matches!(r.source.as_str(), "oauth" | "cli"))
+    }) {
+        if row.account_key.is_empty() {
+            keyed.push(row);
+            continue;
+        }
+        match keyed.iter().position(|k| k.account_key == row.account_key) {
+            Some(i) if keyed[i].stale && !row.stale => keyed[i] = row,
+            Some(_) => {}
+            None => keyed.push(row),
+        }
+    }
+    keyed
+}
+
+/// Whether a provider's options list the accounts read from local logins:
+/// the standalone automatic list (no account group or form, A:14465–14481),
+/// a saved-accounts panel (its environment / discovered rows), or an owner
+/// that lists them itself (Claude `claudeAutomaticAccounts`, claude.js:109;
+/// OpenCode's detected account, opencode.js:367; MiMo Desktop, mimo.js:29).
+/// MiniMax lists only its API keys (`rows.filter(row => row.source ===
+/// 'api')`, minimax.js:30).
+pub(super) fn automatic_list_shown(id: &str) -> bool {
+    use super::slots::{PanelKind, panel_kind};
+    let Some(decl) = limits_registry().get(id).map(|p| p.declaration()) else { return false };
+    match panel_kind(id) {
+        Some(PanelKind::Slots | PanelKind::Opencode | PanelKind::Mimo) => true,
+        Some(PanelKind::Minimax | PanelKind::Thirdparty | PanelKind::Cursor) => false,
+        None => has_automatic_source(&decl.sources),
+    }
+}
+
 /// `isFresh`.
 fn is_fresh(reading: &LimitProvider) -> bool {
     reading.status == LimitStatus::Ok && !reading.stale
@@ -746,29 +793,9 @@ impl TokenMonitor {
         })
     }
 
-    /// `accountsFromReadings` (`limits/automaticAccountList.js:17–60`): this
-    /// device's readings that name an account (or answer ok), one per
-    /// account key (a fresh reading wins), minus `represented` keys.
+    /// `accountsFromReadings` over this device's readings.
     pub(super) fn automatic_accounts(&self, id: &str, represented: &[String]) -> Vec<&LimitProvider> {
-        let readings = self.local_limit_readings(id);
-        let mut keyed: Vec<&LimitProvider> = Vec::new();
-        for row in readings.iter().filter(|r| {
-            r.status != LimitStatus::NotConfigured
-                && !represented.contains(&r.account_key)
-                && (!r.account_key.is_empty() || r.status == LimitStatus::Ok)
-                && (id != "claude" || matches!(r.source.as_str(), "oauth" | "cli"))
-        }) {
-            if row.account_key.is_empty() {
-                keyed.push(row);
-                continue;
-            }
-            match keyed.iter().position(|k| k.account_key == row.account_key) {
-                Some(i) if keyed[i].stale && !row.stale => keyed[i] = row,
-                Some(_) => {}
-                None => keyed.push(row),
-            }
-        }
-        keyed
+        accounts_from_readings(id, &self.local_limit_readings(id), represented)
     }
 
     /// `summary()` of an automatic list: `(linked, total)`.
@@ -972,6 +999,71 @@ pub(super) fn checkbox(on: bool) -> Div {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every provider that reads a local login lists that account (or its
+    /// owner deliberately does not: MiniMax, minimax.js:30).
+    #[::core::prelude::v1::test]
+    fn local_logins_produce_automatic_rows() {
+        let expected = [
+            "claude",
+            "codex",
+            "opencode",
+            "hermes",
+            "antigravity",
+            "cline",
+            "factory",
+            "grok",
+            "mimo",
+            "muse",
+            "zai",
+            "kiro",
+            "workbuddy",
+            "volcengine",
+            "trae",
+            "alibaba",
+            "manus",
+            "hark",
+        ];
+        let registry = super::super::limits_registry();
+        let mut automatic: Vec<&str> = Vec::new();
+        for provider in registry.iter() {
+            let decl = provider.declaration();
+            let Some(lane) = decl.sources.iter().find(|s| {
+                matches!(s.kind, SourceKind::Cli | SourceKind::Desktop | SourceKind::OAuth | SourceKind::File)
+            }) else {
+                continue;
+            };
+            let id = provider.id();
+            if id == "minimax" {
+                assert!(!automatic_list_shown(id), "minimax lists API keys only");
+                continue;
+            }
+            automatic.push(id);
+            assert!(automatic_list_shown(id), "{id}: automatic list hidden");
+            let reading = tm_core::limits::model::normalize_limit_provider(&serde_json::json!({
+                "provider": id, "status": "ok", "source": lane.id, "accountKey": format!("{id}-local"),
+                "accountEmail": "me@example.com",
+            }))
+            .unwrap();
+            let rows = accounts_from_readings(id, &[&reading], &[]);
+            assert_eq!(rows.len(), 1, "{id}: no automatic row for its {} lane", lane.id);
+            assert!(accounts_from_readings(id, &[&reading], &[format!("{id}-local")]).is_empty());
+        }
+        for id in expected {
+            assert!(automatic.contains(&id), "{id} not auto-detected");
+        }
+        // Web / API-key-only providers have no local login to detect.
+        for id in ["gemini", "qoder", "kimi", "deepseek", "openrouter"] {
+            let decl = registry.get(id).unwrap().declaration();
+            assert!(!has_automatic_source(&decl.sources), "{id}");
+        }
+        // Claude's Web lane is its saved session, not an automatic account.
+        let web = tm_core::limits::model::normalize_limit_provider(&serde_json::json!({
+            "provider": "claude", "status": "ok", "source": "web", "accountKey": "w",
+        }))
+        .unwrap();
+        assert!(accounts_from_readings("claude", &[&web], &[]).is_empty());
+    }
 
     #[::core::prelude::v1::test]
     fn antigravity_confirmation_rules() {

@@ -50,6 +50,21 @@ pub(crate) enum PanelKind {
     Cursor,
 }
 
+/// Which account panel a provider gets: a hand-built one, the generic
+/// saved-accounts panel, or none (credential fields only).
+pub(super) fn panel_kind(id: &str) -> Option<PanelKind> {
+    match id {
+        "minimax" => return Some(PanelKind::Minimax),
+        "opencode" => return Some(PanelKind::Opencode),
+        "thirdparty" => return Some(PanelKind::Thirdparty),
+        "mimo" => return Some(PanelKind::Mimo),
+        "cursor" => return Some(PanelKind::Cursor),
+        _ => {}
+    }
+    let decl = limits_registry().get(id)?.declaration();
+    (decl.account_slots && !decl.account_slot_owner && form(id).is_some()).then_some(PanelKind::Slots)
+}
+
 /// The account form declarations (`accountForm(entry)` per provider).
 fn forms() -> &'static Map<String, Value> {
     static FORMS: OnceLock<Map<String, Value>> = OnceLock::new();
@@ -501,16 +516,7 @@ impl TokenMonitor {
     /// Which account panel a provider gets: a hand-built one, the generic
     /// saved-accounts panel, or none (credential fields only).
     pub(super) fn limit_account_panel_kind(&self, id: &str) -> Option<PanelKind> {
-        match id {
-            "minimax" => return Some(PanelKind::Minimax),
-            "opencode" => return Some(PanelKind::Opencode),
-            "thirdparty" => return Some(PanelKind::Thirdparty),
-            "mimo" => return Some(PanelKind::Mimo),
-            "cursor" => return Some(PanelKind::Cursor),
-            _ => {}
-        }
-        let decl = limits_registry().get(id)?.declaration();
-        (decl.account_slots && !decl.account_slot_owner && form(id).is_some()).then_some(PanelKind::Slots)
+        panel_kind(id)
     }
 
     /// The account panel under a provider's options.

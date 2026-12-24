@@ -665,7 +665,15 @@ impl TokenMonitor {
                     .flex()
                     .flex_col()
                     .gap(px(8.))
-                    .children((id == "claude").then(|| self.render_claude_accounts()).flatten())
+                    .children(if id == "claude" {
+                        self.render_claude_accounts()
+                    } else if options::automatic_list_shown(id) {
+                        // Any other credential-field provider that also reads
+                        // local logins keeps its automatic list.
+                        self.render_automatic_accounts(id)
+                    } else {
+                        None
+                    })
                     .children((id == "claude").then(|| self.render_claude_organization(cx)).flatten())
                     .children(intro.clone().map(note))
                     .children(fields.iter().map(|key| self.render_credential_field(id, key, cx)))
