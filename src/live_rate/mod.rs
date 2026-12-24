@@ -51,6 +51,29 @@ fn period_counters(period: &tm_core::usage::Period) -> Value {
     p
 }
 
+/// `composeLocalOnlySummary(record)` as the live rate reads it: upstream
+/// aggregates the local record (`aggregateDevices([localDevice], 0)`), so
+/// the local device row is present (never stale) next to the aggregate.
+/// Without it a Hub client / host / iCloud setting whose sync is not
+/// running (e.g. client mode with no Hub URL) selects no period at all and
+/// every rate surface stays empty.
+fn local_only_stats(today: Value, device_id: &str, hostname: Option<String>, clients: &[String]) -> Value {
+    let mut devices = Vec::new();
+    if !device_id.trim().is_empty() {
+        let mut device = json!({
+            "deviceId": device_id,
+            "stale": false,
+            "trackedClients": clients,
+            "periods": { "today": today.clone() },
+        });
+        if let Some(hostname) = hostname {
+            device["hostname"] = json!(hostname);
+        }
+        devices.push(device);
+    }
+    json!({ "periods": { "today": today }, "devices": devices })
+}
+
 /// Only the fields the live rate reads from a synced device row.
 fn device_counters(device: &Value) -> Value {
     let mut d = serde_json::Map::new();
@@ -131,7 +154,9 @@ impl TokenMonitor {
             let today = stats.pointer("/periods/today").map(today_counters).unwrap_or(Value::Null);
             Some(json!({ "periods": { "today": today }, "devices": devices }))
         } else {
-            Some(json!({ "periods": { "today": period_counters(&self.summary.today) }, "devices": [] }))
+            let today = period_counters(&self.summary.today);
+            let hostname = crate::views::devices::local_device().map(|d| d.hostname.clone());
+            Some(local_only_stats(today, &device_id, hostname, &self.settings.collect.clients))
         };
         let mut stats = stats;
         if let Some(stats) = stats.as_mut().filter(|_| demo) {
@@ -512,6 +537,39 @@ pub fn describe(sample: Option<&Sample>, burn: bool) -> Details {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Client mode with no Hub running (no URL) still reads the local
+    /// collection, as upstream's `composeLocalOnlySummary` device row does.
+    #[::core::prelude::v1::test]
+    fn local_only_stats_feed_shared_modes() {
+        let today =
+            |out: i64, ms: i64| json!({ "timedTokens": out * 10, "timedOutputTokens": out, "timedDurationMs": ms });
+        let clients = vec!["claude".to_string()];
+        for hub_mode in ["local", "client", "host", "icloud"] {
+            let mut d = DesktopLiveRates::default();
+            let project = |d: &mut DesktopLiveRates, stats: &Value, now: i64| {
+                d.project(
+                    &Projection {
+                        stats: Some(stats),
+                        device_id: "me",
+                        hub_mode,
+                        source: "s",
+                        aliases: "",
+                        accounting: true,
+                        desktop: Demand::History,
+                        device_only: false,
+                        dashboard_enabled: true,
+                    },
+                    now,
+                )
+            };
+            project(&mut d, &local_only_stats(today(100, 1000), "me", Some("mac".into()), &clients), 1000);
+            let r = project(&mut d, &local_only_stats(today(140, 2000), "me", None, &clients), 2000);
+            assert_eq!(r.desktop.sample.as_ref().map(|s| s.speed), Some(40.0), "{hub_mode}");
+            assert_eq!(r.dashboard.all.sample.as_ref().map(|s| s.burn), Some(24000.0), "{hub_mode}");
+            assert!(r.dashboard.devices["me"].sample.is_some(), "{hub_mode}");
+        }
+    }
 
     #[::core::prelude::v1::test]
     fn display_scopes_follow_sync_mode() {
