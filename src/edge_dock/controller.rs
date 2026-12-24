@@ -6,6 +6,7 @@
 //! opacity and pointer pass-through of the three surfaces (peek, rail, card).
 
 use super::geometry::{self as g, CellKind, Effect, Intent, IntentInput, Metrics, Placement, Point, Rect, Side};
+use super::motion::{self, CardMotion, Easing, Transition};
 use super::native::Display;
 use super::settings::EdgeDockSettings;
 
@@ -16,6 +17,9 @@ pub const FRAME_MS: u64 = 16;
 /// `RAIL_MORPH_MS`, `RAIL_UNFURL_MS`
 const RAIL_MORPH_MS: f64 = 160.0;
 const RAIL_UNFURL_MS: f64 = 600.0;
+/// `.edge-dock-ring-fill` `filter 180ms ease`, `.edge-dock-stat-value`
+/// `color 180ms ease, text-shadow 180ms ease` (`dock.css`).
+const FOCUS_MS: f64 = 180.0;
 /// Pointer travel (DIPs) that turns a rail press into a drag.
 const DRAG_SLOP: f64 = 4.0;
 /// `REFRESH_RESULT_HOLD_MS` / `REFRESH_FADE_OUT_MS`
@@ -60,8 +64,9 @@ impl Fade {
         if self.duration <= 0.0 {
             return self.to;
         }
+        // `from + (to - from) * (1 - (1 - t)^3)`, like every card window fade.
         let t = ((now - self.start) / self.duration).clamp(0.0, 1.0);
-        self.from + (self.to - self.from) * t
+        self.from + (self.to - self.from) * motion::ease_out_cubic(t)
     }
     fn done(&self, now: f64) -> bool {
         now - self.start >= self.duration
@@ -123,8 +128,9 @@ pub struct RailPaint {
     pub body_length: f64,
     /// 0 attached … 1 floating capsule (`railMorphProgress`).
     pub floating_progress: f64,
-    pub hovered_cell: Option<usize>,
     pub open_cell: Option<usize>,
+    /// Each cell's focus cue, 0…1 (`.is-focused`'s 180ms `ease` transitions).
+    pub focus: Vec<f64>,
     pub dragging: bool,
 }
 
@@ -150,6 +156,13 @@ pub struct DockController {
     bubble_visible: bool,
     /// The card's content height in page units (`bubbleHeight`).
     bubble_height: f64,
+    /// The card's painted frame at rest (`bubbleFrame`) and its spring.
+    bubble_frame: Option<g::BubbleBounds>,
+    bubble_motion: Option<CardMotion>,
+    /// A card switch asked the next placement to animate (`placeBubble({ animate })`).
+    bubble_animate: bool,
+    /// The focus cue per cell (`focusCellId`, eased in and out).
+    focus: Vec<Transition>,
     peek_near: bool,
     handle_growth: f64,
     handle_fade: Option<Fade>,
@@ -195,6 +208,10 @@ impl DockController {
             bubble_cell: None,
             bubble_visible: false,
             bubble_height: 0.0,
+            bubble_frame: None,
+            bubble_motion: None,
+            bubble_animate: false,
+            focus: Vec::new(),
             peek_near: false,
             handle_growth: 0.0,
             handle_fade: None,
@@ -511,8 +528,12 @@ impl DockController {
     fn show_bubble(&mut self, cell: usize, now: f64) {
         if !self.bubble_visible {
             self.set_visible(Surface::Bubble, false, 0.0, now);
+        } else if self.bubble_cell != Some(cell) {
+            // Card switches animate (`placeBubble({ animate: switched })`).
+            self.bubble_animate = true;
         }
         self.bubble_cell = Some(cell);
+        self.sync_focus(now);
         // GPUI paints synchronously, so the card shows once it has a height.
         if self.bubble_height > 0.0 {
             self.bubble_visible = true;
@@ -522,6 +543,10 @@ impl DockController {
 
     fn hide_bubble(&mut self, now: f64) {
         self.bubble_cell = None;
+        self.sync_focus(now);
+        // `cancelBubbleMotion`
+        self.bubble_motion = None;
+        self.bubble_animate = false;
         if self.bubble_visible {
             self.bubble_visible = false;
             self.set_visible(Surface::Bubble, false, FADE_OUT_MS, now);
@@ -774,6 +799,7 @@ impl DockController {
         if self.rail_motion.is_some_and(|m| now - m.started >= RAIL_MORPH_MS) {
             self.rail_motion = None;
         }
+        self.sync_bubble(now);
     }
 
     /// Whether anything is mid-motion (the window layer polls at frame rate).
@@ -781,7 +807,90 @@ impl DockController {
         self.handle_fade.is_some()
             || self.rail_unfurl.is_some()
             || self.rail_motion.is_some()
+            || self.bubble_motion.is_some()
             || self.fades.iter().any(|f| !f.done(now))
+            || self.focus.iter().any(|f| !f.done(now))
+    }
+
+    /// `.is-focused` follows `focusCellId` (the open card's cell): the ring's
+    /// glow (`filter 180ms ease`) and the readout's accent (`color,
+    /// text-shadow 180ms ease`) ease in and out instead of switching.
+    fn sync_focus(&mut self, now: f64) {
+        let count = self.cells.len().max(self.bubble_cell.map_or(0, |c| c + 1));
+        self.focus.resize(count, Transition::resting(0.0, FOCUS_MS, Easing::Ease));
+        for (i, t) in self.focus.iter_mut().enumerate() {
+            t.retarget(if self.bubble_cell == Some(i) { 1.0 } else { 0.0 }, now, self.reduced_motion);
+        }
+    }
+
+    /// Whether any cell's focus cue is still easing.
+    pub fn focus_animating(&self, now: f64) -> bool {
+        self.focus.iter().any(|f| !f.done(now))
+    }
+
+    /// Cell `index`'s focus cue at `now`, 0…1.
+    pub fn focus_progress(&self, index: usize, now: f64) -> f64 {
+        self.focus.get(index).map_or(0.0, |t| t.at(now))
+    }
+
+    /// Ask the next card placement to animate (a history section unfolding
+    /// or folding: `wasExpanded !== expanded`).
+    pub fn animate_next_placement(&mut self) {
+        if self.bubble_visible {
+            self.bubble_animate = true;
+        }
+    }
+
+    /// `placeBubble`: follow the card's target. Card switches spring from the
+    /// painted frame; a target that moves mid-spring retargets from the frame
+    /// on screen with its velocity, never from the old destination. Live
+    /// size updates at rest are placed directly.
+    pub fn sync_bubble(&mut self, now: f64) {
+        let target = if self.bubble_visible { self.layout().and_then(|l| l.bubble) } else { None };
+        let Some(target) = target else {
+            self.bubble_motion = None;
+            self.bubble_animate = false;
+            if let Some(b) = self.layout().and_then(|l| l.bubble) {
+                self.bubble_frame = Some(b);
+            }
+            return;
+        };
+        let to = card_keys(&target);
+        let animate = std::mem::take(&mut self.bubble_animate);
+        if let Some(m) = self.bubble_motion
+            && m.to == to
+        {
+            if m.done(now) || self.reduced_motion {
+                self.bubble_motion = None;
+                self.bubble_frame = Some(target);
+            }
+            return;
+        }
+        let (from, velocity) = match self.bubble_motion {
+            Some(m) => m.sample(now),
+            None => (self.bubble_frame.as_ref().map_or(to, card_keys), [0.0; 5]),
+        };
+        let moving = (animate || self.bubble_motion.is_some()) && !self.reduced_motion && from != to;
+        self.bubble_motion = moving.then_some(CardMotion { from, to, initial_velocity: velocity, started: now });
+        if !moving {
+            self.bubble_frame = Some(target);
+        }
+    }
+
+    /// The card's frame on screen at `now` (the spring's sample mid-motion).
+    pub fn bubble_paint(&self, now: f64) -> Option<g::BubbleBounds> {
+        match self.bubble_motion {
+            Some(m) => {
+                let (k, _) = m.sample(now);
+                Some(g::BubbleBounds { rect: Rect::new(k[0], k[1], k[2], k[3]), tail_y: k[4] })
+            }
+            None => self.bubble_frame.or_else(|| self.layout().and_then(|l| l.bubble)),
+        }
+    }
+
+    /// Whether the card is springing (the page paints every display frame).
+    pub fn bubble_moving(&self) -> bool {
+        self.bubble_motion.is_some()
     }
 
     /// `edgeDockPollDelay`
@@ -811,8 +920,8 @@ impl DockController {
             height: l.rail.rect.height,
             body_length: self.rail_body_length(l.rail.rect.height, now),
             floating_progress: self.rail_morph_progress(now),
+            focus: (0..l.rail.cells.tops.len()).map(|i| self.focus_progress(i, now)).collect(),
             cells: l.rail.cells,
-            hovered_cell: self.hovered_cell.filter(|_| self.pointer_on_rail),
             open_cell: self.bubble_cell,
             dragging: self.drag.is_some(),
         })
@@ -826,6 +935,11 @@ impl DockController {
         self.bubble_cell
     }
 
+    /// Whether the card window is showing (`bubbleVisible`).
+    pub fn bubble_shown(&self) -> bool {
+        self.bubble_visible
+    }
+
     /// Every surface's bounds, opacity and pointer state at `now`.
     pub fn frame(&self, now: f64) -> Option<[SurfaceFrame; 3]> {
         let l = self.layout()?;
@@ -835,7 +949,10 @@ impl DockController {
             rail.x = g::js_round(m.from_x + (rail.x - m.from_x) * (1.0 - (1.0 - t).powi(3)));
         }
         let opacity = |s: Surface| self.fades[s as usize].at(now);
-        let bubble = l.bubble.map(|b| b.rect).unwrap_or(Rect::new(rail.x, rail.y, 1.0, 1.0));
+        let bubble = match self.bubble_paint(now) {
+            Some(b) if l.bubble.is_some() => b.rect,
+            _ => l.bubble.map(|b| b.rect).unwrap_or(Rect::new(rail.x, rail.y, 1.0, 1.0)),
+        };
         let (peek, peek_pointer) = match self.peek_mode {
             PeekMode::Handle => (l.peek, self.fades[0].to > 0.0 && !self.intent.revealed),
             PeekMode::Refresh => (l.refresh, self.refresh_visible),
@@ -852,6 +969,10 @@ impl DockController {
         let l = self.layout()?;
         Some((l.side, l.peek, l.handle))
     }
+}
+
+fn card_keys(b: &g::BubbleBounds) -> motion::CardKeys {
+    [b.rect.x, b.rect.y, b.rect.width, b.rect.height, b.tail_y]
 }
 
 /// `screen.getDisplayNearestPoint`
@@ -922,6 +1043,49 @@ mod tests {
         let [_, rail, bubble] = d.frame(100.0).unwrap();
         assert_eq!(bubble.opacity, 1.0);
         assert_eq!(bubble.bounds.right() + m.bubble_gap, rail.bounds.x);
+    }
+
+    #[::core::prelude::v1::test]
+    fn card_switch_springs_retargets_mid_flight_and_focus_eases() {
+        let mut d = dock("always");
+        d.reduced_motion = false;
+        d.click_cell(0, 0.0);
+        d.set_bubble_height(200.0, 0.0);
+        d.sync_bubble(0.0);
+        // Opening places the card directly (only a visible card springs).
+        assert!(!d.bubble_moving());
+        let first = d.bubble_paint(0.0).unwrap();
+        // The focus cue eases in over 180ms `ease`.
+        let half = d.focus_progress(0, 90.0);
+        assert!(half > 0.5 && half < 1.0);
+        assert_eq!(d.focus_progress(0, 180.0), 1.0);
+        // A switch springs from the painted frame toward the new cell.
+        d.click_cell(2, 1000.0);
+        d.sync_bubble(1000.0);
+        assert!(d.bubble_moving());
+        let target = d.layout().unwrap().bubble.unwrap();
+        assert_eq!(d.bubble_paint(1000.0).unwrap(), first);
+        let mid = d.bubble_paint(1080.0).unwrap();
+        assert!(mid.rect.y > first.rect.y && mid.rect.y < target.rect.y);
+        // The old cell fades out while the new one fades in.
+        assert!(d.focus_progress(0, 1090.0) < 1.0 && d.focus_progress(2, 1090.0) > 0.0);
+        // A rapid move back retargets from the frame on screen: no jump.
+        d.click_cell(0, 1080.0);
+        d.sync_bubble(1080.0);
+        assert_eq!(d.bubble_paint(1080.0).unwrap(), mid);
+        // Momentum carries it on briefly before it turns back.
+        assert!(d.bubble_paint(1090.0).unwrap().rect.y >= mid.rect.y);
+        d.sync_bubble(1080.0 + motion::CARD_MOVE_MS);
+        assert!(!d.bubble_moving());
+        assert_eq!(d.bubble_paint(2000.0).unwrap(), first);
+        assert_eq!(d.frame(2000.0).unwrap()[2].bounds, first.rect);
+        // Reduced motion: switches land at once.
+        d.reduced_motion = true;
+        d.click_cell(2, 3000.0);
+        d.sync_bubble(3000.0);
+        assert!(!d.bubble_moving());
+        assert_eq!(d.bubble_paint(3000.0).unwrap(), target);
+        assert_eq!(d.focus_progress(2, 3000.0), 1.0);
     }
 
     #[::core::prelude::v1::test]

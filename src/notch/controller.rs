@@ -1010,6 +1010,58 @@ mod tests {
         assert_eq!(c.frame().unwrap().progress, 0.0);
     }
 
+    // controller.js animateShell: an interrupted motion hands its vertical
+    // speed to the new spring, so a reversal bends the path instead of
+    // restarting from rest.
+    #[::core::prelude::v1::test]
+    fn reversal_hands_over_the_vertical_speed() {
+        let height = |c: &NotchController| c.frame().map(|f| f.body_height + f.header_height).unwrap();
+        let mut c = controller("peek");
+        let center = Point { x: 735.5, y: 5.0 };
+        c.poll(center, Some(false), 0.0);
+        c.press(center, 0.0);
+        c.advance(80.0);
+        let mid = height(&c);
+        c.set_expanded(false, 80.0);
+        assert_eq!(height(&c), mid, "the close spring starts at the visible height");
+        // Still rising when interrupted, the shell keeps growing for a moment.
+        c.advance(88.0);
+        assert!(height(&c) > mid, "{} > {mid}", height(&c));
+        let t = settle(&mut c, 88.0);
+        assert_eq!(c.frame().unwrap().progress, 0.0);
+        assert!(t < 88.0 + 3000.0 + 16.0);
+        // A spring that settled hands over nothing: reopening starts from rest.
+        let rest = height(&c);
+        c.set_expanded(true, t);
+        c.advance(t + 1.0);
+        assert!((height(&c) - rest).abs() < 1.0, "from rest, the first millisecond barely moves");
+    }
+
+    // Frames sampled at any display rate land on the same spring curve.
+    #[::core::prelude::v1::test]
+    fn frames_follow_the_spring_at_any_rate() {
+        // 120 Hz and 60 Hz frames, read every 50ms.
+        let sample = |per_50ms: u32| {
+            let mut c = controller("peek");
+            c.set_expanded(true, 0.0);
+            let mut out = Vec::new();
+            for i in 1..=8 * per_50ms {
+                c.advance(f64::from(i) * 50.0 / f64::from(per_50ms));
+                if i % per_50ms == 0 {
+                    out.push(c.frame().unwrap().progress);
+                }
+            }
+            out
+        };
+        let (a, b) = (sample(6), sample(3));
+        assert_eq!(a.len(), 8);
+        for (x, y) in a.iter().zip(&b) {
+            assert!((x - y).abs() < 1e-9);
+        }
+        // Open overshoots past 1 before settling, as upstream's spring does.
+        assert!(a.iter().cloned().fold(0.0, f64::max) > 1.0);
+    }
+
     #[::core::prelude::v1::test]
     fn full_screen_hides_the_summary_and_closes() {
         let mut c = controller("peek");

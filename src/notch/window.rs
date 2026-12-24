@@ -477,6 +477,25 @@ impl NotchState {
         self.ctrl.poll_delay_ms()
     }
 
+    /// `topNotch:frame` → `advanceMotion(elapsed)`: one spring step per
+    /// display frame, run just before the frame draws (the page's
+    /// `requestAnimationFrame` with one frame in flight).
+    pub fn advance_frame(&mut self, cx: &mut Context<Self>) {
+        if !self.ctrl.moving() {
+            return;
+        }
+        let now = self.now();
+        self.ctrl.advance(now);
+        self.apply();
+        self.paint_blur();
+        self.sync_native_wave();
+        let paint = (self.ctrl.frame().cloned(), self.ctrl.expanded(), self.ctrl.summary_visible());
+        if self.painted.as_ref() != Some(&paint) {
+            self.painted = Some(paint);
+            cx.notify();
+        }
+    }
+
     /// `syncNativeWave`: only at rest, with the measured summary showing.
     fn native_wave_allowed(&self) -> bool {
         self.native_wave.is_some()
@@ -833,6 +852,10 @@ fn open_window(state: Entity<NotchState>, cx: &mut Context<NotchState>) {
         is_minimizable: false,
         window_background: WindowBackgroundAppearance::Transparent,
         app_id: Some("com.javis603.token-monitor".into()),
+        // The panel never becomes key, so GPUI's default inactive cap (~30
+        // fps) would hold every spring frame; upstream's page runs at the
+        // display rate (`requestAnimationFrame`).
+        inactive_frame_interval: None,
         ..Default::default()
     };
     let view_state = state.clone();

@@ -170,8 +170,38 @@ fn running_marks(cell: &DockCell, s: f32) -> Div {
         })
 }
 
-/// `ringNode`: a 42px ring (track + remaining arc) with the brand mark.
-fn ring(cell: &DockCell, s: f32, show_running: bool) -> AnyElement {
+/// Linear sRGB mix, like a CSS `color` transition between opaque colours.
+fn mix(a: Rgba, b: Rgba, t: f32) -> Rgba {
+    let l = |x: f32, y: f32| x + (y - x) * t;
+    Rgba { r: l(a.r, b.r), g: l(a.g, b.g), b: l(a.b, b.b), a: l(a.a, b.a) }
+}
+
+/// `filter: drop-shadow(0 0 3px var(--mark-glow-color))` on the ring's fill
+/// (`styles.css` `.edge-dock-cell.is-focused .edge-dock-ring-fill`, the colour
+/// at 0.55 alpha): a 3px blur approximated by wider, fainter strokes behind
+/// the arc, scaled by the focus transition `glow` (0…1).
+fn paint_arc_glow(
+    window: &mut Window,
+    center: gpui_kit::Point<Pixels>,
+    r: f32,
+    share: f32,
+    s: f32,
+    color: Rgba,
+    glow: f32,
+) {
+    if glow <= 0.0 {
+        return;
+    }
+    // Outer → inner, so the strongest layer hugs the stroke.
+    for (spread, a) in [(6.0, 0.03), (4.0, 0.05), (2.0, 0.08)] {
+        let alpha = color.a * a * glow;
+        paint_arc(window, center, r, share, (4. + spread) * s, Rgba { a: alpha, ..color });
+    }
+}
+
+/// `ringNode`: a 42px ring (track + remaining arc) with the brand mark;
+/// `glow` is the focus cue's progress (0…1).
+fn ring(cell: &DockCell, s: f32, show_running: bool, glow: f32) -> AnyElement {
     let color = crate::views::limits::provider_color(&cell.provider);
     let share = cell.remaining.unwrap_or(0.0) as f32 / 100.0;
     let dim = cell.dim;
@@ -192,6 +222,7 @@ fn ring(cell: &DockCell, s: f32, show_running: bool) -> AnyElement {
                     let r = RING_RADIUS * s;
                     paint_arc(window, center, r, 1.0, 4. * s, theme::alpha(overlay, 0.12));
                     let fill = if dim { Rgba { a: color.a * 0.35, ..color } } else { color };
+                    paint_arc_glow(window, center, r, share, s, fill, glow);
                     paint_arc(window, center, r, share, 4. * s, fill);
                     // `.edge-dock-ring-spinner`: work in flight, inside the quota ring.
                     if running {
@@ -204,6 +235,36 @@ fn ring(cell: &DockCell, s: f32, show_running: bool) -> AnyElement {
         )
         .child(brand_mark(&cell.provider, 17. * s))
         .into_any_element()
+}
+
+/// `.edge-dock-stat-value`; focused it eases to the accent with a soft
+/// accent halo (`color: var(--accent); text-shadow: 0 0 6px
+/// rgba(accent, 0.25)`, both `180ms ease`). The halo's 6px blur is drawn as
+/// faint copies around the figure.
+fn stat_value(cell: &DockCell, s: f32, glow: f32) -> Div {
+    let base = if cell.dim { theme::muted() } else { theme::text() };
+    let accent = theme::accent();
+    let text = |color: Rgba| {
+        div()
+            .max_w(px(56. * s))
+            .text_size(px(12. * s))
+            .font_weight(FontWeight(650.))
+            .line_height(px(12. * s))
+            .text_color(color)
+            .whitespace_nowrap()
+            .overflow_hidden()
+            .child(cell.value.clone())
+    };
+    let mut el = div().relative().flex().justify_center();
+    if glow > 0.0 {
+        let halo = Rgba { a: 0.25 * 0.16 * glow, ..accent };
+        for (dx, dy) in [(-2., 0.), (2., 0.), (0., -2.), (0., 2.), (-1.4, -1.4), (1.4, -1.4), (-1.4, 1.4), (1.4, 1.4)] {
+            el = el.child(
+                div().absolute().top(px(dy * s)).left(px(dx * s)).size_full().flex().justify_center().child(text(halo)),
+            );
+        }
+    }
+    el.child(text(mix(base, accent, glow)))
 }
 
 impl SurfaceView {
@@ -244,7 +305,6 @@ impl SurfaceView {
         // Cells fade in with the grown body (`railBody`).
         let inset = m.shoulder.min(body / 2.0);
         let (body_top, body_bottom) = (dy + inset, dy + body - inset);
-        let overlay = theme::overlay_rgb();
         let dock = self.dock.clone();
         let mut root = div()
             .id("edge-dock-rail")
@@ -269,14 +329,16 @@ impl SurfaceView {
             let top = paint.cells.tops[i];
             let h = paint.cells.heights[i];
             let visible = top + h / 2.0 >= body_top && top + h / 2.0 <= body_bottom;
-            let active = paint.open_cell == Some(i) || paint.hovered_cell == Some(i);
+            // `.is-focused` (the open card's cell): no selection box, the mark
+            // itself glows / the readout takes the accent, eased over 180ms.
+            let glow = paint.focus.get(i).copied().unwrap_or(0.0) as f32;
             let content = match cell.kind {
                 CellKind::Provider => div()
                     .flex()
                     .flex_col()
                     .items_center()
                     .gap(px(7. * s))
-                    .child(ring(cell, s, running_indicator))
+                    .child(ring(cell, s, running_indicator, glow))
                     .child(
                         div()
                             .text_size(px(12. * s))
@@ -302,17 +364,7 @@ impl SurfaceView {
                             .overflow_hidden()
                             .child(cell.short.clone()),
                     )
-                    .child(
-                        div()
-                            .max_w(px(56. * s))
-                            .text_size(px(12. * s))
-                            .font_weight(FontWeight(650.))
-                            .line_height(px(12. * s))
-                            .text_color(if cell.dim { theme::muted() } else { theme::text() })
-                            .whitespace_nowrap()
-                            .overflow_hidden()
-                            .child(cell.value.clone()),
-                    )
+                    .child(stat_value(cell, s, glow))
                     .when(
                         cell.provider == "sessions" && cell.sub.is_empty() && !cell.running_clients.is_empty(),
                         |el| el.child(running_marks(cell, s)),
@@ -370,7 +422,6 @@ impl SurfaceView {
                     .items_center()
                     .justify_center()
                     .rounded(px(12. * s))
-                    .when(active, |el| el.bg(theme::alpha(overlay, 0.06)))
                     .opacity(if visible { 1.0 } else { 0.0 })
                     .child(content)
                     .on_click(move |_, _, cx| dock.update(cx, |d, cx| d.click_cell(i, cx))),
@@ -425,31 +476,94 @@ impl SurfaceView {
             .into_any_element()
     }
 
-    fn render_bubble(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_bubble(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        // The card springs and crossfades on the display's clock: each frame
+        // places the window on the spring's sample and paints that frame.
+        let (now, moving) = {
+            let dock = self.dock.read(cx);
+            (dock.now(), dock.ctrl.bubble_moving() || dock.card_switch.is_some())
+        };
+        if moving {
+            self.dock.update(cx, |d, _| d.apply(now));
+            window.request_animation_frame();
+        }
         let dock = self.dock.read(cx);
         let Some(layout) = dock.ctrl.layout() else { return div().into_any_element() };
         let Some(cell) = dock.ctrl.bubble_cell().and_then(|i| dock.cells.get(i)).cloned() else {
             return div().into_any_element();
         };
-        let Some(bubble) = layout.bubble else { return div().into_any_element() };
-        let show_used = dock.show_used;
-        let s = dock.ctrl.bubble_scale() as f32;
+        let Some(target) = layout.bubble else { return div().into_any_element() };
+        // The silhouette follows the spring; the content keeps the target's
+        // size and is clipped by the moving outline (`contentBounds` /
+        // `contentTarget`).
+        let frame = dock.ctrl.bubble_paint(now).unwrap_or(target);
         let bm = super::geometry::scaled_metrics(dock.ctrl.bubble_scale());
         let left = layout.side == Side::Left;
-        let w = bubble.rect.width;
-        let cmds = shapes::bubble_commands(
-            w,
-            bubble.rect.height,
-            left,
-            bm.bubble_tail,
-            bubble.tail_y,
-            bm.bubble_neck,
-            bm.bubble_radius,
-        );
-        let (fill, line) = surface_paint(self.shape(&cmds, w, bubble.rect.height, cx));
+        let (fw, fh) = (frame.rect.width, frame.rect.height);
+        let cmds =
+            shapes::bubble_commands(fw, fh, left, bm.bubble_tail, frame.tail_y, bm.bubble_neck, bm.bubble_radius);
+        let (fill, line) = surface_paint(self.shape(&cmds, fw, fh, cx));
         let shape = canvas(|_, _, _| {}, move |b, _, window, _| paint_commands(window, b.origin, &cmds, fill, line))
             .absolute()
-            .size_full();
+            .top_0()
+            .left_0()
+            .w(px(fw as f32))
+            .h(px(fh as f32));
+        let content_w = (target.rect.width - bm.bubble_tail) as f32;
+        let content_h = target.rect.height as f32;
+        let switch = dock.card_switch.clone();
+        let card_scroll = dock.card_scroll.clone();
+        let card = self.card(&cell, true, cx);
+        // `animateCardSwitch`: the outgoing reading, inert, fades out over
+        // the incoming one (160ms `ease-in-out`, no scaling).
+        let (incoming, ghost) = match switch {
+            Some(sw) => {
+                let e = super::motion::card_switch_progress(now - sw.started) as f32;
+                let ghost = div()
+                    .id("edge-dock-card-ghost")
+                    .absolute()
+                    .top_0()
+                    .when(left, |el| el.left(px(bm.bubble_tail as f32)))
+                    .when(!left, |el| el.left_0())
+                    .w(px(content_w))
+                    .h(px(content_h))
+                    .overflow_hidden()
+                    .opacity(1.0 - e)
+                    .child(div().absolute().left_0().w_full().top(sw.scroll.y).child(self.card(&sw.ghost, false, cx)));
+                (e, Some(ghost))
+            }
+            None => (1.0, None),
+        };
+        // A card taller than the work area scrolls (`overflow-y: auto`).
+        let scroller = div()
+            .id("edge-dock-card-scroll")
+            .absolute()
+            .top_0()
+            .when(left, |el| el.left(px(bm.bubble_tail as f32)))
+            .when(!left, |el| el.left_0())
+            .w(px(content_w))
+            .h(px(content_h))
+            .overflow_y_scroll()
+            .track_scroll(&card_scroll)
+            .opacity(incoming)
+            .child(card);
+        div()
+            .id("edge-dock-card")
+            .relative()
+            .size_full()
+            .overflow_hidden()
+            .child(shape)
+            .child(scroller)
+            .children(ghost)
+            .into_any_element()
+    }
+
+    /// `statCard` / `providerCard`: one card's reading. `live` is the card on
+    /// screen (interactive, measured); otherwise an inert outgoing copy.
+    fn card(&self, cell: &DockCell, live: bool, cx: &mut Context<Self>) -> Div {
+        let dock = self.dock.read(cx);
+        let show_used = dock.show_used;
+        let s = dock.ctrl.bubble_scale() as f32;
         let mut card = div()
             .relative()
             .w_full()
@@ -462,9 +576,10 @@ impl SurfaceView {
             .text_size(px(12. * s))
             .text_color(theme::text())
             // `statCard`: the live-rate card brings its own header.
-            .when(!matches!(cell.body, CardBody::LiveRate { .. }), |el| el.child(card_head(&cell, s)));
-        let history = dock.history.clone();
-        let mode = dock.ctrl.settings.history_open_mode.clone();
+            .when(!matches!(cell.body, CardBody::LiveRate { .. }), |el| el.child(card_head(cell, s)));
+        // The outgoing copy is inert: no unfolded history, no hover or clicks.
+        let history = dock.history.clone().filter(|_| live);
+        let mode = if live { dock.ctrl.settings.history_open_mode.clone() } else { "off".into() };
         card = match &cell.body {
             CardBody::Provider => {
                 for (i, account) in cell.accounts.iter().enumerate() {
@@ -505,14 +620,14 @@ impl SurfaceView {
                     card = card.child(row);
                 }
                 if !cell.sessions.is_empty() {
-                    card = card.child(sessions_block(&cell, s));
+                    card = card.child(sessions_block(cell, s));
                 }
                 if !cell.usage.is_empty() {
                     card = card.child(usage_tiles(&cell.usage, s));
                 }
                 card
             }
-            CardBody::Sessions => card.child(sessions_block(&cell, s)),
+            CardBody::Sessions => card.child(sessions_block(cell, s)),
             CardBody::Usage { total, cost, rows } => card
                 .child(
                     div()
@@ -539,7 +654,11 @@ impl SurfaceView {
                     history,
                     now,
                     s,
-                    move |_, cx| toggle.update(cx, |d, cx| d.toggle_rate_mode(cx)),
+                    move |_, cx| {
+                        if live {
+                            toggle.update(cx, |d, cx| d.toggle_rate_mode(cx))
+                        }
+                    },
                 ))
             }
             CardBody::CacheHit { rate, detail } => card
@@ -549,6 +668,9 @@ impl SurfaceView {
                     div().text_size(px(11. * s)).text_color(theme::muted()).child(t("edgeDock.cacheHit.description")),
                 ),
         };
+        if !live {
+            return card;
+        }
         // `edgeDock:bubbleSize`: report the laid-out content height (page
         // units) so the window fits the card, as the page's ResizeObserver does.
         let entity = self.dock.clone();
@@ -564,19 +686,7 @@ impl SurfaceView {
         )
         .absolute()
         .size_full();
-        card = card.child(marker);
-        // A card taller than the work area scrolls (`overflow-y: auto`).
-        let scroller = div()
-            .id("edge-dock-card-scroll")
-            .absolute()
-            .top_0()
-            .bottom_0()
-            .when(left, |el| el.left(px(bm.bubble_tail as f32)))
-            .when(!left, |el| el.left_0())
-            .w(px((w - bm.bubble_tail) as f32))
-            .overflow_y_scroll()
-            .child(card);
-        div().id("edge-dock-card").relative().size_full().child(shape).child(scroller).into_any_element()
+        card.child(marker)
     }
 }
 
@@ -595,6 +705,10 @@ impl Render for SurfaceView {
             Surface::Rail => {
                 let dock = self.dock.read(cx);
                 let now = dock.now();
+                // The focus cue eases on the display's clock, not the poll's.
+                if dock.ctrl.focus_animating(now) {
+                    window.request_animation_frame();
+                }
                 let warn = dock.ctrl.settings.warn_colors;
                 let running = dock.ctrl.settings.running_indicator_enabled;
                 let cells = dock.cells.clone();
@@ -603,7 +717,7 @@ impl Render for SurfaceView {
                     None => div().into_any_element(),
                 }
             }
-            Surface::Bubble => self.render_bubble(cx),
+            Surface::Bubble => self.render_bubble(window, cx),
         }
     }
 }

@@ -231,6 +231,31 @@ fn springs_settle() {
     assert!((1..200).all(|i| spring_state(i as f64 / 200.0, springs::CLOSE, 0.0).0 <= 1.0 + 1e-9));
 }
 
+// Reference values from upstream `springState` / `springDuration` (node).
+#[::core::prelude::v1::test]
+fn springs_match_upstream_values() {
+    let durations = [
+        (springs::OPEN, 742.0, 717.0),
+        (springs::CLOSE, 625.0, 600.0),
+        (springs::PEEK, 533.0, 525.0),
+        (springs::UNPEEK, 442.0, 433.0),
+    ];
+    for (spec, rest, moving) in durations {
+        assert_eq!(spring_duration(spec, 0.0), rest);
+        assert_eq!(spring_duration(spec, 4.0), moving);
+    }
+    for (t, value, velocity) in [
+        (0.1, 0.5118225575006301, 6.65790367149144),
+        (0.2, 0.9890565247116366, 2.563803739772002),
+        (0.3, 1.0822139773532704, -0.19146940134028642),
+    ] {
+        let (v, r) = spring_state(t, springs::OPEN, 0.0);
+        assert!((v - value).abs() < 1e-12 && (r - velocity).abs() < 1e-12);
+    }
+    let (v, r) = spring_state(0.1, springs::CLOSE, 3.0);
+    assert!((v - 0.5080413304961385).abs() < 1e-12 && (r - 4.6803503097633685).abs() < 1e-12);
+}
+
 #[::core::prelude::v1::test]
 fn blur_bounds_clamp_to_the_display() {
     let b =

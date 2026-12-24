@@ -11,10 +11,11 @@ use std::time::{Duration, Instant};
 use gpui_kit::*;
 
 use super::cells::{CellInputs, DockCell, build_cells};
-use super::controller::{DockController, Dropped, Haptic, RailPaint, Surface};
-use super::geometry::{Point as DockPoint, Rect};
+use super::controller::{DockController, Dropped, FRAME_MS, Haptic, RailPaint, Surface};
+use super::geometry::{BubbleBounds, Point as DockPoint, Rect};
 use super::history::{HOVER_MS, InlineHistory};
 use super::material::DockGlass;
+use super::motion;
 use super::native::{self, Display, NativeWindow};
 use super::settings::{EdgeDockSettings, can_use_edge_dock};
 use crate::app::TokenMonitor;
@@ -279,6 +280,19 @@ fn handle_event(monitor: &WeakEntity<TokenMonitor>, event: DockEvent, cx: &mut A
         .ok();
 }
 
+/// What the pages last painted, to repaint only on change.
+type LastPaint = (Option<RailPaint>, Option<usize>, Option<Rect>, Option<BubbleBounds>, bool);
+
+/// A card switch in flight (`createCardSwitch`): the previous reading is
+/// kept as an inert copy fading out over the incoming one.
+#[derive(Clone)]
+pub struct CardSwitch {
+    pub ghost: DockCell,
+    pub started: f64,
+    /// The outgoing card's scroll offset when it was captured.
+    pub scroll: gpui_kit::Point<Pixels>,
+}
+
 /// One display's dock: its controller, windows and poll.
 pub struct DockState {
     pub ctrl: DockController,
@@ -305,7 +319,14 @@ pub struct DockState {
     windows: Vec<AnyWindowHandle>,
     natives: [Option<NativeWindow>; 3],
     applied: [Option<(Rect, f64, bool)>; 3],
-    last_paint: Option<(Option<RailPaint>, Option<usize>, Option<Rect>)>,
+    last_paint: Option<LastPaint>,
+    /// The card being crossfaded out after a switch (`cardSwitch.js`).
+    pub card_switch: Option<CardSwitch>,
+    /// The card last placed and whether its history was unfolded
+    /// (`bubblePlaced`), to animate an unfold or fold.
+    placed: Option<(String, bool)>,
+    /// The card's scroll position (kept by the switch's outgoing copy).
+    pub card_scroll: ScrollHandle,
     epoch: Instant,
     displays_read_at: f64,
     on_event: OnEvent,
@@ -350,6 +371,9 @@ impl DockState {
             natives: [None, None, None],
             applied: [None; 3],
             last_paint: None,
+            card_switch: None,
+            placed: None,
+            card_scroll: ScrollHandle::new(),
             epoch: Instant::now(),
             displays_read_at: 0.0,
             on_event,
@@ -413,6 +437,7 @@ impl DockState {
             self.ctrl.reduced_motion = crate::theme::reduce_motion();
         }
         let open_before = self.ctrl.bubble_cell();
+        let shown_before = self.ctrl.bubble_shown();
         let (cursor, button) = scripted_pointer().unwrap_or_else(|| (native::cursor(), native::primary_button_down()));
         self.ctrl.poll(cursor, button, now);
         // `refreshFullScreen`: polled while the mode depends on it.
@@ -438,6 +463,10 @@ impl DockState {
         }
         if open_before != self.ctrl.bubble_cell() {
             self.prune_history();
+            self.note_card_switch(open_before, shown_before, now);
+        }
+        if self.card_switch.as_ref().is_some_and(|c| now - c.started >= motion::CARD_SWITCH_MS) {
+            self.card_switch = None;
         }
         if let Some(cell) = self.ctrl.bubble_cell()
             && open_before != Some(cell)
@@ -446,17 +475,45 @@ impl DockState {
             self.ctrl.set_bubble_height(c.card_height(), now);
         }
         self.apply(now);
-        let paint = (self.ctrl.rail_paint(now), self.ctrl.bubble_cell(), self.ctrl.handle_paint().map(|h| h.2));
+        let paint = (
+            self.ctrl.rail_paint(now),
+            self.ctrl.bubble_cell(),
+            self.ctrl.handle_paint().map(|h| h.2),
+            self.ctrl.bubble_paint(now),
+            self.card_switch.is_some(),
+        );
         if self.last_paint.as_ref() != Some(&paint) {
             self.last_paint = Some(paint);
             cx.notify();
         }
-        self.ctrl.poll_delay_ms(now)
+        let delay = self.ctrl.poll_delay_ms(now);
+        if self.card_switch.is_some() { delay.min(FRAME_MS) } else { delay }
+    }
+
+    /// `captureCardSwitch`: a switch between two cards while one is showing
+    /// crossfades them; a new opening, reduced motion, or a switch while one
+    /// is still fading (a rapid selection takes over at once) does not.
+    fn note_card_switch(&mut self, before: Option<usize>, was_shown: bool, now: f64) {
+        let after = self.ctrl.bubble_cell();
+        if before == after {
+            return;
+        }
+        // On Windows the incoming reading replaces the card directly.
+        let allowed = was_shown && after.is_some() && !self.ctrl.reduced_motion && !cfg!(target_os = "windows");
+        let ghost = before.and_then(|i| self.cells.get(i)).cloned();
+        self.card_switch = match ghost {
+            Some(ghost) if allowed && self.card_switch.is_none() => {
+                Some(CardSwitch { ghost, started: now, scroll: self.card_scroll.offset() })
+            }
+            _ => None,
+        };
+        self.card_scroll.set_offset(point(px(0.), px(0.)));
     }
 
     /// Push bounds, opacity and pointer pass-through to the native windows,
     /// on the main queue's next turn (see [`native::on_main_later`]).
-    fn apply(&mut self, now: f64) {
+    pub(super) fn apply(&mut self, now: f64) {
+        self.ctrl.sync_bubble(now);
         let Some(frames) = self.ctrl.frame(now) else { return };
         let mut ops: Vec<NativeOp> = Vec::new();
         for (i, frame) in frames.iter().enumerate() {
@@ -670,6 +727,12 @@ impl DockState {
             return;
         }
         let now = self.now();
+        // `wasExpanded !== expanded`: an unfold or fold of the same card springs.
+        let expanded = self.history.is_some();
+        if self.placed.as_ref().is_some_and(|(id, was)| id == cell_id && *was != expanded) {
+            self.ctrl.animate_next_placement();
+        }
+        self.placed = Some((cell_id.to_string(), expanded));
         self.ctrl.set_bubble_height(height, now);
         self.apply(now);
         cx.notify();
@@ -677,8 +740,10 @@ impl DockState {
 
     pub fn click_cell(&mut self, index: usize, cx: &mut Context<Self>) {
         let now = self.now();
+        let (before, shown) = (self.ctrl.bubble_cell(), self.ctrl.bubble_shown());
         self.ctrl.click_cell(index, now);
         self.prune_history();
+        self.note_card_switch(before, shown, now);
         if let Some(c) = self.cells.get(index) {
             self.ctrl.set_bubble_height(c.card_height(), now);
         }
@@ -745,6 +810,10 @@ fn open_surface(dock: Entity<DockState>, surface: Surface, cx: &mut Context<Dock
         is_minimizable: false,
         window_background: WindowBackgroundAppearance::Transparent,
         app_id: Some("com.javis603.token-monitor".into()),
+        // The dock never becomes key, so GPUI's default inactive cap (~30
+        // fps) would hold the card spring and glow fades; upstream's page
+        // runs at the display rate (`requestAnimationFrame`).
+        inactive_frame_interval: None,
         ..Default::default()
     };
     let view_dock = dock.clone();

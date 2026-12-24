@@ -423,6 +423,12 @@ impl Render for NotchView {
         let expanded = st.ctrl.expanded();
         let summary_visible = st.ctrl.summary_visible();
         let refreshing = st.refreshing(cx);
+        if st.ctrl.moving() {
+            // `startNotchAnimation`: the next spring step lands right before
+            // the next display frame draws, one frame in flight.
+            let state = self.state.clone();
+            window.on_next_frame(move |_, cx| state.update(cx, |s, cx| s.advance_frame(cx)));
+        }
         let view_state = st.view.clone();
         let show_used = st.show_used;
         let attached = layout.geometry.notched && layout.geometry.gap_width > 0.0;
@@ -485,6 +491,7 @@ impl Render for NotchView {
         )
         .absolute()
         .size_full();
+        let shadow = style_black.then(|| shell_shadow(&frame, notched, settings.zoom())).flatten();
         let mut root = div()
             .id("notch-root")
             .relative()
@@ -492,6 +499,7 @@ impl Render for NotchView {
             .overflow_hidden()
             .font_family(theme::ui_font())
             .text_color(ink.text)
+            .children(shadow)
             .child(shell);
         let measured = data.summary.as_ref().filter(|_| summary_visible).map(|s| self.measure(s, &layout, window, cx));
         let reduced = self.state.read(cx).ctrl.settings_reduced_motion();
@@ -882,6 +890,9 @@ fn waiting_badge(count: usize, scale: f32) -> Div {
         .child(count.to_string())
 }
 
+/// `--edge-dock-card-enter-shift` (edgeDock/dock.css).
+const SUMMARY_ENTER_SHIFT: f32 = 3.0;
+
 #[allow(clippy::too_many_arguments)]
 fn render_summary(
     summary: &Summary,
@@ -945,10 +956,13 @@ fn render_summary(
     };
     let right_content = div().flex().items_center().gap(px(6. * scale)).children(right.iter().map(part));
     let opacity = (1.0 - frame.progress.clamp(0.0, 1.0)) as f32;
+    // `.notch-summary { transform: translate3d(0, calc(-1 * var(--notch-progress)
+    // * var(--edge-dock-card-enter-shift)), 0) }` with the 3px shift.
+    let lift = -(frame.progress as f32) * SUMMARY_ENTER_SHIFT;
     div()
         .absolute()
         .left_0()
-        .top_0()
+        .top(px(lift))
         .size_full()
         .opacity(opacity)
         .child(
@@ -978,6 +992,78 @@ fn render_summary(
 
 // ------------------------------------------------------------------ panel
 
+/// `html.notch-black .edge-dock-shape { filter: drop-shadow(0 6.5px 19.5px
+/// rgba(0,0,0,.59 * content-progress)) }` (zoomed). GPUI cannot blur an
+/// arbitrary path, so the shadow is cast by the shell's body box: the
+/// outline's bounds less the attached shoulders, with its corner radius.
+fn shell_shadow(frame: &Frame, notched: bool, zoom: f64) -> Option<Div> {
+    let alpha = 0.59 * frame.progress.clamp(0.0, 1.0);
+    if alpha <= 0.0 {
+        return None;
+    }
+    let (x0, y0, x1, y1) = command_bounds(&frame.commands)?;
+    let inset = if notched { m::OPEN_FLARE * zoom } else { 0.0 };
+    let (w, h) = ((x1 - x0 - 2.0 * inset).max(0.0), (y1 - y0).max(0.0));
+    let r = (m::OPEN_RADIUS * zoom).min(w / 2.0).min(h / 2.0) as f32;
+    let z = zoom as f32;
+    Some(
+        div()
+            .absolute()
+            .left(px((x0 + inset) as f32))
+            .top(px(y0 as f32))
+            .w(px(w as f32))
+            .h(px(h as f32))
+            .rounded_b(px(r))
+            .when(!notched, |el| el.rounded_t(px(r)))
+            .shadow(vec![BoxShadow {
+                color: Hsla { h: 0., s: 0., l: 0., a: alpha as f32 },
+                offset: point(px(0.), px(6.5 * z)),
+                blur_radius: px(19.5 * z),
+                spread_radius: px(0.),
+                inset: false,
+            }]),
+    )
+}
+
+/// The outline's control-point bounds (`minX, minY, maxX, maxY`).
+fn command_bounds(cmds: &[Cmd]) -> Option<(f64, f64, f64, f64)> {
+    let mut b: Option<(f64, f64, f64, f64)> = None;
+    let mut add = |x: f64, y: f64| {
+        let v = b.get_or_insert((x, y, x, y));
+        *v = (v.0.min(x), v.1.min(y), v.2.max(x), v.3.max(y));
+    };
+    for c in cmds {
+        match *c {
+            Cmd::M(x, y) | Cmd::L(x, y) => add(x, y),
+            Cmd::C(a, b1, c1, d, e, f) => {
+                add(a, b1);
+                add(c1, d);
+                add(e, f);
+            }
+            Cmd::Z => {}
+        }
+    }
+    b
+}
+
+/// `--notch-content-opacity`: content shows early while opening and is
+/// gone before the shell settles when closing.
+fn content_opacity(progress: f64) -> f32 {
+    (progress * 1.4 - 0.2).clamp(0.0, 1.0) as f32
+}
+
+/// `--notch-content-scale` (`frame.contentScale`), guarded like the page's
+/// `Number.isFinite` fallback. The scale becomes text sizes here (no
+/// compositor transform), so it is stepped by 1/200: consecutive settling
+/// frames reuse shaped lines and the glyph atlas holds a bounded set of sizes.
+fn content_scale(frame: &Frame) -> f32 {
+    if frame.content_scale.is_finite() && frame.content_scale > 0.0 {
+        ((frame.content_scale * 200.0).round() / 200.0) as f32
+    } else {
+        1.0
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_body(
     data: &NotchData,
@@ -994,12 +1080,18 @@ fn render_body(
     expanded: bool,
     reduced: bool,
 ) -> (AnyElement, bool) {
-    let z = settings.zoom() as f32;
-    let opacity = (frame.progress * 1.4 - 0.2).clamp(0.0, 1.0) as f32;
+    // `.notch-panel { zoom; transform: scale(var(--notch-content-scale)) }`
+    // with `transform-origin: 50% 0`: content is laid out at its open size
+    // and scaled with the shell's width, overshoot included, so it grows
+    // and shrinks inside the outline. GPUI has no element transform, so
+    // the scale folds into the panel's zoom (every length is `z`-based).
+    let s = content_scale(frame);
+    let z = settings.zoom() as f32 * s;
+    let opacity = content_opacity(frame.progress);
     let pad = (m::OPEN_FLARE as f32 * if attached { 1. } else { 0. } + 24.) * z;
-    let band_h = if attached { layout.geometry.height as f32 } else { 34. * z };
-    let gap_w = if attached { layout.geometry.gap_width as f32 } else { 0. };
-    let open_w = layout.open.width as f32;
+    let band_h = if attached { layout.geometry.height as f32 * s } else { 34. * z };
+    let gap_w = if attached { layout.geometry.gap_width as f32 * s } else { 0. };
+    let open_w = layout.open.width as f32 * s;
     let body_h = (frame.header_height + frame.body_height) as f32;
     let entering = view.opened_at.filter(|_| !reduced).map(|at| at.elapsed().as_secs_f32());
     let p = Panel {
@@ -1053,7 +1145,7 @@ fn render_body(
                 .top_0()
                 .left(px((frame.body_width as f32 - open_w) / 2.))
                 .w(px(open_w))
-                .h(px(layout.open.height as f32))
+                .h(px(layout.open.height as f32 * s))
                 .px(px(pad))
                 .flex()
                 .flex_col()
@@ -2437,5 +2529,28 @@ impl Panel<'_> {
             );
         }
         column
+    }
+}
+
+#[cfg(test)]
+mod motion_tests {
+    use super::{command_bounds, content_opacity};
+    use crate::edge_dock::shapes::Cmd;
+
+    // renderer.js applyNotchMotion: `progress * 1.4 - 0.2`, clamped.
+    #[::core::prelude::v1::test]
+    fn content_fades_in_early_and_out_before_the_shell_settles() {
+        assert_eq!(content_opacity(0.0), 0.0);
+        assert_eq!(content_opacity(1.0 / 7.0), 0.0);
+        assert!((content_opacity(0.5) - 0.5).abs() < 1e-6);
+        assert_eq!(content_opacity(6.0 / 7.0), 1.0);
+        assert_eq!(content_opacity(1.08), 1.0, "overshoot stays opaque");
+    }
+
+    #[::core::prelude::v1::test]
+    fn outline_bounds_cover_control_points() {
+        let cmds = [Cmd::M(2.0, 0.0), Cmd::L(10.0, 0.0), Cmd::C(12.0, 1.0, 12.0, 8.0, 6.0, 9.0), Cmd::Z];
+        assert_eq!(command_bounds(&cmds), Some((2.0, 0.0, 12.0, 9.0)));
+        assert_eq!(command_bounds(&[]), None);
     }
 }
