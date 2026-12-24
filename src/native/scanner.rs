@@ -75,6 +75,7 @@ impl TokenMonitor {
                         this.summary = Default::default();
                         this.data = DataState::Loading;
                         this.trends.history = None;
+                        this.usage_revision += 1;
                         this.restart_collector(cx);
                         cx.notify();
                     });

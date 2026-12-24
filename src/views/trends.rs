@@ -55,6 +55,7 @@ impl TokenMonitor {
         let today_key = local_today_key();
         let graph = history::demo_graph(&today_key, month, today);
         self.trends.history = Some(history::normalize_history(&graph, &today_key, history::DEFAULT_CAP_DAYS));
+        self.usage_revision += 1;
     }
 
     /// `#trendsPanel`

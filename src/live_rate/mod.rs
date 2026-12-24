@@ -373,6 +373,14 @@ pub fn live_velocity_model(
 }
 
 type TickKey = (Option<(u64, bool)>, Option<i64>);
+/// The desktop reading's identity at the last live-rate tick.
+pub(crate) type TickState = Option<(TickKey, TickKey, usize)>;
+
+/// The reading's identity at the last tick (`tick_live_rates`), so a
+/// surface can tell a moved reading from a repaint without projecting.
+pub(crate) fn last_tick() -> TickState {
+    LAST_TICK.with(|t| t.get())
+}
 
 thread_local! {
     static DESKTOP: RefCell<DesktopLiveRates> = RefCell::new(DesktopLiveRates::default());

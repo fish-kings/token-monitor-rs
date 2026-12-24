@@ -51,19 +51,22 @@ pub struct Notch {
     live: Rc<LiveFactsMap>,
     live_read_at: Option<Instant>,
     live_reading: bool,
+    /// Skips a notify that moved nothing the panel projects.
+    gate: crate::edge_dock::inputs::SyncGate<NotchSettings>,
     _observe: Subscription,
     _clock: Task<()>,
 }
 
 impl Notch {
     fn new(monitor: &Entity<TokenMonitor>, cx: &mut Context<Self>) -> Self {
-        let observe = cx.observe(monitor, |this, monitor, cx| this.sync(&monitor, cx));
+        // Stats pushes / settings changes: re-project when an input moved.
+        let observe = cx.observe(monitor, |this, monitor, cx| this.sync(&monitor, false, cx));
         let clock = cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_millis(CLOCK_MS)).await;
                 let ok = this.update(cx, |this, cx| {
                     if let Some(m) = this.monitor.upgrade() {
-                        this.sync(&m, cx);
+                        this.sync(&m, true, cx);
                     }
                 });
                 if ok.is_err() {
@@ -78,21 +81,29 @@ impl Notch {
             live: Rc::new(LiveFactsMap::new()),
             live_read_at: None,
             live_reading: false,
+            gate: Default::default(),
             _observe: observe,
             _clock: clock,
         };
-        this.sync(monitor, cx);
+        this.sync(monitor, true, cx);
         this
     }
 
     /// `syncNotch` / `controller.sync()`: follow settings and data.
-    fn sync(&mut self, monitor: &Entity<TokenMonitor>, cx: &mut Context<Self>) {
+    /// A notify (`force` false) that moved none of the panel's inputs is
+    /// skipped; the clock and fresh session evidence always re-project.
+    fn sync(&mut self, monitor: &Entity<TokenMonitor>, force: bool, cx: &mut Context<Self>) {
         let settings = monitor.read(cx).settings.notch.clone();
         // `suspendScreenUi` / `setLocked`: stopped while the screen is locked.
         if !notch_supported() || !settings.enabled || monitor.read(cx).screen_ui_suspended {
             if let Some(state) = self.state.take() {
                 state.update(cx, |s, cx| s.close(cx));
             }
+            // Opening again projects at once.
+            self.gate = Default::default();
+            return;
+        }
+        if !self.gate.should_sync(monitor.read(cx), &settings, force || self.state.is_none()) {
             return;
         }
         let now = chrono::Utc::now().timestamp_millis();
@@ -204,7 +215,7 @@ impl Notch {
                 if *this.live != facts {
                     this.live = Rc::new(facts);
                     if let Some(m) = this.monitor.upgrade() {
-                        this.sync(&m, cx);
+                        this.sync(&m, true, cx);
                     }
                 }
             })

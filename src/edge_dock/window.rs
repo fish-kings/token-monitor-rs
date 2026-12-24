@@ -81,6 +81,8 @@ pub struct EdgeDock {
     cells: Rc<Vec<DockCell>>,
     /// The material last pushed to the docks (`glass`, shaped-glass options).
     material: Option<(bool, Option<DockGlass>)>,
+    /// Skips a notify that moved nothing the dock projects.
+    gate: super::inputs::SyncGate<EdgeDockSettings>,
     _observe: Subscription,
     /// Re-projects on a clock: running sessions and the live rate expire.
     _clock: Task<()>,
@@ -88,13 +90,14 @@ pub struct EdgeDock {
 
 impl EdgeDock {
     fn new(monitor: &Entity<TokenMonitor>, cx: &mut Context<Self>) -> Self {
-        let observe = cx.observe(monitor, |this, monitor, cx| this.sync(&monitor, cx));
+        // `pushDockStats` / settings changes: re-project when an input moved.
+        let observe = cx.observe(monitor, |this, monitor, cx| this.sync(&monitor, false, cx));
         let clock = cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_millis(CLOCK_MS)).await;
                 let ok = this.update(cx, |this, cx| {
                     if let Some(m) = this.monitor.upgrade() {
-                        this.sync(&m, cx);
+                        this.sync(&m, true, cx);
                     }
                 });
                 if ok.is_err() {
@@ -108,15 +111,22 @@ impl EdgeDock {
             settings: None,
             cells: Rc::new(Vec::new()),
             material: None,
+            gate: Default::default(),
             _observe: observe,
             _clock: clock,
         };
-        this.sync(monitor, cx);
+        this.sync(monitor, true, cx);
         this
     }
 
-    /// `controller.sync()` / `setCells`: follow settings and data.
-    fn sync(&mut self, monitor: &Entity<TokenMonitor>, cx: &mut Context<Self>) {
+    /// `controller.sync()` / `setCells`: follow settings and data. A notify
+    /// (`force` false) that moved none of the dock's inputs is skipped.
+    fn sync(&mut self, monitor: &Entity<TokenMonitor>, force: bool, cx: &mut Context<Self>) {
+        self.settle_refresh(monitor, cx);
+        let m = monitor.read(cx);
+        if !self.gate.should_sync(m, &m.settings.edge_dock, force) {
+            return;
+        }
         let now = chrono::Utc::now().timestamp_millis();
         let (settings, cells, show_used, glass, liquid, source) = {
             let m = monitor.read(cx);
@@ -159,17 +169,6 @@ impl EdgeDock {
             };
             (s.edge_dock.clone(), build_cells(&input), s.show_limit_used, glass, liquid, source)
         };
-        // A refresh the button started has settled once nothing is probing.
-        let probing = monitor.read(cx).limits.probing > 0;
-        for dock in &self.docks {
-            dock.update(cx, |d, _| {
-                let now = d.now();
-                if !probing && d.refresh_started.is_some_and(|at| now - at > 300.0) {
-                    d.refresh_started = None;
-                    d.ctrl.refresh_finished(now);
-                }
-            });
-        }
         // `suspendScreenUi`: stopped while the screen is locked.
         if !can_use_edge_dock(&settings) || monitor.read(cx).screen_ui_suspended {
             self.stop(cx);
@@ -242,6 +241,20 @@ impl EdgeDock {
         }
         self.docks = kept;
         self.settings = Some(settings);
+    }
+
+    /// A refresh the button started has settled once nothing is probing.
+    fn settle_refresh(&mut self, monitor: &Entity<TokenMonitor>, cx: &mut Context<Self>) {
+        let probing = monitor.read(cx).limits.probing > 0;
+        for dock in &self.docks {
+            dock.update(cx, |d, _| {
+                let now = d.now();
+                if !probing && d.refresh_started.is_some_and(|at| now - at > 300.0) {
+                    d.refresh_started = None;
+                    d.ctrl.refresh_finished(now);
+                }
+            });
+        }
     }
 
     fn stop(&mut self, cx: &mut Context<Self>) {

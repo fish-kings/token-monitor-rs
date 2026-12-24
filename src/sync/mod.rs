@@ -384,6 +384,7 @@ impl TokenMonitor {
         self.sync.hub_stats = None;
         self.sync.stats = None;
         self.sync.summary = None;
+        self.usage_revision += 1;
         self.sync.ranges.clear();
         self.sync.range_devices.clear();
         self.sync.stream_connected = false;
@@ -1011,6 +1012,7 @@ impl TokenMonitor {
         let Some(hub) = self.sync.hub_stats.as_ref() else {
             self.sync.stats = None;
             self.sync.summary = None;
+            self.usage_revision += 1;
             self.sync.limits = None;
             self.sync.ranges.clear();
             self.sync.range_devices.clear();
@@ -1035,6 +1037,7 @@ impl TokenMonitor {
         let mut projected = tm_sync::aggregate::project_session_device_stats(&stats);
         self.overlay_all_time_sessions(&mut projected);
         self.sync.summary = Some(period::summary_from_stats(&projected));
+        self.usage_revision += 1;
         self.sync.limits = stats.get("limits").filter(|l| l.is_object()).map(LimitsSummary::from_value);
         let ranges = self.synced_history_ranges(&stats, now);
         self.sync.ranges = ranges.iter().map(|(k, rows)| (*k, coordinator::merged_fallback_period(rows))).collect();

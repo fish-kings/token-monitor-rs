@@ -110,6 +110,10 @@ pub struct TokenMonitor {
     tab_indicator_index: usize,
     /// `screenUiSuspended`: the screen is locked (`powerMonitor` lock-screen).
     pub(crate) screen_ui_suspended: bool,
+    /// Bumped whenever the usage data the desktop surfaces project changes
+    /// (`summary`, the synced summary, the trends history): the edge dock
+    /// and notch re-project on it instead of on every repaint.
+    pub(crate) usage_revision: u64,
     /// The footer update card (`src/updater/pill.rs`).
     pub(crate) update_card: crate::updater::pill::CardState,
     /// `window.innerWidth` of the last frame (popover sizing).
@@ -219,6 +223,7 @@ impl TokenMonitor {
             tab_indicator_motion: None,
             tab_indicator_index: 0,
             screen_ui_suspended: false,
+            usage_revision: 0,
             update_card: Default::default(),
             viewport_width: 340.,
             dashboard: crate::dashboard::DashboardState::default(),
@@ -462,6 +467,7 @@ impl TokenMonitor {
                                     return;
                                 }
                                 this.summary = summary;
+                                this.usage_revision += 1;
                                 this.data = DataState::Live;
                                 this.collected_at = full_scan_at;
                                 this.refresh_local_display_limits();
@@ -474,6 +480,7 @@ impl TokenMonitor {
                                     this.client_health = report.client_health;
                                 }
                                 this.summary = report.summary;
+                                this.usage_revision += 1;
                                 this.data = DataState::Live;
                                 this.refresh_local_display_limits();
                                 this.collected_at = Some(report.collected_at);
@@ -490,6 +497,7 @@ impl TokenMonitor {
                                     return;
                                 }
                                 this.trends.history = Some(history);
+                                this.usage_revision += 1;
                                 this.trends.pending = false;
                                 this.refresh_local_display_limits();
                                 this.trends.error = None;

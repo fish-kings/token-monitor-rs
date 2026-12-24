@@ -980,6 +980,7 @@ impl TokenMonitor {
                 this.ensure_view_visible();
                 if !this.settings.history_enabled {
                     this.trends.history = None;
+                    this.usage_revision += 1;
                 }
                 this.save_settings();
                 this.restart_collector(cx);
