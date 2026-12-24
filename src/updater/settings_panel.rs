@@ -3,20 +3,14 @@
 //! new" / "Changes since" notes (`renderAppUpdateNotes`,
 //! `buildAppUpdateReleaseHistoryNodes`). The footer pill is `pill.rs`.
 //!
-//! Release history: upstream gets every release between the running and the
-//! latest version from electron-updater's `fullChangelog` feed and keeps it in
-//! `lastKnownLatest.releaseNoteHistory`. The rewrite has no update feed, so
-//! while a newer release is known the card reads the rewrite's own release
-//! list once (`GET api.github.com/repos/<appUpdateRepo>/releases`, read-only)
-//! and keeps the history in memory for that latest version.
+//! The history (`lastKnownLatest.releaseNoteHistory`) is read with each
+//! check that finds a newer release (`updater/mod.rs`) and kept in
+//! `rs-settings.json`.
 
 use std::cell::RefCell;
-use std::time::Duration;
 
 use gpui_kit::prelude::*;
 use gpui_kit::*;
-use serde_json::Value;
-use tm_limits::http::Request;
 
 use super::release::{self, availability};
 use super::{CURRENT_VERSION, UpdaterRuntime};
@@ -181,7 +175,19 @@ impl TokenMonitor {
             el.on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.check_for_updates(true, false, cx)))
         });
         let actions = div().flex().flex_wrap().justify_end().gap(px(6.)).ml_auto().child(check).children(view_release);
-        let version_row = settings_item(heading, actions, false).flex_wrap();
+        // `.app-update-version-row`: the buttons drop below the version when
+        // a locale's labels do not fit beside it.
+        let version_row = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_x(px(12.))
+            .gap_y(px(6.))
+            .min_w_0()
+            .min_h(px(32.))
+            .py(px(5.))
+            .child(heading.flex_1().min_w(px(150.)))
+            .child(actions);
 
         // `automaticAppUpdateControlState`: no install support in this build.
         let automatic = settings_item(
@@ -240,84 +246,14 @@ impl TokenMonitor {
     }
 }
 
-/// `MAX_RELEASE_NOTE_HISTORY`
-pub const MAX_RELEASE_NOTE_HISTORY: usize = 6;
-/// Releases read per history request (one page).
-const HISTORY_PAGE_SIZE: usize = 30;
-
-/// One `releaseNoteHistory` entry.
-#[derive(Debug, Clone, PartialEq)]
-pub struct HistoryEntry {
-    pub version: String,
-    pub html_url: String,
-    pub release_notes: Vec<(String, Vec<release::NoteGroup>)>,
-}
-
-/// `{ releaseNoteHistory, releaseHistoryTruncated }`
-#[derive(Debug, Clone, PartialEq, Default)]
-pub struct History {
-    pub entries: Vec<HistoryEntry>,
-    pub truncated: bool,
-}
-
-/// The rewrite's release list (GitHub REST, unauthenticated).
-pub fn releases_api_url(repo: &str) -> String {
-    format!("https://api.github.com/repos/{repo}/releases?per_page={HISTORY_PAGE_SIZE}")
-}
-
-/// `extractUpdaterReleaseHistory` + `latestForCurrentVersion`: the releases
-/// newer than `current` up to `latest`, newest first, at most
-/// [`MAX_RELEASE_NOTE_HISTORY`]. Drafts and pre-releases are not offered
-/// (electron-updater's default channel).
-pub fn history_from_payload(payload: &Value, repo: &str, current: &str, latest: &str) -> Option<History> {
-    let list = payload.as_array()?;
-    let mut entries: Vec<(release::Version, HistoryEntry)> = Vec::new();
-    for item in list {
-        let flag = |k: &str| item.get(k).and_then(Value::as_bool).unwrap_or(false);
-        if flag("draft") || flag("prerelease") {
-            continue;
-        }
-        let Some(version) = item.get("tag_name").and_then(Value::as_str).and_then(release::parse_tag) else {
-            continue;
-        };
-        if release::gt(&version, latest) || !release::gt(&version, current) {
-            continue;
-        }
-        if entries.iter().any(|(_, e)| e.version == version) {
-            continue;
-        }
-        let Some(parsed) = release::Version::parse(&version) else { continue };
-        entries.push((
-            parsed,
-            HistoryEntry {
-                html_url: format!("{}/tag/v{version}", release::releases_url(repo)),
-                release_notes: item
-                    .get("body")
-                    .and_then(Value::as_str)
-                    .map(release::extract_release_notes)
-                    .unwrap_or_default(),
-                version,
-            },
-        ));
-    }
-    if entries.is_empty() {
-        return None;
-    }
-    entries.sort_by(|a, b| b.0.cmp(&a.0));
-    let truncated = entries.len() > MAX_RELEASE_NOTE_HISTORY;
-    Some(History { entries: entries.into_iter().take(MAX_RELEASE_NOTE_HISTORY).map(|(_, e)| e).collect(), truncated })
-}
-
 /// `releaseNoteHistoryForLocale(latest, locale)`: the history, else the
 /// latest release alone; each entry's groups for the UI locale.
 pub fn history_for_locale<'a>(
-    history: Option<&'a History>,
     latest: &'a release::Latest,
     locale: &str,
 ) -> Vec<(&'a str, &'a str, &'a [release::NoteGroup])> {
-    match history.filter(|h| !h.entries.is_empty()) {
+    match latest.release_note_history.as_ref().filter(|h| !h.is_empty()) {
         Some(h) => h
-            .entries
             .iter()
             .map(|e| {
                 (
@@ -335,15 +271,12 @@ pub fn history_for_locale<'a>(
     }
 }
 
-/// The notes disclosure and the in-memory history.
+/// The notes disclosure.
 #[derive(Default)]
 struct NotesState {
     expanded: bool,
     /// `state.appUpdateNotesPresentedVersion`
     presented_version: String,
-    /// `(repo@latest, history)`; `None` history = read, nothing usable.
-    history: Option<(String, Option<History>)>,
-    fetching: bool,
 }
 
 thread_local! {
@@ -413,59 +346,29 @@ fn note_groups(groups: &[release::NoteGroup]) -> impl Iterator<Item = Div> + '_ 
                     .line_height(relative(1.45))
                     .text_color(theme::readable_muted())
                     .child(div().flex_none().child("•"))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_wrap()
-                            .gap_x(px(4.))
-                            .children(lead.map(|l| {
-                                div().font_weight(FontWeight::SEMIBOLD).text_color(theme::text()).child(l.to_string())
-                            }))
-                            .child(body.to_string()),
-                    )
+                    .child({
+                        // `<strong>lead</strong> body`, one wrapping run.
+                        let text = match lead {
+                            Some(l) => format!("{l} {body}"),
+                            None => body.to_string(),
+                        };
+                        let bold = lead.map(|l| {
+                            (
+                                0..l.len(),
+                                HighlightStyle {
+                                    font_weight: Some(FontWeight::SEMIBOLD),
+                                    color: Some(theme::text().into()),
+                                    ..Default::default()
+                                },
+                            )
+                        });
+                        div().flex_1().min_w_0().child(StyledText::new(text).with_highlights(bold))
+                    })
             }))
     })
 }
 
 impl TokenMonitor {
-    /// Read the rewrite's release list once per latest version.
-    fn ensure_release_history(&mut self, repo: &str, latest: &str, cx: &mut Context<Self>) {
-        let key = format!("{repo}@{latest}");
-        let known = with_notes(|n| n.fetching || n.history.as_ref().is_some_and(|(k, _)| *k == key));
-        if known || crate::native::driver_session() {
-            return;
-        }
-        let Some(transport) = cx.try_global::<UpdaterRuntime>().map(|r| r.transport.clone()) else { return };
-        with_notes(|n| n.fetching = true);
-        let (repo, latest) = (repo.to_string(), latest.to_string());
-        cx.spawn(async move |this, cx| {
-            let history = cx
-                .background_executor()
-                .spawn(async move {
-                    let request = Request::get(releases_api_url(&repo))
-                        .header("Accept", "application/vnd.github+json")
-                        .header("User-Agent", format!("token-monitor-rs/{CURRENT_VERSION}"))
-                        .timeout_ms(release::REQUEST_TIMEOUT_MS);
-                    let response =
-                        transport.execute(&request, Duration::from_millis(release::REQUEST_TIMEOUT_MS)).ok()?;
-                    if !response.ok() {
-                        return None;
-                    }
-                    let payload: Value = serde_json::from_slice(&response.body).ok()?;
-                    history_from_payload(&payload, &repo, CURRENT_VERSION, &latest)
-                })
-                .await;
-            with_notes(|n| {
-                n.fetching = false;
-                n.history = Some((key, history));
-            });
-            let _ = this.update(cx, |_, cx| cx.notify());
-        })
-        .detach();
-    }
-
     /// `renderAppUpdateNotes`: the disclosure titled "What's new in vX" (one
     /// release) or "Changes since vCurrent" (several), opened by itself the
     /// first time a newer version is presented.
@@ -475,17 +378,10 @@ impl TokenMonitor {
         has_update: bool,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let latest = latest.filter(|l| !l.version.is_empty())?;
-        if let Some(repo) = self.settings.app_update.repo.clone()
-            && release::gt(&latest.version, CURRENT_VERSION)
-        {
-            self.ensure_release_history(&repo, &latest.version, cx);
-        }
-        let key = self.settings.app_update.repo.as_deref().map(|r| format!("{r}@{}", latest.version));
-        let history =
-            with_notes(|n| n.history.as_ref().filter(|(k, _)| Some(k) == key.as_ref()).and_then(|(_, h)| h.clone()));
+        let latest = release::latest_for_current_version(latest.filter(|l| !l.version.is_empty())?, CURRENT_VERSION);
+        let latest = &latest;
         let locale = crate::i18n::resolved_language();
-        let all = history_for_locale(history.as_ref(), latest, locale);
+        let all = history_for_locale(latest, locale);
         // `buildAppUpdateReleaseHistoryNodes`
         let total = all.len();
         let entries: Vec<_> = all.iter().filter(|(_, _, groups)| total > 1 || !groups.is_empty()).cloned().collect();
@@ -541,7 +437,7 @@ impl TokenMonitor {
             );
         }
         if !nodes.is_empty()
-            && history.as_ref().is_some_and(|h| h.truncated)
+            && latest.release_history_truncated
             && let Some(repo) = self.settings.app_update.repo.as_deref()
         {
             nodes.push(
@@ -627,38 +523,7 @@ impl TokenMonitor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
-
-    fn release(tag: &str, body: &str) -> Value {
-        json!({ "tag_name": tag, "body": body, "draft": false, "prerelease": false })
-    }
-
-    #[::core::prelude::v1::test]
-    fn history_keeps_releases_between_current_and_latest() {
-        let notes =
-            "<!-- app-update-notes:en:start -->\n### Fixes\n- **Goose:** fixed\n<!-- app-update-notes:en:end -->";
-        let mut list = vec![
-            release("v0.9.0", notes),
-            release("v0.1.0", notes),
-            release("v1.2.0", notes),
-            release("v0.8.1", ""),
-            json!({ "tag_name": "v0.8.0", "draft": true }),
-            json!({ "tag_name": "v0.7.0", "prerelease": true }),
-            release("v0.9.0", ""),
-            release("not-a-version", ""),
-        ];
-        for minor in 2..=6 {
-            list.push(release(&format!("v0.{minor}.0"), ""));
-        }
-        let h = history_from_payload(&Value::Array(list), "me/rs", "0.1.0", "0.9.0").unwrap();
-        let versions: Vec<_> = h.entries.iter().map(|e| e.version.as_str()).collect();
-        assert_eq!(versions, ["0.9.0", "0.8.1", "0.6.0", "0.5.0", "0.4.0", "0.3.0"]);
-        assert!(h.truncated);
-        assert_eq!(h.entries[0].html_url, "https://github.com/me/rs/releases/tag/v0.9.0");
-        assert_eq!(h.entries[0].release_notes[0].1[0].title, "Fixes");
-        assert_eq!(history_from_payload(&json!([release("v0.1.0", "")]), "me/rs", "0.1.0", "0.9.0"), None);
-        assert_eq!(history_from_payload(&json!({}), "me/rs", "0.1.0", "0.9.0"), None);
-    }
+    use release::HistoryEntry;
 
     #[::core::prelude::v1::test]
     fn locale_history_falls_back_to_the_latest_release() {
@@ -668,18 +533,18 @@ mod tests {
             name: "v0.9.0".into(),
             html_url: "u".into(),
             published_at: String::new(),
-            release_notes: Vec::new(),
+            ..Default::default()
         };
-        let one = history_for_locale(None, &latest, "en");
+        let one = history_for_locale(&latest, "en");
         assert_eq!(one.len(), 1);
         assert_eq!(one[0].0, "0.9.0");
-        let h = History {
-            entries: vec![
+        let with_history = release::Latest {
+            release_note_history: Some(vec![
                 HistoryEntry { version: "0.9.0".into(), html_url: "a".into(), release_notes: Vec::new() },
                 HistoryEntry { version: "0.8.0".into(), html_url: "b".into(), release_notes: Vec::new() },
-            ],
-            truncated: false,
+            ]),
+            ..latest.clone()
         };
-        assert_eq!(history_for_locale(Some(&h), &latest, "zh-CN").len(), 2);
+        assert_eq!(history_for_locale(&with_history, "zh-CN").len(), 2);
     }
 }

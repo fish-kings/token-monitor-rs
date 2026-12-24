@@ -58,12 +58,42 @@ pub fn run_check(transport: &dyn Transport, repo: &str, current: &str) -> CheckR
         .header("User-Agent", format!("token-monitor-rs/{current}"))
         .timeout_ms(release::REQUEST_TIMEOUT_MS);
     match transport.execute(&request, Duration::from_millis(release::REQUEST_TIMEOUT_MS)) {
-        Ok(response) => release::check_from_response(response.status, &response.body, current, repo),
+        Ok(response) => match release::check_from_response(response.status, &response.body, current, repo) {
+            CheckResult::Ok { newer: true, mut latest } => {
+                // `fullChangelog`: the notes of every release up to the latest.
+                if let Some((history, truncated)) = read_release_history(transport, repo, current, &latest.version) {
+                    latest.release_note_history = Some(history);
+                    latest.release_history_truncated = truncated;
+                }
+                CheckResult::Ok { newer: true, latest }
+            }
+            other => other,
+        },
         Err(err) => {
             let text = format!("{} {} {}", err.code, err.status, err.message);
             CheckResult::Failed { kind: release::classify_error(err.http_status, &text), message: err.message }
         }
     }
+}
+
+/// The releases between `current` and `latest` (blocking; a failed read
+/// leaves the remembered history in place).
+fn read_release_history(
+    transport: &dyn Transport,
+    repo: &str,
+    current: &str,
+    latest: &str,
+) -> Option<(Vec<release::HistoryEntry>, bool)> {
+    let request = Request::get(release::releases_api_url(repo))
+        .header("Accept", "application/vnd.github+json")
+        .header("User-Agent", format!("token-monitor-rs/{current}"))
+        .timeout_ms(release::REQUEST_TIMEOUT_MS);
+    let response = transport.execute(&request, Duration::from_millis(release::REQUEST_TIMEOUT_MS)).ok()?;
+    if !response.ok() {
+        return None;
+    }
+    let payload: serde_json::Value = serde_json::from_slice(&response.body).ok()?;
+    release::history_from_payload(&payload, repo, current, latest)
 }
 
 /// `rememberSuccessfulAppUpdateCheck` / `resolveAppUpdateCheckError` /
@@ -83,7 +113,7 @@ pub fn apply_result(
             if force && newer && settings.dismissed_version.as_deref() == Some(latest.version.as_str()) {
                 settings.dismissed_version = None;
             }
-            settings.last_known_latest = Some(latest);
+            settings.last_known_latest = Some(release::merge_latest(settings.last_known_latest.as_ref(), latest));
             runtime.last_error = None;
             true
         }
@@ -179,10 +209,21 @@ mod tests {
         let fixture = FixtureTransport::new();
         let url = "https://github.com/me/token-monitor-rs/releases/latest";
         fixture.respond_json(url, 200, &json!({ "tag_name": "v9.0.0", "name": "Nine" }));
+        let list = release::releases_api_url("me/token-monitor-rs");
+        fixture.respond_json(
+            &list,
+            200,
+            &json!([{ "tag_name": "v9.0.0" }, { "tag_name": "v8.0.0" }, { "tag_name": "v0.1.0" }]),
+        );
         let result = run_check(&*fixture, "me/token-monitor-rs", "0.1.0");
+        let CheckResult::Ok { latest, .. } = &result else { panic!("{result:?}") };
+        let versions: Vec<_> =
+            latest.release_note_history.iter().flatten().map(|e| e.version.as_str()).collect::<Vec<_>>();
+        assert_eq!(versions, ["9.0.0", "8.0.0"], "the history between the running and the latest version");
         let requests = fixture.requests.lock().unwrap();
-        assert_eq!(requests.len(), 1);
+        assert_eq!(requests.len(), 2);
         assert_eq!(requests[0].url, url);
+        assert_eq!(requests[1].url, list);
         assert!(requests[0].headers.iter().any(|(k, v)| k == "Accept" && v == "application/json"));
         drop(requests);
         let now = Utc::now();

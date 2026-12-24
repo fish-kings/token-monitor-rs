@@ -12,6 +12,9 @@
 //! count, and Report an issue is hidden so rewrite bugs are not filed
 //! upstream. Website is upstream's product site.
 
+#[path = "about_star.rs"]
+mod about_star;
+
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -38,10 +41,6 @@ const TOKSCALE_URL: &str = "https://github.com/junhoyeo/tokscale";
 const STARS_TIMEOUT_MS: u64 = 10_000;
 const STARS_SUCCESS_TTL: Duration = Duration::from_secs(6 * 60 * 60);
 const STARS_FAILURE_TTL: Duration = Duration::from_secs(30 * 60);
-/// The count's roll-up on first sight (`about-star-odometer`: 90 ms stagger
-/// per digit over a ~1 s slide).
-const STARS_ROLL: Duration = Duration::from_millis(1100);
-
 /// `PROXY_SETTING_ERROR_CODES` + `save_failed` (each has copy).
 #[cfg(test)]
 pub const PROXY_ERROR_CODES: [&str; 6] = [
@@ -97,7 +96,6 @@ struct StarsCache {
     stars: Option<u64>,
     expires_at: Option<Instant>,
     pending: bool,
-    intro_started: Option<Instant>,
 }
 
 thread_local! {
@@ -498,6 +496,16 @@ impl TokenMonitor {
             }
             s.pending || s.expires_at.is_some_and(|at| Instant::now() < at)
         });
+        // Driver builds only: `TOKEN_MONITOR_STARS_FIXTURE=<n>` stands in for
+        // the GitHub read, so the count can be checked without the network.
+        #[cfg(feature = "driver")]
+        if let Some(n) = std::env::var("TOKEN_MONITOR_STARS_FIXTURE").ok().and_then(|v| v.trim().parse().ok()) {
+            with_stars(|s| {
+                s.stars = Some(n);
+                s.expires_at = Some(Instant::now() + STARS_SUCCESS_TTL);
+            });
+            return;
+        }
         if fresh || crate::native::driver_session() {
             return;
         }
@@ -823,14 +831,7 @@ impl TokenMonitor {
         self.refresh_about_stars(cx);
         let repo = self.settings.app_update.repo.clone();
         let repository_url = repo.as_deref().map(|r| format!("https://github.com/{r}"));
-        let stars = with_stars(|s| {
-            (repo.as_deref() == Some(s.repo.as_str())).then_some(s.stars).flatten().map(|n| {
-                if s.intro_started.is_none() && !theme::reduce_motion() {
-                    s.intro_started = Some(Instant::now());
-                }
-                (n, s.intro_started)
-            })
-        });
+        let stars = with_stars(|s| (repo.as_deref() == Some(s.repo.as_str())).then_some(s.stars).flatten());
         let identity = div()
             .flex()
             .items_center()
@@ -859,28 +860,9 @@ impl TokenMonitor {
                             .child(format!("v{}", crate::updater::CURRENT_VERSION)),
                     ),
             );
-        let count = stars.map(|(n, intro)| {
-            let locale = i18n::resolved_language();
-            let text = format_about_stars(n, locale);
-            // `renderAboutStarOdometer`: the count rolls up once, the first
-            // time it is shown (not with reduced motion).
-            let rolling = intro.is_some_and(|at| at.elapsed() < STARS_ROLL);
-            let value = div().id("about-star-count-value").test_support();
-            let value = if rolling {
-                value
-                    .with_animation(
-                        "about-star-roll",
-                        Animation::new(STARS_ROLL).with_easing(ease_out_quint()),
-                        move |el, delta| {
-                            let shown = ((n as f64) * delta as f64).round() as u64;
-                            el.child(if delta >= 1. { text.clone() } else { format_about_stars(shown, locale) })
-                        },
-                    )
-                    .into_any_element()
-            } else {
-                value.child(text).into_any_element()
-            };
-            // `.about-settings-star-count`
+        let count = stars.map(|n| {
+            let text = format_about_stars(n, i18n::resolved_language());
+            // `.about-settings-star-count` (display font, regular weight).
             div()
                 .id("about-star-count")
                 .test_support()
@@ -892,10 +874,18 @@ impl TokenMonitor {
                 .px(px(8.))
                 .rounded(px(6.))
                 .bg(alpha(theme::overlay_rgb(), 0.07))
+                .font_family(theme::display_font())
+                .font_weight(FontWeight::NORMAL)
                 .text_color(theme::text())
-                .child(svg().path(crate::assets::ui_icon("actions", "star")).size(px(12.)).text_color(theme::text()))
-                .child(value)
+                .child(about_star::icon())
+                .child(
+                    div()
+                        .id("about-star-count-value")
+                        .test_support()
+                        .child(about_star::count_value(&text, theme::ts(11.))),
+                )
         });
+        let has_count = count.is_some();
         // `button.about-settings-star`
         let accent = theme::accent_rgb();
         let star = div()
@@ -910,9 +900,6 @@ impl TokenMonitor {
             .gap(px(8.))
             .pl(px(10.))
             .pr(px(6.))
-            .overflow_hidden()
-            .border_1()
-            .border_color(alpha(accent, 0.55))
             .rounded(px(9.))
             .bg(linear_gradient(
                 180.,
@@ -923,7 +910,15 @@ impl TokenMonitor {
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(theme::text())
             .cursor_pointer()
-            .hover(|s| s.border_color(alpha(accent, 0.8)))
+            // Shadow, sheen and ring (`about_star.rs`).
+            .child(
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, _| about_star::paint_back(window, bounds, accent, has_count),
+                )
+                .absolute()
+                .inset_0(),
+            )
             .child(
                 // `.about-settings-star-label`
                 div()
@@ -938,9 +933,22 @@ impl TokenMonitor {
                     .child(t("settings.about.star")),
             )
             .children(count)
+            .child(
+                canvas(|_, _, _| {}, |bounds, _, window, _| about_star::paint_front(window, bounds))
+                    .absolute()
+                    .inset_0(),
+            )
+            .on_hover(cx.listener(|_, hovered: &bool, _, cx| {
+                about_star::set_hovered(*hovered);
+                cx.notify();
+            }))
             .on_click({
                 let url = repository_url.clone().unwrap_or_else(|| UPSTREAM_REPOSITORY_URL.to_string());
-                move |_, _, cx| cx.open_url(&url)
+                cx.listener(move |_, _: &ClickEvent, _, cx| {
+                    about_star::celebrate(has_count);
+                    cx.open_url(&url);
+                    cx.notify();
+                })
             });
         let issues_url = repository_url.map(|u| format!("{u}/issues/new/choose"));
         let links = div()

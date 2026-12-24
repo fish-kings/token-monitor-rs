@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
 pub mod appearance;
+pub mod collection;
 pub mod home;
 pub mod limits;
 pub mod sync;
@@ -162,6 +163,8 @@ pub struct Settings {
     pub codex_dots_enabled: bool,
     /// M11 WP-Main keys (see [`home`]).
     pub home: home::HomeSettings,
+    /// M11 WP-Collection keys (see [`collection`]).
+    pub collection: collection::CollectionSettings,
     /// The upstream `settings.json`, when one was read.
     pub source: Option<PathBuf>,
     /// Where `save` writes (`<data dir>/rs-settings.json`).
@@ -264,6 +267,7 @@ impl Default for Settings {
             // `codexDotsEnabled: env.TOKEN_MONITOR_CODEX_LOCAL_USAGE === '1'`.
             codex_dots_enabled: std::env::var("TOKEN_MONITOR_CODEX_LOCAL_USAGE").is_ok_and(|v| v == "1"),
             home: home::HomeSettings::default(),
+            collection: collection::CollectionSettings::default(),
             source: None,
             rs_path: None,
         }
@@ -445,6 +449,7 @@ impl Settings {
         settings.appearance = appearance::AppearanceSettings::from_json(saved);
         settings.window = window::WindowSettings::from_json(saved);
         settings.home = home::HomeSettings::from_json(saved);
+        settings.collection = collection::CollectionSettings::from_json(saved);
         if let Some(map) = saved.as_object() {
             settings.edge_dock = crate::edge_dock::settings::EdgeDockSettings::from_json(map);
             settings.notch = crate::notch::settings::NotchSettings::from_json(map);
@@ -610,6 +615,7 @@ impl Settings {
         self.app_update.write_json(out);
         self.dashboard.write_json(out);
         self.home.write_json(out);
+        self.collection.write_json(out);
         limits::write_json(self, out);
     }
 

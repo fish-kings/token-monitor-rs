@@ -8,6 +8,7 @@
 
 pub mod appearance;
 mod collection;
+pub(crate) use collection::register_wsl_hook;
 pub(crate) mod controls;
 mod general;
 mod limits;
@@ -137,6 +138,8 @@ pub struct SettingsPanelState {
     pub shortcut: window::ShortcutRecorder,
     /// The Main section's per-visit state (`main_screen.rs`).
     pub main: main_screen::MainPanelState,
+    /// The Collection section's per-visit state (`collection.rs`).
+    pub collection: collection::CollectionPanelState,
     /// The General section's per-visit state (`general.rs`).
     pub general: general::GeneralPanelState,
     /// `.settings-panel` scroll, and `anchorSettingsScroll`'s pin of the
@@ -194,6 +197,7 @@ impl TokenMonitor {
         self.open_limits_settings(window, cx);
         self.open_sync_settings(window, cx);
         self.open_main_settings(window, cx);
+        self.open_collection_settings(window, cx);
         self.open_general_settings(window, cx);
     }
 

@@ -109,7 +109,7 @@ pub fn parse_tag(tag: &str) -> Option<String> {
 }
 
 /// The remembered latest release (`settings.appUpdate.lastKnownLatest`).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct Latest {
     pub version: String,
     pub tag: String,
@@ -118,6 +118,140 @@ pub struct Latest {
     pub published_at: String,
     /// `releaseNotes`: per locale (`en`, `zh`, `zh-TW`, `ko`, `ja`).
     pub release_notes: Vec<(String, Vec<NoteGroup>)>,
+    /// `releaseNoteHistory`: every release newer than the version that ran
+    /// the check, newest first (`None` = never read).
+    pub release_note_history: Option<Vec<HistoryEntry>>,
+    /// `releaseHistoryTruncated`
+    pub release_history_truncated: bool,
+}
+
+/// One `releaseNoteHistory` entry.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct HistoryEntry {
+    pub version: String,
+    pub html_url: String,
+    pub release_notes: Vec<(String, Vec<NoteGroup>)>,
+}
+
+/// `MAX_RELEASE_NOTE_HISTORY`
+pub const MAX_RELEASE_NOTE_HISTORY: usize = 6;
+/// Releases read per history request (one page).
+const HISTORY_PAGE_SIZE: usize = 30;
+
+/// The rewrite's release list (GitHub REST, unauthenticated, read-only).
+/// Upstream reads the same releases through electron-updater's
+/// `fullChangelog` feed, which this build does not have.
+pub fn releases_api_url(repo: &str) -> String {
+    format!("https://api.github.com/repos/{repo}/releases?per_page={HISTORY_PAGE_SIZE}")
+}
+
+/// `extractUpdaterReleaseHistory(value, latestVersion)` over the release
+/// list: releases newer than `current` up to `latest`, newest first, at most
+/// [`MAX_RELEASE_NOTE_HISTORY`], plus the truncation flag. Drafts and
+/// pre-releases are not offered (electron-updater's default channel).
+pub fn history_from_payload(
+    payload: &Value,
+    repo: &str,
+    current: &str,
+    latest: &str,
+) -> Option<(Vec<HistoryEntry>, bool)> {
+    let list = payload.as_array()?;
+    let mut entries: Vec<(Version, HistoryEntry)> = Vec::new();
+    for item in list {
+        let flag = |k: &str| item.get(k).and_then(Value::as_bool).unwrap_or(false);
+        if flag("draft") || flag("prerelease") {
+            continue;
+        }
+        let Some(version) = item.get("tag_name").and_then(Value::as_str).and_then(parse_tag) else { continue };
+        if gt(&version, latest) || !gt(&version, current) || entries.iter().any(|(_, e)| e.version == version) {
+            continue;
+        }
+        let Some(parsed) = Version::parse(&version) else { continue };
+        entries.push((
+            parsed,
+            HistoryEntry {
+                html_url: format!("{}/tag/{}", releases_url(repo), encode_component(&format!("v{version}"))),
+                release_notes: item.get("body").and_then(Value::as_str).map(extract_release_notes).unwrap_or_default(),
+                version,
+            },
+        ));
+    }
+    if entries.is_empty() {
+        return None;
+    }
+    entries.sort_by(|a, b| b.0.cmp(&a.0));
+    let truncated = entries.len() > MAX_RELEASE_NOTE_HISTORY;
+    Some((entries.into_iter().take(MAX_RELEASE_NOTE_HISTORY).map(|(_, e)| e).collect(), truncated))
+}
+
+/// `latestForCurrentVersion(latest, currentVersion)`: a remembered history
+/// keeps only the releases newer than the running version.
+pub fn latest_for_current_version(latest: &Latest, current: &str) -> Latest {
+    let mut out = latest.clone();
+    if Version::parse(current).is_some()
+        && let Some(history) = out.release_note_history.as_mut()
+    {
+        history.retain(|e| gt(&e.version, current));
+    }
+    out
+}
+
+/// `mergeLatestReleaseMetadata(existing, incoming)`: the same version keeps
+/// the notes and history the incoming read lacks; the history and its
+/// truncation flag travel together.
+pub fn merge_latest(existing: Option<&Latest>, incoming: Latest) -> Latest {
+    let Some(existing) = existing.filter(|e| e.version == incoming.version) else { return incoming };
+    let mut out = incoming;
+    if out.release_notes.is_empty() {
+        out.release_notes = existing.release_notes.clone();
+    }
+    if out.release_note_history.is_none() {
+        out.release_note_history = existing.release_note_history.clone();
+        out.release_history_truncated = existing.release_history_truncated;
+    }
+    out
+}
+
+fn notes_to_json(notes: &[(String, Vec<NoteGroup>)]) -> Value {
+    Value::Object(
+        notes
+            .iter()
+            .map(|(locale, groups)| {
+                (
+                    locale.clone(),
+                    json!(groups.iter().map(|g| json!({ "title": g.title, "items": g.items })).collect::<Vec<_>>()),
+                )
+            })
+            .collect(),
+    )
+}
+
+fn notes_from_json(value: Option<&Value>) -> Vec<(String, Vec<NoteGroup>)> {
+    value
+        .and_then(Value::as_object)
+        .map(|notes| {
+            notes
+                .iter()
+                .map(|(locale, groups)| {
+                    let groups = groups
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|g| NoteGroup {
+                            title: g["title"].as_str().unwrap_or("").to_string(),
+                            items: g["items"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .filter_map(|i| i.as_str().map(str::to_string))
+                                .collect(),
+                        })
+                        .collect();
+                    (locale.clone(), groups)
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// One `### Title` section of release notes.
@@ -319,54 +453,56 @@ pub fn split_release_note_lead(item: &str) -> (Option<&str>, &str) {
 
 impl Latest {
     pub fn to_json(&self) -> Value {
-        json!({
+        let mut out = json!({
             "version": self.version,
             "tag": self.tag,
             "name": self.name,
             "htmlUrl": self.html_url,
             "publishedAt": self.published_at,
-            "releaseNotes": self.release_notes.iter().map(|(locale, groups)| {
-                (locale.clone(), json!(groups.iter().map(|g| json!({ "title": g.title, "items": g.items })).collect::<Vec<_>>()))
-            }).collect::<serde_json::Map<String, Value>>(),
-        })
+            "releaseNotes": notes_to_json(&self.release_notes),
+        });
+        if let Some(history) = &self.release_note_history {
+            out["releaseNoteHistory"] = Value::Array(
+                history
+                    .iter()
+                    .map(|e| {
+                        let mut entry = json!({ "version": e.version, "htmlUrl": e.html_url });
+                        if !e.release_notes.is_empty() {
+                            entry["releaseNotes"] = notes_to_json(&e.release_notes);
+                        }
+                        entry
+                    })
+                    .collect(),
+            );
+            out["releaseHistoryTruncated"] = json!(self.release_history_truncated);
+        }
+        out
     }
 
     pub fn from_json(value: &Value) -> Option<Latest> {
         let s = |k: &str| value.get(k).and_then(Value::as_str).unwrap_or("").to_string();
         let version = parse_tag(&s("version"))?;
-        let release_notes = value
-            .get("releaseNotes")
-            .and_then(Value::as_object)
-            .map(|notes| {
-                notes
-                    .iter()
-                    .map(|(locale, groups)| {
-                        let groups = groups
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .map(|g| NoteGroup {
-                                title: g["title"].as_str().unwrap_or("").to_string(),
-                                items: g["items"]
-                                    .as_array()
-                                    .into_iter()
-                                    .flatten()
-                                    .filter_map(|i| i.as_str().map(str::to_string))
-                                    .collect(),
-                            })
-                            .collect();
-                        (locale.clone(), groups)
+        let release_note_history = value.get("releaseNoteHistory").and_then(Value::as_array).map(|list| {
+            list.iter()
+                .filter_map(|e| {
+                    Some(HistoryEntry {
+                        version: e.get("version").and_then(Value::as_str).and_then(parse_tag)?,
+                        html_url: e.get("htmlUrl").and_then(Value::as_str).unwrap_or("").to_string(),
+                        release_notes: notes_from_json(e.get("releaseNotes")),
                     })
-                    .collect()
-            })
-            .unwrap_or_default();
+                })
+                .collect()
+        });
         Some(Latest {
             version,
             tag: s("tag"),
             name: s("name"),
             html_url: s("htmlUrl"),
             published_at: s("publishedAt"),
-            release_notes,
+            release_notes: notes_from_json(value.get("releaseNotes")),
+            release_history_truncated: release_note_history.is_some()
+                && value.get("releaseHistoryTruncated").and_then(Value::as_bool).unwrap_or(false),
+            release_note_history,
         })
     }
 }
@@ -406,6 +542,7 @@ pub fn parse_latest_payload(payload: &Value, repo: &str) -> Option<Latest> {
         html_url: format!("{}/tag/{}", releases_url(repo), encode_component(tag)),
         published_at: payload.get("published_at").and_then(Value::as_str).unwrap_or("").to_string(),
         release_notes: payload.get("body").and_then(Value::as_str).map(extract_release_notes).unwrap_or_default(),
+        ..Default::default()
     })
 }
 
@@ -581,6 +718,7 @@ mod tests {
             html_url: String::new(),
             published_at: String::new(),
             release_notes: notes.clone(),
+            ..Default::default()
         };
         assert_eq!(Latest::from_json(&latest.to_json()).unwrap().release_notes, notes);
     }
@@ -595,6 +733,7 @@ mod tests {
             html_url: String::new(),
             published_at: String::new(),
             release_notes: Vec::new(),
+            ..Default::default()
         };
         let a = availability("0.1.0", Some(&newer), None);
         assert!(a.has_update && a.show_update_notice);
@@ -605,6 +744,56 @@ mod tests {
         assert!(!should_skip(false, Some(ninety), Some(&newer), None, "0.1.0", now));
         assert!(!should_skip(true, Some(ninety), None, None, "0.1.0", now));
         assert!(!should_skip(false, None, None, None, "0.1.0", now));
+    }
+
+    fn listed(tag: &str, body: &str) -> Value {
+        json!({ "tag_name": tag, "body": body, "draft": false, "prerelease": false })
+    }
+
+    #[::core::prelude::v1::test]
+    fn history_keeps_releases_between_current_and_latest() {
+        let notes =
+            "<!-- app-update-notes:en:start -->\n### Fixes\n- **Goose:** fixed\n<!-- app-update-notes:en:end -->";
+        let mut list = vec![
+            listed("v0.9.0", notes),
+            listed("v0.1.0", notes),
+            listed("v1.2.0", notes),
+            listed("v0.8.1", ""),
+            json!({ "tag_name": "v0.8.0", "draft": true }),
+            json!({ "tag_name": "v0.7.0", "prerelease": true }),
+            listed("v0.9.0", ""),
+            listed("not-a-version", ""),
+        ];
+        for minor in 2..=6 {
+            list.push(listed(&format!("v0.{minor}.0"), ""));
+        }
+        let (h, truncated) = history_from_payload(&Value::Array(list), "me/rs", "0.1.0", "0.9.0").unwrap();
+        let versions: Vec<_> = h.iter().map(|e| e.version.as_str()).collect();
+        assert_eq!(versions, ["0.9.0", "0.8.1", "0.6.0", "0.5.0", "0.4.0", "0.3.0"]);
+        assert!(truncated);
+        assert_eq!(h[0].html_url, "https://github.com/me/rs/releases/tag/v0.9.0");
+        assert_eq!(h[0].release_notes[0].1[0].title, "Fixes");
+        assert_eq!(history_from_payload(&json!([listed("v0.1.0", "")]), "me/rs", "0.1.0", "0.9.0"), None);
+        assert_eq!(history_from_payload(&json!({}), "me/rs", "0.1.0", "0.9.0"), None);
+
+        // Persisted with `lastKnownLatest`, filtered for the running version, merged by version.
+        let latest = Latest {
+            version: "0.9.0".into(),
+            release_note_history: Some(h.clone()),
+            release_history_truncated: true,
+            ..Default::default()
+        };
+        let back = Latest::from_json(&latest.to_json()).unwrap();
+        assert_eq!(back, latest);
+        let current = latest_for_current_version(&back, "0.5.0");
+        assert_eq!(current.release_note_history.unwrap().len(), 3);
+        let fresh = Latest { version: "0.9.0".into(), ..Default::default() };
+        let merged = merge_latest(Some(&latest), fresh.clone());
+        assert_eq!(merged.release_note_history.as_ref().map(Vec::len), Some(6));
+        assert!(merged.release_history_truncated);
+        let other = merge_latest(Some(&latest), Latest { version: "1.0.0".into(), ..Default::default() });
+        assert_eq!(other.release_note_history, None);
+        assert_eq!(Latest::from_json(&fresh.to_json()).unwrap().release_note_history, None);
     }
 
     #[::core::prelude::v1::test]
