@@ -142,6 +142,7 @@ impl TokenMonitor {
             head: None,
             rows: o.anatomy.segments.iter().map(|s| (None, t(s.label_key).to_string(), exact(s.tokens))).collect(),
             subs: Vec::new(),
+            flow: None,
         };
 
         ui::glass_card()
@@ -275,7 +276,12 @@ impl TokenMonitor {
                             .gap(px(2.))
                             .bg(alpha(theme::overlay_rgb(), 0.05))
                             .children(ribbon.into_iter().map(|(key, weight, color, label, value)| {
-                                let tip = Tip { head: None, rows: vec![(Some(color), label, value)], subs: Vec::new() };
+                                let tip = Tip {
+                                    head: None,
+                                    rows: vec![(Some(color), label, value)],
+                                    subs: Vec::new(),
+                                    flow: None,
+                                };
                                 let hover_key = format!("ribbon:{key}");
                                 div()
                                     .id(SharedString::from(format!("dash-ribbon-{key}")))

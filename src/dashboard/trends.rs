@@ -534,6 +534,7 @@ impl TokenMonitor {
                             .map(|s| (Some(color_for(&s.key, axis)), s.key.clone(), format_val(s.value)))
                             .collect(),
                         subs: Vec::new(),
+                        flow: None,
                     }
                 })
                 .collect(),
@@ -551,6 +552,7 @@ impl TokenMonitor {
                             head: Some(head),
                             rows: vec![(None, t("dashboard.noRecord").to_string(), String::new())],
                             subs: Vec::new(),
+                            flow: None,
                         };
                     }
                     Tip {
@@ -560,6 +562,7 @@ impl TokenMonitor {
                             .map(|(k, v)| (None, k.to_string(), format_val(v)))
                             .collect(),
                         subs: Vec::new(),
+                        flow: None,
                     }
                 })
                 .collect(),

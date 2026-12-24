@@ -14,6 +14,7 @@
 //! card reads [`TokenMonitor::dashboard_live_rate`] (M8d live rate).
 
 mod drawer;
+mod flow_tip;
 pub mod model;
 mod motion;
 mod overview;
@@ -107,6 +108,8 @@ pub struct Tip {
     pub head: Option<String>,
     pub rows: Vec<(Option<Rgba>, String, String)>,
     pub subs: Vec<String>,
+    /// A flow card's tooltip, rebuilt by every frame of the flow.
+    pub flow: Option<flow_tip::FlowTip>,
 }
 
 pub struct DashboardState {
@@ -161,6 +164,8 @@ pub struct DashboardState {
     pub topology_scroll_seen: [std::rc::Rc<std::cell::Cell<f32>>; 3],
     /// The Live Flow canvas width of the last frame (card layout).
     pub topology_width: std::rc::Rc<std::cell::Cell<f32>>,
+    /// The flow canvas's window position, for the tooltip's anchor.
+    pub topology_origin: std::rc::Rc<std::cell::Cell<Point<Pixels>>>,
     /// The Trends chart's width and left edge of the last frame.
     pub chart_width: std::rc::Rc<std::cell::Cell<f32>>,
     pub chart_origin: std::rc::Rc<std::cell::Cell<Pixels>>,
@@ -219,6 +224,7 @@ impl Default for DashboardState {
             topology_scroll: Default::default(),
             topology_scroll_seen: Default::default(),
             topology_width: std::rc::Rc::new(std::cell::Cell::new(0.)),
+            topology_origin: Default::default(),
             chart_width: std::rc::Rc::new(std::cell::Cell::new(0.)),
             chart_origin: std::rc::Rc::new(std::cell::Cell::new(px(0.))),
             cards_width: std::rc::Rc::new(std::cell::Cell::new(0.)),

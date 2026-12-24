@@ -12,8 +12,9 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 use tm_core::session_live::ActivityState;
 
+use super::flow_tip::{FlowTip, Source, SourceIcon};
 use super::ui;
-use super::work::Overview;
+use super::work::{Accounting, Overview};
 use super::{Drawer, Tip, compact, cost};
 use crate::app::TokenMonitor;
 use crate::i18n::t;
@@ -42,7 +43,7 @@ const NODE_GAP: f32 = 8.;
 const HEAD_H: f32 = 18.;
 const COL_MAX: f32 = 292.;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 struct DeviceNode {
     id: String,
     name: String,
@@ -53,9 +54,15 @@ struct DeviceNode {
     stale: bool,
     sub: String,
     tool_colors: Vec<Rgba>,
+    cost: f64,
+    unpriced: u64,
+    accounting: Accounting,
+    active_workspace: String,
+    /// `topClients`: canonical client and tokens, largest first.
+    top_clients: Vec<(String, u64)>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 struct HubNode {
     id: String,
     name: String,
@@ -67,9 +74,13 @@ struct HubNode {
     marks: Vec<(String, Option<f64>)>,
     tool_colors: Vec<Rgba>,
     key: String,
+    /// `activeSessionCount`: the workspace's own, else counted here.
+    active_sessions: usize,
+    /// `clientTokens` of a hub without a workspace rollup.
+    client_tokens: BTreeMap<String, u64>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 struct EndNode {
     id: String,
     hub: String,
@@ -80,7 +91,13 @@ struct EndNode {
     cost: f64,
     unpriced: u64,
     sub: String,
-    context: Option<u32>,
+    context: Option<tm_core::session_live::ContextReading>,
+    project: String,
+    /// `deviceId`: the only device its members ran on, as an index into
+    /// `Graph::devices`.
+    owner: Option<usize>,
+    /// `sessionGroupBadgeLabel`
+    badge: String,
 }
 
 #[derive(Debug, Clone)]
@@ -106,6 +123,18 @@ struct Graph {
     edges: Vec<Edge>,
 }
 
+/// A device's `topClients`.
+fn top_clients(m: &super::work::Machine) -> Vec<(String, u64)> {
+    let mut clients: BTreeMap<String, u64> = BTreeMap::new();
+    for (c, t) in &m.period.clients {
+        *clients.entry(super::model::canonical_client(c).to_string()).or_default() += t;
+    }
+    let mut top: Vec<(String, u64)> = clients.into_iter().filter(|(_, t)| *t > 0).collect();
+    top.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    top.truncate(3);
+    top
+}
+
 fn live(state: ActivityState) -> bool {
     matches!(state, ActivityState::Running | ActivityState::Waiting)
 }
@@ -129,6 +158,11 @@ fn build_graph(o: &Overview, local_id: &str) -> Graph {
             stale: m.stale,
             sub: String::new(),
             tool_colors: Vec::new(),
+            cost: m.cost,
+            unpriced: m.period.unpriced_tokens,
+            accounting: m.accounting,
+            active_workspace: m.active_workspace.clone(),
+            top_clients: top_clients(m),
         })
         .collect();
     if devices.is_empty() && (o.tokens > 0 || !o.sessions.is_empty()) {
@@ -142,6 +176,11 @@ fn build_graph(o: &Overview, local_id: &str) -> Graph {
             stale: false,
             sub: String::new(),
             tool_colors: Vec::new(),
+            cost: o.cost,
+            unpriced: o.unpriced,
+            accounting: if o.unavailable { Accounting::Unavailable } else { Accounting::Ready },
+            active_workspace: o.workspaces.first().map(|w| w.name.clone()).unwrap_or_default(),
+            top_clients: o.tools.iter().take(3).map(|r| (r.id.clone(), r.tokens)).collect(),
         });
     }
     if devices.is_empty() {
@@ -195,12 +234,17 @@ fn build_graph(o: &Overview, local_id: &str) -> Graph {
                 marks: ws.map(|w| w.marks.clone()).unwrap_or_default(),
                 tool_colors: Vec::new(),
                 key: key.clone(),
+                active_sessions: ws.map(|w| w.active_sessions).unwrap_or(0),
+                client_tokens: BTreeMap::new(),
             });
             *session_tokens.entry(hub_id.clone()).or_default() += m.value;
             if ws.is_none() {
                 hub.tokens += m.value;
                 hub.cost += m.cost;
                 hub.unpriced += m.unpriced;
+                if !m.client.is_empty() {
+                    *hub.client_tokens.entry(m.client.clone()).or_default() += m.value;
+                }
             }
             let dev = device_of(m.source_device.as_ref());
             if let Some(d) = dev {
@@ -217,6 +261,9 @@ fn build_graph(o: &Overview, local_id: &str) -> Graph {
                 }
                 if counted.insert(hub_id.clone()) {
                     hub.active += 1;
+                    if ws.is_none() {
+                        hub.active_sessions += 1;
+                    }
                 }
             }
         }
@@ -234,6 +281,8 @@ fn build_graph(o: &Overview, local_id: &str) -> Graph {
             marks: ws.marks.clone(),
             tool_colors: Vec::new(),
             key: ws.key.clone(),
+            active_sessions: ws.active_sessions,
+            client_tokens: BTreeMap::new(),
         });
     }
     let mut hubs: Vec<HubNode> = hubs.into_values().collect();
@@ -257,6 +306,10 @@ fn build_graph(o: &Overview, local_id: &str) -> Graph {
             let key = tm_core::projects::canonical_project_key(&s.project_label);
             let hub = format!("ws:{key}");
             let visible = !key.is_empty() && hubs.iter().any(|h| h.id == hub);
+            let members = if s.group_rows.is_empty() { std::slice::from_ref(s) } else { s.group_rows.as_slice() };
+            // Unknown owners disqualify the group label.
+            let owners: BTreeSet<Option<usize>> = members.iter().map(|m| device_of(m.source_device.as_ref())).collect();
+            let ambiguous = s.source_device.as_ref().is_some_and(|d| d.ambiguous);
             (key.is_empty() || visible).then(|| EndNode {
                 id: s.key.clone(),
                 hub: if visible { hub } else { String::new() },
@@ -278,7 +331,10 @@ fn build_graph(o: &Overview, local_id: &str) -> Graph {
                         .collect::<Vec<_>>()
                         .join(" · ")
                 },
-                context: s.context.as_ref().map(|c| c.percent_used),
+                context: s.context,
+                project: s.project_label.clone(),
+                owner: owners.first().copied().flatten().filter(|_| owners.len() == 1 && !ambiguous),
+                badge: super::drawer::group_badge(s),
             })
         })
         .take(40)
@@ -359,6 +415,8 @@ fn tools_graph(o: &Overview, devices: Vec<DeviceNode>) -> Graph {
             marks: vec![(r.id.clone(), None)],
             tool_colors: vec![ui::display_color(ui::client_color(&r.id))],
             key: r.id.clone(),
+            active_sessions: 0,
+            client_tokens: BTreeMap::new(),
         })
         .collect();
     let ends: Vec<EndNode> = o
@@ -377,6 +435,9 @@ fn tools_graph(o: &Overview, devices: Vec<DeviceNode>) -> Graph {
             unpriced: m.unpriced,
             sub: String::new(),
             context: None,
+            project: String::new(),
+            owner: None,
+            badge: String::new(),
         })
         .collect();
     let mut edges = Vec::new();
@@ -385,19 +446,11 @@ fn tools_graph(o: &Overview, devices: Vec<DeviceNode>) -> Graph {
     let mut d2h: Vec<(usize, usize, u64)> = Vec::new();
     for (d, dev) in devices.iter().enumerate() {
         let machine = o.machines.iter().find(|m| m.device_id == dev.id);
-        let mut top: Vec<(String, u64)> = machine
-            .map(|m| {
-                let mut clients: BTreeMap<String, u64> = BTreeMap::new();
-                for (c, t) in &m.period.clients {
-                    *clients.entry(super::model::canonical_client(c).to_string()).or_default() += t;
-                }
-                clients.into_iter().filter(|(_, t)| *t > 0).collect()
-            })
-            .unwrap_or_default();
-        top.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        top.truncate(3);
-        let matched: Vec<(usize, u64)> =
-            top.iter().filter_map(|(c, t)| hubs.iter().position(|h| &h.key == c).map(|h| (h, *t))).collect();
+        let matched: Vec<(usize, u64)> = dev
+            .top_clients
+            .iter()
+            .filter_map(|(c, t)| hubs.iter().position(|h| &h.key == c).map(|h| (h, *t)))
+            .collect();
         let list = if !matched.is_empty() {
             matched
         } else if machine.is_none() {
@@ -440,6 +493,29 @@ fn tools_graph(o: &Overview, devices: Vec<DeviceNode>) -> Graph {
     Graph { tools: true, devices, hubs, ends, edges }
 }
 
+/// `displayPercent`
+fn context_percent(c: &tm_core::session_live::ContextReading, show_used: bool) -> u32 {
+    if show_used { c.percent_used } else { c.percent_left }
+}
+
+/// `workspaceDeviceRows(workspace, machines)`: a workspace total can include
+/// rollups without an owner, so the device amounts are shown only when they
+/// account for all of it.
+fn workspace_devices(ws: &super::work::Workspace, machines: &[super::work::Machine]) -> Vec<(SourceIcon, String, u64)> {
+    let mut rows: Vec<(SourceIcon, String, u64)> = machines
+        .iter()
+        .filter_map(|m| {
+            let tokens = ws.device_tokens.get(&m.device_id).copied().unwrap_or(0);
+            (tokens > 0).then(|| (SourceIcon::Device(m.kind.icon_path()), m.name.clone(), tokens))
+        })
+        .collect();
+    if rows.iter().map(|r| r.2).sum::<u64>() != ws.tokens {
+        return Vec::new();
+    }
+    rows.sort_by_key(|r| std::cmp::Reverse(r.2));
+    rows
+}
+
 impl Graph {
     /// A node's key: `kind:id`.
     fn key(&self, col: usize, idx: usize) -> String {
@@ -450,6 +526,118 @@ impl Graph {
         }
     }
 
+    /// The `(column, index)` of a node's key.
+    fn find(&self, key: &str) -> Option<(usize, usize)> {
+        let counts = [self.devices.len(), self.hubs.len(), self.ends.len()];
+        (0..3).flat_map(|c| (0..counts[c]).map(move |i| (c, i))).find(|&(c, i)| self.key(c, i) == key)
+    }
+
+    /// `showTopologyTooltip(kind, id)`: a card's tooltip, `None` when the
+    /// card is gone. `live_rate` is a device's `liveTokPerSec`; `show_used`
+    /// the context metric. The anchor is the caller's.
+    fn tip(&self, o: &Overview, key: &str, live_rate: impl Fn(&str) -> f64, show_used: bool) -> Option<FlowTip> {
+        let swatch = |id: &str, name: String, tokens: u64| (SourceIcon::Swatch(ui::client_color(id)), name, tokens);
+        let client = |id: &str, tokens: u64| swatch(id, tm_core::catalog::client_label(id), tokens);
+        let mut tip = FlowTip::default();
+        let mut rows: Vec<(SourceIcon, String, u64)> = Vec::new();
+        let total;
+        if let Some(d) = self.devices.iter().find(|d| key.strip_prefix("device:") == Some(d.id.as_str())) {
+            total = d.tokens;
+            tip.head = d.name.clone();
+            if !d.active_workspace.is_empty() {
+                tip.meta.push(d.active_workspace.clone());
+            }
+            let rate = live_rate(&d.id);
+            if rate > 0. {
+                tip.meta.push(format!("{} tok/s", rate.round()));
+            }
+            if d.accounting == Accounting::Partial {
+                tip.meta.push(t("dashboard.accounting.partial").to_string());
+            }
+            if d.accounting != Accounting::Unavailable {
+                rows = d.top_clients.iter().map(|(c, n)| client(c, *n)).collect();
+                tip.amounts = Some((compact(d.tokens as f64), cost(d.cost, d.unpriced)));
+            }
+        } else if let Some(h) = self.hubs.iter().find(|h| key.strip_prefix("hub:") == Some(h.id.as_str())) {
+            total = h.tokens;
+            tip.head = if h.general { t("dashboard.topology.generalWorkspace").to_string() } else { h.name.clone() };
+            tip.amounts = Some((compact(h.tokens as f64), cost(h.cost, h.unpriced)));
+            if self.tools {
+                // `relatedBreakdown(overview, 'client', tool)`
+                rows = o
+                    .tools
+                    .iter()
+                    .filter(|r| r.id == h.key)
+                    .flat_map(|r| &r.models)
+                    .map(|(m, n)| (SourceIcon::Swatch(ui::model_color(m)), m.clone(), *n))
+                    .collect();
+            } else {
+                let ws = o.workspaces.iter().find(|w| w.key == h.key);
+                let devices = ws.map(|w| workspace_devices(w, &o.machines)).unwrap_or_default();
+                if let [(_, name, _)] = devices.as_slice() {
+                    tip.meta.push(name.clone());
+                }
+                rows = if devices.len() > 1 {
+                    devices
+                } else if let Some(w) = ws {
+                    // `accordionRows`; an unattributed remainder takes the
+                    // project's own colour.
+                    w.tool_shares
+                        .iter()
+                        .map(|s| match &s.key {
+                            Some(k) => swatch(k, s.name.clone(), s.value),
+                            None => (SourceIcon::Swatch(rgb(0x73bdf5)), s.name.clone(), s.value),
+                        })
+                        .collect()
+                } else {
+                    let mut period = tm_core::usage::Period::default();
+                    for (c, n) in &h.client_tokens {
+                        period.clients.entry(c.clone()).or_default().tokens += n;
+                    }
+                    super::model::build_tool_rows(&period, h.tokens)
+                        .into_iter()
+                        .map(|r| swatch(&r.id, r.label, r.tokens))
+                        .collect()
+                };
+                if h.active_sessions > 0 {
+                    let count = h.active_sessions.to_string();
+                    tip.meta
+                        .push(crate::i18n::t_with("dashboard.fleet.activeAgents", &[("count", &count)]).to_string());
+                }
+            }
+        } else {
+            let e = self.ends.iter().find(|e| key.strip_prefix("endpoint:") == Some(e.id.as_str()))?;
+            total = e.tokens;
+            tip.head = e.title.clone();
+            tip.amounts = Some((compact(e.tokens as f64), cost(e.cost, e.unpriced)));
+            if self.tools {
+                // `relatedBreakdown(overview, 'model', model)`
+                rows = o
+                    .tools
+                    .iter()
+                    .filter_map(|r| {
+                        r.models.iter().find(|(m, _)| *m == e.id).map(|(_, n)| swatch(&r.id, r.label.clone(), *n))
+                    })
+                    .collect();
+                rows.sort_by_key(|r| std::cmp::Reverse(r.2));
+            } else {
+                tip.meta.extend(e.owner.map(|d| self.devices[d].name.clone()));
+                tip.meta.extend(Some(e.project.clone()).filter(|p| !p.is_empty()));
+                // `flowSessionDetails`
+                tip.session = [&e.sub, &e.badge].into_iter().filter(|l| !l.is_empty()).cloned().collect();
+                tip.context = e.context.map(|c| (context_percent(&c, show_used), c.tone));
+            }
+        }
+        if total > 0 {
+            tip.sources = rows
+                .into_iter()
+                .take(3)
+                .map(|(icon, name, tokens)| Source { icon, name, tokens, share: tokens as f64 / total as f64 })
+                .collect();
+        }
+        Some(tip)
+    }
+
     /// `topologyLineage(graph, kind, id)` (dashboard.js:2492): the nodes
     /// (`(column, index)`) and edges on the focused node's whole path. A
     /// device reaches its sessions through its workspaces, a session its
@@ -457,10 +645,7 @@ impl Graph {
     /// are empty when the node is gone.
     fn lineage(&self, focus: &str) -> (BTreeSet<(usize, usize)>, BTreeSet<usize>) {
         let (mut nodes, mut edges) = (BTreeSet::new(), BTreeSet::new());
-        let counts = [self.devices.len(), self.hubs.len(), self.ends.len()];
-        let Some((col, idx)) =
-            (0..3).flat_map(|c| (0..counts[c]).map(move |i| (c, i))).find(|&(c, i)| self.key(c, i) == focus)
-        else {
+        let Some((col, idx)) = self.find(focus) else {
             return (nodes, edges);
         };
         nodes.insert((col, idx));
@@ -703,7 +888,7 @@ impl TokenMonitor {
         let fleet = o.fleet_mode;
         let reduced = theme::reduce_motion();
         let stagger = self.settings.dashboard.flow_mode == "stagger";
-        let tooltips = self.settings.dashboard.show_flow_tooltips;
+        let show_used = self.settings.home.context_shows_used();
         let focus = self.dashboard.topology_focus.clone();
         let any_active = graph.edges.iter().any(|e| e.active);
         let elapsed = self.dashboard.flow_epoch.elapsed().as_millis() as f32;
@@ -798,10 +983,13 @@ impl TokenMonitor {
                 }),
             });
         }
+        self.refresh_topology_tip(o, &graph, &l, scroll, narrow);
         let width_cell = self.dashboard.topology_width.clone();
+        let origin_cell = self.dashboard.topology_origin.clone();
         let rails = canvas(
             move |bounds, _, _| {
                 width_cell.set(f32::from(bounds.size.width));
+                origin_cell.set(bounds.origin);
             },
             move |bounds, _, window, _| {
                 let o = bounds.origin;
@@ -853,7 +1041,6 @@ impl TokenMonitor {
                           accent: Rgba,
                           workspace: Vec<Rgba>,
                           stale: bool,
-                          tip: Option<Tip>,
                           cx: &mut Context<Self>|
          -> Option<ui::IconButton> {
             let h = node_h(col, narrow);
@@ -941,7 +1128,7 @@ impl TokenMonitor {
                     })
                     .on_hover(cx.listener(move |this, hovered: &bool, window, cx| {
                         if *hovered {
-                            this.enter_topology_node(&hover_key, tip.clone(), window, cx);
+                            this.enter_topology_node(&hover_key, window, cx);
                         } else {
                             this.leave_topology_node(&hover_key, cx);
                         }
@@ -955,13 +1142,14 @@ impl TokenMonitor {
             let accent = d.tool_colors.first().copied().unwrap_or(theme::success());
             let id = d.id.clone();
             let Some(shell) =
-                node_shell(format!("device:{}", d.id), 0, i, d.active > 0, accent, Vec::new(), d.stale, None, cx)
+                node_shell(format!("device:{}", d.id), 0, i, d.active > 0, accent, Vec::new(), d.stale, cx)
             else {
                 break;
             };
             nodes[0].push(
                 shell
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.clear_topology_hover();
                         // Fleet: the card toggles the device scope; one device
                         // opens its drawer (`els.topology` click).
                         if fleet {
@@ -982,7 +1170,7 @@ impl TokenMonitor {
                             .opacity(0.78)
                             .into_any_element(),
                         d.name.clone(),
-                        compact(d.tokens as f64),
+                        d.accounting.value(compact(d.tokens as f64)),
                     ))
                     .child(sub_row(
                         div().truncate().child(d.sub.clone()).into_any_element(),
@@ -1024,7 +1212,6 @@ impl TokenMonitor {
                 accent,
                 if h.active > 0 { h.tool_colors.clone() } else { Vec::new() },
                 false,
-                None,
                 cx,
             ) else {
                 break;
@@ -1033,6 +1220,7 @@ impl TokenMonitor {
             nodes[1].push(
                 shell
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.clear_topology_hover();
                         // Tools mode opens the tool's attribution drawer.
                         this.dashboard.drawer = Some(if tools_mode {
                             Drawer::Attribution { kind: super::model::Axis::Client, id: key.clone() }
@@ -1068,29 +1256,13 @@ impl TokenMonitor {
         for (i, e) in graph.ends.iter().enumerate() {
             let accent = ui::display_color(ui::client_color(&e.client));
             let key = e.id.clone();
-            let tip = Tip {
-                head: Some(e.title.clone()),
-                rows: vec![
-                    (Some(accent), tm_core::catalog::client_label(&e.client), compact(e.tokens as f64)),
-                    (None, t("dashboard.heatmap.cost").to_string(), cost(e.cost, e.unpriced)),
-                ],
-                subs: if e.sub.is_empty() { Vec::new() } else { vec![e.sub.clone()] },
-            };
-            let Some(shell) = node_shell(
-                format!("endpoint:{}", e.id),
-                2,
-                i,
-                live(e.state),
-                accent,
-                Vec::new(),
-                false,
-                tooltips.then_some(tip),
-                cx,
-            ) else {
+            let Some(shell) =
+                node_shell(format!("endpoint:{}", e.id), 2, i, live(e.state), accent, Vec::new(), false, cx)
+            else {
                 break;
             };
-            let right = match e.context {
-                Some(p) => format!("{p}%"),
+            let right = match &e.context {
+                Some(c) => format!("{}%", context_percent(c, show_used)),
                 None => cost(e.cost, e.unpriced),
             };
             nodes[2].push(
@@ -1098,6 +1270,7 @@ impl TokenMonitor {
                     .child(
                         shell
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.clear_topology_hover();
                                 this.dashboard.drawer = Some(if tools_mode {
                                     Drawer::Attribution { kind: super::model::Axis::Model, id: key.clone() }
                                 } else {
@@ -1259,21 +1432,68 @@ impl TokenMonitor {
     /// Returns whether one was open.
     fn hide_topology_tip(&mut self) -> bool {
         self.dashboard.topology_tip_timer = None;
-        let open = self.dashboard.hover.as_ref().is_some_and(|(k, _)| k.starts_with("endpoint:"));
+        let open = self.dashboard.hover.as_ref().is_some_and(|(_, tip)| tip.flow.is_some());
         if open {
             self.dashboard.hover = None;
         }
         open
     }
 
+    /// A click on a card drops the focus and the tooltip.
+    fn clear_topology_hover(&mut self) {
+        self.dashboard.topology_focus = None;
+        self.hide_topology_tip();
+    }
+
+    /// `showTopologyTooltip` for the open tooltip: its content follows live
+    /// refreshes, and its anchor the card. Closes it with its card or when
+    /// `dashboardShowFlowTooltips` is off.
+    fn refresh_topology_tip(&mut self, o: &Overview, graph: &Graph, l: &Layout, scroll: [f32; 3], narrow: bool) {
+        let Some(key) = self.dashboard.hover.as_ref().filter(|(_, tip)| tip.flow.is_some()).map(|(key, _)| key.clone())
+        else {
+            return;
+        };
+        // `liveRatesByDevice`
+        let rate = |id: &str| {
+            self.desktop_live_rates(chrono::Utc::now().timestamp_millis())
+                .dashboard
+                .devices
+                .get(id)
+                .and_then(|r| r.sample.as_ref())
+                .filter(|s| !s.idle)
+                .map_or(0., |s| s.speed)
+        };
+        let tip = graph
+            .tip(o, &key, rate, self.settings.home.context_shows_used())
+            .filter(|_| self.settings.dashboard.show_flow_tooltips)
+            .zip(graph.find(&key))
+            .map(|(mut tip, (col, idx))| {
+                let ((x, w), (top, _)) = (l.cols[col], l.windows[col]);
+                let at = point(px(x), px(top + l.tops[col][idx] - scroll[col]));
+                tip.anchor =
+                    Bounds::new(self.dashboard.topology_origin.get() + at, size(px(w), px(node_h(col, narrow))));
+                tip
+            });
+        match (tip, self.dashboard.hover.as_mut()) {
+            (Some(tip), Some((_, hover))) => hover.flow = Some(tip),
+            _ => {
+                self.hide_topology_tip();
+            }
+        }
+    }
+
     /// `previewTopologyNode` (dashboard.js:5993): focus the card's path; its
     /// tooltip opens after 350ms, or at once when one was just open.
-    fn enter_topology_node(&mut self, key: &str, tip: Option<Tip>, window: &mut Window, cx: &mut Context<Self>) {
+    fn enter_topology_node(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
         let warm = self.dashboard.topology_tip_warm_until.take().is_some_and(|t| t > std::time::Instant::now());
         let warm = self.hide_topology_tip() || warm;
         self.dashboard.topology_focus = Some(key.to_string());
         cx.notify();
-        let Some(tip) = tip else { return };
+        if !self.settings.dashboard.show_flow_tooltips {
+            return;
+        }
+        // The next frame of the flow fills it in.
+        let tip = Tip { flow: Some(FlowTip::default()), ..Tip::default() };
         if warm {
             self.set_dashboard_hover(true, key, tip, window, cx);
             return;
@@ -1447,6 +1667,7 @@ mod tests {
             stale: false,
             sub: String::new(),
             tool_colors: Vec::new(),
+            ..Default::default()
         };
         let hub = |id: &str| HubNode {
             id: id.into(),
@@ -1459,6 +1680,7 @@ mod tests {
             marks: Vec::new(),
             tool_colors: Vec::new(),
             key: id.into(),
+            ..Default::default()
         };
         let end = |id: &str| EndNode {
             id: id.into(),
@@ -1471,6 +1693,7 @@ mod tests {
             unpriced: 0,
             sub: String::new(),
             context: None,
+            ..Default::default()
         };
         let edge = |hop: usize, from: usize, to: usize, devices: &[usize]| Edge {
             from,
@@ -1536,5 +1759,133 @@ mod tests {
         assert_eq!(latch.column(2, true, &wheel(TouchPhase::Moved), at(64)), Some(Scroller::Page));
         // A mouse wheel has no phases: 500ms of rest ends its gesture.
         assert_eq!(latch.column(2, true, &wheel(TouchPhase::Moved), at(700)), Some(Scroller::Column(2)));
+    }
+
+    fn tip(graph: &Graph, o: &Overview, key: &str) -> FlowTip {
+        graph.tip(o, key, |id| if id == "d0" { 41.6 } else { 0. }, true).unwrap()
+    }
+
+    fn lines(tip: &FlowTip) -> Vec<(&str, u64)> {
+        tip.sources.iter().map(|s| (s.name.as_str(), s.tokens)).collect()
+    }
+
+    #[::core::prelude::v1::test]
+    fn device_tip() {
+        let mut g = graph();
+        g.devices[0].tokens = 1000;
+        g.devices[0].active_workspace = "app".into();
+        g.devices[0].top_clients = vec![("claude".into(), 750), ("codex".into(), 250)];
+        g.devices[1] = DeviceNode { active_workspace: String::new(), ..g.devices[0].clone() };
+        g.devices[1].id = "d1".into();
+        let o = Overview::default();
+        let t0 = tip(&g, &o, "device:d0");
+        assert_eq!(t0.meta, ["app", "42 tok/s"]);
+        assert_eq!(t0.sources.iter().map(|s| s.share).collect::<Vec<_>>(), [0.75, 0.25]);
+        assert!(t0.amounts.is_some());
+        assert!(tip(&g, &o, "device:d1").meta.is_empty());
+        g.devices[1].accounting = Accounting::Partial;
+        assert_eq!(tip(&g, &o, "device:d1").meta.len(), 1);
+        g.devices[1].accounting = Accounting::Unavailable;
+        let t1 = tip(&g, &o, "device:d1");
+        assert!(t1.amounts.is_none() && t1.sources.is_empty());
+        assert!(g.tip(&o, "device:gone", |_| 0., true).is_none());
+    }
+
+    fn machine(id: &str) -> super::super::work::Machine {
+        super::super::work::Machine {
+            device_id: id.into(),
+            name: id.to_uppercase(),
+            kind: Default::default(),
+            is_local: false,
+            stale: false,
+            tokens: 0,
+            cost: 0.,
+            share: 0.,
+            active_sessions: 0,
+            session_count: 0,
+            platform_label: String::new(),
+            period: Default::default(),
+            accounting: Accounting::Ready,
+            active_workspace: String::new(),
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn workspace_tip_lists_devices_only_when_they_add_up() {
+        let mut g = graph();
+        g.hubs[1].tokens = 100;
+        g.hubs[1].active_sessions = 2;
+        let share = |key: Option<&str>, name: &str, value| tm_core::projects::ProjectShare {
+            key: key.map(Into::into),
+            name: name.into(),
+            value,
+            percent: 0.,
+        };
+        let ws = super::super::work::Workspace {
+            key: "h1".into(),
+            name: "h1".into(),
+            tokens: 100,
+            cost: 0.,
+            unpriced: 0,
+            share: 1.,
+            rel_width: 1.,
+            marks: Vec::new(),
+            gradient: Vec::new(),
+            active_sessions: 2,
+            devices: Vec::new(),
+            tool_shares: vec![share(Some("claude"), "Claude", 90), share(None, "Unknown", 10)],
+            model_shares: Vec::new(),
+            device_tokens: [("a".to_string(), 30), ("b".to_string(), 70)].into(),
+        };
+        let mut o = Overview { workspaces: vec![ws], machines: vec![machine("a"), machine("b")], ..Default::default() };
+        let t = tip(&g, &o, "hub:h1");
+        assert_eq!(lines(&t), [("B", 70), ("A", 30)]);
+        assert_eq!(t.meta.len(), 1);
+        // Tokens without an owner: the tools instead.
+        o.workspaces[0].device_tokens = [("a".to_string(), 30)].into();
+        assert_eq!(lines(&tip(&g, &o, "hub:h1")), [("Claude", 90), ("Unknown", 10)]);
+        // One device names itself in the meta.
+        o.workspaces[0].device_tokens = [("a".to_string(), 100)].into();
+        let t = tip(&g, &o, "hub:h1");
+        assert_eq!((t.meta[0].as_str(), t.meta.len()), ("A", 2));
+        assert_eq!(lines(&t).len(), 2);
+        // Without a rollup the hub's own sessions give the tools.
+        g.hubs[1].client_tokens = [("codex".to_string(), 100)].into();
+        o.workspaces.clear();
+        assert_eq!(tip(&g, &o, "hub:h1").sources[0].tokens, 100);
+    }
+
+    #[::core::prelude::v1::test]
+    fn session_and_tools_mode_tips() {
+        let mut g = graph();
+        let e = &mut g.ends[1];
+        (e.project, e.owner, e.sub, e.badge) = ("app".into(), Some(0), "opus · high".into(), "3 subagents".into());
+        e.context = Some(tm_core::session_live::ContextReading {
+            context_tokens: 95,
+            context_window: 100,
+            percent_left: 5,
+            percent_used: 95,
+            tone: "low",
+        });
+        let mut o = Overview::default();
+        let t = tip(&g, &o, "endpoint:e1");
+        assert_eq!(t.meta, ["d0", "app"]);
+        assert_eq!(t.session, ["opus · high", "3 subagents"]);
+        assert_eq!(t.context, Some((95, "low")));
+        assert_eq!(g.tip(&o, "endpoint:e1", |_| 0., false).unwrap().context, Some((5, "low")));
+
+        let mut period = tm_core::usage::Period::default();
+        for (c, n) in [("claude", 30), ("codex", 60)] {
+            period.clients.entry(c.into()).or_default().tokens = n;
+            period.client_models.entry(c.into()).or_default().entry("e1".into()).or_default().tokens = n;
+        }
+        o.tools = super::super::model::build_tool_rows(&period, 90);
+        g.tools = true;
+        g.ends[1].tokens = 90;
+        (g.hubs[0].key, g.hubs[0].tokens) = ("claude".into(), 30);
+        let t = tip(&g, &o, "endpoint:e1");
+        assert_eq!(t.sources.iter().map(|s| s.tokens).collect::<Vec<_>>(), [60, 30]);
+        assert!(t.meta.is_empty() && t.session.is_empty() && t.context.is_none());
+        assert_eq!(lines(&tip(&g, &o, "hub:h0")), [("e1", 30)]);
     }
 }

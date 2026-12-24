@@ -69,7 +69,7 @@ fn attributed_tokens(s: &SessionRow, axis: Axis, id: &str) -> u64 {
 }
 
 /// `sessionGroupBadgeLabel(s)`
-fn group_badge(s: &SessionRow) -> String {
+pub(super) fn group_badge(s: &SessionRow) -> String {
     if s.subagent_count > 0 {
         return t_with("sessions.subagentCount", &[("count", &s.subagent_count.to_string())]).to_string();
     }
@@ -678,8 +678,8 @@ impl TokenMonitor {
             .map(|s| s.speed)
             .unwrap_or(0.);
         c.sections.push(usage_summary(
-            compact(m.tokens as f64),
-            cost(m.cost, m.period.unpriced_tokens),
+            m.accounting.value(compact(m.tokens as f64)),
+            m.accounting.value(cost(m.cost, m.period.unpriced_tokens)),
             vec![
                 (t("dashboard.work.sessions").to_string(), Some(m.session_count.to_string())),
                 if live > 0. {
@@ -689,6 +689,9 @@ impl TokenMonitor {
                 },
             ],
         ));
+        if m.accounting == super::work::Accounting::Unavailable {
+            return;
+        }
         let p = &m.period;
         if p.total_tokens == m.tokens && p.has_token_components() {
             let anatomy = model::compute_token_anatomy(Some(AnatomyInput {

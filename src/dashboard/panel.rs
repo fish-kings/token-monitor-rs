@@ -8,7 +8,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 
 use super::ui::{self, SegItem, SegSize};
-use super::work::Overview;
+use super::work::{Accounting, Overview};
 use super::{Drawer, compact};
 use crate::app::TokenMonitor;
 use crate::i18n::{t, t_with};
@@ -16,7 +16,7 @@ use crate::theme::{self, alpha, ts};
 use crate::ui::tabular_nums;
 
 /// The popup surface (`.settings-help-popover`, `.dash-device-menu`).
-fn popup() -> Div {
+pub(super) fn popup() -> Div {
     div()
         .rounded(px(13.))
         .border_1()
@@ -161,10 +161,13 @@ impl TokenMonitor {
         )
     }
 
-    /// `(id, name, icon, tokens, share, sub)` of each device for the scope.
-    fn dashboard_overview_machines(&self) -> Vec<(String, String, &'static str, u64, f64, String)> {
-        let o = self.dashboard_overview_machines_only();
-        o.into_iter().map(|m| (m.device_id, m.name, m.kind.icon_path(), m.tokens, m.share, m.platform_label)).collect()
+    /// `(id, name, icon, tokens, share, sub, accounting)` of each device for
+    /// the scope.
+    fn dashboard_overview_machines(&self) -> Vec<(String, String, &'static str, u64, f64, String, Accounting)> {
+        self.dashboard_overview_machines_only()
+            .into_iter()
+            .map(|m| (m.device_id, m.name, m.kind.icon_path(), m.tokens, m.share, m.platform_label, m.accounting))
+            .collect()
     }
 
     fn dashboard_overview_machines_only(&self) -> Vec<super::work::Machine> {
@@ -197,8 +200,11 @@ impl TokenMonitor {
         if self.dashboard.drawer.is_some() {
             out.push(self.render_drawer(window, cx));
         }
-        if let Some((_, tip)) = self.dashboard.hover.clone() {
-            out.push(render_tooltip(tip, self.dashboard.hover_at, window));
+        if let Some((key, mut tip)) = self.dashboard.hover.clone() {
+            out.push(match tip.flow.take() {
+                Some(flow) => super::flow_tip::render(flow, &key, window),
+                None => render_tooltip(tip, self.dashboard.hover_at, window),
+            });
         }
         out
     }
@@ -208,69 +214,69 @@ impl TokenMonitor {
         let machines = self.dashboard_overview_machines();
         let total: u64 = machines.iter().map(|m| m.3).sum();
         let selected = self.dashboard.device.clone();
-        let item = |id: String,
-                    name: String,
-                    sub: Option<String>,
-                    icon: Option<&'static str>,
-                    tokens: u64,
-                    share: Option<f64>,
-                    cx: &mut Context<Self>| {
-            let chosen = selected == id;
-            let pick = id.clone();
-            div()
-                .id(SharedString::from(format!("dash-device-{id}")))
-                .test_support()
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .py(px(6.))
-                .px(px(8.))
-                .rounded(px(8.))
-                .text_size(ts(11.5))
-                .cursor_pointer()
-                .when(chosen, |el| el.bg(alpha(theme::accent_rgb(), 0.13)).text_color(theme::accent()))
-                .when(!chosen, |el| el.hover(|s| s.bg(alpha(theme::overlay_rgb(), 0.07))))
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.select_dashboard_device(&pick, cx)))
-                .children(icon.map(|i| svg().path(i).size(px(14.)).flex_none().text_color(theme::text())))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .gap(px(1.))
-                        .child(div().truncate().font_weight(FontWeight::MEDIUM).child(name))
-                        .children(
-                            sub.filter(|s| !s.is_empty()).map(|s| {
+        let item =
+            |id: String,
+             name: String,
+             sub: Option<String>,
+             icon: Option<&'static str>,
+             tokens: String,
+             share: Option<f64>,
+             cx: &mut Context<Self>| {
+                let chosen = selected == id;
+                let pick = id.clone();
+                div()
+                    .id(SharedString::from(format!("dash-device-{id}")))
+                    .test_support()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .py(px(6.))
+                    .px(px(8.))
+                    .rounded(px(8.))
+                    .text_size(ts(11.5))
+                    .cursor_pointer()
+                    .when(chosen, |el| el.bg(alpha(theme::accent_rgb(), 0.13)).text_color(theme::accent()))
+                    .when(!chosen, |el| el.hover(|s| s.bg(alpha(theme::overlay_rgb(), 0.07))))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.select_dashboard_device(&pick, cx)))
+                    .children(icon.map(|i| svg().path(i).size(px(14.)).flex_none().text_color(theme::text())))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.))
+                            .child(div().truncate().font_weight(FontWeight::MEDIUM).child(name))
+                            .children(sub.filter(|s| !s.is_empty()).map(|s| {
                                 div().truncate().text_size(ts(10.)).text_color(theme::readable_muted()).child(s)
-                            }),
-                        ),
-                )
-                .child(
-                    div().text_size(ts(11.)).font_features(tabular_nums()).opacity(0.9).child(compact(tokens as f64)),
-                )
-                .child(
-                    div()
-                        .min_w(px(28.))
-                        .text_right()
-                        .text_size(ts(10.))
-                        .text_color(theme::readable_muted())
-                        .font_features(tabular_nums())
-                        .child(share.map(|s| format!("{}%", (s * 100.).round())).unwrap_or_default()),
-                )
-        };
+                            })),
+                    )
+                    .child(div().text_size(ts(11.)).font_features(tabular_nums()).opacity(0.9).child(tokens))
+                    .child(
+                        div()
+                            .min_w(px(28.))
+                            .text_right()
+                            .text_size(ts(10.))
+                            .text_color(theme::readable_muted())
+                            .font_features(tabular_nums())
+                            .child(share.map(|s| format!("{}%", (s * 100.).round())).unwrap_or_default()),
+                    )
+            };
         let all = item(
             "all".into(),
             t("dashboard.fleet.all").to_string(),
             Some(t_with("dashboard.fleet.machineCount", &[("count", &machines.len().to_string())]).to_string()),
             None,
-            total,
+            compact(total as f64),
             None,
             cx,
         );
         let rows: Vec<_> = machines
             .into_iter()
-            .map(|(id, name, icon, tokens, share, sub)| item(id, name, Some(sub), Some(icon), tokens, Some(share), cx))
+            .map(|(id, name, icon, tokens, share, sub, accounting)| {
+                let value = accounting.value(compact(tokens as f64));
+                item(id, name, Some(sub), Some(icon), value, Some(share), cx)
+            })
             .collect();
         deferred(
             div().absolute().top(px(34.)).left_0().child(

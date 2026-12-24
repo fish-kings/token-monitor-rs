@@ -21,6 +21,70 @@ use crate::i18n::{t, t_with};
 use crate::theme::{self, alpha, ts};
 use crate::ui::tabular_nums;
 
+/// `accountingStatus`
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Accounting {
+    #[default]
+    Ready,
+    /// Some of the period could not be read.
+    Partial,
+    Unavailable,
+}
+
+impl Accounting {
+    /// `formatAccountingValue(status, text)`
+    pub fn value(self, text: String) -> String {
+        match self {
+            Accounting::Ready => text,
+            Accounting::Partial => format!("{text} · {}", t("dashboard.accounting.partial")),
+            Accounting::Unavailable => "—".into(),
+        }
+    }
+}
+
+/// A synced device's `resolvedPeriod` status. Its Today or Month is null once
+/// the window it covers has ended; a range is null without the device's
+/// History (`ranges`: the range's rows, which leave out devices without any
+/// usage).
+fn synced_accounting(
+    row: &serde_json::Value,
+    name: &str,
+    ranges: Option<&[serde_json::Value]>,
+    now: i64,
+) -> Accounting {
+    let period = if name == "range" {
+        let Some(rows) = ranges else { return Accounting::Unavailable };
+        match rows.iter().find(|r| r["deviceId"] == row["deviceId"]) {
+            Some(r) => &r["period"],
+            None if row["periods"]["allTime"]["totalTokens"].as_f64().unwrap_or(0.) > 0. => {
+                return Accounting::Unavailable;
+            }
+            None => return Accounting::Ready,
+        }
+    } else if tm_sync::aggregate::is_period_expired(row, name, now) {
+        return Accounting::Unavailable;
+    } else {
+        &row["periods"][name]
+    };
+    match period.is_object() {
+        true if period["accountingStatus"] == "partial" => Accounting::Partial,
+        true => Accounting::Ready,
+        false => Accounting::Unavailable,
+    }
+}
+
+/// `activeWorkspace`: the project (or title) of a device's latest session.
+fn active_workspace(sessions: &[&SessionRow]) -> String {
+    let (mut newest, mut out) = (0, "");
+    for s in sessions {
+        let label = if s.project_label.is_empty() { s.name.trim() } else { s.project_label.trim() };
+        if !label.is_empty() && (s.sort_time >= newest || out.is_empty()) {
+            (newest, out) = (s.sort_time, label);
+        }
+    }
+    out.to_string()
+}
+
 /// A `buildFleetModel` machine.
 #[derive(Debug, Clone)]
 pub struct Machine {
@@ -37,6 +101,8 @@ pub struct Machine {
     pub session_count: usize,
     pub platform_label: String,
     pub period: DevicePeriod,
+    pub accounting: Accounting,
+    pub active_workspace: String,
 }
 
 /// A `buildWorkspaceList` row.
@@ -111,7 +177,7 @@ pub(crate) fn end_overview_frame() {
 
 impl TokenMonitor {
     /// The device records for a Dashboard period (`buildFleetModel` input).
-    fn dashboard_device_records(&self, kind: PeriodKind) -> Vec<DeviceRecord> {
+    fn dashboard_device_records(&self, kind: PeriodKind) -> Vec<(DeviceRecord, Accounting)> {
         if matches!(self.data, DataState::Loading) {
             return Vec::new();
         }
@@ -123,6 +189,8 @@ impl TokenMonitor {
                 _ => "range",
             };
             let ranges = self.sync.range_devices.get(&kind);
+            let now = now_ms();
+            let mut statuses = BTreeMap::new();
             let mut devices: Vec<DeviceRecord> = self
                 .sync
                 .device_rows()
@@ -136,18 +204,55 @@ impl TokenMonitor {
                             .map(|r| r["period"].clone())
                             .unwrap_or_default();
                     }
-                    tm_sync::aggregate::device_view_record(&row, name)
+                    let accounting = synced_accounting(&row, name, ranges.map(Vec::as_slice), now);
+                    if accounting == Accounting::Unavailable {
+                        row["periods"][name] = serde_json::Value::Null;
+                    }
+                    let record = tm_sync::aggregate::device_view_record(&row, name);
+                    statuses.insert(record.device_id.clone(), accounting);
+                    record
                 })
                 .collect();
             tm_core::device::sort_devices(&mut devices);
-            return devices;
+            return devices
+                .into_iter()
+                .map(|d| {
+                    let accounting = statuses.get(&d.device_id).copied().unwrap_or_default();
+                    (d, accounting)
+                })
+                .collect();
         }
         let mut devices = Vec::new();
         if let Some(local) = crate::views::devices::local_device() {
             let mut record = local.record(self.settings.device_id.as_deref());
             record.updated_at_ms = self.collected_at.map(|at| at.timestamp_millis());
-            record.period = self.dashboard_period(kind).map(DevicePeriod::from_period).unwrap_or_default();
-            devices.push(record);
+            // Today's stats confirm one day of a range whose History is not
+            // available (`resolvePeriodData`).
+            let partial = || {
+                let today = tm_collector::graph::local_today_key();
+                (kind != PeriodKind::Yesterday)
+                    .then(|| {
+                        let empty = tm_core::history::History::default();
+                        let live = Some(&self.summary.today);
+                        tm_core::ranges::history_range(&empty, kind, &today, self.week_starts_on, live)
+                    })
+                    .flatten()
+                    .map(|r| r.period)
+            };
+            let accounting = match self.dashboard_period(kind) {
+                Some(period) => {
+                    record.period = DevicePeriod::from_period(period);
+                    Accounting::Ready
+                }
+                None => match partial() {
+                    Some(period) => {
+                        record.period = DevicePeriod::from_period(&period);
+                        Accounting::Partial
+                    }
+                    None => Accounting::Unavailable,
+                },
+            };
+            devices.push((record, accounting));
         }
         devices
     }
@@ -173,10 +278,12 @@ impl TokenMonitor {
         let records = self.dashboard_device_records(kind);
         let fleet_mode = records.len() > 1;
         let selected = if fleet_mode && self.dashboard.device != "all" {
-            records.iter().find(|r| r.device_id == self.dashboard.device)
+            records.iter().find(|(r, _)| r.device_id == self.dashboard.device)
         } else {
             None
         };
+        let selected_unavailable = selected.is_some_and(|(_, a)| *a == Accounting::Unavailable);
+        let selected = selected.map(|(r, _)| r);
         let aggregate = self.dashboard_period(kind);
         let unavailable = aggregate.is_none() || matches!(self.data, DataState::Loading);
 
@@ -267,10 +374,10 @@ impl TokenMonitor {
             if unavailable { Vec::new() } else { self.dashboard_workspaces(aggregate, &sessions, selected) };
 
         // Machines with their shares.
-        let fleet_tokens: u64 = records.iter().map(|r| r.period.total_tokens).sum();
+        let fleet_tokens: u64 = records.iter().map(|(r, _)| r.period.total_tokens).sum();
         let machines: Vec<Machine> = records
             .iter()
-            .map(|r| {
+            .map(|(r, accounting)| {
                 let owned: Vec<&SessionRow> = sessions
                     .iter()
                     .filter(|s| {
@@ -292,6 +399,8 @@ impl TokenMonitor {
                     session_count: owned.len(),
                     platform_label: tm_core::device::platform_label(&r.platform, &r.os_name, &r.os_version),
                     period: r.period.clone(),
+                    accounting: *accounting,
+                    active_workspace: active_workspace(&owned),
                 }
             })
             .collect();
@@ -324,7 +433,7 @@ impl TokenMonitor {
         };
 
         Overview {
-            unavailable,
+            unavailable: unavailable || selected_unavailable,
             tokens,
             cost: scoped.as_ref().map(|p| p.totals.cost_usd.max(0.)).unwrap_or(0.),
             unpriced: scoped.as_ref().map(|p| p.totals.unpriced).unwrap_or(0),
@@ -568,7 +677,7 @@ impl TokenMonitor {
                                                 vec![(theme::accent(), 0.)],
                                             )),
                                     )
-                                    .child(metrics(compact(m.tokens as f64), pct))
+                                    .child(metrics(m.accounting.value(compact(m.tokens as f64)), pct))
                                     .into_any_element()
                             })
                             .collect(),
@@ -1295,4 +1404,47 @@ fn ghost_list(reason: SharedString) -> AnyElement {
             )
         })
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[::core::prelude::v1::test]
+    fn synced_accounting_status() {
+        let now = 1_800_000_000_000;
+        let row = |ends: i64, all: u64| {
+            json!({
+                "deviceId": "a",
+                "periodWindows": { "today": { "endsAt": iso(ends) } },
+                "periods": { "today": { "totalTokens": 5 }, "allTime": { "totalTokens": all } },
+            })
+        };
+        fn iso(ms: i64) -> String {
+            chrono::DateTime::from_timestamp_millis(ms).unwrap().to_rfc3339()
+        }
+        assert_eq!(synced_accounting(&row(now + 1000, 9), "today", None, now), Accounting::Ready);
+        assert_eq!(synced_accounting(&row(now - 1000, 9), "today", None, now), Accounting::Unavailable);
+        assert_eq!(synced_accounting(&row(now - 1000, 9), "allTime", None, now), Accounting::Ready);
+        // Ranges: no History, no row, no usage, partial.
+        assert_eq!(synced_accounting(&row(0, 9), "range", None, now), Accounting::Unavailable);
+        assert_eq!(synced_accounting(&row(0, 9), "range", Some(&[]), now), Accounting::Unavailable);
+        assert_eq!(synced_accounting(&row(0, 0), "range", Some(&[]), now), Accounting::Ready);
+        let rows = [json!({ "deviceId": "a", "period": { "accountingStatus": "partial" } })];
+        assert_eq!(synced_accounting(&row(0, 9), "range", Some(&rows), now), Accounting::Partial);
+    }
+
+    #[::core::prelude::v1::test]
+    fn active_workspace_is_the_latest_session() {
+        let s = |project: &str, name: &str, at: i64| SessionRow {
+            project_label: project.into(),
+            name: name.into(),
+            sort_time: at,
+            ..Default::default()
+        };
+        let rows = [s("old", "", 1), s("", "titled", 9), s("mid", "", 5)];
+        assert_eq!(active_workspace(&rows.iter().collect::<Vec<_>>()), "titled");
+        assert_eq!(active_workspace(&[]), "");
+    }
 }
