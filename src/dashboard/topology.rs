@@ -530,8 +530,13 @@ impl TokenMonitor {
                 *top += m.offset;
             }
         }
-        let scroll: [f32; 3] = std::array::from_fn(|i| self.dashboard.topology_scroll[i].clamp(0., l.max_scroll(i)));
-        self.dashboard.topology_scroll = scroll;
+        // The columns scroll natively (GPUI applies the offset at prepaint,
+        // per pixel, with the trackpad's momentum); the rails, ports and edge
+        // fades read the offset each frame (`layoutTopologyLinks` on the
+        // scroll's next animation frame).
+        let scroll: [f32; 3] = std::array::from_fn(|i| {
+            (-f32::from(self.dashboard.topology_scroll[i].offset().y)).clamp(0., l.max_scroll(i))
+        });
         let icons = self.settings.show_tool_icons;
         let tools_mode = graph.tools;
         let fleet = o.fleet_mode;
@@ -702,7 +707,9 @@ impl TokenMonitor {
                           cx: &mut Context<Self>|
          -> Option<ui::IconButton> {
             let h = node_h(col, narrow);
-            let top = *l.tops[col].get(idx)? - scroll[col];
+            // In the scroller's content; the fade reads the scrolled place.
+            let content_top = *l.tops[col].get(idx)?;
+            let top = content_top - scroll[col];
             let (_, w) = l.cols[col];
             let fade = edge_fade(top, h, scroll[col], l.windows[col].1, l.content[col])
                 * col_motion[col].get(idx).map_or(1., |m| m.opacity);
@@ -722,7 +729,7 @@ impl TokenMonitor {
                     .test_support()
                     .absolute()
                     .left(px(8.))
-                    .top(px(top))
+                    .top(px(content_top))
                     .w(px(w))
                     .h(px(h))
                     .flex()
@@ -978,40 +985,46 @@ impl TokenMonitor {
                 .child(t(label).to_uppercase())
                 .child(count)
         };
-        // `.dash-topo-col-scroll`: a clipped window over the column's cards,
-        // scrolled by the wheel (no scrollbar). Scrolling hides the flow
-        // tooltip and re-lays the rails (`els.topology` scroll listener).
-        let max_scroll: [f32; 3] = std::array::from_fn(|i| l.max_scroll(i));
+        // `.dash-topo-col-scroll { overflow-y: auto; scrollbar-width: none }`:
+        // a native scroller over the column's cards (per-pixel deltas and
+        // momentum, chaining to the page at its ends). Scrolling hides the
+        // flow tooltip; the rails follow on the frame it draws.
         let column = |col: usize, cards: Vec<AnyElement>, cx: &mut Context<Self>| {
             let (x, w) = l.cols[col];
             let (top, h) = l.windows[col];
-            let max = max_scroll[col];
+            let handle = self.dashboard.topology_scroll[col].clone();
+            let seen = self.dashboard.topology_scroll_seen[col].clone();
             div()
-                .id(SharedString::from(format!("dash-topo-col-{}", ["devices", "hubs", "endpoints"][col])))
-                .test_support()
+                .id(SharedString::from(format!("dash-topo-col-wrap-{col}")))
                 .absolute()
                 .left(px(x - 8.))
                 .w(px(w + 16.))
                 .top(px(top))
                 .h(px(h))
-                .overflow_hidden()
-                .when(max > 0., |el| {
-                    el.on_scroll(cx.listener(move |this, e: &ScrollEvent, window, cx| {
-                        let dy = f32::from(e.delta.pixel_delta(window.line_height()).y);
-                        let current = this.dashboard.topology_scroll[col];
-                        let next = (current - dy).clamp(0., max);
-                        if (next - current).abs() < 0.01 {
-                            return;
-                        }
-                        this.dashboard.topology_scroll[col] = next;
-                        if this.dashboard.hover.as_ref().is_some_and(|(k, _)| k.starts_with("endpoint:")) {
-                            this.dashboard.hover = None;
-                        }
-                        cx.stop_propagation();
+                // Runs after the scroller's own wheel handling: a wheel the
+                // column took stays in it, so the page under it holds still
+                // (`overflow-y: auto` chains to the page only from its ends).
+                .on_scroll(cx.listener(move |this, _: &ScrollEvent, _, cx| {
+                    let now = f32::from(handle.offset().y);
+                    let moved = (now - seen.replace(now)).abs() >= 0.01;
+                    if !moved {
+                        return;
+                    }
+                    cx.stop_propagation();
+                    if this.dashboard.hover.as_ref().is_some_and(|(k, _)| k.starts_with("endpoint:")) {
+                        this.dashboard.hover = None;
                         cx.notify();
-                    }))
-                })
-                .children(cards)
+                    }
+                }))
+                .child(
+                    div()
+                        .id(SharedString::from(format!("dash-topo-col-{}", ["devices", "hubs", "endpoints"][col])))
+                        .test_support()
+                        .size_full()
+                        .overflow_y_scroll()
+                        .track_scroll(&self.dashboard.topology_scroll[col])
+                        .child(div().relative().w_full().h(px(l.content[col])).children(cards)),
+                )
         };
         let conversations = o.conversations.map(|c| c.to_string()).unwrap_or_else(|| graph.ends.len().to_string());
         let [devices, hubs, ends] = nodes;

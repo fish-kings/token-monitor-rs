@@ -147,8 +147,11 @@ pub struct DashboardState {
     pub hover_at: Point<Pixels>,
     /// The topology node under the pointer (`applyTopologyFocus`).
     pub topology_focus: Option<String>,
-    /// Each topology column's scroll offset (devices, workspaces, sessions).
-    pub topology_scroll: [f32; 3],
+    /// Each topology column's native scroller (devices, workspaces,
+    /// sessions): `.dash-topo-col-scroll { overflow-y: auto }`.
+    pub topology_scroll: [ScrollHandle; 3],
+    /// Each column's offset after the last wheel event it handled.
+    pub topology_scroll_seen: [std::rc::Rc<std::cell::Cell<f32>>; 3],
     /// The Live Flow canvas width of the last frame (card layout).
     pub topology_width: std::rc::Rc<std::cell::Cell<f32>>,
     /// The Trends chart's width and left edge of the last frame.
@@ -203,7 +206,8 @@ impl Default for DashboardState {
             hover: None,
             hover_at: Point::default(),
             topology_focus: None,
-            topology_scroll: [0.; 3],
+            topology_scroll: Default::default(),
+            topology_scroll_seen: Default::default(),
             topology_width: std::rc::Rc::new(std::cell::Cell::new(0.)),
             chart_width: std::rc::Rc::new(std::cell::Cell::new(0.)),
             chart_origin: std::rc::Rc::new(std::cell::Cell::new(px(0.))),
@@ -395,6 +399,8 @@ impl TokenMonitor {
             self.dashboard.hover = None;
             self.dashboard.motion_started = Some(std::time::Instant::now());
         }
+        // Every panel of this frame reads one overview.
+        self.begin_overview_frame();
         let header = self.render_dashboard_header(window, cx);
         let pane = match self.dashboard.tab {
             Tab::Activity => self.render_dashboard_overview(window, cx),
@@ -403,7 +409,7 @@ impl TokenMonitor {
                 self.render_dashboard_subscriptions(window, cx).unwrap_or_else(|| div().flex_1().into_any_element())
             }
         };
-        div()
+        let body = div()
             .id("dash-view")
             .relative()
             .flex_1()
@@ -435,7 +441,10 @@ impl TokenMonitor {
                 }
                 el
             })
-            .into_any_element()
+            .into_any_element();
+        // Listeners between frames read fresh data.
+        work::end_overview_frame();
+        body
     }
 
     /// Whether the view is narrower than upstream's one-column breakpoint
@@ -544,11 +553,11 @@ pub mod model_velocity {
     }
 }
 
-/// Repaint on the next ~frame while a Dashboard motion runs.
-pub(crate) fn request_frame(cx: &mut Context<TokenMonitor>) {
-    cx.spawn(async move |this, cx| {
-        cx.background_executor().timer(std::time::Duration::from_millis(16)).await;
-        let _ = this.update(cx, |_, cx| cx.notify());
-    })
-    .detach();
+/// Draw the next display frame while a Dashboard motion runs (upstream's
+/// `requestAnimationFrame`): the shell turns it into
+/// `window.request_animation_frame()`, paced by the display link. (A
+/// 16ms timer after each render added the render time to every frame and
+/// drifted against vsync, so the flow and column scrolling stuttered.)
+pub(crate) fn request_frame(_cx: &mut Context<TokenMonitor>) {
+    crate::shell::request_frame();
 }

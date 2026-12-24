@@ -98,6 +98,17 @@ fn live(state: ActivityState) -> bool {
     matches!(state, ActivityState::Running | ActivityState::Waiting)
 }
 
+thread_local! {
+    /// The overview of the frame being drawn: several panels read it, and
+    /// building it walks every session, so a frame computes it once.
+    static FRAME_OVERVIEW: std::cell::RefCell<Option<Overview>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Drops the frame's overview (actions between frames read fresh data).
+pub(crate) fn end_overview_frame() {
+    FRAME_OVERVIEW.with(|f| *f.borrow_mut() = None);
+}
+
 impl TokenMonitor {
     /// The device records for a Dashboard period (`buildFleetModel` input).
     fn dashboard_device_records(&self, kind: PeriodKind) -> Vec<DeviceRecord> {
@@ -143,6 +154,20 @@ impl TokenMonitor {
 
     /// `buildScopedOverview(options)` for the Dashboard's period and device.
     pub(crate) fn dashboard_overview(&self) -> Overview {
+        if let Some(o) = FRAME_OVERVIEW.with(|f| f.borrow().clone()) {
+            return o;
+        }
+        self.compute_dashboard_overview()
+    }
+
+    /// Computes the overview once for this frame and serves it to every
+    /// panel drawn in it (until [`end_overview_frame`]).
+    pub(crate) fn begin_overview_frame(&self) {
+        let o = self.compute_dashboard_overview();
+        FRAME_OVERVIEW.with(|f| *f.borrow_mut() = Some(o));
+    }
+
+    fn compute_dashboard_overview(&self) -> Overview {
         let kind = self.dashboard.period;
         let local_id = self.local_device_id().unwrap_or_default();
         let records = self.dashboard_device_records(kind);
