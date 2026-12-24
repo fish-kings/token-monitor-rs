@@ -219,61 +219,224 @@ pub(crate) enum SaveRefusal {
     SlotLimit,
     /// The slot being replaced is gone (`accountNotFound`).
     NotFound,
+    /// The provider rejected the draft (`credentialVerdict` = invalid),
+    /// with the probe's status.
+    Rejected(&'static str),
+    /// A replacement proved a different server account (`differentAccount`).
+    DifferentAccount,
 }
 
-/// `accountSlotService.add` / `replace` on the raw records: validates the
-/// draft (required fields, duplicates, the 21-slot cap) and returns the next
-/// record list. Probing the draft first is left to the next refresh.
+/// What the save-time credential check proved (`saveCredential`'s probe).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct DraftProbe {
+    pub status: String,
+    pub account_key: String,
+    pub account_name: String,
+    pub account_key_aliases: Vec<String>,
+    /// `serverAccountKey(provider.accountKey, candidate, aliases)`.
+    pub proves_server: bool,
+}
+
+impl DraftProbe {
+    pub(crate) fn verdict(&self) -> tm_limits::credentials::CredentialVerdict {
+        tm_limits::credentials::credential_verdict(&self.status)
+    }
+}
+
+/// `draftFor` / the slot service's draft: the form's values, trimmed; a
+/// replacement keeps the account's own value for anything left blank.
+pub(crate) fn draft_values(
+    decl: &AccountDeclaration,
+    records: &[Value],
+    values: &Values,
+    replacing: Option<&str>,
+) -> Result<Values, SaveRefusal> {
+    let old = replacing.and_then(|id| {
+        normalize_account_slots(decl, Some(&Value::Array(records.to_vec()))).into_iter().find(|s| s.id == id)
+    });
+    if replacing.is_some() && old.is_none() {
+        return Err(SaveRefusal::NotFound);
+    }
+    let draft: Values = decl
+        .form_fields
+        .iter()
+        .filter_map(|f| {
+            let typed = values.get(f.key).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+            let kept = old.as_ref().and_then(|o| o.values.get(f.key).cloned());
+            typed.or(kept).map(|v| (f.key.to_string(), v))
+        })
+        .collect();
+    let missing = decl.form_fields.iter().any(|f| f.required && !draft.contains_key(f.key));
+    let has_secret = decl.form_fields.iter().any(|f| f.secret && draft.contains_key(f.key));
+    if missing || !has_secret { Err(SaveRefusal::Required) } else { Ok(draft) }
+}
+
+/// Upstream's 15 s save-time probe budget (`AbortSignal.timeout(15_000)`).
+const DRAFT_PROBE_MS: u64 = 15_000;
+
+/// `credentialCommands.saveCredential`'s check: the provider fetches with
+/// the draft only (`deps.probe`, an empty env, every other credential of the
+/// form blanked, no saved accounts), and the best row decides.
+pub(crate) fn probe_draft(
+    provider: &std::sync::Arc<dyn tm_limits::LimitsProvider>,
+    base: &Map<String, Value>,
+    draft: &Values,
+) -> DraftProbe {
+    let decl = provider.declaration();
+    let mut settings = base.clone();
+    for key in [decl.account_slot_key(), decl.ambient_accounts_key(), decl.default_identity_key()] {
+        settings.remove(&key);
+    }
+    for field in &decl.form_fields {
+        if field.secret && !draft.contains_key(field.key) {
+            settings.insert(field.key.into(), Value::String(String::new()));
+        }
+    }
+    for (key, value) in draft {
+        settings.insert(key.clone(), Value::String(value.clone()));
+    }
+    let options = tm_limits::ProbeOptions { settings, ..Default::default() };
+    let mut ctx = tm_limits::ProbeContext::with_http_client(
+        std::sync::Arc::new(tm_limits::Env::new()),
+        tm_limits::probe::CancelToken::new(),
+        Some(std::time::Instant::now() + std::time::Duration::from_millis(DRAFT_PROBE_MS)),
+        tm_limits::probe::ProbeObserver::new(),
+    );
+    ctx.credential_probe = true;
+    ctx.reason = "credential-save".into();
+    match provider.fetch(&options, &ctx) {
+        Ok(rows) => {
+            let rows: Vec<&Value> = rows.iter().filter(|r| r.get("removed") != Some(&Value::Bool(true))).collect();
+            let status_of = |r: &&Value| r.get("status").and_then(Value::as_str).unwrap_or("").to_string();
+            let row = rows
+                .iter()
+                .find(|r| status_of(r) == "ok")
+                .or_else(|| rows.iter().find(|r| !matches!(status_of(r).as_str(), "unauthorized" | "notConfigured")))
+                .or(rows.first())
+                .copied();
+            let Some(row) = row else { return DraftProbe { status: "unavailable".into(), ..Default::default() } };
+            let text = |key: &str| row.get(key).and_then(Value::as_str).unwrap_or("").trim().to_string();
+            let account_key = text("accountKey");
+            let aliases: Vec<String> = row
+                .get("accountKeyAliases")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                .unwrap_or_default();
+            let proves_server = !account_key.is_empty()
+                && decl.server_account_key
+                && provider.proves_server_account(&account_key, draft, &aliases);
+            DraftProbe {
+                status: Some(text("status")).filter(|s| !s.is_empty()).unwrap_or_else(|| "unavailable".into()),
+                account_key,
+                account_name: text("accountName"),
+                account_key_aliases: aliases,
+                proves_server,
+            }
+        }
+        Err(error) => DraftProbe {
+            status: if error.status.is_empty() { "unavailable".into() } else { error.status },
+            ..Default::default()
+        },
+    }
+}
+
+/// The bounded status a refusal reports (`ok`/`unauthorized`/`notConfigured`/…).
+pub(crate) fn rejected_status(status: &str) -> &'static str {
+    match status {
+        "unauthorized" => "unauthorized",
+        "notConfigured" => "notConfigured",
+        _ => "unavailable",
+    }
+}
+
+/// `accountSlotService` `commitCredential` on the raw records: refuses
+/// duplicates, the 21-slot cap and a replacement that proved a different
+/// server account (unless `as_new`), and records the probe's identity.
 pub(crate) fn save_slot(
     decl: &AccountDeclaration,
     mut records: Vec<Value>,
     values: &Values,
     replacing: Option<&str>,
     label: &str,
+    probe: Option<&DraftProbe>,
 ) -> Result<Vec<Value>, SaveRefusal> {
-    let values: Values = decl
-        .form_fields
-        .iter()
-        .filter_map(|f| values.get(f.key).map(|v| (f.key.to_string(), v.trim().to_string())))
-        .filter(|(_, v)| !v.is_empty())
-        .collect();
-    let missing = decl.form_fields.iter().any(|f| f.required && !values.contains_key(f.key));
-    let has_secret = decl.form_fields.iter().any(|f| f.secret && values.contains_key(f.key));
-    if missing || !has_secret {
-        return Err(SaveRefusal::Required);
-    }
+    let values = draft_values(decl, &records, values, replacing)?;
     let existing = normalize_account_slots(decl, Some(&Value::Array(records.clone())));
     let fingerprint = account_values_fingerprint(&values);
     if existing.iter().any(|s| Some(s.id.as_str()) != replacing && account_values_fingerprint(&s.values) == fingerprint)
     {
         return Err(SaveRefusal::Duplicate);
     }
+    let old = replacing.and_then(|id| existing.iter().find(|s| s.id == id));
+    let key = probe
+        .map(|p| p.account_key.clone())
+        .filter(|k| !k.is_empty())
+        .or_else(|| old.map(|o| o.account_key.clone()))
+        .unwrap_or_default();
+    let proven_now = probe.is_some_and(|p| p.proves_server);
+    let old_proven = old.is_some_and(|o| !o.account_key.is_empty() && o.server_identity);
+    if let Some(old) = old
+        && old_proven
+        && proven_now
+        && key != old.account_key
+        && !old.account_key_aliases.contains(&key)
+    {
+        return Err(SaveRefusal::DifferentAccount);
+    }
     let now = now_iso();
     let values_json: Map<String, Value> = values.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
+    let account_name = probe
+        .map(|p| p.account_name.clone())
+        .filter(|n| !n.is_empty())
+        .or_else(|| old.filter(|o| o.account_key == key).map(|o| o.account_name.clone()))
+        .unwrap_or_default();
+    let mut aliases: Vec<String> = old.map(|o| o.account_key_aliases.clone()).unwrap_or_default();
+    if let Some(old) = old
+        && !old.account_key.is_empty()
+        && old.account_key != key
+    {
+        aliases.push(old.account_key.clone());
+    }
+    aliases.extend(probe.map(|p| p.account_key_aliases.clone()).unwrap_or_default());
+    let mut unique: Vec<String> = Vec::new();
+    for alias in aliases {
+        if alias != key && !unique.contains(&alias) {
+            unique.push(alias);
+        }
+    }
+    let skip = unique.len().saturating_sub(8);
+    let unique: Vec<String> = unique.into_iter().skip(skip).collect();
+    let mut record = json!({
+        "values": values_json,
+        "accountKey": key,
+        "accountKeyAliases": unique,
+        "serverIdentity": proven_now || old_proven,
+        "updatedAt": now,
+    });
+    if !account_name.is_empty() {
+        record["accountName"] = json!(account_name);
+    }
     match replacing {
         Some(id) => {
-            let record = records
+            let target = records
                 .iter_mut()
                 .find(|r| r.get("id").and_then(Value::as_str) == Some(id))
                 .ok_or(SaveRefusal::NotFound)?;
-            record["values"] = Value::Object(values_json);
-            record["updatedAt"] = json!(now);
-            // New values can no longer prove the old server identity.
-            record["serverIdentity"] = json!(false);
+            if let (Some(target), Some(fields)) = (target.as_object_mut(), record.as_object()) {
+                for (k, v) in fields {
+                    target.insert(k.clone(), v.clone());
+                }
+            }
         }
         None => {
             if existing.len() >= MAX_ACCOUNT_SLOTS {
                 return Err(SaveRefusal::SlotLimit);
             }
-            records.push(json!({
-                "id": random_id(),
-                "label": tm_core::limits::model::normalize_account_label(label),
-                "enabled": true,
-                "values": values_json,
-                "accountKey": "",
-                "createdAt": now,
-                "updatedAt": now,
-            }));
+            record["id"] = json!(random_id());
+            record["label"] = json!(tm_core::limits::model::normalize_account_label(label));
+            record["enabled"] = json!(true);
+            record["createdAt"] = json!(now);
+            records.push(record);
         }
     }
     Ok(records)
@@ -346,7 +509,7 @@ pub(crate) fn migrate_fixed_lane(store: &CredentialStore, decl: &AccountDeclarat
         return Ok(false);
     }
     let records = read_slots(store, decl.id);
-    let next = match save_slot(decl, records, &values, None, "") {
+    let next = match save_slot(decl, records, &values, None, "", None) {
         Ok(next) => next,
         Err(SaveRefusal::Duplicate) => read_slots(store, decl.id),
         Err(_) => return Ok(false),
@@ -356,6 +519,147 @@ pub(crate) fn migrate_fixed_lane(store: &CredentialStore, decl: &AccountDeclarat
         store.remove(&path)?;
     }
     Ok(true)
+}
+
+/// A discovered (ambient) account as the settings panel sees it.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub(crate) struct PublicAmbient {
+    /// `discovered-<fingerprint>`.
+    pub id: String,
+    pub fingerprint: String,
+    pub account_key: String,
+    pub account_key_aliases: Vec<String>,
+    pub account_name: String,
+    pub account_email: String,
+    pub source_name: String,
+    pub label: String,
+    pub enabled: bool,
+    pub order: Option<f64>,
+}
+
+/// The remembered discovered-account controls (raw map).
+pub(crate) fn read_ambient(store: &CredentialStore, provider: &str) -> Map<String, Value> {
+    ambient_path(provider)
+        .and_then(|path| store.read_json(&path).ok().flatten())
+        .and_then(|v| v.into_inner().as_object().cloned())
+        .unwrap_or_default()
+}
+
+pub(crate) fn write_ambient(store: &CredentialStore, provider: &str, map: Map<String, Value>) -> anyhow::Result<()> {
+    let path = ambient_path(provider).ok_or_else(|| anyhow::anyhow!("invalid provider"))?;
+    if map.is_empty() {
+        store.remove(&path)?;
+    } else {
+        store.write_json(&path, &SecretJson::new(Value::Object(map)))?;
+    }
+    Ok(())
+}
+
+/// `ambientAccounts(entry, settings, deps)`: what the provider discovers in
+/// local logins (read only), merged with the remembered controls. Values
+/// stay in this function; only public identity leaves it.
+pub(crate) fn discover_ambient(
+    provider: &std::sync::Arc<dyn tm_limits::LimitsProvider>,
+    ambient: &Map<String, Value>,
+    slots: &[Value],
+) -> Vec<PublicAmbient> {
+    let decl = provider.declaration();
+    if !decl.discovered_accounts {
+        return Vec::new();
+    }
+    let env = std::sync::Arc::new(tm_limits::process_env());
+    let ctx = tm_limits::ProbeContext::with_http_client(
+        env.clone(),
+        tm_limits::probe::CancelToken::new(),
+        Some(std::time::Instant::now() + std::time::Duration::from_millis(DRAFT_PROBE_MS)),
+        tm_limits::probe::ProbeObserver::new(),
+    );
+    let mut settings = Map::new();
+    settings.insert(decl.ambient_accounts_key(), Value::Object(ambient.clone()));
+    settings.insert(decl.account_slot_key(), Value::Array(slots.to_vec()));
+    let discovered = provider.discovered_accounts(&env, &ctx).map_err(|_| ());
+    let (accounts, _) = tm_limits::account_slots::ambient_accounts(decl, &settings, &env, None, discovered);
+    accounts
+        .into_iter()
+        .map(|a| PublicAmbient {
+            id: a.id,
+            fingerprint: a.fingerprint,
+            account_key: a.account_key,
+            account_key_aliases: a.account_key_aliases,
+            account_name: a.account_name,
+            account_email: a.account_email,
+            source_name: a.record.source_name,
+            label: a.label,
+            enabled: a.enabled,
+            order: a.order,
+        })
+        .collect()
+}
+
+/// `mutate(provider, 'discovered-…', 'rename' | 'enabled')`: one control
+/// record per account (records left by an earlier token are dropped).
+pub(crate) fn edit_ambient(
+    map: &mut Map<String, Value>,
+    account: &PublicAmbient,
+    label: Option<&str>,
+    enabled: Option<bool>,
+) {
+    let mut record = json!({
+        "accountKey": account.account_key,
+        "accountKeyAliases": account.account_key_aliases,
+        "accountName": account.account_name,
+        "accountEmail": account.account_email,
+        "sourceName": account.source_name,
+        "label": label.unwrap_or(&account.label),
+        "enabled": enabled.unwrap_or(account.enabled),
+    });
+    if let Some(order) = account.order {
+        record["order"] = json!(order);
+    }
+    let same = |item: &Value| {
+        let key = item.get("accountKey").and_then(Value::as_str).unwrap_or("");
+        !key.is_empty() && (key == account.account_key || account.account_key_aliases.iter().any(|a| a == key))
+    };
+    map.retain(|fp, item| fp == &account.fingerprint || !same(item));
+    map.insert(account.fingerprint.clone(), record);
+}
+
+impl crate::app::TokenMonitor {
+    /// Startup: project every provider's saved accounts and discovered-
+    /// account controls (secrets redacted) into the Limits view's
+    /// preferences, so the account order holds before Settings is opened.
+    pub(crate) fn load_limit_account_records(&mut self, cx: &mut gpui_kit::Context<Self>) {
+        let task = cx.background_executor().spawn(async move {
+            let store = credential_store()?;
+            let registry = Registry::builtin();
+            let mut out: Vec<(String, Value)> = Vec::new();
+            for provider in registry.iter() {
+                let decl = provider.declaration();
+                if !decl.account_slots {
+                    continue;
+                }
+                let records = read_slots(store, decl.id);
+                if !records.is_empty() {
+                    out.push((decl.account_slot_key(), redacted_records(decl, &records)));
+                }
+                let ambient = read_ambient(store, decl.id);
+                if !ambient.is_empty() {
+                    out.push((decl.ambient_accounts_key(), Value::Object(ambient)));
+                }
+            }
+            Some(out)
+        });
+        cx.spawn(async move |this, cx| {
+            let Some(records) = task.await else { return };
+            let _ = this.update(cx, |this, cx| {
+                for (key, value) in records {
+                    this.limits.prefs = this.limits.prefs.with(&key, Some(value));
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
 }
 
 #[cfg(test)]
@@ -370,12 +674,12 @@ mod tests {
     fn save_validates_and_dedupes() {
         let decl = decl();
         let mut values = Values::new();
-        assert_eq!(save_slot(&decl, Vec::new(), &values, None, ""), Err(SaveRefusal::Required));
+        assert_eq!(save_slot(&decl, Vec::new(), &values, None, "", None), Err(SaveRefusal::Required));
         values.insert("openrouterApiKey".into(), " sk-or-1 ".into());
-        let records = save_slot(&decl, Vec::new(), &values, None, "Work").unwrap();
+        let records = save_slot(&decl, Vec::new(), &values, None, "Work", None).unwrap();
         assert_eq!(records.len(), 1);
         assert_eq!(records[0]["values"]["openrouterApiKey"], "sk-or-1");
-        assert_eq!(save_slot(&decl, records.clone(), &values, None, ""), Err(SaveRefusal::Duplicate));
+        assert_eq!(save_slot(&decl, records.clone(), &values, None, "", None), Err(SaveRefusal::Duplicate));
         let public = public_slots(&decl, &records);
         assert_eq!(public[0].label, "Work");
         assert!(public[0].form_values.is_empty());
@@ -395,5 +699,54 @@ mod tests {
         assert_eq!((key.as_str(), path.dotted().as_str()), ("minimaxApiProfiles", "providers.minimax.profiles"));
         let decl = registry.get("opencode").unwrap().declaration();
         assert_eq!(profiles_path("opencode", decl).unwrap().1.dotted(), "providers.opencode.profiles");
+    }
+
+    #[::core::prelude::v1::test]
+    fn probe_identity_is_recorded_and_guards_replacements() {
+        let decl = decl();
+        let mut values = Values::new();
+        values.insert("openrouterApiKey".into(), "sk-or-1".into());
+        let probe = DraftProbe {
+            status: "ok".into(),
+            account_key: "server-a".into(),
+            account_name: "Alice".into(),
+            proves_server: true,
+            ..Default::default()
+        };
+        assert_eq!(probe.verdict(), tm_limits::credentials::CredentialVerdict::Valid);
+        let records = save_slot(&decl, Vec::new(), &values, None, "", Some(&probe)).unwrap();
+        assert_eq!(records[0]["accountKey"], "server-a");
+        assert_eq!(records[0]["accountName"], "Alice");
+        assert_eq!(records[0]["serverIdentity"], true);
+        let id = records[0]["id"].as_str().unwrap().to_string();
+        let mut other = Values::new();
+        other.insert("openrouterApiKey".into(), "sk-or-2".into());
+        let different = DraftProbe { account_key: "server-b".into(), ..probe.clone() };
+        assert_eq!(
+            save_slot(&decl, records.clone(), &other, Some(&id), "", Some(&different)),
+            Err(SaveRefusal::DifferentAccount)
+        );
+        // A blank replacement field keeps the account's own value.
+        let draft = draft_values(&decl, &records, &Values::new(), Some(&id)).unwrap();
+        assert_eq!(draft["openrouterApiKey"], "sk-or-1");
+        assert_eq!(rejected_status("unauthorized"), "unauthorized");
+    }
+
+    #[::core::prelude::v1::test]
+    fn ambient_controls_keep_one_record_per_account() {
+        let fp = format!("sha256:{}", "a".repeat(64));
+        let account = PublicAmbient {
+            id: format!("discovered-{fp}"),
+            fingerprint: fp.clone(),
+            account_key: "k1".into(),
+            enabled: true,
+            ..Default::default()
+        };
+        let mut map = Map::new();
+        map.insert(format!("sha256:{}", "b".repeat(64)), json!({ "accountKey": "k1", "label": "old" }));
+        edit_ambient(&mut map, &account, Some("Work"), Some(false));
+        assert_eq!(map.len(), 1);
+        assert_eq!(map[&fp]["label"], "Work");
+        assert_eq!(map[&fp]["enabled"], false);
     }
 }
