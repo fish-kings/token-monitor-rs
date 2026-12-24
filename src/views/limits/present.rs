@@ -740,8 +740,11 @@ mod tests {
         assert_eq!(provider_plan(&zed), "Pro");
         let zai = account(json!({ "provider": "zai", "status": "ok", "planLabel": "GLM Coding Max" }));
         assert_eq!(provider_plan(&zai), "Max");
-        let cursor = account(json!({ "provider": "cursor", "status": "ok", "accountLabel": "a@b.co" }));
-        assert_eq!(provider_plan(&cursor), "");
+        // No Cursor row: Cursor merged into Grok and is no limits provider.
+        assert!(
+            tm_core::limits::model::normalize_limit_provider(&json!({ "provider": "cursor", "status": "ok" }))
+                .is_none()
+        );
         let plus = account(json!({ "provider": "codex", "status": "ok", "planLabel": "plus" }));
         assert_eq!(provider_plan(&plus), "Plus");
     }

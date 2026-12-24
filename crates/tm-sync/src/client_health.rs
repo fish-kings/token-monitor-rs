@@ -404,7 +404,8 @@ mod tests {
         assert_eq!(codex["data"], json!({ "liveTokens": 0 }));
         assert_eq!(codex["diagnostics"], json!([{ "code": "no-usage-observed" }]));
         assert_eq!(codex["overall"], "waiting");
-        let cursor = &health["clients"]["cursor"];
+        // Cursor merged into Grok (`tm_core::catalog::MERGED_CLIENTS`).
+        let cursor = &health["clients"]["grok"];
         assert_eq!(cursor["source"]["checks"], json!([{ "id": "tokscale-cursor-cache", "exists": true }]));
         assert_eq!(cursor["collection"]["syncFailureStage"], "timeout");
         assert_eq!(cursor["collection"]["syncExitCode"], 137);

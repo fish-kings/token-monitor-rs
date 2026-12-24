@@ -351,7 +351,8 @@ impl SessionRow {
     /// can read.
     pub fn detail_available(&self) -> bool {
         self.kind == RowKind::Session
-            && (detail_available(&self.client) || (self.client == "reasonix" && self.session_detail_available))
+            && (detail_available(&self.client)
+                || (matches!(self.client.as_str(), "reasonix" | "grok") && self.session_detail_available))
     }
 
     /// Whether the row opens a page: Session Details or a group page.
@@ -735,7 +736,9 @@ fn native_session_row(key: &str, session: &Session, options: &ListOptions<'_>) -
     let unavailable = session.meta.token_data_unavailable;
     let value = if unavailable { 0 } else { session.totals.tokens };
     let client = session.client.trim().to_string();
-    let reasonix_detail = client == "reasonix" && session.meta.detail_available;
+    // Grok's native rows are the former Cursor CLI chats (Cursor merged into
+    // Grok, user decision): titled, detailed, without token data.
+    let reasonix_detail = matches!(client.as_str(), "reasonix" | "grok") && session.meta.detail_available;
     if (value == 0 && !unavailable && !reasonix_detail) || client.is_empty() {
         return None;
     }
@@ -758,7 +761,11 @@ fn native_session_row(key: &str, session: &Session, options: &ListOptions<'_>) -
     let cache = if unavailable { String::new() } else { usage.cache_hit_label() };
     let rate = usage.token_rate_label();
     let parts = join(&[&activity_time, &message, &cache, &rate]);
-    let session_title = if client == "reasonix" { title_for_display(&client, &session.title) } else { String::new() };
+    let session_title = if matches!(client.as_str(), "reasonix" | "grok") {
+        title_for_display(&client, &session.title)
+    } else {
+        String::new()
+    };
     let titled = !session_title.is_empty();
     let session_id = if session.session_id.is_empty() { key } else { &session.session_id };
     let models: Vec<&str> = session.models.iter().filter(|(_, t)| t.tokens > 0).map(|(m, _)| m.as_str()).collect();
@@ -809,6 +816,7 @@ fn native_session_row(key: &str, session: &Session, options: &ListOptions<'_>) -
         parent_key: subagent.then(|| format!("{parent_client}:{parent_id}")),
         background_review,
         session_detail_available: session.meta.detail_available,
+        project_label: session.project_label.trim().to_string(),
         token_data_unavailable: unavailable,
         session_ref: session.meta.session_ref.clone(),
         ..Default::default()
@@ -1686,7 +1694,7 @@ mod tests {
         titled.message_count = 85;
         let mut project = session("codex", "p", 200, NOW - HOUR);
         project.project_label = "token-monitor".into();
-        let bare = session("cursor", "b", 100, NOW - 2 * HOUR);
+        let bare = session("gemini", "b", 100, NOW - 2 * HOUR);
         let rows = rows_for_period(&period(vec![titled, project, bare]), clock(), SortOrder::Newest);
         assert_eq!(rows.len(), 3);
 
@@ -1701,7 +1709,7 @@ mod tests {
         assert_eq!(rows[1].detail_heading.as_deref(), Some("Codex · model-a"));
         assert_eq!(rows[1].shown_detail(), "p");
 
-        assert_eq!(rows[2].name, "Cursor · model-a");
+        assert_eq!(rows[2].name, "Gemini CLI · model-a");
         assert_eq!(rows[2].subtitle, "17:55");
         assert_eq!(rows[2].activity, "");
         assert_eq!(rows[2].shown_detail(), "b");
@@ -1767,7 +1775,7 @@ mod tests {
         let rows = rows_for_period(&demo.today, clock(), SortOrder::Newest);
         assert_eq!(rows[0].name, "Migrate checkout to server actions");
         assert_eq!(rows[0].activity, "19:55 · 85 calls · 93% · 141 tok/s");
-        let audit = rows.iter().find(|r| r.client == "cursor").unwrap();
+        let audit = rows.iter().find(|r| r.client == "grok").unwrap();
         assert_eq!(audit.shown_detail(), "audit-warehouse-schema");
         // The two demo subagents fold under their parent.
         let listed = list_rows(&demo.today, &ListOptions::new(clock(), SortOrder::Newest));

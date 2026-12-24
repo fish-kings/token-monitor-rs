@@ -851,6 +851,11 @@ fn read_one(env: &DetailEnv<'_>, client: &str, id: &str, period: &DetailPeriod, 
         "antigravity" => return read_antigravity(env, id, period, session_cost),
         "dsh" => return read_dsh(env.home, id, period, session_cost),
         "reasonix" => return read_reasonix(env, id, period),
+        "grok" => {
+            if let Some(detail) = read_cursor_chat(env.home, id, period) {
+                return detail;
+            }
+        }
         _ => {}
     }
     if !is_safe_session_id(id) {
@@ -993,6 +998,29 @@ fn read_reasonix(env: &DetailEnv<'_>, id: &str, period: &DetailPeriod) -> Sessio
     let mut detail = finish(events, period, 0.0, true);
     detail.token_data_unavailable = !detail.exchanges.iter().all(|e| e.tokens_available);
     detail
+}
+
+/// A former Cursor CLI chat shown under Grok (Cursor merged into Grok, user
+/// decision): its prompts and replies, no token data. A reply carries the
+/// time of the prompt it answers (the store keeps no per-reply time).
+fn read_cursor_chat(home: &Path, id: &str, period: &DetailPeriod) -> Option<SessionDetail> {
+    use crate::session_metadata::cursor_chats::{ChatEvent, read_session_events};
+    let mut at = String::new();
+    let events = read_session_events(home, id)?
+        .into_iter()
+        .map(|e| match e {
+            ChatEvent::Prompt { timestamp, text } => {
+                at.clone_from(&timestamp);
+                Event::Prompt { timestamp, text }
+            }
+            ChatEvent::Reply { tools } => {
+                Event::Turn(Turn { timestamp: at.clone(), tokens_available: false, tools, ..Default::default() })
+            }
+        })
+        .collect();
+    let mut detail = finish(events, period, 0.0, true);
+    detail.token_data_unavailable = true;
+    Some(detail)
 }
 
 /// `readOpenCodeSessionDetail`: OpenCode's real per-message costs.

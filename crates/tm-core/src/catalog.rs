@@ -50,6 +50,16 @@ pub fn parse_hex(value: &str) -> Option<u32> {
     (hex.len() == 6).then(|| u32::from_str_radix(hex, 16).ok()).flatten()
 }
 
+/// Clients folded into another one (user decision, a deliberate deviation
+/// from upstream): Cursor merged into Grok, so Cursor-attributed usage,
+/// sessions and history display as Grok and Cursor is no client of its own.
+pub const MERGED_CLIENTS: &[(&str, &str)] = &[("cursor", "grok")];
+
+/// The client `id` displays as ([`MERGED_CLIENTS`]); other ids unchanged.
+pub fn merged_client_id(id: &str) -> &str {
+    MERGED_CLIENTS.iter().find(|(from, _)| *from == id).map_or(id, |(_, to)| to)
+}
+
 pub fn client(id: &str) -> Option<&'static Vendor> {
     CLIENTS.iter().find(|c| c.id == id)
 }
@@ -116,15 +126,6 @@ pub const CLIENTS: &[Vendor] = &[
         widget_color: None,
         widget_ink: false,
         icon: "openclaw",
-        default_tracked: true,
-    },
-    Vendor {
-        id: "cursor",
-        label: "Cursor",
-        color: Some("#000000"),
-        widget_color: None,
-        widget_ink: true,
-        icon: "cursor",
         default_tracked: true,
     },
     Vendor {

@@ -14,7 +14,8 @@ use crate::catalog::{self, BarPaint};
 /// `(pattern, vendor)` in upstream order. `\b` is ASCII-only in JS, hence
 /// `(?-u:\b)`.
 const PATTERNS: &[(&str, &str)] = &[
-    (r"^(cursor-)?auto$", "cursor"),
+    // Cursor merged into Grok (user decision): its Auto model wears Grok's mark.
+    (r"^(cursor-)?auto$", "grok"),
     (r"(?:^\s*|[/])ernie(?:[-_.:\s][^/]*)?$", "ernie"),
     (r"claude|anthropic|sonnet|opus|haiku", "claude"),
     (r"gpt|openai|codex|^o[134](?:-|$)|o[134]-(mini|pro|preview)|chatgpt", "codex"),
@@ -98,8 +99,8 @@ mod tests {
     #[test]
     fn resolves_vendors_in_upstream_order() {
         let cases = [
-            ("auto", Some("cursor")),
-            ("cursor-auto", Some("cursor")),
+            ("auto", Some("grok")),
+            ("cursor-auto", Some("grok")),
             ("ernie-4.5-turbo", Some("ernie")),
             ("baidu/ernie-x1", Some("ernie")),
             ("claude-opus-4-1", Some("claude")),

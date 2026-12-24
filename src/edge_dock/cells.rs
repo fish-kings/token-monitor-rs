@@ -545,7 +545,7 @@ mod tests {
     use super::*;
 
     fn limits() -> LimitsSummary {
-        let providers: Vec<Value> = ["kimi", "codex", "codex", "claude", "cursor"]
+        let providers: Vec<Value> = ["kimi", "codex", "codex", "claude", "grok"]
             .iter()
             .enumerate()
             .map(|(i, id)| {
@@ -587,14 +587,14 @@ mod tests {
         let ids: Vec<String> = build_cells(&input(&l, &u, None)).into_iter().map(|c| c.id).collect();
         let order = tm_core::limits::catalog::parse_limit_providers(None);
         let mut expected: Vec<&str> =
-            order.into_iter().filter(|p| ["kimi", "codex", "claude", "cursor"].contains(p)).collect();
+            order.into_iter().filter(|p| ["kimi", "codex", "claude", "grok"].contains(p)).collect();
         expected.truncate(3);
         assert_eq!(ids, expected.iter().map(|p| format!("limit:{p}")).collect::<Vec<_>>());
-        let only = ["cursor".to_string(), "kimi".to_string()];
+        let only = ["grok".to_string(), "kimi".to_string()];
         let mut i = input(&l, &u, None);
         i.limit_providers = Some(&only);
         let ids: Vec<String> = build_cells(&i).into_iter().map(|c| c.id).collect();
-        assert_eq!(ids, ["limit:cursor", "limit:kimi"]);
+        assert_eq!(ids, ["limit:grok", "limit:kimi"]);
         assert!(build_cells(&input(&l, &u, Some(&[]))).is_empty());
     }
 

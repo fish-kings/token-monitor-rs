@@ -11,7 +11,7 @@ fn client_models(client: &str) -> &'static [(&'static str, f64, f64)] {
     match client {
         "claude" => &[("claude-fable-5-2", 0.82, 3.0), ("claude-sonnet-5", 0.18, 1.5)],
         "codex" => &[("gpt-6.2-astra", 0.76, 1.25), ("gpt-5.6-mini", 0.24, 0.3)],
-        "cursor" => &[("grok-4.7", 1.0, 0.9)],
+        "grok" => &[("grok-4.7", 1.0, 0.9)],
         "opencode" => &[("deepseek-v4.1-flash", 0.78, 0.5), ("gpt-5.6-mini", 0.22, 0.3)],
         "kimi" => &[("kimi-k3", 1.0, 0.6)],
         "copilot" => &[("gpt-5.6-mini", 0.64, 0.3), ("claude-sonnet-5", 0.36, 1.5)],
@@ -61,8 +61,8 @@ const DEVICES: [DemoDevice; 3] = [
         os_version: "11 25H2",
         kind: "workstation",
         share: 0.11,
-        today_clients: &[("cursor", 1.0)],
-        clients: &[("cursor", 0.78), ("codex", 0.1), ("kimi", 0.05), ("copilot", 0.04), ("droid", 0.03)],
+        today_clients: &[("grok", 1.0)],
+        clients: &[("grok", 0.78), ("codex", 0.1), ("kimi", 0.05), ("copilot", 0.04), ("droid", 0.03)],
         synced_minutes_ago: 0,
     },
     // Not in the showcase: an offline machine, so the stale marker shows.
@@ -195,7 +195,7 @@ mod tests {
         let windows = &records[1];
         let month = windows["month"]["totalTokens"].as_u64().unwrap();
         assert!((1_090..=1_110).contains(&month), "{month}");
-        assert_eq!(windows["today"]["clients"]["cursor"], 110);
+        assert_eq!(windows["today"]["clients"]["grok"], 110);
         let stats = tm_sync::aggregate::aggregate_devices(&records, 10 * 60_000, now);
         let stale: Vec<bool> = stats["devices"].as_array().unwrap().iter().map(|d| d["stale"] == true).collect();
         assert_eq!(stale.iter().filter(|s| **s).count(), 1);

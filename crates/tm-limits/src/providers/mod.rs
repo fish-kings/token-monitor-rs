@@ -70,7 +70,7 @@ pub fn builtin() -> Vec<Arc<dyn LimitsProvider>> {
         Arc::new(cline::ClineLimits::new()),
         Arc::new(kiro::KiroLimits::new()),
         Arc::new(copilot::CopilotLimits::new()),
-        Arc::new(cursor::CursorLimits::new()),
+        // No Cursor registration: Cursor merged into Grok (user decision).
         Arc::new(opencode::OpencodeLimits::new()),
         Arc::new(opendesign::OpendesignLimits::new()),
         Arc::new(zai::ZaiLimits::new()),

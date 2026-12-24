@@ -420,26 +420,18 @@ fn multi_model_sessions_replay_their_observed_model_components() {
 }
 
 #[test]
-fn superseded_rows_replay_only_without_their_replacement() {
-    // A legacy CSV row (`cursor-<account>-<event time>`).
+fn cursor_rows_archive_as_grok() {
+    // Cursor merged into Grok (user decision): a Cursor row (even a legacy
+    // CSV one) is archived under Grok, so no legacy Cursor link applies.
     let legacy = "cursor-acct-2026-11-01T10:00:00";
-    let key = format!("cursor:{legacy}");
     let mut archive = SessionArchive::default();
     let s = UsageSummary { all_time: period(&[session("cursor", legacy, 100)]), ..Default::default() };
     capture_summary(&mut archive, ScanKind::Partial, &s, &at());
-    let changes = archive.link_legacy_cursor(&|time, tokens| {
-        assert_eq!((time, tokens), (iso_to_ms("2026-11-01T10:00:00Z").unwrap(), 100));
-        vec!["conv".into()]
-    });
-    assert!(changes.changed.contains(&key));
-    let with_replacement = UsageSummary { all_time: period(&[session("cursor", "conv", 40)]), ..Default::default() };
-    assert_eq!(visible(&archive, with_replacement, &later()).all_time.totals.tokens, 40);
-    assert_eq!(visible(&archive, UsageSummary::default(), &later()).all_time.totals.tokens, 100);
-    assert_eq!(reload(&archive).sessions[&key].superseded_by.as_deref(), Some("cursor:conv"));
-    // A link on a non-legacy row does not survive normalization.
-    capture_summary(&mut archive, ScanKind::Partial, &summary(Some(5), "cursor"), &at());
-    archive.sessions.get_mut("cursor:one").unwrap().superseded_by = Some("cursor:conv".into());
-    assert_eq!(reload(&archive).sessions["cursor:one"].superseded_by, None);
+    assert!(archive.sessions.contains_key(&format!("grok:{legacy}")));
+    assert!(!archive.sessions.keys().any(|k| k.starts_with("cursor:")));
+    let changes = archive.link_legacy_cursor(&|_, _| vec!["conv".into()]);
+    assert!(changes.changed.is_empty());
+    assert_eq!(visible(&archive, UsageSummary::default(), &later()).all_time.clients["grok"].tokens, 100);
 }
 
 #[test]

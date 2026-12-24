@@ -244,10 +244,21 @@ impl TokenMonitor {
         self.settings.collect.clients.iter().any(|c| c == "reasonix")
     }
 
+    /// Whether Grok is tracked: its native rows are the former Cursor CLI
+    /// chats (Cursor merged into Grok, user decision).
+    fn grok_tracked(&self) -> bool {
+        self.settings.collect.clients.iter().any(|c| c == "grok")
+    }
+
+    /// Whether any native row source is tracked.
+    fn natives_tracked(&self) -> bool {
+        self.reasonix_tracked() || self.grok_tracked()
+    }
+
     /// `loadReasonixSessionList`: read Reasonix's native sessions once per
     /// All Time start and local day, while Sessions shows an accounting period.
     fn load_reasonix_list(&mut self, cx: &mut Context<Self>) {
-        if !self.reasonix_tracked() || self.tokscale.is_none() {
+        if !self.natives_tracked() || self.tokscale.is_none() {
             self.sessions.reasonix = None;
             return;
         }
@@ -255,7 +266,8 @@ impl TokenMonitor {
             return;
         }
         let since = self.settings.collect.all_time_since.clone();
-        let key = format!("{since}|{}", chrono::Local::now().date_naive());
+        let (reasonix, grok) = (self.reasonix_tracked(), self.grok_tracked());
+        let key = format!("{since}|{}|{reasonix}|{grok}", chrono::Local::now().date_naive());
         if self.sessions.reasonix.as_ref().is_some_and(|r| r.key == key) {
             return;
         }
@@ -265,9 +277,21 @@ impl TokenMonitor {
             return;
         };
         let now = now_ms();
-        let task = cx
-            .background_executor()
-            .spawn(async move { tm_collector::session_metadata::reasonix::read_native_sessions(&home, &since, now) });
+        let task = cx.background_executor().spawn(async move {
+            use tm_collector::session_metadata::{cursor_chats, reasonix};
+            let mut natives = if reasonix {
+                reasonix::read_native_sessions(&home, &since, now)
+            } else {
+                reasonix::NativeSessions::default()
+            };
+            if grok {
+                let chats = cursor_chats::read_native_sessions(&home, &since, now);
+                natives.today.extend(chats.today);
+                natives.month.extend(chats.month);
+                natives.all_time.extend(chats.all_time);
+            }
+            natives
+        });
         let key_owned = key.clone();
         let wait = cx.spawn(async move |this, cx| {
             let sessions = task.await;
@@ -286,7 +310,7 @@ impl TokenMonitor {
 
     /// The current period's native Reasonix rows.
     fn reasonix_sessions(&self) -> Option<Rc<tm_collector::session_metadata::reasonix::NativeSessions>> {
-        self.reasonix_tracked().then(|| self.sessions.reasonix.as_ref()?.sessions.clone()).flatten()
+        self.natives_tracked().then(|| self.sessions.reasonix.as_ref()?.sessions.clone()).flatten()
     }
 
     fn native_for_period(

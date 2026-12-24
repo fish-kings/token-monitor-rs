@@ -1339,7 +1339,8 @@ fn renamed_client_model_totals(source: Option<&Value>, round: bool) -> Vec<(Stri
     let mut totals: Vec<(String, String, f64)> = Vec::new();
     for (client, models) in entries(source) {
         let id = client_str(&client);
-        if !matches!(id.as_deref(), Some("cursor" | "antigravity")) || !models.is_object() {
+        // Cursor arrives merged into Grok (`tm_core::catalog::MERGED_CLIENTS`).
+        if !matches!(id.as_deref(), Some("grok" | "antigravity")) || !models.is_object() {
             continue;
         }
         let id = id.unwrap_or_default();

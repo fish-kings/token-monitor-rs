@@ -29,7 +29,7 @@ pub const LIMIT_PROVIDER_CATALOG: &[CatalogEntry] = &[
     entry("codex", "Codex", true),
     entry("opencode", "OpenCode", true),
     entry("hermes", "Hermes", true),
-    entry("cursor", "Cursor", true),
+    // No Cursor entry: Cursor merged into Grok (user decision).
     entry("antigravity", "Antigravity", false),
     entry("cline", "Cline", true),
     entry("factory", "Factory Droid", true),
@@ -177,7 +177,8 @@ mod tests {
     #[test]
     fn catalog_order_and_labels() {
         assert_eq!(provider_ids().take(3).collect::<Vec<_>>(), ["claude", "codex", "opencode"]);
-        assert_eq!(LIMIT_PROVIDER_CATALOG.len(), 37);
+        assert_eq!(LIMIT_PROVIDER_CATALOG.len(), 36);
+        assert!(!is_provider_id("cursor"), "Cursor merged into Grok");
         assert_eq!(provider_label("zai"), "GLM");
         assert_eq!(provider_settings_label("zai"), "Z.ai / GLM");
         assert_eq!(provider_settings_label("claude"), "Claude");

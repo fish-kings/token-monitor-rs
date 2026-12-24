@@ -1213,7 +1213,7 @@ mod tests {
     fn demo_rows_have_history_with_points() {
         let payloads = payloads();
         // Every provider with a percentage window (the Gemini error row has none).
-        assert_eq!(payloads.len(), 7);
+        assert_eq!(payloads.len(), 6);
         let claude = &payloads[0];
         assert_eq!(claude.label, "Claude");
         assert_eq!(claude.account, "claude@example.com · Max");

@@ -926,7 +926,7 @@ fn with_reconciled_graph_costs(
         let revision_changed =
             revision.is_some() && l.and_then(|l| l.get("pricingRevision")).and_then(Value::as_str) != revision;
         let use_graph = reprice || revision_changed;
-        let is_cursor = normalize_tokscale_client_name(&js_str(o.get("client"))).as_deref() == Some("cursor");
+        let is_cursor = normalize_tokscale_client_name(&js_str(o.get("client"))).as_deref() == Some("grok"); // Cursor merged into Grok
         let (Some(g), Some(l)) = (g, l) else {
             out_obs.insert(key, o);
             continue;

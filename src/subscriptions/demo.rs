@@ -25,7 +25,7 @@ pub fn records(today: &str) -> Vec<Value> {
             v["note"] = json!("Main engineering account");
             v
         },
-        monthly("demo_cursor", "cursor", "Pro+", 60, today, 13, 5),
+        monthly("demo_grok", "grok", "SuperGrok", 60, today, 13, 5),
         {
             let mut v = monthly("demo_codex_plus", "codex", "Plus", 20, today, 16, 4);
             v["binding"] = json!({"accountEmail": "codex@example.com"});

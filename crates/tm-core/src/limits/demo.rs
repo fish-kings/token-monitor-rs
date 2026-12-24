@@ -68,11 +68,6 @@ pub fn demo_limits_summary(now: i64) -> LimitsSummary {
             ],
         },
         {
-            "provider": "cursor", "accountKey": "demo-cursor", "planLabel": "Pro+",
-            "status": "ok", "source": "local", "updatedAt": updated,
-            "windows": [monthly(83.0, 11 * DAY + 4 * HOUR, now)],
-        },
-        {
             "provider": "copilot", "accountKey": "demo-copilot", "accountName": "octocat",
             "planLabel": "Pro", "status": "ok", "source": "oauth", "updatedAt": updated,
             "windows": [monthly(37.0, 12 * DAY + 6 * HOUR, now)],
@@ -221,7 +216,7 @@ mod tests {
     fn demo_summary_is_well_formed() {
         let now = 1_765_000_000_000;
         let summary = demo_limits_summary(now);
-        assert_eq!(summary.providers.len(), 8);
+        assert_eq!(summary.providers.len(), 7);
         assert!(summary.providers.iter().any(|p| p.status == LimitStatus::Unauthorized));
         let claude = &summary.providers[0];
         assert_eq!(claude.provider, "claude");

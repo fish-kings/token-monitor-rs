@@ -107,9 +107,9 @@ fn cursor_default_maps_to_cursor_auto_only_for_cursor() {
         { "client": "Cursor", "sessionId": "c-auto", "model": "auto", "provider": "cursor", "input": 3, "output": 4, "cost": 0.02 },
         { "client": "claude", "sessionId": "x-default", "model": "default", "provider": "anthropic", "input": 5, "output": 6, "cost": 0.03 }
     ] }));
-    assert_eq!(p["sessions"]["cursor:c-default"]["models"]["cursor-auto"], 3);
-    assert!(p["sessions"]["cursor:c-default"]["models"].get("default").is_none());
-    assert_eq!(p["sessions"]["cursor:c-auto"]["models"]["cursor-auto"], 7);
+    assert_eq!(p["sessions"]["grok:c-default"]["models"]["cursor-auto"], 3);
+    assert!(p["sessions"]["grok:c-default"]["models"].get("default").is_none());
+    assert_eq!(p["sessions"]["grok:c-auto"]["models"]["cursor-auto"], 7);
     assert_eq!(p["sessions"]["claude:x-default"]["models"]["default"], 11);
     assert_eq!(p["models"]["cursor-auto"], 10);
     assert_eq!(p["models"]["default"], 11);
@@ -142,7 +142,7 @@ fn renamed_global_models_reconcile() {
     assert_eq!(c["modelCacheReads"]["cursor-auto"], 4);
     assert_eq!(c["modelOutputs"]["cursor-auto"], 6);
     assert_eq!(c["modelUnpricedTokens"]["cursor-auto"], 4);
-    assert_eq!(c["clientModelUnpricedTokens"]["cursor"]["cursor-auto"], 4);
+    assert_eq!(c["clientModelUnpricedTokens"]["grok"]["cursor-auto"], 4);
     assert_eq!(normalize_period(&c), c);
 
     let raw = "gemini-pro-orchestrator-neon";

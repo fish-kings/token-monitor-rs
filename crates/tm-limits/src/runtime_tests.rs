@@ -126,7 +126,7 @@ fn startup_dispatches_each_provider_and_commits() {
 
 #[test]
 fn executor_runs_at_most_three_providers() {
-    let ids = ["claude", "codex", "opencode", "hermes", "cursor"];
+    let ids = ["claude", "codex", "opencode", "hermes", "grok"];
     let mut h = Harness::new(fakes(&ids), config(&ids));
     h.rt.start();
     h.drain();

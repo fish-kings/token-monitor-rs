@@ -41,6 +41,7 @@ use crate::session_activity::{
 pub mod antigravity;
 pub mod buddy;
 pub mod common;
+pub mod cursor_chats;
 pub mod dsh;
 pub mod opencode;
 pub mod providers;
@@ -177,7 +178,16 @@ impl SessionMetadataHook {
                 "devin" => providers::resolve_devin(&ctx, &sessions),
                 "droid" => providers::resolve_droid(&ctx, &sessions),
                 "dsh" => dsh::resolve(&ctx, &sessions),
-                "grok" => providers::resolve_grok(&ctx, &sessions),
+                "grok" => {
+                    // Cursor merged into Grok: former Cursor sessions keep
+                    // their Cursor sidebar titles.
+                    let mut found = providers::resolve_grok(&ctx, &sessions);
+                    let rest: Vec<Due> = sessions.iter().filter(|(k, _, _)| !found.contains_key(k)).cloned().collect();
+                    if !rest.is_empty() {
+                        found.extend(providers::resolve_cursor(&ctx, &rest));
+                    }
+                    found
+                }
                 "kimi" => providers::resolve_kimi(&ctx, &sessions),
                 "opencode" => opencode::resolve(&ctx, &sessions),
                 "zcode" => providers::resolve_zcode(&ctx, &sessions),

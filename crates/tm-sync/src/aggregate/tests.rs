@@ -16,7 +16,7 @@ fn record_with_limits(extra: Value) -> Value {
         "month": { "totalTokens": 1, "costUsd": 0, "clients": {}, "clientCosts": {} },
         "allTime": { "totalTokens": 1, "costUsd": 0, "clients": {}, "clientCosts": {} },
         "limits": { "updatedAt": "2026-05-27T00:00:00.000Z", "refreshMs": 300000, "providers": [{
-            "provider": "cursor", "accountKey": "sha256:cursor", "accountLabel": "Free", "status": "ok", "source": "web",
+            "provider": "grok", "accountKey": "sha256:grok", "accountLabel": "Free", "status": "ok", "source": "web",
             "updatedAt": "2026-05-27T00:00:00.000Z", "windows": [{ "kind": "billing", "label": "Total", "usedPercent": 12 }] }] }
     });
     for (k, v) in extra.as_object().into_iter().flatten() {
@@ -51,7 +51,9 @@ fn carries_os_metadata_and_identity() {
     assert_eq!(a["devices"][0]["osName"], "macOS");
     assert_eq!(a["devices"][0]["osVersion"], "26.0");
     assert_eq!(a["devices"][0]["hostname"], "macbook.local");
-    assert_eq!(a["periods"]["today"]["clients"]["cursor"], 1);
+    // Cursor merged into Grok (`tm_core::catalog::MERGED_CLIENTS`).
+    assert_eq!(a["periods"]["today"]["clients"]["grok"], 1);
+    assert_eq!(a["periods"]["today"]["clients"].get("cursor"), None);
 }
 
 #[test]
@@ -211,7 +213,7 @@ fn devices_sort_by_id_and_convert_for_the_view() {
     assert_eq!(view.device_id, "zeta");
     assert_eq!(view.kind, tm_core::device::DeviceKind::Laptop);
     assert_eq!(view.period.total_tokens, 1);
-    assert_eq!(view.period.clients, vec![("cursor".to_string(), 1)]);
+    assert_eq!(view.period.clients, vec![("grok".to_string(), 1)]);
     assert_eq!(a["devices"][0].get("clientStatus"), None);
 }
 

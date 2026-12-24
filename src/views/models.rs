@@ -7,7 +7,7 @@ use gpui_kit::*;
 use tm_core::catalog::BarPaint;
 use tm_core::format;
 use tm_core::model_alias::{self, AliasResolver};
-use tm_core::model_vendor::{self, model_vendor_for, vendor_mark};
+use tm_core::model_vendor::{model_vendor_for, vendor_mark};
 use tm_core::projects::locale_cmp;
 use tm_core::usage::{Period, TokenBreakdown, Totals};
 
@@ -155,8 +155,13 @@ impl TokenMonitor {
                     }
                 } else {
                     match model_vendor_for(&key).and_then(vendor_mark) {
-                        Some((icon, p)) => (ModelMark::Icon(icon), paint(p)),
-                        None => (ModelMark::Icon("token-monitor"), paint(model_vendor::model_paint(&key))),
+                        Some((icon, _)) => {
+                            (ModelMark::Icon(icon), paint(crate::settings::appearance::extra::model_paint(&key)))
+                        }
+                        None => (
+                            ModelMark::Icon("token-monitor"),
+                            paint(crate::settings::appearance::extra::model_paint(&key)),
+                        ),
                     }
                 };
                 let name =

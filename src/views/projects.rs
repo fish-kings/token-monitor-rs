@@ -5,7 +5,7 @@
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use tm_core::catalog;
-use tm_core::model_vendor::{FALLBACK_MODEL_COLORS, model_paint, stable_color};
+use tm_core::model_vendor::{FALLBACK_MODEL_COLORS, stable_color};
 use tm_core::projects::{ProjectRow, ShareBy, project_rollup_from_sessions, project_rows};
 
 use crate::app::{DataState, TokenMonitor};
@@ -26,7 +26,7 @@ pub struct ProjectsState {
 fn share_color(share: Option<&str>, share_by: ShareBy, project_color: Rgba) -> Rgba {
     match (share, share_by) {
         (None, ShareBy::Model) => theme::muted(),
-        (Some(model), ShareBy::Model) => match model_paint(model) {
+        (Some(model), ShareBy::Model) => match crate::settings::appearance::extra::model_paint(model) {
             catalog::BarPaint::Ink => theme::text(),
             catalog::BarPaint::Rgb(c) => rgb(c),
         },

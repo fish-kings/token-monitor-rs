@@ -238,7 +238,9 @@ pub fn normalize_tokscale_client_name(value: &str) -> Option<String> {
     if raw.is_empty() {
         return None;
     }
-    Some(TOKSCALE_CLIENT_ALIASES.iter().find(|(from, _)| *from == raw).map(|(_, to)| to.to_string()).unwrap_or(raw))
+    let id = TOKSCALE_CLIENT_ALIASES.iter().find(|(from, _)| *from == raw).map(|(_, to)| to.to_string()).unwrap_or(raw);
+    // Cursor merged into Grok (`catalog::MERGED_CLIENTS`).
+    Some(crate::catalog::merged_client_id(&id).to_string())
 }
 
 /// `normalizeTokscaleModelNameForClient`
@@ -250,7 +252,8 @@ pub fn normalize_model_for_client(value: &str, client: &str) -> String {
             .find(|(from, _)| from.eq_ignore_ascii_case(model))
             .map(|(_, to)| to.to_string())
             .unwrap_or_else(|| model.to_string()),
-        Some("cursor") if model.eq_ignore_ascii_case("auto") || model.eq_ignore_ascii_case("default") => {
+        // Cursor rows arrive here already merged into Grok.
+        Some("cursor" | "grok") if model.eq_ignore_ascii_case("auto") || model.eq_ignore_ascii_case("default") => {
             "cursor-auto".into()
         }
         _ => model.to_string(),

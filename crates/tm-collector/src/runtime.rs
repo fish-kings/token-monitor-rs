@@ -33,8 +33,8 @@ use crate::anchor::{ANCHOR_FILE, Anchor, AnchorWriter, Trust, anchor_trust, read
 use crate::delta::{CalendarChanged, Partitions, TickCalendar, can_target, delta_scan, full_scan};
 use crate::pricing::{PricingCatalogRefresher, pricing_revision};
 use crate::selfsync::{
-    AmpFollowUp, AmpImporter, AmpSyncResult, CATCH_UP_BUSY_RETRY, CursorSyncOptions, SelfSyncKind, SelfSyncOutcome,
-    SelfSyncThrottle, SourceSyncQueue, SyncSelection, sync_antigravity, sync_cursor,
+    AmpFollowUp, AmpImporter, AmpSyncResult, CATCH_UP_BUSY_RETRY, SelfSyncKind, SelfSyncThrottle, SourceSyncQueue,
+    SyncSelection, sync_antigravity,
 };
 use crate::sources::{SourceEnv, WatchRoots, self_sync_roots};
 use crate::subprocess::CancelToken;
@@ -1475,23 +1475,9 @@ fn run_self_syncs(
         // `runTick` joins the import a manual refresh asked for.
         let _ = amp.run(tokscale, throttle, force, source, cancel);
     }
-    if tracked("cursor") && scoped("cursor") {
-        let kind = SelfSyncKind::Cursor;
-        let explicit = force.selects(kind);
-        let sync = CursorSyncOptions {
-            min_interval_ms: throttle.min_interval_for_tick(force, source, kind),
-            explicit,
-            backfill: matches!(force, SyncSelection::All),
-            timeout: None,
-        };
-        let outcome = sync_cursor(tokscale, throttle, sync, cancel);
-        if log_enabled() {
-            eprintln!("[collector] cursor sync: {outcome:?}");
-        }
-        if matches!(outcome, Ok(SelfSyncOutcome::Failed(..))) {
-            failed.push(kind);
-        }
-    }
+    // No `maybeSyncCursor`: Cursor merged into Grok (user decision), so the
+    // Cursor API self-sync no longer runs; an existing Cursor cache still
+    // scans under Grok (`tokscale::scan_client_ids`).
     // `maybeSyncAntigravity`.
     if tracked("antigravity") && scoped("antigravity") {
         let kind = SelfSyncKind::Antigravity;

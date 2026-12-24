@@ -467,6 +467,7 @@ impl TokenMonitor {
             self.limits.received = true;
             return;
         }
+        self.load_limit_account_records(cx);
         let registry = std::sync::Arc::new(Registry::builtin());
         let service = LimitsService::start(ServiceOptions {
             registry: registry.clone(),
@@ -826,7 +827,7 @@ mod tests {
         let summary = tm_core::limits::demo::demo_limits_summary(1_765_000_000_000);
         let ordered = ordered_limit_providers(&summary, None);
         let ids: Vec<&str> = ordered.iter().map(|(id, _)| *id).collect();
-        assert_eq!(ids, ["claude", "codex", "opencode", "cursor", "antigravity", "copilot", "gemini"]);
+        assert_eq!(ids, ["claude", "codex", "opencode", "antigravity", "copilot", "gemini"]);
         assert_eq!(ordered[1].1.len(), 2);
         let selection = vec!["kimi".to_string(), "claude".into()];
         let picked = ordered_limit_providers(&summary, Some(&selection));

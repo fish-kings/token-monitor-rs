@@ -26,6 +26,9 @@ fn scan_client_ids(client: &str) -> &[&str] {
         "devin" => &["devin-cli", "devin-desktop"],
         "antigravity" => &["antigravity", "antigravity-cli", "antigravity-extension"],
         "kilo" => &["kilo", "kilocode"],
+        // Cursor merged into Grok (`tm_core::catalog::MERGED_CLIENTS`): a
+        // tracked Grok scans the former Cursor usage too.
+        "grok" => &["grok", "cursor"],
         _ => &[],
     }
 }

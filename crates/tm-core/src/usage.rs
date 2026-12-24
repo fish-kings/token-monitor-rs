@@ -381,7 +381,8 @@ pub fn normalize_client_name(value: &str) -> Option<String> {
     } else if r.contains("gemini") {
         "gemini"
     } else if r.contains("cursor") {
-        "cursor"
+        // Cursor merged into Grok (`catalog::MERGED_CLIENTS`).
+        crate::catalog::merged_client_id("cursor")
     } else if r.contains("antigravity") {
         "antigravity"
     } else if r == "amp" {
@@ -517,7 +518,7 @@ fn normalize_model_for_client(value: &str, client: Option<&str>) -> Option<Strin
             .find(|(from, _)| from.eq_ignore_ascii_case(model))
             .map(|(_, to)| to.to_string())
             .unwrap_or_else(|| model.to_string()),
-        Some("cursor") if model.eq_ignore_ascii_case("auto") || model.eq_ignore_ascii_case("default") => {
+        Some("cursor" | "grok") if model.eq_ignore_ascii_case("auto") || model.eq_ignore_ascii_case("default") => {
             "cursor-auto".to_string()
         }
         _ => model.to_string(),

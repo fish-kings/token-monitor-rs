@@ -118,7 +118,7 @@ fn home_mark_color(vendor: bool, paint: catalog::BarPaint) -> Rgba {
 
 /// `clientColors[id]` as a paint.
 fn client_paint(client: &str) -> catalog::BarPaint {
-    catalog::vendor(client).map(|v| v.bar_paint()).unwrap_or(catalog::BarPaint::Rgb(catalog::DEFAULT_VENDOR_COLOR))
+    crate::settings::appearance::extra::client_paint(client)
 }
 
 /// `iconKindFor(…, 'tool')` on Home.
@@ -132,7 +132,7 @@ fn client_mark(client: &str, icons: bool, vendor: bool) -> Mark {
 /// `iconKindFor(…, 'model')`: the vendor mark, else Token Monitor's.
 fn model_mark(model: &str, icons: bool, vendor: bool) -> Mark {
     if !icons || model == "unknown" {
-        return Mark::Dot(home_mark_color(vendor, model_vendor::model_paint(model)));
+        return Mark::Dot(home_mark_color(vendor, crate::settings::appearance::extra::model_paint(model)));
     }
     let icon = model_vendor::model_vendor_for(model)
         .and_then(model_vendor::vendor_mark)

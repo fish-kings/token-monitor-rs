@@ -12,7 +12,7 @@ const MONTH: &[(&str, u64, f64, u64, u64, &str)] = &[
     ("claude", 5_899_810_962, 11596.65, 5_191_833_650, 294_990_550, "claude-fable-5-2"),
     ("codex", 4_149_760_054, 3053.55, 3_734_784_048, 124_492_801, "gpt-6.2-astra"),
     ("antigravity", 2_706_490_597, 2143.54, 2_327_581_913, 81_194_717, "gemini-4-neon"),
-    ("cursor", 1_383_268_511, 896.35, 1_175_778_234, 41_498_055, "cursor-auto"),
+    ("grok", 1_383_268_511, 896.35, 1_175_778_234, 41_498_055, "cursor-auto"),
     ("opencode", 591_415_924, 194.17, 508_617_694, 17_742_477, "deepseek-v4.1-flash"),
     ("kimi", 467_067_040, 201.78, 401_677_654, 14_012_011, "kimi-k3"),
     ("copilot", 451_069_011, 237.72, 387_919_349, 13_532_070, "claude-sonnet-5"),
@@ -101,7 +101,7 @@ const SESSIONS: &[DemoSession] = &[
         2,
     ),
     (
-        "cursor",
+        "grok",
         "audit-warehouse-schema",
         "Audit warehouse schema",
         "warehouse",
@@ -207,7 +207,7 @@ const SESSIONS: &[DemoSession] = &[
         69,
         3 * DAY_MINUTES + 40,
     ),
-    ("cursor", "cursor-8812", "", "warehouse", "cursor-auto", 96_115_300, 61.80, 44, 89, 0, 4 * DAY_MINUTES + 500),
+    ("grok", "grok-8812", "", "warehouse", "cursor-auto", 96_115_300, 61.80, 44, 89, 0, 4 * DAY_MINUTES + 500),
     (
         "opencode",
         "batch-export-csv",
