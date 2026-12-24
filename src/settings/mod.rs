@@ -628,7 +628,13 @@ impl Settings {
     }
 
     /// Write `rs-settings.json` (never the upstream `settings.json`).
+    /// Driver (`GPUI_KIT_DRIVER`) and demo (`TOKEN_MONITOR_DEMO`) sessions
+    /// keep changes in memory only: scripted clicks must never persist into
+    /// the user's real `rs-settings.json`.
     pub fn save(&self) -> std::io::Result<()> {
+        if crate::native::driver_session() || crate::app::demo_mode_requested() {
+            return Ok(());
+        }
         let Some(path) = self.rs_path.clone().or_else(|| shared_data_dir().map(|d| d.join(RS_FILE))) else {
             return Err(std::io::Error::other("no settings directory"));
         };
