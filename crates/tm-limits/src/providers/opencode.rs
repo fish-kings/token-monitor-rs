@@ -1378,7 +1378,7 @@ struct Entry {
     ambient: bool,
 }
 
-fn ambient_key_for(profile: &Value, ambient_key: &str, ambient_identity: &str) -> String {
+pub fn ambient_key_for(profile: &Value, ambient_key: &str, ambient_identity: &str) -> String {
     if profile.get("useAmbientKey") != Some(&Value::Bool(true)) || ambient_key.is_empty() {
         return String::new();
     }
@@ -1388,7 +1388,7 @@ fn ambient_key_for(profile: &Value, ambient_key: &str, ambient_identity: &str) -
     }
 }
 
-fn ambient_key_claimed(profiles: Option<&Map<String, Value>>, ambient_key: &str, ambient_identity: &str) -> bool {
+pub fn ambient_key_claimed(profiles: Option<&Map<String, Value>>, ambient_key: &str, ambient_identity: &str) -> bool {
     !ambient_key.is_empty()
         && profiles.into_iter().flatten().any(|(_, p)| {
             !ambient_key_for(p, ambient_key, ambient_identity).is_empty()

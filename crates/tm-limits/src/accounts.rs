@@ -297,3 +297,102 @@ mod tests {
         assert_eq!((s.account_key.as_str(), s.account_email.as_str(), s.region.as_str()), ("k1", "a@b.c", ""));
     }
 }
+
+/// `normalizeSecretSetting` (`shared/limits/registry.js:27–33`): trimmed,
+/// one pair of matching surrounding quotes removed.
+pub fn normalize_secret_setting(value: &str) -> String {
+    let raw = value.trim();
+    let quoted = raw.len() >= 2
+        && ((raw.starts_with('"') && raw.ends_with('"')) || (raw.starts_with('\'') && raw.ends_with('\'')));
+    if quoted { raw[1..raw.len() - 1].trim().to_string() } else { raw.to_string() }
+}
+
+/// A write-time field normalizer refused the value (`error.code`, possibly
+/// empty).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InvalidFieldFormat(pub String);
+
+/// `normalizeAccountField(key, value)` (`electron/limits/accountSettings.js:191`):
+/// the `normalize` a provider's `account.js` declares for the field
+/// (`providers/<id>/account.js`), else the raw value. `Err` is a normalizer
+/// that throws, which `draftFor` reports as `invalidFormat`
+/// (`credentialCommands.js:50–60`).
+pub fn normalize_account_field(key: &str, value: &str) -> Result<String, InvalidFieldFormat> {
+    use crate::providers as p;
+    let thrown = |e: crate::error::ProbeError| InvalidFieldFormat(e.code);
+    Ok(match key {
+        "alibabaCookie" => p::alibaba::normalize_alibaba_cookie_header(value),
+        "clineApiKey"
+        | "factoryApiKey"
+        | "volcengineApiKey"
+        | "volcengineAccessKeyId"
+        | "volcengineSecretAccessKey"
+        | "volcengineAgentAccessKeyId"
+        | "volcengineAgentSecretAccessKey" => normalize_secret_setting(value),
+        "volcengineRegion" | "volcengineAgentRegion" => value.trim().to_lowercase(),
+        "claudeWebCookie" => p::claude::normalize_claude_web_cookie_input(value).map_err(thrown)?,
+        "claudeWebOrganizationId" => p::claude::normalize_claude_web_organization_id(value).map_err(thrown)?,
+        "devinOrganization" => p::devin::normalize_devin_organization(value),
+        "copilotEnterpriseHost" => {
+            let raw = value.trim();
+            let raw = if raw.len() >= 8 && raw[..8].eq_ignore_ascii_case("https://") {
+                &raw[8..]
+            } else if raw.len() >= 7 && raw[..7].eq_ignore_ascii_case("http://") {
+                &raw[7..]
+            } else {
+                raw
+            };
+            raw.split('/').next().unwrap_or("").to_lowercase()
+        }
+        "deepseekWebToken" => p::deepseek::normalize_deepseek_web_token(value),
+        "manusSessionToken" => p::manus::normalize_manus_session_token(value),
+        "geminiCookie" => p::gemini::normalize_gemini_cookie_header(value),
+        "geminiAccountIndex" => {
+            if value.trim().is_empty() {
+                String::new()
+            } else {
+                let index = p::gemini::account_index(value);
+                if index.is_empty() {
+                    return Err(InvalidFieldFormat("GEMINI_ACCOUNT_INDEX_INVALID".into()));
+                }
+                index
+            }
+        }
+        "museWebCookie" => p::muse::normalize_muse_web_cookie_header(value),
+        "opendesignCookie" => p::opendesign::normalize_opendesign_cookie_header(value),
+        "notionCookie" => p::notion::normalize_notion_cookie_header(value),
+        "notionWorkspaceId" => {
+            if value.is_empty() {
+                String::new()
+            } else {
+                let id = p::notion::canonical_uuid(value);
+                if id.is_empty() {
+                    return Err(InvalidFieldFormat("NOTION_WORKSPACE_ID_INVALID".into()));
+                }
+                id
+            }
+        }
+        "zaiTeamOrganizationId" | "zaiTeamProjectId" => value.trim().to_string(),
+        "qoderSite" => {
+            let raw = value.trim().to_lowercase();
+            if raw == "cn" || raw == "china" || raw.contains("qoder.com.cn") { "cn".into() } else { "global".into() }
+        }
+        _ => value.to_string(),
+    })
+}
+
+#[cfg(test)]
+mod normalize_tests {
+    use super::*;
+
+    #[test]
+    fn field_normalizers_follow_upstream() {
+        assert_eq!(normalize_secret_setting("  'sk-1' "), "sk-1");
+        assert_eq!(normalize_account_field("clineApiKey", "\"k\"").unwrap(), "k");
+        assert!(normalize_account_field("claudeWebCookie", "not a key").is_err());
+        assert_eq!(normalize_account_field("claudeWebCookie", "sk-ant-abc").unwrap(), "sessionKey=sk-ant-abc");
+        assert!(normalize_account_field("notionWorkspaceId", "nope").is_err());
+        assert_eq!(normalize_account_field("copilotEnterpriseHost", "https://Acme.ghe.com/x").unwrap(), "acme.ghe.com");
+        assert_eq!(normalize_account_field("unknownField", " v ").unwrap(), " v ");
+    }
+}

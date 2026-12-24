@@ -20,6 +20,8 @@
 
 use std::collections::HashMap;
 
+use serde_json::Value;
+
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -33,7 +35,7 @@ use crate::app::TokenMonitor;
 use crate::assets::{brand_icon, ui_icon};
 use crate::i18n::{t, t_with};
 use crate::theme::{self, alpha};
-use crate::views::limits::{credential_fields, credential_path, credential_store, provider_icon, status_label};
+use crate::views::limits::{credential_fields, credential_path, credential_store, provider_icon};
 
 #[path = "limits_custom.rs"]
 mod custom;
@@ -64,6 +66,13 @@ pub struct LimitsPanelState {
     presence: HashMap<&'static str, bool>,
     /// The last save/clear outcome per field: text and whether it failed.
     messages: HashMap<&'static str, (SharedString, bool)>,
+    /// `<pendingKey>`: when a saved credential started waiting for its first
+    /// reading (ms), by settings key.
+    pending: HashMap<&'static str, i64>,
+    /// Claude Web organizations the cookie can read
+    /// (`renderClaudeOrganizationChoices`), and the one chosen in the form.
+    claude_choices: Vec<tm_limits::providers::claude::OrganizationChoice>,
+    claude_org: String,
     busy: Option<&'static str>,
     /// `state.antigravityQuotaSourcePending`: a source awaiting confirmation.
     pub(crate) antigravity_pending: Option<&'static str>,
@@ -97,6 +106,19 @@ impl Render for DraggedProvider {
             .child(provider_list_icon(self.id, theme::text()))
             .child(provider_settings_label(self.id))
     }
+}
+
+/// Whether a credential field resolves from the environment
+/// (`envFallback` / `resolve`), the `source: 'env'` lane upstream reports.
+pub(super) fn credential_env_present(provider: &str, key: &str) -> bool {
+    let Some(field) =
+        limits_registry().get(provider).and_then(|p| p.declaration().fields.iter().find(|f| f.key == key).cloned())
+    else {
+        return false;
+    };
+    let env: tm_limits::Env = std::env::vars().collect();
+    field.env_fallback.iter().any(|name| std::env::var(name).is_ok_and(|v| !v.trim().is_empty()))
+        || field.resolve.is_some_and(|resolve| !resolve(&env).trim().is_empty())
 }
 
 /// `t(primary)`, or `t(fallback)` when the primary key has no string.
@@ -150,11 +172,15 @@ fn provider_list_icon(id: &str, color: Rgba) -> AnyElement {
 }
 
 /// `limitProviderStatusLabel` tone → colour (setup orange, warn yellow).
-fn status_tone(status: LimitStatus) -> Rgba {
-    match status {
-        LimitStatus::NotConfigured | LimitStatus::Unauthorized => theme::orange(),
-        LimitStatus::Disabled => theme::muted(),
-        _ => theme::yellow(),
+/// `.limit-provider-tag-<tone>` (`styles.css:3733–3748`).
+fn status_tone(tone: crate::views::limits::present::StatusTone) -> Rgba {
+    use crate::views::limits::present::StatusTone;
+    match tone {
+        StatusTone::Setup => theme::orange(),
+        StatusTone::Sync => theme::blue(),
+        StatusTone::Warn | StatusTone::Stale => theme::yellow(),
+        StatusTone::Muted => theme::muted(),
+        StatusTone::Ok => theme::success(),
     }
 }
 
@@ -202,6 +228,11 @@ impl TokenMonitor {
             self.settings_panel.limits.search = Some(input);
         }
         self.load_credential_presence(cx);
+        // Every provider's account list, so each row's summary pill is right
+        // before its options open (upstream loads them with the panel, A:4675).
+        for id in self.limit_settings_ids() {
+            self.prepare_limit_account_panel(id, cx);
+        }
     }
 
     /// Which credential fields have a stored value (presence only).
@@ -418,32 +449,70 @@ impl TokenMonitor {
     ) -> AnyElement {
         let has_options = self.limit_provider_has_options(id, enabled);
         let expanded = has_options && self.settings_panel.limits.expanded == Some(id);
-        let record: Option<&LimitProvider> = self.limits.summary.providers.iter().find(|p| p.provider == id);
         let ink = if enabled { theme::text() } else { theme::muted() };
-        let status: Option<AnyElement> = enabled.then_some(record).flatten().map(|provider| {
+        // `limitProviderSettingsRecord(records, id)`, else a synthesized
+        // `missingLimitProviderStatus()` row (`app.js:14267–14270`).
+        let records: Vec<&LimitProvider> =
+            self.displayed_limits().providers.iter().filter(|p| p.provider == id).collect();
+        let picked = crate::views::limits::present::settings_record(id, &records).cloned();
+        let no_synced = picked.is_none() && (self.sync.active() || !self.settings.sync.hub_url.trim().is_empty());
+        let record: LimitProvider =
+            picked.unwrap_or_else(|| LimitProvider::status_row(id, LimitStatus::NotConfigured, None));
+        let status: Option<(AnyElement, bool)> = enabled.then_some(&record).and_then(|provider| {
             if provider.status == LimitStatus::Ok && !provider.stale {
                 // `.limit-provider-status-dot`
-                div().size(px(6.)).flex_none().rounded_full().bg(theme::success()).into_any_element()
-            } else {
-                let (label, tone) = if provider.stale {
-                    (t("settings.limits.status.stale").to_string(), theme::yellow())
-                } else {
-                    (status_label(provider.status), status_tone(provider.status))
-                };
-                // `.limit-provider-tag-status`: a dot in its tone, then the words.
+                return Some((
+                    div().size(px(6.)).flex_none().rounded_full().bg(theme::success()).into_any_element(),
+                    false,
+                ));
+            }
+            // An account group owns the configuration summary: no
+            // "Not set up" beside it (`app.js:14324–14326`).
+            if provider.status == LimitStatus::NotConfigured && !no_synced && self.limit_provider_has_account_group(id)
+            {
+                return None;
+            }
+            let (key, tone) = crate::views::limits::present::provider_status_key(provider, no_synced);
+            let tone = status_tone(tone);
+            // `.limit-provider-tag-status`: a dot in its tone, then the words.
+            Some((
                 div()
                     .flex()
-                    .flex_none()
-                    .max_w(px(120.))
+                    .flex_shrink(1.)
+                    .min_w_0()
                     .items_center()
                     .gap(px(5.))
                     .text_size(theme::ts(9.5))
                     .text_color(tone)
                     .child(div().size(px(6.)).flex_none().rounded_full().bg(tone))
-                    .child(div().min_w_0().truncate().child(label))
-                    .into_any_element()
-            }
+                    .child(div().min_w_0().truncate().child(t(key)))
+                    .into_any_element(),
+                true,
+            ))
         });
+        // `.limit-provider-actions` (`styles.css:3439–3476`): at most 58 % of
+        // the row; plain text; with a status phrase the summary pill hides
+        // (`.has-status-tag`).
+        let has_status_tag = status.as_ref().is_some_and(|(_, tag)| *tag);
+        let pill = (enabled && !has_status_tag).then(|| self.limit_row_summary_text(id)).flatten();
+        let actions = div()
+            .flex()
+            .flex_shrink(1.)
+            .min_w_0()
+            .max_w(relative(0.58))
+            .items_center()
+            .justify_end()
+            .gap(px(5.))
+            .children(status.map(|(el, _)| el))
+            .children(pill.map(|text| {
+                div()
+                    .flex_shrink(1.)
+                    .min_w_0()
+                    .truncate()
+                    .text_size(theme::ts(9.5))
+                    .text_color(theme::muted())
+                    .child(text)
+            }));
         // Keyboard reorder upstream; here explicit up/down on hover.
         let group = SharedString::from(format!("limit-provider-{id}"));
         let mover = |dir: &'static str, target: usize, show: bool| {
@@ -527,8 +596,7 @@ impl TokenMonitor {
                             .child(provider_settings_label(id)),
                     )
                     .child(div().flex_1())
-                    .children(status)
-                    .children(enabled.then(|| self.render_limit_row_pill(id)).flatten()),
+                    .child(actions),
             )
             .children((!enabled).then(|| self.render_limit_reading_devices(id)).flatten())
             .children(movers)
@@ -558,6 +626,13 @@ impl TokenMonitor {
             .child(row)
             .child(self.render_limit_provider_options(id, enabled, cx))
             .into_any_element()
+    }
+
+    /// `limitProviderAccountGroup(id)`: a node in `LIMIT_PROVIDER_ACCOUNT_NODES`
+    /// (`app.js:105–115`) or a declared account form.
+    fn limit_provider_has_account_group(&self, id: &str) -> bool {
+        matches!(id, "codex" | "opencode" | "antigravity" | "mimo" | "workbuddy" | "minimax" | "thirdparty")
+            || slots::form(id).is_some()
     }
 
     /// `hasOptions`: an account panel, provider settings, declared sources
@@ -590,6 +665,8 @@ impl TokenMonitor {
                     .flex()
                     .flex_col()
                     .gap(px(8.))
+                    .children((id == "claude").then(|| self.render_claude_accounts()).flatten())
+                    .children((id == "claude").then(|| self.render_claude_organization(cx)).flatten())
                     .children(intro.clone().map(note))
                     .children(fields.iter().map(|key| self.render_credential_field(id, key, cx)))
                     .into_any_element(),
@@ -623,17 +700,159 @@ impl TokenMonitor {
             .into_any_element()
     }
 
+    /// `#claudeAccountStatus`: `claudeAccountStatusText` over the list
+    /// (`providerOwners/claude.js:115–119`), else the API-key status text.
+    pub(super) fn claude_account_status(&self) -> SharedString {
+        let web = self.claude_web_account();
+        let (auto_linked, auto_total) = self.automatic_summary("claude", &[]);
+        let web_linked = self
+            .local_limit_readings("claude")
+            .into_iter()
+            .any(|r| r.source == "web" && r.status == LimitStatus::Ok && !r.stale);
+        let total = auto_total + usize::from(web.is_some());
+        if total > 0 {
+            let linked = auto_linked + usize::from(web.is_some() && web_linked);
+            return t_with(
+                "settings.slots.connectedCount",
+                &[("linked", &linked.to_string()), ("total", &total.to_string())],
+            );
+        }
+        self.api_key_account_status_text("claude", "claudeWebCookie")
+    }
+
+    /// `apiKeyAccountStatusText(providerName, provider, configured, source,
+    /// enabled)` (`app.js:19158–19194`) over `apiKeyAccountStatus`
+    /// (`providerPresentation.js:298–310`), with "Checking…" while a save is
+    /// waiting for its first reading (`pending`, A:19272–19283).
+    fn api_key_account_status_text(&self, provider: &'static str, key: &'static str) -> SharedString {
+        let state = &self.settings_panel.limits;
+        let stored = state.presence.get(key).copied().unwrap_or(false);
+        let env = !stored && credential_env_present(provider, key);
+        let configured = stored || env;
+        let enabled = self.enabled_limit_ids().contains(&provider);
+        let since = state.pending.get(key).copied();
+        let reading = self
+            .local_limit_readings(provider)
+            .into_iter()
+            .rev()
+            .find(|r| provider != "claude" || r.source == "web")
+            .filter(|r| since.is_none_or(|since| r.updated_at_ms().is_some_and(|at| at >= since)));
+        if enabled && since.is_some() && reading.is_none() {
+            return t("settings.common.checking");
+        }
+        let status = if !configured {
+            "notConfigured"
+        } else if !enabled {
+            "disabled"
+        } else {
+            match reading.map(|r| r.status) {
+                None => "checking",
+                Some(LimitStatus::Ok) => "linked",
+                Some(LimitStatus::Unauthorized) => "invalid",
+                Some(LimitStatus::RateLimited | LimitStatus::SourceRateLimited) => "limited",
+                Some(LimitStatus::Unavailable) => "unavailable",
+                Some(LimitStatus::Disabled) => "notChecked",
+                Some(LimitStatus::NotConfigured) => "notConfigured",
+                Some(LimitStatus::Error) => "error",
+            }
+        };
+        match status {
+            "linked" => t_or(
+                &format!("settings.{provider}.{}", if env { "statusEnv" } else { "statusSet" }),
+                "plugins.credentials.status.configured",
+            ),
+            "invalid" => t_or(&format!("settings.{provider}.statusInvalid"), "settings.common.error"),
+            "notConfigured" => {
+                t_or(&format!("settings.{provider}.statusNotSet"), "plugins.credentials.status.notConfigured")
+            }
+            "checking" => t("settings.common.checking"),
+            "disabled" => t("settings.limits.status.disabled"),
+            "limited" => t("settings.common.limited"),
+            "unavailable" => t("settings.common.unavailable"),
+            "notChecked" => t("settings.common.notChecked"),
+            _ => t("settings.common.error"),
+        }
+    }
+
+    /// `renderClaudeWebAccounts` (`providerOwners/claude.js:121–166`): the
+    /// saved Web session (the legacy cookie, the one this build stores) and
+    /// `claudeAutomaticAccounts`, the OAuth / CLI logins this device reads
+    /// (`accountsFromReadings('claude', …)`, read only).
+    fn render_claude_accounts(&self) -> Option<AnyElement> {
+        let mut rows: Vec<AnyElement> = Vec::new();
+        if let Some((name, status, tone)) = self.claude_web_account() {
+            rows.push(options::account_row(
+                "limit-claude-web-account".into(),
+                Some(options::source_icon(tm_limits::accounts::SourceKind::Web)),
+                name,
+                t(self.claude_web_source_key()).to_string(),
+                status,
+                tone,
+            ));
+        }
+        rows.extend(self.automatic_account_rows("claude", &[]));
+        (!rows.is_empty()).then(|| {
+            div()
+                .id("limit-accounts-claude")
+                .flex()
+                .flex_col()
+                .border_1()
+                .border_color(alpha(theme::line_rgb(), 0.13))
+                .rounded(px(8.))
+                .children(rows)
+                .into_any_element()
+        })
+    }
+
+    /// The source a saved Claude Web session reads under: the environment
+    /// (`claudeWebLegacyCookieSource === 'env'`) or the pasted Web cookie.
+    fn claude_web_source_key(&self) -> &'static str {
+        if !self.settings_panel.limits.presence.get("claudeWebCookie").copied().unwrap_or(false)
+            && credential_env_present("claude", "claudeWebCookie")
+        {
+            "settings.limits.sources.env"
+        } else {
+            "settings.limits.sources.web"
+        }
+    }
+
+    /// The legacy Web account row (`id: 'legacy'`): its name, status and tone,
+    /// or `None` when no Web session is configured.
+    fn claude_web_account(&self) -> Option<(String, SharedString, Rgba)> {
+        let stored = self.settings_panel.limits.presence.get("claudeWebCookie").copied().unwrap_or(false);
+        if !stored && !credential_env_present("claude", "claudeWebCookie") {
+            return None;
+        }
+        let reading = self.local_limit_readings("claude").into_iter().find(|r| r.source == "web");
+        let name = reading
+            .and_then(|r| {
+                [&r.account_email, &r.account_name].into_iter().find(|v| !v.trim().is_empty()).map(|v| {
+                    if self.limits.prefs.mask_emails && v.contains('@') {
+                        crate::views::limits::present::mask_email_address(v)
+                    } else {
+                        v.trim().to_string()
+                    }
+                })
+            })
+            .unwrap_or_else(|| provider_settings_label("claude").to_string());
+        let (status, tone) = match reading {
+            Some(r) if r.status == LimitStatus::Unauthorized => (t("settings.slots.invalidCookie"), theme::red()),
+            Some(r) => options::slot_status(r, true),
+            None if self.limits.probing > 0 => (t("settings.slots.checking"), theme::muted()),
+            None => (t("settings.slots.unavailable"), theme::muted()),
+        };
+        Some((name, status, tone))
+    }
+
     /// One credential field: label and status, a masked input, Save / Clear.
     fn render_credential_field(&self, provider: &'static str, key: &'static str, cx: &mut Context<Self>) -> AnyElement {
         let state = &self.settings_panel.limits;
         let stored = state.presence.get(key).copied().unwrap_or(false);
         let busy = state.busy == Some(key);
         let leaf = capitalized(&field_leaf(provider, key));
-        let status = if stored {
-            t_or(&format!("settings.{provider}.statusSet"), "plugins.credentials.status.configured")
-        } else {
-            t_or(&format!("settings.{provider}.statusNotSet"), "plugins.credentials.status.notConfigured")
-        };
+        let status = self.api_key_account_status_text(provider, key);
+        let linked = status == t_or(&format!("settings.{provider}.statusSet"), "plugins.credentials.status.configured")
+            || status == t_or(&format!("settings.{provider}.statusEnv"), "plugins.credentials.status.configured");
         let button = |id: String, label: SharedString, primary: bool| {
             div()
                 .id(SharedString::from(id))
@@ -660,7 +879,12 @@ impl TokenMonitor {
         };
         let save_label = t_or(&format!("settings.{provider}.save{leaf}"), "settings.common.save");
         let clear_label = t_or(&format!("settings.{provider}.clear{leaf}"), "devices.remove");
-        let message = state.messages.get(key).cloned();
+        // A "saved, not yet confirmed" notice retires once a reading newer
+        // than the save arrives (`untilChecked`, A:19256–19262).
+        let confirmed = state.pending.get(key).is_some_and(|since| {
+            self.local_limit_readings(provider).iter().any(|r| r.updated_at_ms().is_some_and(|at| at >= *since))
+        });
+        let message = state.messages.get(key).cloned().filter(|(_, failed)| *failed || !confirmed);
         div()
             .flex()
             .flex_col()
@@ -679,7 +903,7 @@ impl TokenMonitor {
                         div()
                             .flex_none()
                             .text_size(theme::ts(9.5))
-                            .text_color(if stored { theme::success() } else { theme::muted() })
+                            .text_color(if linked { theme::success() } else { theme::muted() })
                             .child(status),
                     ),
             )
@@ -744,6 +968,9 @@ impl TokenMonitor {
         }
         if opening {
             self.prepare_limit_account_panel(id, cx);
+            if id == "claude" && self.settings_panel.limits.presence.get("claudeWebCookie").copied().unwrap_or(false) {
+                self.load_claude_organizations(cx);
+            }
             let registry = limits_registry();
             for key in registry.get(id).map(credential_fields).unwrap_or_default() {
                 if self.settings_panel.limits.inputs.contains_key(key) {
@@ -767,7 +994,10 @@ impl TokenMonitor {
         cx.notify();
     }
 
-    /// Save the pasted value (trimmed; empty asks for a value first).
+    /// `saveAccountCredential` (`app.js:14507–14560`) over main's
+    /// `saveCredential` (`electron/limits/credentialCommands.js:107–231`):
+    /// the draft (`draftFor`: required / invalid format), Claude's
+    /// organization discovery, the save-time probe, and only then the store.
     fn save_limit_credential(
         &mut self,
         provider: &'static str,
@@ -776,13 +1006,284 @@ impl TokenMonitor {
         cx: &mut Context<Self>,
     ) {
         let Some(input) = self.settings_panel.limits.inputs.get(key) else { return };
-        let value = input.read(cx).value().trim().to_string();
-        if value.is_empty() {
-            self.settings_panel.limits.messages.insert(key, (t("settings.common.credentialRequired"), true));
+        let raw = input.read(cx).value().to_string();
+        let name = provider_settings_label(provider).to_string();
+        let form = slots::form(provider);
+        let message_key = |kind: &str, fallback: &str| {
+            form.and_then(|f| f["messages"][kind].as_str()).map(str::to_string).unwrap_or_else(|| fallback.to_string())
+        };
+        let refuse = |this: &mut Self, text: SharedString, cx: &mut Context<Self>| {
+            this.settings_panel.limits.messages.insert(key, (text, true));
             cx.notify();
-            return;
+        };
+        let value = match tm_limits::accounts::normalize_account_field(key, &raw) {
+            Ok(v) if raw.trim().is_empty() || !v.trim().is_empty() => v.trim().to_string(),
+            _ => {
+                let text = t_with(
+                    &message_key("invalidFormat", "settings.common.credentialInvalidFormat"),
+                    &[("provider", &name)],
+                );
+                return refuse(self, text, cx);
+            }
+        };
+        if value.is_empty() {
+            let text = t_with(&message_key("required", "settings.common.credentialRequired"), &[("provider", &name)]);
+            return refuse(self, text, cx);
         }
-        self.write_limit_credential(provider, key, Some(value), window, cx);
+        let Some(path) = credential_path(provider, key) else { return };
+        let selection_key = form.and_then(|f| f["discover"]["selection"].as_str()).map(str::to_string);
+        let selection = selection_key
+            .as_ref()
+            .map(|_| {
+                let draft = self.settings_panel.limits.claude_org.clone();
+                if draft.is_empty() {
+                    self.settings
+                        .limits_provider_settings
+                        .get("claudeWebOrganizationId")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string()
+                } else {
+                    draft
+                }
+            })
+            .unwrap_or_default();
+        let discover = form.is_some_and(|f| f["discover"]["fn"] == "listClaudeWebOrganizations");
+        let base = self.settings.limits_config().settings;
+        let rejected_key = message_key("rejected", "settings.common.credentialRejected");
+        self.settings_panel.limits.busy = Some(key);
+        self.settings_panel.limits.messages.remove(key);
+        let checked_since = chrono::Utc::now().timestamp_millis();
+        cx.notify();
+        enum Outcome {
+            Saved { status: String, selection: String },
+            SelectionRequired,
+            Rejected,
+            Failed(String),
+        }
+        cx.spawn_in(window, async move |this, cx| {
+            let (outcome, choices) = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut candidate = value;
+                    let mut selection = selection;
+                    let mut choices = Vec::new();
+                    if discover {
+                        let renewed = std::cell::RefCell::new(String::new());
+                        let ctx = credential_store::probe_context();
+                        let on_renewed = |_: &str, next: &str| {
+                            *renewed.borrow_mut() = next.to_string();
+                            true
+                        };
+                        match tm_limits::providers::claude::list_claude_web_organizations(&ctx, &candidate, &on_renewed)
+                        {
+                            Err(e)
+                                if !tm_limits::credentials::credential_verdict(e.provider_status().as_str())
+                                    .saves() =>
+                            {
+                                return (Outcome::Rejected, choices);
+                            }
+                            Err(_) => {}
+                            Ok(found) => choices = found,
+                        }
+                        if !choices.is_empty() {
+                            if choices.len() == 1 && selection.is_empty() {
+                                selection = choices[0].id.clone();
+                            }
+                            if !choices.iter().any(|c| c.id == selection) {
+                                return (Outcome::SelectionRequired, choices);
+                            }
+                        }
+                        let renewed = renewed.into_inner();
+                        if !renewed.is_empty() {
+                            candidate =
+                                tm_limits::accounts::normalize_account_field(key, &renewed).unwrap_or(candidate);
+                        }
+                    }
+                    let Some(entry) = limits_registry().get(provider) else {
+                        return (Outcome::Failed(String::new()), choices);
+                    };
+                    let mut draft = tm_limits::account_slots::Values::new();
+                    draft.insert(key.to_string(), candidate.clone());
+                    if discover {
+                        draft.insert("claudeWebOrganizationId".into(), selection.clone());
+                    }
+                    let probe = credential_store::probe_draft(entry, &base, &draft);
+                    if !probe.verdict().saves() {
+                        return (Outcome::Rejected, choices);
+                    }
+                    let Some(store) = credential_store() else {
+                        return (Outcome::Failed("no credential store".into()), choices);
+                    };
+                    match store.write(&path, &tm_limits::credentials::Secret::new(candidate)) {
+                        Ok(_) => (Outcome::Saved { status: probe.status, selection }, choices),
+                        Err(error) => (Outcome::Failed(error.to_string()), choices),
+                    }
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                let state = &mut this.settings_panel.limits;
+                state.busy = None;
+                if !choices.is_empty() {
+                    state.claude_choices = choices;
+                }
+                match outcome {
+                    Outcome::Saved { status, selection } => {
+                        state.presence.insert(key, true);
+                        state.pending.insert(key, checked_since);
+                        if let Some(input) = state.inputs.get(key).cloned() {
+                            input.update(cx, |s, cx| s.set_value("", window, cx));
+                        }
+                        // `indeterminate`: saved; the next reading confirms it.
+                        let verdict = tm_limits::credentials::credential_verdict(&status);
+                        if verdict == tm_limits::credentials::CredentialVerdict::Indeterminate {
+                            let throttled = status == "rateLimited" || status == "sourceRateLimited";
+                            let note = t_with(
+                                if throttled {
+                                    "settings.common.credentialSavedRateLimited"
+                                } else {
+                                    "settings.common.credentialSavedUnconfirmed"
+                                },
+                                &[("provider", &name)],
+                            );
+                            state.messages.insert(key, (note, false));
+                        }
+                        if let Some(selection_key) = selection_key.filter(|_| !selection.is_empty()) {
+                            state.claude_org.clear();
+                            this.set_limit_setting(&selection_key, Value::String(selection), false, cx);
+                        }
+                        if !this.enabled_limit_ids().contains(&provider) || !this.settings.limits_enabled {
+                            this.activate_limit_provider(provider);
+                        }
+                        this.refresh_limit_provider(provider, "credential-save");
+                    }
+                    Outcome::SelectionRequired => {
+                        state.messages.insert(key, (t("settings.claude.organizationRequired"), false));
+                    }
+                    Outcome::Rejected => {
+                        state.messages.insert(key, (t_with(&rejected_key, &[("provider", &name)]), true));
+                    }
+                    Outcome::Failed(error) => {
+                        let message = t_or(&format!("settings.{provider}.saveFailed"), "settings.claude.saveFailed");
+                        let error = if error.is_empty() { t("settings.common.error").to_string() } else { error };
+                        state.messages.insert(key, (message.replace("{message}", &error).into(), true));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// `loadClaudeOrganizationChoices` (`providerOwners/claude.js:41–60`) over
+    /// main's `listOrganizationChoices` (`credentialCommands.js:249–262`):
+    /// the stored session's organizations, for the select.
+    fn load_claude_organizations(&mut self, cx: &mut Context<Self>) {
+        let selected = self
+            .settings
+            .limits_provider_settings
+            .get("claudeWebOrganizationId")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let store = credential_store()?;
+                    let path = credential_path("claude", "claudeWebCookie")?;
+                    let cookie = store.read(&path).ok().flatten()?;
+                    let ctx = credential_store::probe_context();
+                    let on_renewed = |_: &str, _: &str| false;
+                    Some(tm_limits::providers::claude::list_claude_web_organizations(
+                        &ctx,
+                        cookie.expose(),
+                        &on_renewed,
+                    ))
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                let Some(result) = result else { return };
+                let state = &mut this.settings_panel.limits;
+                match result {
+                    Ok(choices) => {
+                        let available = choices.iter().any(|c| c.id == selected);
+                        if !available && (!selected.is_empty() || choices.len() > 1) {
+                            let key = if selected.is_empty() {
+                                "settings.claude.organizationSelect"
+                            } else {
+                                "settings.claude.organizationUnavailable"
+                            };
+                            state.messages.insert("claudeWebCookie", (t(key), false));
+                        }
+                        state.claude_choices = choices;
+                    }
+                    Err(_) => {
+                        state.messages.insert("claudeWebCookie", (t("settings.claude.organizationLoadFailed"), false));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// `#claudeWebOrganizationRow` (H, `renderClaudeOrganizationChoices`):
+    /// shown once organizations are known; with a stored session and an
+    /// empty cookie field a pick saves at once (`saveAccountFormSetting`,
+    /// `app.js:14583–14592`).
+    fn render_claude_organization(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let state = &self.settings_panel.limits;
+        if state.claude_choices.is_empty() {
+            return None;
+        }
+        let stored = self
+            .settings
+            .limits_provider_settings
+            .get("claudeWebOrganizationId")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let selected = if !state.claude_org.is_empty() { state.claude_org.clone() } else { stored.clone() };
+        let value = if state.claude_choices.iter().any(|c| c.id == selected) {
+            selected
+        } else if selected.is_empty() && state.claude_choices.len() == 1 {
+            state.claude_choices[0].id.clone()
+        } else {
+            String::new()
+        };
+        let mut options: Vec<(String, SharedString)> = vec![(String::new(), t("settings.claude.organizationChoose"))];
+        options.extend(state.claude_choices.iter().map(|c| {
+            let plan = {
+                let mut chars = c.plan.chars();
+                chars.next().map(|f| f.to_uppercase().chain(chars).collect::<String>()).unwrap_or_default()
+            };
+            let name = if c.name.is_empty() { c.id.clone() } else { c.name.clone() };
+            let label = [name, plan].into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join(" · ");
+            (c.id.clone(), SharedString::from(label))
+        }));
+        let pick: slots::PickFn = std::rc::Rc::new(move |this, value, window, cx| {
+            let typed = this
+                .settings_panel
+                .limits
+                .inputs
+                .get("claudeWebCookie")
+                .is_some_and(|i| !i.read(cx).value().trim().is_empty());
+            let stored = this.settings_panel.limits.presence.get("claudeWebCookie").copied().unwrap_or(false);
+            this.settings_panel.limits.claude_org = value.to_string();
+            if !value.is_empty() && stored && !typed {
+                this.settings_panel.limits.claude_org.clear();
+                this.settings_panel.limits.messages.remove("claudeWebCookie");
+                this.set_limit_setting("claudeWebOrganizationId", Value::String(value.to_string()), true, cx);
+                this.refresh_limit_provider("claude", "settings-change");
+            }
+            let _ = window;
+            cx.notify();
+        });
+        Some(self.editor_row(
+            t("settings.claude.organization"),
+            slots::dyn_select(self, "limit-claude-organization".into(), &value, options, pick, cx),
+        ))
     }
 
     /// Write (or remove, with `None`) one credential in the rewrite's own
@@ -802,6 +1303,14 @@ impl TokenMonitor {
         self.settings_panel.limits.busy = Some(key);
         self.settings_panel.limits.messages.remove(key);
         let saving = value.is_some();
+        if !saving {
+            // `clearAccountCredential`: no pending check, no organizations.
+            self.settings_panel.limits.pending.remove(key);
+            if provider == "claude" {
+                self.settings_panel.limits.claude_choices.clear();
+                self.settings_panel.limits.claude_org.clear();
+            }
+        }
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()

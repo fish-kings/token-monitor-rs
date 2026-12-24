@@ -149,6 +149,13 @@ pub(crate) struct PublicSlot {
     /// The non-secret form values (selects, hosts, ids).
     pub form_values: BTreeMap<String, String>,
     pub fingerprint: String,
+    /// `slot.source`: `""` for a saved account, `"discovered"` for one read
+    /// from a local login, `"remote"` for another device's account.
+    pub source: &'static str,
+    /// The device a remote row comes from (`sourceDeviceId`).
+    pub source_device_id: String,
+    /// Where a discovered account was found (`sourceName`).
+    pub source_name: String,
 }
 
 /// [`PublicSlot`]s of raw records, in saved order.
@@ -167,6 +174,7 @@ pub(crate) fn public_slots(decl: &AccountDeclaration, records: &[Value]) -> Vec<
                 account_name: slot.account_name,
                 form_values: slot.values.into_iter().filter(|(k, _)| !secret.contains(&k.as_str())).collect(),
                 fingerprint: fingerprint.chars().skip(7).take(12).collect(),
+                ..Default::default()
             }
         })
         .collect()
@@ -213,6 +221,9 @@ pub(crate) fn random_id() -> String {
 pub(crate) enum SaveRefusal {
     /// A required field is empty (`credentialRequired`).
     Required,
+    /// A field's write-time normalizer refused what was pasted
+    /// (`invalidFormat`, `credentialCommands.js:50–60`).
+    InvalidFormat,
     /// The same values are already saved (`duplicate`).
     Duplicate,
     /// Upstream caps a provider at 21 slots (`slotLimit`).
@@ -257,15 +268,27 @@ pub(crate) fn draft_values(
     if replacing.is_some() && old.is_none() {
         return Err(SaveRefusal::NotFound);
     }
-    let draft: Values = decl
-        .form_fields
-        .iter()
-        .filter_map(|f| {
-            let typed = values.get(f.key).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
-            let kept = old.as_ref().and_then(|o| o.values.get(f.key).cloned());
-            typed.or(kept).map(|v| (f.key.to_string(), v))
-        })
-        .collect();
+    let mut draft = Values::new();
+    for f in &decl.form_fields {
+        let raw = values.get(f.key).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+        // `normalizeAccountField`: a refusal, or a pasted secret with nothing
+        // usable left, is `invalidFormat`.
+        let typed = match raw {
+            Some(raw) => {
+                let normalized = tm_limits::accounts::normalize_account_field(f.key, &raw)
+                    .map_err(|_| SaveRefusal::InvalidFormat)?;
+                if f.secret && normalized.trim().is_empty() {
+                    return Err(SaveRefusal::InvalidFormat);
+                }
+                Some(normalized).filter(|v| !v.is_empty())
+            }
+            None => None,
+        };
+        let kept = old.as_ref().and_then(|o| o.values.get(f.key).cloned());
+        if let Some(v) = typed.or(kept) {
+            draft.insert(f.key.to_string(), v);
+        }
+    }
     let missing = decl.form_fields.iter().any(|f| f.required && !draft.contains_key(f.key));
     let has_secret = decl.form_fields.iter().any(|f| f.secret && draft.contains_key(f.key));
     if missing || !has_secret { Err(SaveRefusal::Required) } else { Ok(draft) }
@@ -338,6 +361,32 @@ pub(crate) fn probe_draft(
             ..Default::default()
         },
     }
+}
+
+/// A save-time check outside the generic draft (`credentialProbeDeps()`):
+/// the provider fetched with `settings` (and an account `scope`), an empty
+/// env, the 15 s budget.
+#[allow(clippy::result_large_err)] // tm-limits' `ProbeError`, as `ConfigResolver`.
+pub(crate) fn probe_rows(
+    provider: &std::sync::Arc<dyn tm_limits::LimitsProvider>,
+    settings: Map<String, Value>,
+    scope: Option<tm_core::limits::scope::RefreshScope>,
+) -> Result<Vec<Value>, tm_limits::ProbeError> {
+    let options = tm_limits::ProbeOptions { settings, refresh_scope: scope, ..Default::default() };
+    let mut ctx = probe_context();
+    ctx.credential_probe = true;
+    ctx.reason = "credential-save".into();
+    provider.fetch(&options, &ctx)
+}
+
+/// The probe context save-time checks use (no env, 15 s deadline).
+pub(crate) fn probe_context() -> tm_limits::ProbeContext {
+    tm_limits::ProbeContext::with_http_client(
+        std::sync::Arc::new(tm_limits::Env::new()),
+        tm_limits::probe::CancelToken::new(),
+        Some(std::time::Instant::now() + std::time::Duration::from_millis(DRAFT_PROBE_MS)),
+        tm_limits::probe::ProbeObserver::new(),
+    )
 }
 
 /// The bounded status a refusal reports (`ok`/`unauthorized`/`notConfigured`/…).

@@ -183,24 +183,6 @@ pub(super) fn antigravity_needs_confirmation(current: &str, next: &str) -> bool 
     next == "auto" || next == "oauth"
 }
 
-/// Small pill (`.cursor-status-pill`).
-pub(super) fn status_pill(text: impl Into<SharedString>) -> Div {
-    div()
-        .flex_none()
-        .max_w(px(140.))
-        .px(px(5.))
-        .py(px(1.))
-        .border_1()
-        .border_color(theme::line())
-        .rounded_full()
-        .bg(alpha(theme::overlay_rgb(), 0.045))
-        .text_size(theme::ts(9.))
-        .line_height(relative(1.25))
-        .text_color(theme::muted())
-        .truncate()
-        .child(text.into())
-}
-
 /// A plain button (`.settings-actions button`).
 pub(super) fn action_button(
     id: impl Into<ElementId>,
@@ -764,12 +746,11 @@ impl TokenMonitor {
         })
     }
 
-    /// The automatic rows, minus readings a saved account owns
-    /// (`represented`).
-    pub(super) fn automatic_account_rows(&self, id: &'static str, represented: &[String]) -> Vec<AnyElement> {
-        let Some(decl) = limits_registry().get(id).map(|p| p.declaration()) else { return Vec::new() };
+    /// `accountsFromReadings` (`limits/automaticAccountList.js:17–60`): this
+    /// device's readings that name an account (or answer ok), one per
+    /// account key (a fresh reading wins), minus `represented` keys.
+    pub(super) fn automatic_accounts(&self, id: &str, represented: &[String]) -> Vec<&LimitProvider> {
         let readings = self.local_limit_readings(id);
-        let label = tm_core::limits::catalog::provider_settings_label(id).to_string();
         let mut keyed: Vec<&LimitProvider> = Vec::new();
         for row in readings.iter().filter(|r| {
             r.status != LimitStatus::NotConfigured
@@ -787,6 +768,22 @@ impl TokenMonitor {
                 None => keyed.push(row),
             }
         }
+        keyed
+    }
+
+    /// `summary()` of an automatic list: `(linked, total)`.
+    pub(super) fn automatic_summary(&self, id: &str, represented: &[String]) -> (usize, usize) {
+        let rows = self.automatic_accounts(id, represented);
+        let linked = rows.iter().filter(|r| r.status == LimitStatus::Ok && !r.stale).count();
+        (linked, rows.len())
+    }
+
+    /// The automatic rows, minus readings a saved account owns
+    /// (`represented`).
+    pub(super) fn automatic_account_rows(&self, id: &'static str, represented: &[String]) -> Vec<AnyElement> {
+        let Some(decl) = limits_registry().get(id).map(|p| p.declaration()) else { return Vec::new() };
+        let label = tm_core::limits::catalog::provider_settings_label(id).to_string();
+        let keyed = self.automatic_accounts(id, represented);
         let mask = self.limits.prefs.mask_emails;
         let rows = keyed.into_iter().enumerate().map(|(index, row)| {
             let name = if !row.account_email.is_empty() && !row.account_key.is_empty() {
@@ -925,6 +922,29 @@ pub(super) fn status_cell(status: SharedString, tone: Rgba) -> Div {
         .text_color(tone)
         .children(icon.map(|path| svg().path(path).size(px(12.)).flex_none().text_color(tone)))
         .child(div().min_w_0().truncate().child(status))
+}
+
+/// `.slot-status.slot-<status>`: the icon follows the status id, so a
+/// connected row may show its lane ("CLI") beside the check.
+pub(super) fn status_cell_id(status_id: &str, text: SharedString, tone: Rgba) -> Div {
+    let icon = match status_id {
+        "connected" => ui_icon("actions", "check"),
+        "paused" => ui_icon("actions", "pause"),
+        "stale" => ui_icon("actions", "clock"),
+        "checking" => ui_icon("actions", "spinner"),
+        "disabled" => ui_icon("actions", "circle-minus"),
+        _ => ui_icon("actions", "circle-exclamation-point"),
+    };
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(4.))
+        .max_w(px(150.))
+        .text_size(theme::ts(11.))
+        .text_color(tone)
+        .child(svg().path(icon).size(px(12.)).flex_none().text_color(tone))
+        .child(div().min_w_0().truncate().child(text))
 }
 
 /// A checkbox glyph (`.client-checkbox > input`).

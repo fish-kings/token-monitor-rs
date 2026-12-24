@@ -162,6 +162,14 @@ pub fn normalize_mimo_cookie_header(value: &str) -> String {
         .join("; ")
 }
 
+/// `createMimoManagedAccount`'s required names (`MIMO_REQUIRED_COOKIE_NAMES`,
+/// `shared/providers/mimo/limits.js:38, 817–823`): the ones the pasted
+/// Cookie lacks, in declaration order.
+pub fn missing_required_cookies(value: &str) -> Vec<&'static str> {
+    let present: Vec<String> = cookie_pairs(value).into_iter().map(|(name, _)| name).collect();
+    [MIMO_SERVICE_COOKIE, "userId"].into_iter().filter(|name| !present.iter().any(|p| p == name)).collect()
+}
+
 /// `mimoAccountKey(cookieHeader, { userId })`.
 pub fn mimo_account_key(cookie_header: &str, user_id: &str) -> String {
     let identity = if !user_id.trim().is_empty() {

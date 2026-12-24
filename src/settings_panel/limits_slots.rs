@@ -11,8 +11,10 @@
 //! `limits_forms.json` (functions dropped). Records persist in the
 //! rewrite's credential store (`views/limits/credential_store.rs`); names
 //! and order also go to `limitAccountPresentation` so the Limits view
-//! shows them. Upstream probes a draft before saving it; here the next
-//! refresh checks it (the message says so, `credentialSavedUnconfirmed`).
+//! shows them. A draft is normalized (`invalidFormat`) and probed before it
+//! is stored, as upstream's slot service does. Other devices' accounts
+//! (`remoteAccounts`) and the devices reading each account (`renderDevices`)
+//! come from the synced device list.
 
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
@@ -29,7 +31,7 @@ use tm_limits::accounts::AccountDeclaration;
 
 use super::super::controls::note;
 use super::limits_registry;
-use super::options::{action_button, status_cell, status_pill};
+use super::options::action_button;
 use crate::app::TokenMonitor;
 use crate::assets::ui_icon;
 use crate::i18n::{t, t_with};
@@ -90,6 +92,15 @@ pub(crate) struct SlotPanel {
     confirm_remove: Option<String>,
     message: Option<SharedString>,
     busy: bool,
+    /// Rows whose synced-device list is open (`item.devicesExpanded`).
+    devices_expanded: std::collections::HashSet<String>,
+}
+
+/// One device that reads a slot's account (`renderDevices` members).
+struct DeviceMember {
+    device_id: String,
+    reading: Option<LimitProvider>,
+    local: bool,
 }
 
 /// Account panels by provider, plus the dynamic select popups.
@@ -257,11 +268,158 @@ fn ambient_slot(account: &store::PublicAmbient) -> PublicSlot {
         account_name: name,
         form_values: BTreeMap::new(),
         fingerprint: account.fingerprint.chars().skip(7).take(12).collect(),
+        source: "discovered",
+        source_name: account.source_name.clone(),
+        ..Default::default()
     }
 }
 
 fn is_discovered(id: &str) -> bool {
     id.starts_with("discovered-")
+}
+
+/// `remote:<device>:<accountKey>` rows (`remoteAccounts`, SP:810–825).
+fn is_remote(id: &str) -> bool {
+    id.starts_with("remote:")
+}
+
+/// Whether a reading answers for a row (`slotOwner` / `readingOwner`).
+fn slot_owns(provider: &str, slot: &PublicSlot, row: &LimitProvider) -> bool {
+    let key = slot_key(provider, slot);
+    row.account_key == key
+        || slot.account_key_aliases.contains(&row.account_key)
+        || row.account_key_aliases.contains(&key)
+}
+
+/// `accountStatus(slot, reading, providerEnabled, probing)` (SP:59–69).
+pub(super) fn account_status(
+    enabled: bool,
+    reading: Option<&LimitProvider>,
+    provider_enabled: bool,
+    probing: bool,
+) -> &'static str {
+    if !enabled {
+        return "paused";
+    }
+    if !provider_enabled {
+        return "disabled";
+    }
+    match reading {
+        Some(r) if r.status == LimitStatus::Disabled => "disabled",
+        Some(r) if r.status == LimitStatus::Unauthorized => "invalid",
+        Some(r) if r.status == LimitStatus::RateLimited => "limited",
+        Some(r) if r.status == LimitStatus::SourceRateLimited => "usageApiLimited",
+        Some(r) if r.stale => "stale",
+        None if probing => "checking",
+        None => "unavailable",
+        Some(r) if r.status == LimitStatus::Ok => "connected",
+        Some(_) => "unavailable",
+    }
+}
+
+/// `credentialKind(slot, reading)` for a generated form (SP:172–180).
+fn credential_kind(form: &Value, reading: Option<&LimitProvider>) -> &'static str {
+    let keys: Vec<String> =
+        form["fields"].as_array().into_iter().flatten().map(|f| text(&f["key"]).to_lowercase()).collect();
+    let api = if keys.iter().any(|k| k.contains("apikey")) {
+        "Key"
+    } else if keys.iter().any(|k| k.contains("token")) {
+        "Token"
+    } else {
+        ""
+    };
+    if reading.is_some_and(|r| r.source == "api") && !api.is_empty() { api } else { credential_word(form) }
+}
+
+/// `statusLabel(status, slot, reading)` (SP:181–190) and its `.slot-<status>`
+/// tone, for a generated form.
+fn account_status_text(status: &str, form: &Value, reading: Option<&LimitProvider>) -> (SharedString, Rgba) {
+    account_status_label(status, credential_kind(form, reading), reading)
+}
+
+/// `statusLabel` with the row's `credentialKind` (`Cookie` / `Key` /
+/// `Token` / `''`).
+pub(super) fn account_status_label(status: &str, kind: &str, reading: Option<&LimitProvider>) -> (SharedString, Rgba) {
+    let tone = match status {
+        "connected" => theme::success(),
+        "invalid" => theme::red(),
+        "limited" | "usageApiLimited" | "stale" => theme::yellow(),
+        _ => theme::muted(),
+    };
+    let text = match status {
+        "disabled" | "limited" | "usageApiLimited" => t(&format!("settings.limits.status.{status}")),
+        "invalid"
+            if reading.is_some_and(|r| r.provider == "antigravity" && r.action_required == "accountVerification") =>
+        {
+            t("settings.antigravity.verificationRequired")
+        }
+        "invalid" => match kind {
+            "Token" => t("settings.slots.fixToken"),
+            "Cookie" => t("settings.slots.invalidCookie"),
+            "Key" => t("settings.slots.invalidKey"),
+            _ => t("settings.limits.status.signInAgain"),
+        },
+        other => t(&format!("settings.slots.{other}")),
+    };
+    (text, tone)
+}
+
+/// `new Intl.RelativeTimeFormat(lang, { numeric: 'auto' })` for the device
+/// rows' "Updated …" (SP:924–930).
+fn relative_time(updated_ms: i64, now_ms: i64) -> String {
+    let seconds = ((now_ms - updated_ms).max(0) as f64) / 1000.0;
+    let (unit, divisor) = if seconds < 60.0 {
+        ("second", 1.0)
+    } else if seconds < 3600.0 {
+        ("minute", 60.0)
+    } else if seconds < 86_400.0 {
+        ("hour", 3600.0)
+    } else {
+        ("day", 86_400.0)
+    };
+    let n = (seconds / divisor).floor() as i64;
+    let locale = crate::i18n::resolved_language();
+    if locale.starts_with("zh") {
+        let traditional = locale != "zh-CN";
+        return match (unit, n) {
+            ("second", 0) => (if traditional { "現在" } else { "现在" }).into(),
+            ("day", 1) => "昨天".into(),
+            ("day", 2) => "前天".into(),
+            _ => {
+                let word = match unit {
+                    "second" => {
+                        if traditional {
+                            "秒"
+                        } else {
+                            "秒钟"
+                        }
+                    }
+                    "minute" => {
+                        if traditional {
+                            "分鐘"
+                        } else {
+                            "分钟"
+                        }
+                    }
+                    "hour" => {
+                        if traditional {
+                            "小時"
+                        } else {
+                            "小时"
+                        }
+                    }
+                    _ => "天",
+                };
+                if traditional { format!("{n} {word}前") } else { format!("{n}{word}前") }
+            }
+        };
+    }
+    match (unit, n) {
+        ("second", 0) => "now".into(),
+        ("day", 1) => "yesterday".into(),
+        (unit, 1) => format!("1 {unit} ago"),
+        (unit, n) => format!("{n} {unit}s ago"),
+    }
 }
 
 /// The key a slot's readings carry: its resolved key, else the provisional
@@ -382,43 +540,68 @@ impl TokenMonitor {
         }
     }
 
-    /// The row's account summary pill (`renderExternalProviderStatus`), or
-    /// "Auto detect" for a provider that reads local logins.
-    pub(super) fn render_limit_row_pill(&self, id: &'static str) -> Option<AnyElement> {
-        if self.limit_account_panel_kind(id) == Some(PanelKind::Slots) {
-            let panel = self.settings_panel.limits.panels.slots.get(id)?;
-            let enabled: Vec<&PublicSlot> = panel.slots.iter().filter(|s| s.enabled).collect();
-            if enabled.is_empty() {
-                return None;
-            }
-            let linked = enabled
-                .iter()
-                .filter(|s| self.slot_reading(id, s).is_some_and(|r| r.status == LimitStatus::Ok && !r.stale))
-                .count();
-            let text = t_with(
-                "settings.slots.connectedCount",
-                &[("linked", &linked.to_string()), ("total", &enabled.len().to_string())],
-            );
-            return Some(status_pill(text).into_any_element());
-        }
-        let decl = limits_registry().get(id)?.declaration();
-        // Providers upstream gives an account group (`LIMIT_PROVIDER_ACCOUNT_NODES`)
-        // use this space for its summary, never the capability pill.
-        let custom = self.limit_account_panel_kind(id).is_some()
-            || matches!(id, "claude" | "codex" | "antigravity" | "workbuddy");
-        (!custom && super::options::has_automatic_source(&decl.sources))
-            .then(|| status_pill(t("settings.limits.connection.autoDetect")).into_any_element())
+    /// The row's account summary (`#<id>AccountStatus`, moved into the
+    /// row's actions, `app.js:14359–14372, 14463`), or "Auto detect" for a
+    /// provider with no account group that reads local logins
+    /// (`app.js:14386–14392`).
+    pub(super) fn limit_row_summary_text(&self, id: &'static str) -> Option<SharedString> {
+        self.limit_row_summary(id)
     }
 
-    /// Saved and discovered account rows of a provider.
+    /// The account status text of a provider's group.
+    fn limit_row_summary(&self, id: &'static str) -> Option<SharedString> {
+        let connected = |linked: usize, total: usize| {
+            t_with("settings.slots.connectedCount", &[("linked", &linked.to_string()), ("total", &total.to_string())])
+        };
+        match self.limit_account_panel_kind(id) {
+            Some(PanelKind::Slots) => {
+                // `renderExternalProviderStatus` for generated forms (A:19239–19251).
+                let (linked, total) = self.slot_summary(id);
+                if total > 0 {
+                    return Some(connected(linked, total));
+                }
+                let cli_setup = (id == "volcengine")
+                    .then(|| {
+                        self.local_limit_readings(id)
+                            .into_iter()
+                            .find(|r| r.source == "cli" && r.status == LimitStatus::NotConfigured && !r.stale)
+                    })
+                    .flatten();
+                if let Some(row) = cli_setup {
+                    return Some(t(crate::views::limits::present::provider_status_key(row, false).0));
+                }
+                let empty = form(id).map(|f| text(&f["emptyKey"]).to_string()).unwrap_or_default();
+                (!empty.is_empty()).then(|| t(&empty))
+            }
+            Some(PanelKind::Cursor) => None,
+            Some(_) => self.custom_panel_summary(id),
+            None => {
+                match id {
+                    "claude" => return Some(self.claude_account_status()),
+                    // Provider-owned lists (`providerOwners/{codex,antigravity,
+                    // workbuddy}.js` `status.empty`): this build lists only the
+                    // accounts read from local logins.
+                    "codex" | "antigravity" | "workbuddy" => {
+                        let (linked, total) = self.automatic_summary(id, &[]);
+                        return Some(if total > 0 {
+                            connected(linked, total)
+                        } else {
+                            t(&format!("settings.{id}.notConfigured"))
+                        });
+                    }
+                    _ => {}
+                }
+                let decl = limits_registry().get(id)?.declaration();
+                super::options::has_automatic_source(&decl.sources).then(|| t("settings.limits.connection.autoDetect"))
+            }
+        }
+    }
+
+    /// Saved, discovered and remote account rows of a provider.
     fn panel_rows(&self, id: &str) -> Vec<PublicSlot> {
-        self.settings_panel
-            .limits
-            .panels
-            .slots
-            .get(id)
-            .map(|p| p.slots.iter().cloned().chain(p.ambient.iter().map(ambient_slot)).collect())
-            .unwrap_or_default()
+        let mut rows = self.panel_local_rows(id);
+        rows.extend(self.remote_slots(id));
+        rows
     }
 
     /// `mutate(provider, 'discovered-…', 'rename' | 'enabled')`: the
@@ -476,6 +659,91 @@ impl TokenMonitor {
                 || slot.account_key_aliases.contains(&p.account_key)
                 || p.account_key_aliases.contains(&key)
         })
+    }
+
+    /// The aggregate readings (`state.stats.limits.providers`), with other
+    /// devices' rows when sync is on.
+    fn remote_readings(&self, id: &str) -> Vec<&LimitProvider> {
+        if !self.sync.active() {
+            return Vec::new();
+        }
+        self.displayed_limits().providers.iter().filter(|p| p.provider == id).collect()
+    }
+
+    /// `remoteAccounts()` (SP:810–825): another device's accounts no local
+    /// row owns, listed so they can be named and ordered here.
+    fn remote_slots(&self, id: &str) -> Vec<PublicSlot> {
+        let local = self.settings.device_id.clone().unwrap_or_default();
+        let owners: Vec<PublicSlot> = self.panel_local_rows(id);
+        let labels = self.limits.prefs.account_presentation.get(id).map(|p| p.labels.clone()).unwrap_or_default();
+        let mut out: Vec<PublicSlot> = Vec::new();
+        for row in self.remote_readings(id) {
+            let device = row.source_device_id.trim();
+            if row.account_key.is_empty() || device.is_empty() || device == local {
+                continue;
+            }
+            if owners.iter().any(|slot| slot_owns(id, slot, row)) {
+                continue;
+            }
+            let variant = if id == "alibaba" { format!(":{}", row.region) } else { String::new() };
+            let slot_id = format!("remote:{device}:{}{variant}", row.account_key);
+            if out.iter().any(|s| s.id == slot_id) {
+                continue;
+            }
+            let key = tm_core::limits::scope::account_selection_key(id, &row.account_key, "");
+            out.push(PublicSlot {
+                id: slot_id,
+                label: labels.get(&key).cloned().unwrap_or_default(),
+                enabled: true,
+                account_key: row.account_key.clone(),
+                account_key_aliases: row.account_key_aliases.clone(),
+                account_name: row.account_name.clone(),
+                fingerprint: crate::views::limits::present::stable_fingerprint(row).chars().take(12).collect(),
+                source: "remote",
+                source_device_id: device.to_string(),
+                ..Default::default()
+            });
+        }
+        out
+    }
+
+    /// Saved and discovered rows (the owners remote rows are checked against).
+    fn panel_local_rows(&self, id: &str) -> Vec<PublicSlot> {
+        self.settings_panel
+            .limits
+            .panels
+            .slots
+            .get(id)
+            .map(|p| p.slots.iter().cloned().chain(p.ambient.iter().map(ambient_slot)).collect())
+            .unwrap_or_default()
+    }
+
+    /// `accountReading(slot)`: a remote row's own device reading, else the
+    /// local one.
+    fn row_reading(&self, id: &str, slot: &PublicSlot) -> Option<&LimitProvider> {
+        if slot.source == "remote" {
+            return self.remote_readings(id).into_iter().find(|r| {
+                r.source_device_id == slot.source_device_id
+                    && r.account_key == slot.account_key
+                    && (id != "alibaba" || slot.id.ends_with(&format!(":{}", r.region)))
+            });
+        }
+        self.slot_reading(id, slot)
+    }
+
+    /// `rowStatus(slot, reading)`.
+    fn row_status(&self, id: &str, slot: &PublicSlot, provider_enabled: bool) -> &'static str {
+        let reading = self.row_reading(id, slot);
+        account_status(slot.enabled, reading, slot.source == "remote" || provider_enabled, self.limits.probing > 0)
+    }
+
+    /// The panel's `summary()`: `(linked, total)` over saved, discovered and
+    /// remote rows (SP:1094–1099).
+    fn slot_summary(&self, id: &'static str) -> (usize, usize) {
+        let enabled = self.enabled_limit_ids().contains(&id);
+        let rows = self.panel_rows(id);
+        let linked = rows.iter().filter(|s| self.row_status(id, s, enabled) == "connected").count();
+        (linked, rows.len())
     }
 
     /// Read the provider's saved accounts (moving a fixed-lane credential
@@ -598,30 +866,26 @@ impl TokenMonitor {
         let Some(form) = form(id) else { return div().into_any_element() };
         let label = tm_core::limits::catalog::provider_settings_label(id).to_string();
         let panel = self.settings_panel.limits.panels.slots.get(id);
-        let slots: Vec<PublicSlot> = panel.map(|p| p.slots.clone()).unwrap_or_default();
         let presentation = self.limits.prefs.account_presentation.get(id).cloned().unwrap_or_default();
         let provider_enabled = self.enabled_limit_ids().contains(&id);
         let editor_owner: Option<Option<String>> = panel.and_then(|p| p.editor.as_ref()).map(|e| e.replacing.clone());
         let mut list: Vec<AnyElement> = Vec::new();
-        let count = slots.len();
-        for (index, slot) in slots.iter().enumerate() {
+        // Saved, discovered and other devices' accounts (`activeAccounts`).
+        let rows = self.panel_rows(id);
+        let count = rows.len();
+        for (index, slot) in rows.iter().enumerate() {
             list.push(self.render_slot_row(id, form, slot, index, count, &presentation, provider_enabled, cx));
             if editor_owner.as_ref() == Some(&Some(slot.id.clone())) {
                 list.push(self.render_slot_editor(id, form, &label, cx));
             }
         }
-        let ambient: Vec<PublicSlot> = panel.map(|p| p.ambient.iter().map(ambient_slot).collect()).unwrap_or_default();
-        for slot in &ambient {
-            list.push(self.render_slot_row(id, form, slot, 0, 0, &presentation, provider_enabled, cx));
-        }
         // Accounts this device reads from local logins (environment rows),
         // not owned by a saved or discovered account.
-        let represented: Vec<String> = slots
+        let represented: Vec<String> = rows
             .iter()
-            .chain(ambient.iter())
             .flat_map(|s| {
                 let mut keys = vec![slot_key(id, s)];
-                keys.extend(self.slot_reading(id, s).map(|r| r.account_key.clone()));
+                keys.extend(self.row_reading(id, s).map(|r| r.account_key.clone()));
                 keys.extend(s.account_key_aliases.iter().cloned());
                 keys
             })
@@ -697,7 +961,7 @@ impl TokenMonitor {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let panel = self.settings_panel.limits.panels.slots.get(id);
-        let reading = self.slot_reading(id, slot);
+        let reading = self.row_reading(id, slot);
         let key = tm_core::limits::scope::account_selection_key(id, &slot_key(id, slot), "");
         let mask = self.limits.prefs.mask_emails;
         let name = presentation
@@ -717,27 +981,14 @@ impl TokenMonitor {
             .unwrap_or_else(|| t_with("settings.slots.account", &[("fingerprint", &slot.fingerprint)]).to_string());
         let plan = reading.map(|r| r.plan_label.trim().to_string()).filter(|p| !p.is_empty() && *p != name);
         let word = credential_word(form);
-        let (status, tone) = if !slot.enabled {
-            (t("settings.slots.paused"), theme::muted())
-        } else if !provider_enabled {
-            (t("settings.limits.status.disabled"), theme::muted())
-        } else {
-            match reading {
-                Some(r) if r.status == LimitStatus::Unauthorized => (
-                    match word {
-                        "Cookie" => t("settings.slots.invalidCookie"),
-                        "Token" => t("settings.slots.fixToken"),
-                        _ => t("settings.slots.invalidKey"),
-                    },
-                    theme::red(),
-                ),
-                Some(r) => super::options::slot_status(r, true),
-                None if self.limits.probing > 0 => (t("settings.slots.checking"), theme::muted()),
-                None => (t("settings.slots.unavailable"), theme::muted()),
-            }
-        };
-        let invalid =
-            reading.is_some_and(|r| r.status == LimitStatus::Unauthorized) && slot.enabled && !is_discovered(&slot.id);
+        let status_id =
+            account_status(slot.enabled, reading, slot.source == "remote" || provider_enabled, self.limits.probing > 0);
+        let (status_text, tone) = account_status_text(status_id, form, reading);
+        // `.slot-status`: a connected row names its lane instead (SP:1043–1045).
+        let source = reading.map(crate::views::limits::present::source_label).unwrap_or_default();
+        let status: SharedString =
+            if status_id == "connected" && !source.is_empty() { source.clone().into() } else { status_text };
+        let invalid = status_id == "invalid" && slot.source.is_empty();
         let renaming =
             panel.and_then(|p| p.renaming.as_ref()).filter(|(sid, _)| *sid == slot.id).map(|(_, i)| i.clone());
         let slot_id = slot.id.clone();
@@ -830,7 +1081,8 @@ impl TokenMonitor {
             }))
             .child(svg().path(ui_icon("actions", "ellipsis")).size(px(12.)).text_color(theme::muted()));
         let menu = menu_open.then(|| self.render_slot_menu(id, slot, word, index, count, cx));
-        div()
+        let devices_open = panel.is_some_and(|p| p.devices_expanded.contains(&slot.id));
+        let line = div()
             .id(SharedString::from(format!("limit-slot-{id}-{}", slot.id)))
             .test_support()
             .flex()
@@ -850,9 +1102,223 @@ impl TokenMonitor {
                     .children(icon.map(|path| svg().path(path).size(px(11.)).text_color(theme::muted()))),
             )
             .child(copy)
-            .child(status_cell(status, tone))
-            .child(div().relative().flex_none().child(more).children(menu))
-            .into_any_element()
+            .child(super::options::status_cell_id(status_id, status, tone).when(devices_open, |el| el.invisible()))
+            .child(div().relative().flex_none().child(more).children(menu));
+        let devices = self.render_slot_devices(id, form, slot, reading, status_id, &source, devices_open, cx);
+        match devices {
+            None => line.into_any_element(),
+            Some(devices) => div()
+                .flex()
+                .flex_col()
+                .border_b_1()
+                .border_color(theme::row_divider())
+                .child(line.border_b_0())
+                .child(div().pl(px(38.)).pr(px(10.)).pb(px(6.)).mt(px(-4.)).child(devices))
+                .into_any_element(),
+        }
+    }
+
+    /// `renderDevices(item, slot, reading, status, source)` (SP:850–935):
+    /// the other devices that read this account, as a line of device
+    /// tokens (a toggle when several), and, opened, one row per device with
+    /// its status, "Updated …" and "Current quota source".
+    #[allow(clippy::too_many_arguments)]
+    fn render_slot_devices(
+        &self,
+        id: &'static str,
+        form: &Value,
+        slot: &PublicSlot,
+        reading: Option<&LimitProvider>,
+        status_id: &'static str,
+        source: &str,
+        expanded: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let members = self.slot_device_members(id, slot, reading);
+        if members.is_empty() {
+            return None;
+        }
+        let multiple = members.len() > 1;
+        let devices = self.sync.device_rows();
+        let device_json = |device_id: &str| devices.iter().find(|d| d["deviceId"].as_str() == Some(device_id));
+        let token = |member: &DeviceMember| {
+            let device = device_json(&member.device_id);
+            let name = if member.local {
+                t("settings.sync.panel.thisDevice").to_string()
+            } else {
+                device.map(crate::live_rate::tracker::device_label).unwrap_or_else(|| member.device_id.clone())
+            };
+            let detected = device.and_then(|d| d["deviceKind"].as_str()).unwrap_or("desktop");
+            let saved = self.settings.sync.device_icon_override(&member.device_id);
+            let kind = if saved == "auto" || saved.is_empty() { detected } else { saved };
+            let icon = tm_core::device::DeviceKind::normalize(kind).icon_path();
+            div()
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .min_w_0()
+                .child(svg().path(SharedString::from(icon)).size(px(10.)).flex_none().text_color(theme::muted()))
+                .child(div().min_w_0().truncate().child(name))
+        };
+        let slot_id = slot.id.clone();
+        let summary = div()
+            .id(SharedString::from(format!("limit-slot-devices-{id}-{}", slot.id)))
+            .test_support()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_x(px(12.))
+            .gap_y(px(4.))
+            .mt(px(4.))
+            .text_size(theme::ts(9.5))
+            .line_height(relative(1.4))
+            .text_color(theme::muted())
+            .children(members.iter().map(&token))
+            .when(multiple, |el| {
+                el.cursor_pointer().hover(|s| s.text_color(theme::text())).on_click(cx.listener(
+                    move |this, _: &ClickEvent, _, cx| {
+                        let panel = this.settings_panel.limits.panels.slots.entry(id).or_default();
+                        if !panel.devices_expanded.remove(&slot_id) {
+                            panel.devices_expanded.insert(slot_id.clone());
+                        }
+                        cx.notify();
+                    },
+                ))
+            });
+        let mut out = div().flex().flex_col().child(summary);
+        if multiple && expanded {
+            let now = chrono::Utc::now().timestamp_millis();
+            let selected = self.remote_readings(id).into_iter().find(|r| slot_owns(id, slot, r)).cloned();
+            let mut list = div().flex().flex_col().mt(px(8.));
+            for member in &members {
+                let member_status =
+                    if member.local { status_id } else { account_status(true, member.reading.as_ref(), true, false) };
+                let member_source = if member.local {
+                    source.to_string()
+                } else {
+                    member.reading.as_ref().map(crate::views::limits::present::source_label).unwrap_or_default()
+                };
+                let (text, tone) = account_status_text(member_status, form, member.reading.as_ref());
+                let shown: SharedString =
+                    if member_status == "connected" && !member_source.is_empty() { member_source.into() } else { text };
+                let time =
+                    member.reading.as_ref().and_then(|r| r.updated_at_ms()).map(|at| {
+                        t_with("settings.slots.deviceUpdated", &[("time", &relative_time(at, now))]).to_string()
+                    });
+                let current = selected.as_ref().is_some_and(|sel| {
+                    sel.source_device_id == member.device_id
+                        && sel.status == LimitStatus::Ok
+                        && !sel.stale
+                        && !member.reading.as_ref().is_some_and(|r| r.stale)
+                });
+                let note_text = [time, current.then(|| t("settings.slots.quotaSource").to_string())]
+                    .into_iter()
+                    .flatten()
+                    .collect::<Vec<_>>()
+                    .join(" · ");
+                let fix = member.local && slot.source.is_empty() && slot.enabled && member_status == "invalid";
+                let fix_id = slot.id.clone();
+                list = list.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .py(px(8.))
+                        .border_t_1()
+                        .border_color(theme::row_divider())
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.))
+                                .child(div().min_w_0().text_size(theme::ts(10.)).child(token(member)))
+                                .child(super::options::status_cell_id(member_status, shown, tone)),
+                        )
+                        .when(!note_text.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .text_size(theme::ts(9.5))
+                                    .line_height(relative(1.4))
+                                    .text_color(theme::muted())
+                                    .child(note_text),
+                            )
+                        })
+                        .when(fix, |el| {
+                            el.child(
+                                div()
+                                    .id(SharedString::from(format!("limit-slot-device-fix-{id}-{}", slot.id)))
+                                    .test_support()
+                                    .text_size(theme::ts(10.))
+                                    .text_color(theme::accent())
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                        this.open_slot_editor(id, Some(fix_id.clone()), window, cx)
+                                    }))
+                                    .child(t("settings.slots.replaceTitle")),
+                            )
+                        }),
+                );
+            }
+            out = out.child(list);
+        }
+        Some(out.into_any_element())
+    }
+
+    /// The members `renderDevices` lists: other devices' observations of
+    /// this account (from their own reading lists, then the aggregate),
+    /// led by this device when it reads the account too.
+    fn slot_device_members(&self, id: &str, slot: &PublicSlot, reading: Option<&LimitProvider>) -> Vec<DeviceMember> {
+        if !self.sync.active() {
+            return Vec::new();
+        }
+        let local = self.settings.device_id.clone().unwrap_or_default();
+        let owners = if slot.source == "remote" { vec![slot.clone()] } else { self.panel_local_rows(id) };
+        let matches = |row: &LimitProvider| {
+            row.provider == id
+                && !row.account_key.is_empty()
+                && owners.iter().find(|o| slot_owns(id, o, row)).is_some_and(|o| o.id == slot.id)
+        };
+        let mut observed: Vec<(String, LimitProvider)> = Vec::new();
+        for device in self.sync.device_rows() {
+            let device_id = device["deviceId"].as_str().unwrap_or("").trim().to_string();
+            if device_id.is_empty() || device_id == local {
+                continue;
+            }
+            let rows: Vec<LimitProvider> = device["limits"]["providers"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|r| r["removed"] != Value::Bool(true))
+                .filter_map(tm_core::limits::model::normalize_limit_provider)
+                .filter(|r| matches(r))
+                .collect();
+            let candidate = rows
+                .iter()
+                .find(|r| reading.is_some_and(|reading| reading.source == r.source))
+                .or_else(|| rows.first())
+                .cloned();
+            if let Some(mut candidate) = candidate {
+                candidate.stale = candidate.stale || device["stale"] == Value::Bool(true);
+                observed.push((device_id, candidate));
+            }
+        }
+        for row in self.remote_readings(id) {
+            let device = row.source_device_id.trim();
+            if !device.is_empty() && device != local && matches(row) && !observed.iter().any(|(d, _)| d == device) {
+                observed.push((device.to_string(), row.clone()));
+            }
+        }
+        let mut members = Vec::new();
+        if slot.source != "remote" && !observed.is_empty() {
+            members.push(DeviceMember { device_id: local, reading: reading.cloned(), local: true });
+        }
+        members.extend(observed.into_iter().map(|(device_id, r)| DeviceMember {
+            device_id,
+            reading: Some(r),
+            local: false,
+        }));
+        members
     }
 
     /// The row's action menu (`TokenMonitorActionMenu`).
@@ -886,6 +1352,17 @@ impl TokenMonitor {
         let (s1, s2, s3, s4, s5, s6) = (sid.clone(), sid.clone(), sid.clone(), sid.clone(), sid.clone(), sid.clone());
         let enabled = slot.enabled;
         let discovered = is_discovered(&slot.id);
+        let remote = slot.source == "remote";
+        let menu_note = |key: &str, args: &[(&str, &str)]| {
+            div()
+                .px(px(8.))
+                .py(px(5.))
+                .max_w(px(220.))
+                .text_size(theme::ts(9.5))
+                .line_height(relative(1.4))
+                .text_color(theme::muted())
+                .child(t_with(key, args))
+        };
         deferred(
             anchored().snap_to_window_with_margin(px(8.)).child(
                 div()
@@ -915,7 +1392,7 @@ impl TokenMonitor {
                             this.start_slot_rename(id, &s1, window, cx);
                         },
                     )))
-                    .when(!discovered, |el| {
+                    .when(!discovered && !remote, |el| {
                         el.child(item("replace", t(&format!("settings.slots.replace{word}")), false).on_click(
                             cx.listener(move |this, _: &ClickEvent, window, cx| {
                                 this.close_slot_menu(id);
@@ -923,8 +1400,13 @@ impl TokenMonitor {
                             }),
                         ))
                     })
-                    .child(
-                        item("pause", t(if enabled { "settings.slots.pause" } else { "settings.slots.resume" }), false)
+                    .when(!remote, |el| {
+                        el.child(
+                            item(
+                                "pause",
+                                t(if enabled { "settings.slots.pause" } else { "settings.slots.resume" }),
+                                false,
+                            )
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                 this.close_slot_menu(id);
                                 let target = s3.clone();
@@ -943,8 +1425,9 @@ impl TokenMonitor {
                                     |_, _, _| {},
                                 );
                             })),
-                    )
-                    .child(separator())
+                        )
+                    })
+                    .when(!remote, |el| el.child(separator()))
                     .when(index > 0, |el| {
                         el.child(item("up", t("settings.slots.up"), false).on_click(cx.listener(
                             move |this, _: &ClickEvent, _, cx| {
@@ -961,8 +1444,8 @@ impl TokenMonitor {
                             },
                         )))
                     })
-                    .when(!discovered, |el| el.child(separator()))
-                    .when(!discovered, |el| {
+                    .when(!discovered && !remote, |el| el.child(separator()))
+                    .when(!discovered && !remote, |el| {
                         el.child(
                             item(
                                 "remove",
@@ -998,6 +1481,12 @@ impl TokenMonitor {
                                 );
                             })),
                         )
+                    })
+                    // `slot-remote-note` (SP:727–729) and the discovered
+                    // account's note (SP:1065–1068).
+                    .when(remote, |el| el.child(menu_note("settings.slots.remoteNote", &[])))
+                    .when(discovered, |el| {
+                        el.child(menu_note("settings.slots.discovered", &[("source", &slot.source_name)]))
                     }),
             ),
         )
@@ -1014,8 +1503,7 @@ impl TokenMonitor {
     /// `move(id, 'up' | 'down')`: the saved order and the shared
     /// presentation order.
     fn move_slot(&mut self, id: &'static str, slot_id: &str, up: bool, cx: &mut Context<Self>) {
-        let Some(panel) = self.settings_panel.limits.panels.slots.get(id) else { return };
-        let mut order: Vec<PublicSlot> = panel.slots.clone();
+        let mut order: Vec<PublicSlot> = self.panel_rows(id);
         let Some(index) = order.iter().position(|s| s.id == slot_id) else { return };
         let target = if up { index.checked_sub(1) } else { (index + 1 < order.len()).then_some(index + 1) };
         let Some(target) = target else { return };
@@ -1113,6 +1601,11 @@ impl TokenMonitor {
         );
         if is_discovered(slot_id) {
             self.commit_ambient(id, slot_id, Some(label), None, cx);
+            return;
+        }
+        if is_remote(slot_id) {
+            // Another device's account: only its shared name changes here.
+            cx.notify();
             return;
         }
         let target = slot_id.to_string();
@@ -1447,7 +1940,6 @@ impl TokenMonitor {
         let replacing = if as_new { None } else { editor.replacing.clone() };
         let label = editor.name.read(cx).value().trim().to_string();
         let provider_label = tm_core::limits::catalog::provider_settings_label(id).to_string();
-        let messages = form(id).map(|f| f["messages"].clone()).unwrap_or(Value::Null);
         let activate = !self.enabled_limit_ids().contains(&id);
         // The probe sees this app's non-secret provider settings plus the draft.
         let base = self.settings.limits_config().settings;
@@ -1485,18 +1977,18 @@ impl TokenMonitor {
                         }
                     }
                     Err(refusal) => {
-                        let override_key = |name: &str| messages[name].as_str().map(str::to_string);
+                        // The slot editor words refusals with the shared keys,
+                        // not the form's `messages` (SP:427–428).
                         let mut different = false;
                         let verdict = match refusal {
                             SaveRefusal::Required => {
-                                let key = override_key("required")
-                                    .unwrap_or_else(|| "settings.common.credentialRequired".into());
-                                t_with(&key, &[("provider", &provider_label)])
+                                t_with("settings.common.credentialRequired", &[("provider", &provider_label)])
+                            }
+                            SaveRefusal::InvalidFormat => {
+                                t_with("settings.common.credentialInvalidFormat", &[("provider", &provider_label)])
                             }
                             SaveRefusal::Rejected(_) => {
-                                let key = override_key("rejected")
-                                    .unwrap_or_else(|| "settings.common.credentialRejected".into());
-                                t_with(&key, &[("provider", &provider_label)])
+                                t_with("settings.common.credentialRejected", &[("provider", &provider_label)])
                             }
                             SaveRefusal::Duplicate => t("settings.slots.duplicate"),
                             SaveRefusal::DifferentAccount => {

@@ -180,7 +180,7 @@ fn finite_number(value: Option<&Value>) -> Option<f64> {
     }
 }
 
-fn normalize_custom_divisor(value: Option<&Value>) -> Option<f64> {
+pub fn normalize_custom_divisor(value: Option<&Value>) -> Option<f64> {
     let v = match value {
         None | Some(Value::Null) => json!(1),
         Some(Value::String(s)) if s.trim().is_empty() => json!(1),
@@ -829,6 +829,34 @@ pub fn apply_third_party_renewal(profiles: &Value, renewal: &CredentialRenewal) 
 
 /// `fetchThirdPartyAccount(account, deps)`.
 pub fn fetch_third_party_account(account: &ThirdPartyAccount, ctx: &ProbeContext) -> Result<Value, ProbeError> {
+    fetch_account(account, ctx, false, &mut None)
+}
+
+/// The save-time check `accountService.saveProfile` runs
+/// (`surfaceAccessTokenErrors: true`, `onEnrichmentAccessTokenError`): a
+/// recognised token refusal of the quota request is returned as the error
+/// (`ACCESS_TOKEN_*` code), and the first access-token refusal of an
+/// optional enrichment request is reported beside the row.
+pub fn probe_third_party_account(
+    account: &ThirdPartyAccount,
+    ctx: &ProbeContext,
+) -> (Result<Value, ProbeError>, Option<String>) {
+    let mut enrichment_error = None;
+    let result = fetch_account(account, ctx, true, &mut enrichment_error);
+    (result, enrichment_error)
+}
+
+/// `isAccessTokenError`.
+fn is_access_token_error(error: &ProbeError) -> bool {
+    error.code.starts_with("ACCESS_TOKEN_")
+}
+
+fn fetch_account(
+    account: &ThirdPartyAccount,
+    ctx: &ProbeContext,
+    surface_access_token_errors: bool,
+    enrichment_access_token_error: &mut Option<String>,
+) -> Result<Value, ProbeError> {
     ctx.cancel.check()?;
     let now = now_ms();
     let updated_at = iso_from_ms(now);
@@ -843,6 +871,7 @@ pub fn fetch_third_party_account(account: &ThirdPartyAccount, ctx: &ProbeContext
     let (payload, renewed) = match quota_payload {
         Ok(p) => p,
         Err(e) if e.is_abort() => return Err(e),
+        Err(e) if surface_access_token_errors && is_access_token_error(&e) => return Err(e),
         Err(e) => return Ok(common(e.provider_status().as_str())),
     };
     // Enrichment and identity use the pair that answered.
@@ -865,7 +894,11 @@ pub fn fetch_third_party_account(account: &ThirdPartyAccount, ctx: &ProbeContext
                 enrichment.insert(key.into(), v);
             }
             Err(e) if e.is_abort() => return Err(e),
-            Err(_) => {}
+            Err(e) => {
+                if is_access_token_error(&e) && enrichment_access_token_error.is_none() {
+                    *enrichment_access_token_error = Some(e.code.clone());
+                }
+            }
         }
     }
     ctx.cancel.check()?;

@@ -120,7 +120,7 @@ impl LimitsProvider for MinimaxLimits {
     }
 
     fn fetch(&self, options: &ProbeOptions, ctx: &ProbeContext) -> Result<Vec<Value>, ProbeError> {
-        fetch_minimax_limits(options, ctx, false)
+        fetch_minimax_limits(options, ctx, ctx.credential_probe)
     }
 
     fn probe_jobs(&self, options: &ProbeOptions, env: &Env) -> Option<usize> {

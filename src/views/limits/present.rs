@@ -50,6 +50,143 @@ pub(crate) fn failure_label(provider: &LimitProvider) -> String {
     super::status_label(provider.status)
 }
 
+/// `limitProviderSettingsRecord(rows, id)`: the owner's `settingsRecord`
+/// policy (MiMo, MiniMax, Muse), else the last row.
+pub(crate) fn settings_record<'a>(id: &str, rows: &[&'a LimitProvider]) -> Option<&'a LimitProvider> {
+    let last_ok = || rows.iter().rev().find(|r| r.status == LimitStatus::Ok).copied();
+    match id {
+        "mimo" => last_ok()
+            .or_else(|| rows.iter().find(|r| !tm_core::limits::display::is_mimo_membership_product(r)).copied()),
+        "minimax" => last_ok().or_else(|| rows.iter().find(|r| r.source == "api").copied()),
+        "muse" => rows
+            .iter()
+            .rev()
+            .find(|r| r.status == LimitStatus::Ok && !r.stale)
+            .or_else(|| rows.iter().rev().find(|r| r.status == LimitStatus::Ok))
+            .or_else(|| rows.iter().find(|r| r.source == "web" && !r.stale))
+            .or_else(|| rows.iter().find(|r| r.source == "web"))
+            .copied(),
+        _ => None,
+    }
+    .or_else(|| rows.last().copied())
+}
+
+/// The tone a status phrase is decorated with (`.limit-provider-tag-<tone>`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StatusTone {
+    Ok,
+    Setup,
+    Warn,
+    Stale,
+    Muted,
+    Sync,
+}
+
+/// `limitProviderStatusLabel` (`limits/providerPresentation.js:278–296`)
+/// with the per-provider `statusLabel` / `statusLabels` / `linked` policies
+/// (`renderer/providers/<id>/presentation.js`), as the i18n key upstream's
+/// `LIMIT_STATUS_LABEL_KEYS` (`app.js:225–273`) maps each phrase to.
+/// `no_synced` stands in for upstream's `noSyncedData` status, which only a
+/// synthesized missing record carries (`missingLimitProviderStatus`).
+pub(crate) fn provider_status_key(provider: &LimitProvider, no_synced: bool) -> (&'static str, StatusTone) {
+    if provider.stale {
+        return ("settings.limits.status.stale", StatusTone::Stale);
+    }
+    // A synthesized `noSyncedData` row matches no owner phrase.
+    if no_synced {
+        return ("settings.limits.status.noSyncedData", StatusTone::Sync);
+    }
+    let id = id_of(provider);
+    let source = provider.source.trim().to_lowercase();
+    let status = provider.status;
+    // `statusLabel(row, source, status)`: owner-specific phrases first.
+    match id.as_str() {
+        "antigravity" if provider.action_required == "accountVerification" => {
+            return ("settings.antigravity.verificationRequired", StatusTone::Setup);
+        }
+        "workbuddy" if provider.action_required == "appSessionEncrypted" => {
+            return ("settings.limits.status.appSessionEncrypted", StatusTone::Warn);
+        }
+        "minimax" if source == "oauth" && matches!(status, LimitStatus::Unauthorized | LimitStatus::NotConfigured) => {
+            let key = if status == LimitStatus::Unauthorized {
+                "settings.limits.status.signInAgain"
+            } else {
+                "settings.limits.status.signIn"
+            };
+            return (key, StatusTone::Setup);
+        }
+        _ => {}
+    }
+    // `statusLabels[status]`, possibly by source.
+    let owned: Option<&'static str> = match (id.as_str(), status) {
+        (
+            "alibaba" | "commandcode" | "hark" | "manus" | "qoder" | "stepfun" | "trae" | "typesafe" | "workbuddy"
+            | "zed" | "copilot",
+            LimitStatus::NotConfigured,
+        ) => Some("settings.limits.status.signIn"),
+        ("cline", LimitStatus::Unauthorized) => Some(if source == "api" {
+            "settings.limits.status.updateApiKey"
+        } else {
+            "settings.limits.status.openCline"
+        }),
+        (
+            "copilot" | "deepseek" | "factory" | "openrouter" | "zai" | "zaiteam" | "minimax" | "volcengine",
+            LimitStatus::Unauthorized,
+        ) => Some("settings.limits.status.updateApiKey"),
+        (
+            "cline" | "deepseek" | "factory" | "openrouter" | "zai" | "zaiteam" | "minimax",
+            LimitStatus::NotConfigured,
+        ) => Some("settings.limits.status.addApiKey"),
+        ("grok", LimitStatus::Unauthorized) => Some("settings.limits.status.relogin"),
+        ("grok", LimitStatus::NotConfigured) => Some("settings.limits.status.runGrokLogin"),
+        ("hermes", LimitStatus::NotConfigured) => Some("settings.limits.status.runHermesAuth"),
+        ("hermes", LimitStatus::Unauthorized) => Some("settings.limits.status.openHermes"),
+        ("kimi" | "thirdparty", LimitStatus::Unauthorized) => Some("settings.limits.status.updateCredential"),
+        ("kimi" | "thirdparty" | "ollama", LimitStatus::NotConfigured) => Some("settings.limits.status.addCredential"),
+        ("kiro", LimitStatus::NotConfigured) => Some("settings.limits.status.runKiroLogin"),
+        ("mimo", LimitStatus::Error) => Some("settings.limits.status.unavailable"),
+        ("muse", LimitStatus::Unauthorized) => Some(if source == "web" {
+            "settings.limits.status.signInAgain"
+        } else {
+            "settings.limits.status.runMuseLogin"
+        }),
+        ("muse", LimitStatus::NotConfigured) => Some(if source == "web" {
+            "settings.limits.status.addCredential"
+        } else {
+            "settings.limits.status.installMuseCode"
+        }),
+        ("ollama", LimitStatus::Unauthorized) => Some(if source == "api" {
+            "settings.limits.status.updateApiKey"
+        } else {
+            "settings.limits.status.signInAgain"
+        }),
+        ("volcengine", LimitStatus::NotConfigured) => Some(if source == "cli" {
+            "settings.limits.status.checkArkcliSetup"
+        } else {
+            "settings.limits.status.addApiKey"
+        }),
+        _ => None,
+    };
+    if let Some(key) = owned {
+        return (key, if status == LimitStatus::Error { StatusTone::Warn } else { StatusTone::Setup });
+    }
+    match status {
+        LimitStatus::Ok => {
+            // `isLinkedStatus`: `linked: source => source === 'web'`.
+            let linked =
+                source == "web" && matches!(id.as_str(), "claude" | "manus" | "mimo" | "muse" | "opencode" | "zed");
+            (if linked { "settings.limits.status.linked" } else { "settings.limits.status.live" }, StatusTone::Ok)
+        }
+        LimitStatus::Disabled => ("settings.limits.status.disabled", StatusTone::Muted),
+        LimitStatus::Unauthorized => ("settings.limits.status.signInAgain", StatusTone::Setup),
+        LimitStatus::RateLimited => ("settings.limits.status.limited", StatusTone::Warn),
+        LimitStatus::SourceRateLimited => ("settings.limits.status.usageApiLimited", StatusTone::Warn),
+        LimitStatus::Unavailable => ("settings.limits.status.unavailable", StatusTone::Warn),
+        LimitStatus::NotConfigured => ("settings.limits.status.notSetUp", StatusTone::Setup),
+        LimitStatus::Error => ("settings.limits.status.error", StatusTone::Warn),
+    }
+}
+
 /// `limitProviderPlanValue`: an owner's plan (`Some("")` suppresses the
 /// legacy account-label fallback).
 fn plan_value(provider: &LimitProvider) -> Option<String> {
@@ -218,7 +355,7 @@ fn account_email_label(account: &LimitProvider, peers: &[&Account], mask: bool, 
 }
 
 /// `accountStableFingerprint`.
-fn stable_fingerprint(account: &LimitProvider) -> String {
+pub(crate) fn stable_fingerprint(account: &LimitProvider) -> String {
     let seed = account.account_key.trim();
     if seed.is_empty() {
         return String::new();
@@ -715,6 +852,45 @@ mod tests {
 
     fn account(value: serde_json::Value) -> Account {
         Account::new(tm_core::limits::model::normalize_limit_provider(&value).unwrap())
+    }
+
+    #[::core::prelude::v1::test]
+    fn status_phrases_follow_provider_policies() {
+        let row = |v: serde_json::Value| account(v).row;
+        let key = |v: serde_json::Value| provider_status_key(&row(v), false).0;
+        assert_eq!(
+            key(json!({ "provider": "grok", "status": "notConfigured" })),
+            "settings.limits.status.runGrokLogin"
+        );
+        assert_eq!(
+            key(json!({ "provider": "cline", "status": "unauthorized", "source": "api" })),
+            "settings.limits.status.updateApiKey"
+        );
+        assert_eq!(key(json!({ "provider": "cline", "status": "unauthorized" })), "settings.limits.status.openCline");
+        assert_eq!(
+            key(json!({ "provider": "volcengine", "status": "notConfigured", "source": "cli" })),
+            "settings.limits.status.checkArkcliSetup"
+        );
+        assert_eq!(key(json!({ "provider": "codex", "status": "notConfigured" })), "settings.limits.status.notSetUp");
+        assert_eq!(
+            key(json!({ "provider": "claude", "status": "ok", "source": "web" })),
+            "settings.limits.status.linked"
+        );
+        assert_eq!(
+            key(json!({ "provider": "claude", "status": "ok", "source": "oauth" })),
+            "settings.limits.status.live"
+        );
+        assert_eq!(
+            key(
+                json!({ "provider": "antigravity", "status": "unauthorized", "actionRequired": "accountVerification" })
+            ),
+            "settings.antigravity.verificationRequired"
+        );
+        assert_eq!(key(json!({ "provider": "mimo", "status": "error" })), "settings.limits.status.unavailable");
+        assert_eq!(
+            provider_status_key(&row(json!({ "provider": "cline", "status": "notConfigured" })), true).0,
+            "settings.limits.status.noSyncedData"
+        );
     }
 
     #[::core::prelude::v1::test]
