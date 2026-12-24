@@ -79,6 +79,9 @@ pub struct TokenMonitor {
     /// History-derived ranges for a selection the collector did not compose
     /// (`fixedPeriodSnapshot`), rebuilt when usage or History changes.
     pub(crate) range_fallback: BTreeMap<PeriodKind, Period>,
+    /// Each range's today alone, for the Dashboard while History cannot
+    /// cover the range (partial accounting).
+    pub(crate) range_partial: BTreeMap<PeriodKind, Period>,
     _collector: Task<()>,
     /// The resident collector runtime (watching, delta ticks, anchor,
     /// History, self-sync).
@@ -191,6 +194,7 @@ impl TokenMonitor {
             period_menu_closed_at: None,
             week_starts_on,
             range_fallback: BTreeMap::new(),
+            range_partial: BTreeMap::new(),
             view: initial_view,
             home_return_visible: false,
             view_menu_open: false,
@@ -575,8 +579,15 @@ impl TokenMonitor {
     /// latest History with the live Today period.
     pub(crate) fn refresh_range_fallback(&mut self) {
         self.range_fallback.clear();
-        let Some(history) = self.trends.history.as_ref().filter(|_| self.settings.history_enabled) else { return };
         let today = tm_collector::graph::local_today_key();
+        self.range_partial = PeriodKind::RANGES
+            .into_iter()
+            .filter_map(|kind| {
+                let period = ranges::confirmed_today(kind, &today, self.week_starts_on, &self.summary.today)?;
+                Some((kind, period))
+            })
+            .collect();
+        let Some(history) = self.trends.history.as_ref().filter(|_| self.settings.history_enabled) else { return };
         for kind in PeriodKind::RANGES {
             if let Some(range) =
                 ranges::history_range(history, kind, &today, self.week_starts_on, Some(&self.summary.today))

@@ -329,6 +329,17 @@ pub fn history_range(
     Some(HistoryRange { period: derive_period(&rows), summary: summary_for_daily(&rows), start, end, rows })
 }
 
+/// The range's one day that Today's live usage confirms when History cannot
+/// cover it (`resolvePeriodData`'s partial accounting); `None` for a range
+/// without today.
+pub fn confirmed_today(kind: PeriodKind, today: &str, week_starts_on: u32, live_today: &Period) -> Option<Period> {
+    let (start, end) = range_for(kind, today, week_starts_on)?;
+    if today < start.as_str() || today > end.as_str() {
+        return None;
+    }
+    history_range(&History::default(), kind, today, week_starts_on, Some(live_today)).map(|r| r.period)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -356,6 +367,16 @@ mod tests {
         assert_eq!(days.len(), 29);
         assert_eq!(days[0], "2026-12-17");
         assert_eq!(days[28], "2026-11-19");
+    }
+
+    #[test]
+    fn today_confirms_ranges_without_history() {
+        let live = period("codex", "s", 7);
+        for kind in PeriodKind::RANGES {
+            let tokens = confirmed_today(kind, "2026-12-18", 1, &live).map(|p| p.totals.tokens);
+            assert_eq!(tokens, (kind != PeriodKind::Yesterday).then_some(7), "{kind:?}");
+        }
+        assert!(confirmed_today(PeriodKind::Month, "2026-12-18", 1, &live).is_none());
     }
 
     #[test]

@@ -150,8 +150,15 @@ pub struct DashboardState {
     pub hover_at: Point<Pixels>,
     /// The topology node under the pointer (`applyTopologyFocus`).
     pub topology_focus: Option<String>,
-    /// The pending flow tooltip (its 350ms delay); dropped to cancel it.
-    pub topology_tip_timer: Option<Task<()>>,
+    /// Each flow card's focus handle (`tabindex="0"`).
+    pub topology_handles: std::collections::HashMap<String, FocusHandle>,
+    /// The card that had keyboard focus in the last frame.
+    pub topology_key_focus: Option<String>,
+    /// `.dash-stage`'s scroller.
+    pub stage_scroll: ScrollHandle,
+    /// The pending flow tooltip: when its 350ms delay ends, and the wake-up
+    /// for it. Dropped to cancel it.
+    pub topology_tip_timer: Option<(std::time::Instant, Task<()>)>,
     /// `state.flowTooltipWarmUntil`: a tooltip just closed by leaving its
     /// card, so the next card's opens at once.
     pub topology_tip_warm_until: Option<std::time::Instant>,
@@ -218,6 +225,9 @@ impl Default for DashboardState {
             hover: None,
             hover_at: Point::default(),
             topology_focus: None,
+            topology_handles: Default::default(),
+            topology_key_focus: None,
+            stage_scroll: Default::default(),
             topology_tip_timer: None,
             topology_tip_warm_until: None,
             topology_latch: Default::default(),
@@ -259,6 +269,12 @@ impl DashboardState {
 /// `formatCompact(value)`
 pub(crate) fn compact(value: f64) -> String {
     tm_core::compact::format(value)
+}
+
+/// A range the collector has no native record of: History, or today alone
+/// (partial).
+fn resolve_range<'a>(history: Option<&'a Period>, today: Option<&'a Period>) -> Option<(&'a Period, work::Accounting)> {
+    history.map(|p| (p, work::Accounting::Ready)).or_else(|| today.map(|p| (p, work::Accounting::Partial)))
 }
 
 /// `formatExactTokens(value)`
@@ -370,20 +386,32 @@ impl TokenMonitor {
     /// today's calendar, or the History-derived range (like
     /// `current_period`, for any period).
     pub(crate) fn dashboard_period(&self, kind: PeriodKind) -> Option<&Period> {
-        if self.sync.active()
-            && let Some(period) = self.synced_period(kind)
-        {
-            return Some(period);
+        self.dashboard_accounting(kind).map(|(period, _)| period)
+    }
+
+    /// `resolvePeriodData` with its `accountingStatus`; `None` is
+    /// `unavailable`.
+    pub(crate) fn dashboard_accounting(&self, kind: PeriodKind) -> Option<(&Period, work::Accounting)> {
+        use work::Accounting;
+        if self.sync.active() {
+            // Without every device's History a synced range has no total.
+            let period = self.synced_period(kind)?;
+            // A published range without some device's record is partial.
+            let partial = kind.is_range() && self.sync_range_uncovered(kind);
+            return Some((period, if partial { Accounting::Partial } else { Accounting::Ready }));
         }
         if !kind.is_range() {
-            return Some(self.summary.period(kind));
+            return Some((self.summary.period(kind), Accounting::Ready));
         }
         let today = tm_collector::graph::local_today_key();
         let expected = tm_core::ranges::range_for(kind, &today, self.week_starts_on);
-        if expected.is_some() && self.summary.range_windows.get(&kind) == expected.as_ref() {
-            return self.summary.range(kind);
+        if expected.is_some()
+            && self.summary.range_windows.get(&kind) == expected.as_ref()
+            && let Some(period) = self.summary.range(kind)
+        {
+            return Some((period, Accounting::Ready));
         }
-        self.range_fallback.get(&kind)
+        resolve_range(self.range_fallback.get(&kind), self.range_partial.get(&kind))
     }
 
     /// Live Velocity input (`desktopLiveRates`): the shared live token rate
@@ -442,6 +470,7 @@ impl TokenMonitor {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
+                    .track_scroll(&self.dashboard.stage_scroll)
                     // A wheel no topology column took scrolls the page, and
                     // the rest of its gesture does too.
                     .on_scroll(cx.listener(|this, event: &ScrollEvent, _, _| {
@@ -587,4 +616,20 @@ pub mod model_velocity {
 /// drifted against vsync, so the flow and column scrolling stuttered.)
 pub(crate) fn request_frame(_cx: &mut Context<TokenMonitor>) {
     crate::shell::request_frame();
+}
+
+#[cfg(test)]
+mod period_tests {
+    use super::*;
+
+    /// A local device never reads as unavailable for a range today is in,
+    /// including before its History has loaded.
+    #[::core::prelude::v1::test]
+    fn range_accounting() {
+        let (history, today) = (Period::default(), Period::default());
+        let status = |h, t| resolve_range(h, t).map(|(_, a)| a);
+        assert_eq!(status(Some(&history), Some(&today)), Some(work::Accounting::Ready));
+        assert_eq!(status(None, Some(&today)), Some(work::Accounting::Partial));
+        assert_eq!(status(None, None), None);
+    }
 }

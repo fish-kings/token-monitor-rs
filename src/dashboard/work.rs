@@ -85,6 +85,26 @@ fn active_workspace(sessions: &[&SessionRow]) -> String {
     out.to_string()
 }
 
+/// `deviceCardProject(sessions)`: the project of the latest session, live
+/// ones first.
+pub(super) fn card_project<'a>(sessions: impl IntoIterator<Item = &'a SessionRow>) -> String {
+    let mut best: Option<(bool, i64, &str)> = None;
+    for row in sessions {
+        let members = if row.group_rows.is_empty() { std::slice::from_ref(row) } else { row.group_rows.as_slice() };
+        for s in members.iter().filter(|s| !s.project_label.is_empty()) {
+            let found = (live(s.activity_state), s.sort_time);
+            if best.is_none_or(|(active, time, _)| found >= (active, time)) {
+                best = Some((found.0, found.1, &s.project_label));
+            }
+        }
+    }
+    best.map(|b| b.2.to_string()).unwrap_or_default()
+}
+
+/// `projectRowsForPeriod`'s `unknownClientLabel`, which the Dashboard leaves
+/// at its default in every language.
+const UNKNOWN_CLIENT: &str = "Unknown";
+
 /// A `buildFleetModel` machine.
 #[derive(Debug, Clone)]
 pub struct Machine {
@@ -103,6 +123,8 @@ pub struct Machine {
     pub period: DevicePeriod,
     pub accounting: Accounting,
     pub active_workspace: String,
+    /// The flow card's project (`deviceCardProject`).
+    pub card_project: String,
 }
 
 /// A `buildWorkspaceList` row.
@@ -132,7 +154,12 @@ pub struct Workspace {
 /// `buildScopedOverview` output for the selected device and period.
 #[derive(Debug, Clone, Default)]
 pub struct Overview {
-    pub unavailable: bool,
+    /// `hero.accountingStatus`: the selected device's, else the total's.
+    pub accounting: Accounting,
+    /// Whether the devices' shares account for the whole total.
+    pub has_shares: bool,
+    /// `activeMachine`: the device the overview is scoped to.
+    pub selected_device: Option<String>,
     pub tokens: u64,
     pub cost: f64,
     pub unpriced: u64,
@@ -226,35 +253,36 @@ impl TokenMonitor {
         if let Some(local) = crate::views::devices::local_device() {
             let mut record = local.record(self.settings.device_id.as_deref());
             record.updated_at_ms = self.collected_at.map(|at| at.timestamp_millis());
-            // Today's stats confirm one day of a range whose History is not
-            // available (`resolvePeriodData`).
-            let partial = || {
-                let today = tm_collector::graph::local_today_key();
-                (kind != PeriodKind::Yesterday)
-                    .then(|| {
-                        let empty = tm_core::history::History::default();
-                        let live = Some(&self.summary.today);
-                        tm_core::ranges::history_range(&empty, kind, &today, self.week_starts_on, live)
-                    })
-                    .flatten()
-                    .map(|r| r.period)
-            };
-            let accounting = match self.dashboard_period(kind) {
-                Some(period) => {
+            let accounting = match self.dashboard_accounting(kind) {
+                Some((period, accounting)) => {
                     record.period = DevicePeriod::from_period(period);
-                    Accounting::Ready
+                    accounting
                 }
-                None => match partial() {
-                    Some(period) => {
-                        record.period = DevicePeriod::from_period(&period);
-                        Accounting::Partial
-                    }
-                    None => Accounting::Unavailable,
-                },
+                None => Accounting::Unavailable,
             };
             devices.push((record, accounting));
         }
         devices
+    }
+
+    /// A synced device's own period with its per-tool and per-model costs.
+    fn synced_device_period(&self, id: &str, kind: PeriodKind) -> Option<Period> {
+        let row = self.sync.device_rows().iter().find(|r| r["deviceId"] == id)?;
+        let period = if kind.is_range() {
+            &self.sync.range_devices.get(&kind)?.iter().find(|r| r["deviceId"] == id)?["period"]
+        } else if tm_sync::aggregate::is_period_expired(row, kind.id(), now_ms()) {
+            return None;
+        } else {
+            &row["periods"][kind.id()]
+        };
+        period.is_object().then(|| crate::sync::period::period_from_json(period))
+    }
+
+    /// Whether a synced range leaves out a device that has usage.
+    pub(super) fn sync_range_uncovered(&self, kind: PeriodKind) -> bool {
+        let rows = self.sync.range_devices.get(&kind).map(Vec::as_slice);
+        let now = now_ms();
+        self.sync.device_rows().iter().any(|r| synced_accounting(r, "range", rows, now) == Accounting::Unavailable)
     }
 
     /// `buildScopedOverview(options)` for the Dashboard's period and device.
@@ -282,20 +310,24 @@ impl TokenMonitor {
         } else {
             None
         };
-        let selected_unavailable = selected.is_some_and(|(_, a)| *a == Accounting::Unavailable);
+        let aggregate = self.dashboard_accounting(kind).filter(|_| !matches!(self.data, DataState::Loading));
+        let aggregate_status = aggregate.map_or(Accounting::Unavailable, |(_, a)| a);
+        let aggregate = aggregate.map(|(p, _)| p);
+        // `hero.accountingStatus`
+        let accounting = selected.map_or(aggregate_status, |(_, a)| *a);
         let selected = selected.map(|(r, _)| r);
-        let aggregate = self.dashboard_period(kind);
-        let unavailable = aggregate.is_none() || matches!(self.data, DataState::Loading);
+        let unavailable = aggregate.is_none();
 
         // The period the hero and attribution read.
         let scoped: Option<Period> = match selected {
-            Some(machine) => Some(device_period(&machine.period)),
+            Some(machine) => {
+                self.synced_device_period(&machine.device_id, kind).or_else(|| Some(device_period(&machine.period)))
+            }
             None => aggregate.cloned(),
         };
         let tokens = scoped.as_ref().map(|p| p.totals.tokens).unwrap_or(0);
         let anatomy = match (selected, &scoped) {
-            // A device record carries no token components.
-            (Some(_), _) => model::compute_token_anatomy(None),
+            (Some(machine), _) => model::compute_token_anatomy(device_anatomy(&machine.period)),
             (None, Some(p)) => model::compute_token_anatomy(Some(AnatomyInput::from_totals(&p.totals))),
             (None, None) => model::compute_token_anatomy(None),
         };
@@ -303,8 +335,9 @@ impl TokenMonitor {
         let models = scoped.as_ref().map(|p| model::build_model_rows(p, tokens)).unwrap_or_default();
 
         // Sessions in scope.
-        let sessions: Vec<SessionRow> = match aggregate {
-            Some(period) if !unavailable => {
+        let rows_of = |selected: Option<&DeviceRecord>| -> Vec<SessionRow> {
+            let Some(period) = aggregate else { return Vec::new() };
+            {
                 let mut filtered = Period::default();
                 for (key, s) in &period.sessions {
                     if let Some(machine) = selected {
@@ -326,8 +359,8 @@ impl TokenMonitor {
                 options.history = vec![&self.summary.today, &self.summary.month, &self.summary.all_time];
                 tm_core::sessions::list_rows(&filtered, &options)
             }
-            _ => Vec::new(),
         };
+        let sessions = rows_of(selected);
         // `summarizeSessionRows`
         let mut by_client: BTreeMap<String, usize> = BTreeMap::new();
         let mut conversations = 0usize;
@@ -375,10 +408,13 @@ impl TokenMonitor {
 
         // Machines with their shares.
         let fleet_tokens: u64 = records.iter().map(|(r, _)| r.period.total_tokens).sum();
+        // The fleet keeps every device's sessions whatever is selected.
+        let fleet_sessions = selected.map(|_| rows_of(None));
+        let fleet_sessions = fleet_sessions.as_ref().unwrap_or(&sessions);
         let machines: Vec<Machine> = records
             .iter()
             .map(|(r, accounting)| {
-                let owned: Vec<&SessionRow> = sessions
+                let owned: Vec<&SessionRow> = fleet_sessions
                     .iter()
                     .filter(|s| {
                         s.source_device.as_ref().map(|d| d.device_id.clone()).unwrap_or_else(|| local_id.clone())
@@ -401,9 +437,17 @@ impl TokenMonitor {
                     period: r.period.clone(),
                     accounting: *accounting,
                     active_workspace: active_workspace(&owned),
+                    card_project: card_project(owned),
                 }
             })
             .collect();
+        // `aggregateAccounting.hasShares`
+        let aggregate_tokens = aggregate.map_or(0, |p| p.totals.tokens);
+        let has_shares = aggregate_status == Accounting::Ready
+            && aggregate_tokens > 0
+            && machines.iter().all(|m| m.accounting == Accounting::Ready)
+            && if machines.is_empty() { !self.sync.active() } else { fleet_tokens == aggregate_tokens };
+        let selected_device = selected.map(|r| r.device_id.clone());
 
         // History: the hero's activity and the stat cards (`scopedHistory`).
         let history = self.trends.history.as_ref().filter(|_| self.settings.history_enabled);
@@ -433,7 +477,9 @@ impl TokenMonitor {
         };
 
         Overview {
-            unavailable: unavailable || selected_unavailable,
+            accounting,
+            has_shares,
+            selected_device,
             tokens,
             cost: scoped.as_ref().map(|p| p.totals.cost_usd.max(0.)).unwrap_or(0.),
             unpriced: scoped.as_ref().map(|p| p.totals.unpriced).unwrap_or(0),
@@ -539,7 +585,17 @@ impl TokenMonitor {
                     gradient: r.gradient.clone(),
                     active_sessions: active.get(&r.key).copied().unwrap_or(0),
                     devices: devices.get(&r.key).map(|d| d.iter().cloned().collect()).unwrap_or_default(),
-                    tool_shares: r.shares.clone(),
+                    tool_shares: r
+                        .shares
+                        .iter()
+                        .cloned()
+                        .map(|mut s| {
+                            if s.key.is_none() {
+                                s.name = UNKNOWN_CLIENT.into();
+                            }
+                            s
+                        })
+                        .collect(),
                     model_shares: model_rows.remove(&r.key).unwrap_or_default(),
                     device_tokens: device_tokens.remove(&r.key).unwrap_or_default(),
                     key: r.key,
@@ -1109,7 +1165,7 @@ impl TokenMonitor {
                 body = body.child(group("dashboard.breakdown.models", Axis::Model, sorted(&o.models), cx));
             }
         }
-        let summary = if o.unavailable || empty {
+        let summary = if o.accounting == Accounting::Unavailable || empty {
             String::new()
         } else if by_cost {
             cost(o.cost, o.unpriced)
@@ -1164,6 +1220,18 @@ pub(super) fn device_period(p: &DevicePeriod) -> Period {
         }
     }
     period
+}
+
+/// A device's token components, when its record has them.
+pub(super) fn device_anatomy(p: &DevicePeriod) -> Option<AnatomyInput> {
+    p.has_token_components().then_some(AnatomyInput {
+        total: p.total_tokens,
+        cache_read: p.cache_read_tokens,
+        cache_write: p.cache_write_tokens,
+        output: p.output_tokens,
+        unclassified: p.unclassified_tokens,
+        input: p.input_tokens,
+    })
 }
 
 /// `shareText(share)`
@@ -1446,5 +1514,10 @@ mod tests {
         let rows = [s("old", "", 1), s("", "titled", 9), s("mid", "", 5)];
         assert_eq!(active_workspace(&rows.iter().collect::<Vec<_>>()), "titled");
         assert_eq!(active_workspace(&[]), "");
+        // The card's project skips untitled sessions and prefers live ones.
+        assert_eq!(card_project(&rows), "mid");
+        let mut rows = rows;
+        rows[0].activity_state = ActivityState::Running;
+        assert_eq!(card_project(&rows), "old");
     }
 }

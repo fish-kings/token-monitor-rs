@@ -7,7 +7,7 @@ use gpui_kit::*;
 
 use super::model::{self, Metric};
 use super::ui::{self, SegItem, SegSize};
-use super::work::Overview;
+use super::work::{Accounting, Overview};
 use super::{Tip, compact, cost, cost_compact, duration_compact, exact};
 use crate::app::TokenMonitor;
 use crate::assets::ui_icon;
@@ -96,9 +96,10 @@ impl TokenMonitor {
     /// `#dashHero`
     fn render_dashboard_hero(&mut self, o: &Overview, cx: &mut Context<Self>) -> AnyElement {
         let active = if self.settings.dashboard.show_velocity { 0 } else { o.running };
-        let tokens = if o.unavailable { "—".to_string() } else { exact(o.tokens) };
-        let approx = (!o.unavailable && o.tokens >= 1000).then(|| format!("≈ {}", compact(o.tokens as f64)));
-        let cost_text = if o.unavailable { "—".to_string() } else { cost(o.cost, o.unpriced) };
+        let unavailable = o.accounting == Accounting::Unavailable;
+        let tokens = if unavailable { "—".to_string() } else { exact(o.tokens) };
+        let approx = (!unavailable && o.tokens >= 1000).then(|| format!("≈ {}", compact(o.tokens as f64)));
+        let cost_text = if unavailable { "—".to_string() } else { cost(o.cost, o.unpriced) };
         let active_time = o.active_time_ms.map(duration_compact).unwrap_or_else(|| "—".into());
         let messages = o.messages.map(exact).unwrap_or_else(|| "—".into());
         let cache = o.anatomy.cache_hit_rate.map(format_hero_percent);
@@ -214,7 +215,7 @@ impl TokenMonitor {
                                             .child(crate::shell::rolled_number(
                                                 "dash-hero-tokens",
                                                 &tokens,
-                                                (!o.unavailable).then_some(o.tokens as f64),
+                                                (!unavailable).then_some(o.tokens as f64),
                                                 1000.,
                                                 px(figure),
                                                 &|v| exact(v.max(0.).round() as u64),
@@ -229,7 +230,12 @@ impl TokenMonitor {
                                     })),
                             )
                             .child(
+                                // `.dash-hero-sub-row`
                                 div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_baseline()
+                                    .gap(px(8.))
                                     .text_size(ts(12.))
                                     .text_color(theme::readable_muted())
                                     .font_features(tabular_nums())
@@ -241,7 +247,11 @@ impl TokenMonitor {
                                         1000.,
                                         ts(12.),
                                         &|_| String::new(),
-                                    )),
+                                    ))
+                                    // `.dash-hero-coverage`
+                                    .when(o.accounting == Accounting::Partial, |el| {
+                                        el.child(div().text_size(ts(11.)).child(t("dashboard.accounting.partial")))
+                                    }),
                             ),
                     )
                     .child(

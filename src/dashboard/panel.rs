@@ -65,6 +65,12 @@ fn order_dots() -> Div {
 impl TokenMonitor {
     /// `selectDashboardDevice(id)`
     pub(super) fn select_dashboard_device(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.dashboard.device == id {
+            self.dashboard.device_menu_open = false;
+            cx.notify();
+            return;
+        }
+        self.dashboard.hover = None;
         self.dashboard.device = id.to_string();
         self.dashboard.device_menu_open = false;
         self.dashboard.drawer = None;

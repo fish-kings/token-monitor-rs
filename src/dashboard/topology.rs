@@ -60,6 +60,15 @@ struct DeviceNode {
     active_workspace: String,
     /// `topClients`: canonical client and tokens, largest first.
     top_clients: Vec<(String, u64)>,
+    /// `cardRateSamples[id]`: the last live reading and whether it is idle.
+    rate: Option<(f64, bool)>,
+}
+
+impl DeviceNode {
+    /// `liveTokPerSec`
+    fn live_rate(&self) -> f64 {
+        self.rate.filter(|(_, idle)| !idle).map_or(0., |(speed, _)| speed)
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -140,55 +149,60 @@ fn live(state: ActivityState) -> bool {
 }
 
 /// `buildTopologyGraph(overview)` in session mode.
-fn build_graph(o: &Overview, local_id: &str) -> Graph {
-    let mut machines = o.machines.clone();
-    machines.sort_by(|a, b| {
-        b.active_sessions.cmp(&a.active_sessions).then(b.tokens.cmp(&a.tokens)).then_with(|| a.name.cmp(&b.name))
-    });
-    let mut devices: Vec<DeviceNode> = machines
+/// `rates`: each device's live reading.
+fn build_graph(o: &Overview, local_id: &str, rates: &BTreeMap<String, (f64, bool)>) -> Graph {
+    let mut devices: Vec<DeviceNode> = o
+        .machines
         .iter()
-        .take(32)
+        // `overview.activeMachine`: a selected device stands alone.
+        .filter(|m| o.selected_device.as_ref().is_none_or(|id| *id == m.device_id))
         .map(|m| DeviceNode {
             id: m.device_id.clone(),
             name: m.name.clone(),
             icon: m.kind.icon_path(),
             tokens: m.tokens,
-            share: if o.fleet_mode { m.share } else { 1. },
+            share: if o.has_shares { m.share } else { 0. },
             active: m.active_sessions,
             stale: m.stale,
-            sub: String::new(),
+            sub: m.card_project.clone(),
             tool_colors: Vec::new(),
             cost: m.cost,
             unpriced: m.period.unpriced_tokens,
             accounting: m.accounting,
             active_workspace: m.active_workspace.clone(),
             top_clients: top_clients(m),
+            rate: rates.get(&m.device_id).copied(),
         })
         .collect();
+    devices.sort_by(|a, b| {
+        b.active
+            .cmp(&a.active)
+            .then(b.live_rate().total_cmp(&a.live_rate()))
+            .then(b.tokens.cmp(&a.tokens))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    devices.truncate(32);
     if devices.is_empty() && (o.tokens > 0 || !o.sessions.is_empty()) {
         devices.push(DeviceNode {
             id: "local".into(),
             name: "Local".into(),
             icon: tm_core::device::DeviceKind::Desktop.icon_path(),
             tokens: o.tokens,
-            share: 1.,
+            share: if o.has_shares { 1. } else { 0. },
             active: o.sessions.iter().filter(|s| live(s.activity_state)).count(),
             stale: false,
-            sub: String::new(),
+            sub: super::work::card_project(&o.sessions),
             tool_colors: Vec::new(),
             cost: o.cost,
             unpriced: o.unpriced,
-            accounting: if o.unavailable { Accounting::Unavailable } else { Accounting::Ready },
+            accounting: o.accounting,
             active_workspace: o.workspaces.first().map(|w| w.name.clone()).unwrap_or_default(),
             top_clients: o.tools.iter().take(3).map(|r| (r.id.clone(), r.tokens)).collect(),
+            rate: rates.get(local_id).copied(),
         });
     }
     if devices.is_empty() {
         return Graph::default();
-    }
-    // `deviceCardProject`: the latest session's workspace.
-    for d in devices.iter_mut() {
-        d.sub = o.workspaces.first().map(|w| w.name.clone()).unwrap_or_default();
     }
     if o.sessions.is_empty() && o.workspaces.is_empty() {
         return tools_graph(o, devices);
@@ -466,7 +480,7 @@ fn tools_graph(o: &Overview, devices: Vec<DeviceNode>) -> Graph {
             from: d,
             to: h,
             hop: 1,
-            active: false,
+            active: devices[d].live_rate() > 0.,
             color: hubs[h].tool_colors[0],
             share: t as f32 / max as f32,
             devices: Vec::new(),
@@ -533,9 +547,9 @@ impl Graph {
     }
 
     /// `showTopologyTooltip(kind, id)`: a card's tooltip, `None` when the
-    /// card is gone. `live_rate` is a device's `liveTokPerSec`; `show_used`
-    /// the context metric. The anchor is the caller's.
-    fn tip(&self, o: &Overview, key: &str, live_rate: impl Fn(&str) -> f64, show_used: bool) -> Option<FlowTip> {
+    /// card is gone. `show_used` is the context metric. The anchor is the
+    /// caller's.
+    fn tip(&self, o: &Overview, key: &str, show_used: bool) -> Option<FlowTip> {
         let swatch = |id: &str, name: String, tokens: u64| (SourceIcon::Swatch(ui::client_color(id)), name, tokens);
         let client = |id: &str, tokens: u64| swatch(id, tm_core::catalog::client_label(id), tokens);
         let mut tip = FlowTip::default();
@@ -547,7 +561,7 @@ impl Graph {
             if !d.active_workspace.is_empty() {
                 tip.meta.push(d.active_workspace.clone());
             }
-            let rate = live_rate(&d.id);
+            let rate = d.live_rate();
             if rate > 0. {
                 tip.meta.push(format!("{} tok/s", rate.round()));
             }
@@ -851,11 +865,14 @@ impl TokenMonitor {
     pub(super) fn render_dashboard_topology(
         &mut self,
         o: &Overview,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let local = self.local_device_id().unwrap_or_default();
-        let graph = build_graph(o, &local);
+        let readings = self.desktop_live_rates(chrono::Utc::now().timestamp_millis()).dashboard.devices;
+        let rates: BTreeMap<String, (f64, bool)> =
+            readings.into_iter().filter_map(|(id, r)| r.sample.map(|s| (id, (s.speed, s.idle)))).collect();
+        let graph = build_graph(o, &local, &rates);
         let measured = self.dashboard.topology_width.get();
         let width = if measured > 0. { measured } else { 400. };
         let narrow = self.dashboard_narrow();
@@ -880,6 +897,24 @@ impl TokenMonitor {
         // per pixel, with the trackpad's momentum); the rails, ports and edge
         // fades read the offset each frame (`layoutTopologyLinks` on the
         // scroll's next animation frame).
+        self.dashboard.topology_handles.retain(|key, _| graph.find(key).is_some());
+        for key in col_keys.iter().flatten() {
+            if !self.dashboard.topology_handles.contains_key(key) {
+                self.dashboard.topology_handles.insert(key.clone(), cx.focus_handle().tab_stop(true).tab_index(0));
+            }
+        }
+        let handles = self.dashboard.topology_handles.clone();
+        // `:focus-visible`. A press focuses its card too, but the pointer is
+        // already on it and its click closes the tooltip.
+        let focus_ring = handles
+            .iter()
+            .find(|(key, h)| {
+                // It stays visible when the mouse moves afterwards.
+                h.is_focused(window)
+                    && (window.last_input_was_keyboard() || self.dashboard.topology_key_focus.as_ref() == Some(*key))
+            })
+            .map(|(key, _)| key.clone());
+        self.follow_topology_key_focus(focus_ring.clone(), &graph, &l, narrow);
         let scroll: [f32; 3] = std::array::from_fn(|i| {
             (-f32::from(self.dashboard.topology_scroll[i].offset().y)).clamp(0., l.max_scroll(i))
         });
@@ -926,7 +961,7 @@ impl TokenMonitor {
         // card's path dims, over 180ms. While a column scrolls the card
         // under the pointer keeps changing, with gaps between; the
         // transition is what keeps the other columns from flashing.
-        let related = focus.as_ref().map(|f| graph.lineage(f));
+        let related = focus.as_ref().filter(|f| graph.find(f).is_some()).map(|f| graph.lineage(f));
 
         // Ports: device out (right edge), hub in/out, endpoint in.
         // Ports follow their scrolled card and fade out past the window.
@@ -1103,6 +1138,21 @@ impl TokenMonitor {
                         light,
                     ))
                     .cursor_pointer()
+                    .track_focus(&handles[&key])
+                    // `:focus-visible { outline: 1.5px; outline-offset: 2px }`
+                    .when(focus_ring.as_ref() == Some(&key), |el| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .top(px(-4.5))
+                                .left(px(-4.5))
+                                .right(px(-4.5))
+                                .bottom(px(-4.5))
+                                .rounded(px(13.5))
+                                .border(px(1.5))
+                                .border_color(alpha(theme::accent_rgb(), 0.78)),
+                        )
+                    })
                     .when(opacity < 1., |el| el.opacity(opacity))
                     .children({
                         let s = super::sweep::NodeSweep {
@@ -1141,6 +1191,7 @@ impl TokenMonitor {
         for (i, d) in graph.devices.iter().enumerate() {
             let accent = d.tool_colors.first().copied().unwrap_or(theme::success());
             let id = d.id.clone();
+            let selected = o.selected_device.as_ref() == Some(&d.id);
             let Some(shell) =
                 node_shell(format!("device:{}", d.id), 0, i, d.active > 0, accent, Vec::new(), d.stale, cx)
             else {
@@ -1148,6 +1199,14 @@ impl TokenMonitor {
             };
             nodes[0].push(
                 shell
+                    // `.topo-node.is-selected`
+                    .when(selected, |el| {
+                        el.border_color(alpha(theme::accent_rgb(), 0.58)).bg(linear_gradient(
+                            180.,
+                            linear_color_stop(alpha(theme::accent_rgb(), 0.12), 0.),
+                            linear_color_stop(alpha(theme::accent_rgb(), 0.04), 1.),
+                        ))
+                    })
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.clear_topology_hover();
                         // Fleet: the card toggles the device scope; one device
@@ -1173,7 +1232,10 @@ impl TokenMonitor {
                         d.accounting.value(compact(d.tokens as f64)),
                     ))
                     .child(sub_row(
-                        div().truncate().child(d.sub.clone()).into_any_element(),
+                        match d.rate.filter(|(speed, _)| *speed > 0.) {
+                            Some((speed, idle)) => live_rate(speed, idle).into_any_element(),
+                            None => div().truncate().child(d.sub.clone()).into_any_element(),
+                        },
                         if d.active > 0 {
                             crate::i18n::t_with("dashboard.fleet.activeAgents", &[("count", &d.active.to_string())])
                                 .to_string()
@@ -1181,7 +1243,10 @@ impl TokenMonitor {
                             String::new()
                         },
                     ))
-                    .child(mini_bar(d.share.min(1.) as f32, theme::accent()))
+                    .child(mini_bar(
+                        d.share.min(1.) as f32,
+                        alpha(theme::overlay_rgb(), if d.active > 0 || d.live_rate() > 0. { 0.56 } else { 0.34 }),
+                    ))
                     .when(d.active > 0, |el| {
                         el.child(
                             div()
@@ -1449,22 +1514,22 @@ impl TokenMonitor {
     /// refreshes, and its anchor the card. Closes it with its card or when
     /// `dashboardShowFlowTooltips` is off.
     fn refresh_topology_tip(&mut self, o: &Overview, graph: &Graph, l: &Layout, scroll: [f32; 3], narrow: bool) {
+        // `clearTopologyFocus()` once the focused card is gone.
+        if self.dashboard.topology_focus.as_ref().is_some_and(|key| graph.find(key).is_none()) {
+            self.clear_topology_hover();
+        }
+        // The delay has passed (`setTimeout(…, 350)`).
+        if let Some(key) = self.dashboard.topology_focus.clone()
+            && self.dashboard.topology_tip_timer.as_ref().is_some_and(|(due, _)| *due <= std::time::Instant::now())
+        {
+            self.open_topology_tip(key);
+        }
         let Some(key) = self.dashboard.hover.as_ref().filter(|(_, tip)| tip.flow.is_some()).map(|(key, _)| key.clone())
         else {
             return;
         };
-        // `liveRatesByDevice`
-        let rate = |id: &str| {
-            self.desktop_live_rates(chrono::Utc::now().timestamp_millis())
-                .dashboard
-                .devices
-                .get(id)
-                .and_then(|r| r.sample.as_ref())
-                .filter(|s| !s.idle)
-                .map_or(0., |s| s.speed)
-        };
         let tip = graph
-            .tip(o, &key, rate, self.settings.home.context_shows_used())
+            .tip(o, &key, self.settings.home.context_shows_used())
             .filter(|_| self.settings.dashboard.show_flow_tooltips)
             .zip(graph.find(&key))
             .map(|(mut tip, (col, idx))| {
@@ -1492,21 +1557,71 @@ impl TokenMonitor {
         if !self.settings.dashboard.show_flow_tooltips {
             return;
         }
-        // The next frame of the flow fills it in.
-        let tip = Tip { flow: Some(FlowTip::default()), ..Tip::default() };
         if warm {
-            self.set_dashboard_hover(true, key, tip, window, cx);
+            self.open_topology_tip(key.to_string());
             return;
         }
-        let key = key.to_string();
-        self.dashboard.topology_tip_timer = Some(cx.spawn_in(window, async move |this, cx| {
-            cx.background_executor().timer(std::time::Duration::from_millis(350)).await;
-            let _ = this.update_in(cx, |this, window, cx| {
-                if this.dashboard.topology_focus.as_deref() == Some(key.as_str()) {
-                    this.set_dashboard_hover(true, &key, tip, window, cx);
-                }
-            });
-        }));
+        // The frame after the delay opens it (`refresh_topology_tip`). The
+        // task only asks for that frame: updating the window here fails, and
+        // would lose the tooltip, while something else is updating it.
+        const DELAY: std::time::Duration = std::time::Duration::from_millis(350);
+        let due = std::time::Instant::now() + DELAY;
+        let wake = cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(DELAY).await;
+            let _ = this.update(cx, |_, cx| cx.notify());
+        });
+        self.dashboard.topology_tip_timer = Some((due, wake));
+    }
+
+    /// Opens a card's tooltip; the next frame of the flow fills it in.
+    fn open_topology_tip(&mut self, key: String) {
+        self.dashboard.topology_tip_timer = None;
+        self.dashboard.hover = Some((key, Tip { flow: Some(FlowTip::default()), ..Tip::default() }));
+    }
+
+    /// `focusin` / `focusout` of the cards, read from the frame: a card that
+    /// keyboard focus reached shows its path and its tooltip at once.
+    fn follow_topology_key_focus(&mut self, now: Option<String>, graph: &Graph, l: &Layout, narrow: bool) {
+        if self.dashboard.topology_key_focus == now {
+            return;
+        }
+        let before = std::mem::replace(&mut self.dashboard.topology_key_focus, now.clone());
+        if before.is_some() && self.dashboard.topology_focus == before {
+            self.clear_topology_hover();
+        }
+        let Some(key) = now else { return };
+        self.hide_topology_tip();
+        self.dashboard.topology_focus = Some(key.clone());
+        self.reveal_topology_card(&key, graph, l, narrow);
+        if self.settings.dashboard.show_flow_tooltips {
+            self.open_topology_tip(key);
+        }
+    }
+
+    /// Scrolls the column, then the page, to a card that took keyboard focus
+    /// (Chromium's `CenterIfNeeded`).
+    fn reveal_topology_card(&mut self, key: &str, graph: &Graph, l: &Layout, narrow: bool) {
+        let Some((col, idx)) = graph.find(key) else { return };
+        let h = node_h(col, narrow);
+        let top = l.tops[col][idx];
+        let (window_top, view) = l.windows[col];
+        let at = -f32::from(self.dashboard.topology_scroll[col].offset().y);
+        let to = (at + reveal_delta(top - at, h, view)).clamp(0., l.max_scroll(col));
+        self.dashboard.topology_scroll[col].set_offset(point(px(0.), px(-to)));
+        self.dashboard.topology_scroll_seen[col].set(-to);
+
+        let stage = &self.dashboard.stage_scroll;
+        let y = f32::from(self.dashboard.topology_origin.get().y - stage.bounds().top()) + window_top + top - to;
+        let by = reveal_delta(y, h, f32::from(stage.bounds().size.height));
+        if by != 0. {
+            let offset = stage.offset();
+            let y = (offset.y - px(by)).clamp(-stage.max_offset().y, px(0.));
+            stage.set_offset(point(offset.x, y));
+            // The canvas reports its place again when it is laid out.
+            let mut origin = self.dashboard.topology_origin.get();
+            origin.y += y - offset.y;
+            self.dashboard.topology_origin.set(origin);
+        }
     }
 
     /// `leaveTopologyNode`: only when no other card was entered.
@@ -1520,6 +1635,22 @@ impl TokenMonitor {
                 Some(std::time::Instant::now() + std::time::Duration::from_millis(500));
         }
         cx.notify();
+    }
+}
+
+/// How far to scroll a `view` tall window for a box `top` below its start:
+/// nothing when it shows whole, to its nearer edge when it shows in part,
+/// else to its middle.
+fn reveal_delta(top: f32, h: f32, view: f32) -> f32 {
+    let bottom = top + h;
+    if top >= 0. && bottom <= view {
+        0.
+    } else if bottom <= 0. || top >= view {
+        top - (view - h) / 2.
+    } else if top < 0. {
+        top
+    } else {
+        bottom - view
     }
 }
 
@@ -1639,6 +1770,21 @@ fn sub_row(left: AnyElement, right: String) -> Div {
         .font_features(tabular_nums())
         .child(div().min_w_0().overflow_hidden().child(left))
         .child(div().flex_none().child(right))
+}
+
+/// `.topo-live-rate.is-rate`
+fn live_rate(speed: f64, idle: bool) -> Div {
+    let color = if idle { theme::readable_muted() } else { theme::text() };
+    div()
+        .flex()
+        .items_center()
+        .gap(px(5.))
+        .whitespace_nowrap()
+        .font_weight(FontWeight(550.))
+        .text_color(color)
+        .when(!idle, |el| el.opacity(0.9))
+        .child(svg().path(crate::assets::ui_icon("actions", "zap")).size(px(10.)).flex_none().text_color(color))
+        .child(format!("{} tok/s", speed.round()))
 }
 
 /// `.topo-mini-bar`
@@ -1762,7 +1908,7 @@ mod tests {
     }
 
     fn tip(graph: &Graph, o: &Overview, key: &str) -> FlowTip {
-        graph.tip(o, key, |id| if id == "d0" { 41.6 } else { 0. }, true).unwrap()
+        graph.tip(o, key, true).unwrap()
     }
 
     fn lines(tip: &FlowTip) -> Vec<(&str, u64)> {
@@ -1777,6 +1923,8 @@ mod tests {
         g.devices[0].top_clients = vec![("claude".into(), 750), ("codex".into(), 250)];
         g.devices[1] = DeviceNode { active_workspace: String::new(), ..g.devices[0].clone() };
         g.devices[1].id = "d1".into();
+        g.devices[0].rate = Some((41.6, false));
+        g.devices[1].rate = Some((41.6, true));
         let o = Overview::default();
         let t0 = tip(&g, &o, "device:d0");
         assert_eq!(t0.meta, ["app", "42 tok/s"]);
@@ -1788,7 +1936,7 @@ mod tests {
         g.devices[1].accounting = Accounting::Unavailable;
         let t1 = tip(&g, &o, "device:d1");
         assert!(t1.amounts.is_none() && t1.sources.is_empty());
-        assert!(g.tip(&o, "device:gone", |_| 0., true).is_none());
+        assert!(g.tip(&o, "device:gone", true).is_none());
     }
 
     fn machine(id: &str) -> super::super::work::Machine {
@@ -1807,7 +1955,31 @@ mod tests {
             period: Default::default(),
             accounting: Accounting::Ready,
             active_workspace: String::new(),
+            card_project: format!("{id}-project"),
         }
+    }
+
+    #[::core::prelude::v1::test]
+    fn device_cards_are_their_own() {
+        let mut o =
+            Overview { machines: vec![machine("a"), machine("b")], fleet_mode: true, tokens: 1, ..Default::default() };
+        // The live device leads; an idle reading does not count.
+        let rates = [("a".to_string(), (9., true)), ("b".to_string(), (5., false))].into();
+        let g = build_graph(&o, "a", &rates);
+        let cards: Vec<_> = g.devices.iter().map(|d| (d.sub.as_str(), d.live_rate())).collect();
+        assert_eq!(cards, [("b-project", 5.), ("a-project", 0.)]);
+        // A selected device stands alone.
+        o.selected_device = Some("a".into());
+        let g = build_graph(&o, "a", &rates);
+        assert_eq!(g.devices.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(), ["a"]);
+    }
+
+    #[::core::prelude::v1::test]
+    fn focus_reveals_a_card() {
+        assert_eq!(reveal_delta(10., 50., 280.), 0.);
+        assert_eq!(reveal_delta(-20., 50., 280.), -20.);
+        assert_eq!(reveal_delta(260., 50., 280.), 30.);
+        assert_eq!(reveal_delta(400., 50., 280.), 285.);
     }
 
     #[::core::prelude::v1::test]
@@ -1872,7 +2044,7 @@ mod tests {
         assert_eq!(t.meta, ["d0", "app"]);
         assert_eq!(t.session, ["opus · high", "3 subagents"]);
         assert_eq!(t.context, Some((95, "low")));
-        assert_eq!(g.tip(&o, "endpoint:e1", |_| 0., false).unwrap().context, Some((5, "low")));
+        assert_eq!(g.tip(&o, "endpoint:e1", false).unwrap().context, Some((5, "low")));
 
         let mut period = tm_core::usage::Period::default();
         for (c, n) in [("claude", 30), ("codex", 60)] {

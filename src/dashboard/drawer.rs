@@ -601,7 +601,9 @@ impl TokenMonitor {
             .map(|sh| match (&sh.key, axis) {
                 (Some(k), Axis::Model) => BdRow::new(k.clone(), sh.value, ui::model_color(k)),
                 (Some(k), Axis::Client) => BdRow::new(sh.name.clone(), sh.value, ui::client_color(k)),
-                (None, _) => BdRow::new(sh.name.clone(), sh.value, theme::muted()),
+                (None, Axis::Model) => BdRow::new(sh.name.clone(), sh.value, theme::muted()),
+                // `accordionRows`: the project's own colour.
+                (None, Axis::Client) => BdRow::new(sh.name.clone(), sh.value, rgb(0x73bdf5)),
             })
             .collect();
         let missing = ws.tokens.saturating_sub(rows.iter().map(|r| r.tokens).sum());
@@ -693,15 +695,10 @@ impl TokenMonitor {
             return;
         }
         let p = &m.period;
-        if p.total_tokens == m.tokens && p.has_token_components() {
-            let anatomy = model::compute_token_anatomy(Some(AnatomyInput {
-                total: p.total_tokens,
-                cache_read: p.cache_read_tokens,
-                cache_write: p.cache_write_tokens,
-                output: p.output_tokens,
-                unclassified: p.unclassified_tokens,
-                input: p.input_tokens,
-            }));
+        if p.total_tokens == m.tokens
+            && let Some(input) = super::work::device_anatomy(p)
+        {
+            let anatomy = model::compute_token_anatomy(Some(input));
             if anatomy.total_tokens > anatomy.unclassified {
                 c.sections.push(composition(&anatomy));
             }
