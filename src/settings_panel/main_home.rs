@@ -14,7 +14,7 @@ use serde_json::json;
 use tm_core::limits::catalog::{parse_limit_providers, provider_ids, provider_settings_label};
 
 use super::super::controls::{OnAct, SelectOption, item_title, note};
-use super::{DraggedPref, PrefKind, drag_dots, eye_button, merge_subset_order, nested_item, tool_header_action};
+use super::{DraggedPref, OrderTarget, PrefKind, eye_button, merge_subset_order, nested_item, tool_header_action};
 use crate::app::TokenMonitor;
 use crate::assets::ui_icon;
 use crate::i18n::{t, t_with};
@@ -487,15 +487,10 @@ impl TokenMonitor {
                     .items_center()
                     .gap(px(4.))
                     .child(
-                        div()
+                        self.order_handle(OrderTarget::HomeModule(id), count, cx)
                             .w(px(18.))
-                            .h(px(22.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
                             .opacity(0.)
-                            .when(count > 1, |el| el.group_hover(group, |s| s.opacity(1.)))
-                            .child(drag_dots()),
+                            .when(count > 1, |el| el.group_hover(group, |s| s.opacity(1.)).focus(|s| s.opacity(1.))),
                     )
                     .child(
                         super::super::controls::switch(
@@ -868,6 +863,42 @@ impl TokenMonitor {
         cx.notify();
     }
 
+    /// Keyboard on a module handle: `moveHomeModuleOrder` (Up/Down) or
+    /// `reorderHomeModuleOrder` to the first/last slot (Home/End).
+    pub(super) fn keyboard_home_module(
+        &mut self,
+        id: &'static str,
+        step: &dyn Fn(usize, usize) -> usize,
+        cx: &mut Context<Self>,
+    ) {
+        let order = normalize_module_order(&self.settings.home_module_order);
+        if let Some(from) = order.iter().position(|m| *m == id) {
+            self.reorder_home_module(id, step(from, order.len()), cx);
+        }
+    }
+
+    /// Keyboard on a Home limit provider handle: `moveLimitProvider` /
+    /// `reorderLimitProvider` over the whole saved order
+    /// (`onHomeLimitProviderMove` / `onHomeLimitProviderReorder`).
+    pub(super) fn keyboard_home_limit_provider(
+        &mut self,
+        id: &'static str,
+        step: &dyn Fn(usize, usize) -> usize,
+        cx: &mut Context<Self>,
+    ) {
+        let mut order = self.home_limit_order_base();
+        let Some(from) = order.iter().position(|p| *p == id) else { return };
+        let to = step(from, order.len());
+        if to == from {
+            return;
+        }
+        let item = order.remove(from);
+        order.insert(to, item);
+        self.settings.home.home_limit_provider_order = normalize_home_limit_order(&json!(order.join(",")));
+        self.save_settings();
+        cx.notify();
+    }
+
     /// `renderHomeLimitProviderList`: the inspector's sub-page.
     pub(super) fn render_home_limit_provider_page(&mut self, cx: &mut Context<Self>) -> Div {
         let providers = self.home_limit_providers();
@@ -976,15 +1007,8 @@ impl TokenMonitor {
                         cx.listener(move |this, _: &ClickEvent, _, cx| this.toggle_home_limit_provider(id, cx)),
                     ))
                     .child(
-                        div()
-                            .w(px(22.))
-                            .h(px(22.))
-                            .flex()
-                            .flex_none()
-                            .items_center()
-                            .justify_center()
-                            .when(count <= 1, |el| el.opacity(0.34))
-                            .child(drag_dots()),
+                        self.order_handle(OrderTarget::HomeLimitProvider(id), count, cx)
+                            .when(count <= 1, |el| el.opacity(0.34)),
                     )
                     .into_any_element()
             })

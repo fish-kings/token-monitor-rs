@@ -39,6 +39,9 @@ pub struct MainPanelState {
     pub count_inputs: Vec<(&'static str, Entity<InputState>)>,
     /// `#periodTabsError` is showing.
     pub period_tabs_error: bool,
+    /// Focus of each `.preference-order-handle` and shown period chip, so
+    /// a keyboard move keeps focus on the moved item.
+    pub focus: std::cell::RefCell<std::collections::HashMap<String, FocusHandle>>,
     pub subscriptions: Vec<Subscription>,
 }
 
@@ -464,17 +467,11 @@ impl TokenMonitor {
                         this.reorder_view(dragged.view, index, cx);
                     }))
                     .child(
-                        // `.preference-order-handle`, shown on hover.
-                        div()
-                            .flex_none()
+                        // `.preference-order-handle`, shown on hover or focus.
+                        self.order_handle(OrderTarget::View(view), count, cx)
                             .w(px(18.))
-                            .h(px(22.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
                             .opacity(0.)
-                            .when(count > 1, |el| el.group_hover(group, |s| s.opacity(0.78)))
-                            .child(drag_dots()),
+                            .when(count > 1, |el| el.group_hover(group, |s| s.opacity(0.78)).focus(|s| s.opacity(1.))),
                     )
                     .into_any_element()
             }
@@ -829,14 +826,8 @@ impl TokenMonitor {
                                     })),
                             )
                             .child(
-                                div()
-                                    .w(px(22.))
-                                    .h(px(22.))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .when(count <= 1, |el| el.opacity(0.34))
-                                    .child(drag_dots()),
+                                self.order_handle(OrderTarget::StatusProvider(id), count, cx)
+                                    .when(count <= 1, |el| el.opacity(0.34)),
                             ),
                     )
                     .into_any_element()
@@ -1103,6 +1094,34 @@ impl TokenMonitor {
                             this.drop_period_tab(dragged, index, cx)
                         }))
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.toggle_period_tab(period, cx)))
+                        // Alt+ArrowLeft / Alt+ArrowRight move a shown chip
+                        // (`app.js:11014–11027`); focus stays on it.
+                        .track_focus(&self.main_focus(format!("period:{}", period.id()), cx))
+                        .focus(|s| s.border_color(theme::accent()))
+                        .on_key_down(cx.listener(move |this, e: &KeyDownEvent, window, cx| {
+                            let offset: isize = match e.keystroke.key.as_str() {
+                                "left" => -1,
+                                "right" => 1,
+                                _ => return,
+                            };
+                            if !e.keystroke.modifiers.alt {
+                                return;
+                            }
+                            cx.stop_propagation();
+                            let mut order = this.shown_period_order();
+                            let Some(from) = order.iter().position(|p| *p == period) else { return };
+                            let to = from as isize + offset;
+                            if to < 0 || to as usize >= order.len() {
+                                return;
+                            }
+                            let item = order.remove(from);
+                            order.insert(to as usize, item);
+                            this.save_period_tab_order(order, cx);
+                            let key = format!("period:{}", period.id());
+                            if let Some(f) = this.settings_panel.main.focus.borrow().get(&key) {
+                                window.focus(f, cx);
+                            }
+                        }))
                         .into_any_element()
                 })
                 .collect();
@@ -1349,6 +1368,113 @@ pub(crate) fn tool_header_action(id: &'static str, disabled: bool) -> gpui_kit::
         .child("↺")
 }
 
+/// What a `.preference-order-handle` reorders from the keyboard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OrderTarget {
+    View(View),
+    HomeModule(&'static str),
+    HomeLimitProvider(&'static str),
+    StatusProvider(&'static str),
+}
+
+impl OrderTarget {
+    fn key(self) -> String {
+        match self {
+            OrderTarget::View(v) => format!("view:{}", view_id(v)),
+            OrderTarget::HomeModule(id) => format!("homeModule:{id}"),
+            OrderTarget::HomeLimitProvider(id) => format!("homeLimitProvider:{id}"),
+            OrderTarget::StatusProvider(id) => format!("statusProvider:{id}"),
+        }
+    }
+}
+
+impl TokenMonitor {
+    pub(crate) fn main_focus(&self, key: String, cx: &mut Context<Self>) -> FocusHandle {
+        self.settings_panel.main.focus.borrow_mut().entry(key).or_insert_with(|| cx.focus_handle()).clone()
+    }
+
+    /// `createPreferenceOrderHandle`: the six-dot handle, focusable, with
+    /// ArrowUp / ArrowDown / Home / End (`onPreferenceOrderKeydown`,
+    /// `app.js:15386–15411`); disabled with a single row.
+    pub(crate) fn order_handle(
+        &self,
+        target: OrderTarget,
+        count: usize,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::base::ObservedElement<Stateful<Div>> {
+        let key = target.key();
+        let el = div()
+            .id(SharedString::from(format!("order-handle-{key}")))
+            .test_support()
+            .flex()
+            .flex_none()
+            .w(px(22.))
+            .h(px(22.))
+            .items_center()
+            .justify_center()
+            .rounded(px(6.))
+            .border_1()
+            .border_color(transparent_black())
+            .child(drag_dots());
+        if count <= 1 {
+            return el;
+        }
+        let focus = self.main_focus(key.clone(), cx);
+        el.track_focus(&focus).cursor_grab().focus(|s| s.border_color(alpha(theme::accent_rgb(), 0.72))).on_key_down(
+            cx.listener(move |this, e: &KeyDownEvent, window, cx| {
+                let key_name = e.keystroke.key.as_str();
+                if !matches!(key_name, "up" | "down" | "home" | "end") || e.keystroke.modifiers.alt {
+                    return;
+                }
+                cx.stop_propagation();
+                this.keyboard_reorder(target, key_name, cx);
+                if let Some(f) = this.settings_panel.main.focus.borrow().get(&key) {
+                    window.focus(f, cx);
+                }
+            }),
+        )
+    }
+
+    /// `onViewDisplayMove` / `onHomeModuleMove` / `onHomeLimitProviderMove` /
+    /// `onServiceProviderMove` (Up/Down) and `onPreferenceReorder` to the
+    /// first or last slot (Home/End).
+    fn keyboard_reorder(&mut self, target: OrderTarget, key: &str, cx: &mut Context<Self>) {
+        let step = |index: usize, len: usize| -> usize {
+            match key {
+                "up" => index.saturating_sub(1),
+                "down" => (index + 1).min(len.saturating_sub(1)),
+                "home" => 0,
+                _ => len.saturating_sub(1),
+            }
+        };
+        match target {
+            OrderTarget::View(view) => {
+                let (_, shown) = self.shown_view_ids();
+                if let Some(from) = shown.iter().position(|v| *v == view_id(view)) {
+                    self.reorder_view(view, step(from, shown.len()), cx);
+                }
+            }
+            OrderTarget::HomeModule(id) => self.keyboard_home_module(id, &step, cx),
+            OrderTarget::HomeLimitProvider(id) => self.keyboard_home_limit_provider(id, &step, cx),
+            OrderTarget::StatusProvider(id) => {
+                use crate::service_status::prefs as sp;
+                let saved = self.settings.service_provider_display_order.clone();
+                let order = sp::normalize_order(&saved);
+                let Some(from) = order.iter().position(|p| *p == id) else { return };
+                let next = match key {
+                    "up" | "down" => sp::move_order(&saved, id, key == "up"),
+                    _ => sp::reorder_order(&saved, id, step(from, order.len())),
+                };
+                if next != order.join(",") {
+                    self.settings.service_provider_display_order = next;
+                    self.save_settings();
+                    cx.notify();
+                }
+            }
+        }
+    }
+}
+
 /// Which nested Main list a dragged row belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PrefKind {
@@ -1414,7 +1540,7 @@ impl Render for DraggedPeriod {
 }
 
 /// `.tab.period-tab-chip` with its full-name tooltip.
-fn period_chip(period: PeriodKind, shown: bool, locked: bool) -> Stateful<Div> {
+fn period_chip(period: PeriodKind, shown: bool, locked: bool) -> gpui_kit::base::ObservedElement<Stateful<Div>> {
     let el = div()
         .id(SharedString::from(format!("period-tab-chip-{}", period.id())))
         .flex()
@@ -1444,6 +1570,7 @@ fn period_chip(period: PeriodKind, shown: bool, locked: bool) -> Stateful<Div> {
         None,
         false,
     )
+    .test_support()
 }
 
 /// A nested `.settings-item` (`.settings-nested-list > .settings-item`:
