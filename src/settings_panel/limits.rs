@@ -20,8 +20,6 @@
 
 use std::collections::HashMap;
 
-use serde_json::Value;
-
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -69,10 +67,9 @@ pub struct LimitsPanelState {
     /// `<pendingKey>`: when a saved credential started waiting for its first
     /// reading (ms), by settings key.
     pending: HashMap<&'static str, i64>,
-    /// Claude Web organizations the cookie can read
-    /// (`renderClaudeOrganizationChoices`), and the one chosen in the form.
+    /// Claude Web organizations a pasted session reaches
+    /// (`renderClaudeOrganizationChoices`), for the account editor.
     claude_choices: Vec<tm_limits::providers::claude::OrganizationChoice>,
-    claude_org: String,
     busy: Option<&'static str>,
     /// `state.antigravityQuotaSourcePending`: a source awaiting confirmation.
     pub(crate) antigravity_pending: Option<&'static str>,
@@ -665,16 +662,13 @@ impl TokenMonitor {
                     .flex()
                     .flex_col()
                     .gap(px(8.))
-                    .children(if id == "claude" {
-                        self.render_claude_accounts()
-                    } else if options::automatic_list_shown(id) {
-                        // Any other credential-field provider that also reads
-                        // local logins keeps its automatic list.
+                    .children(if options::automatic_list_shown(id) {
+                        // A credential-field provider that also reads local
+                        // logins keeps its automatic list.
                         self.render_automatic_accounts(id)
                     } else {
                         None
                     })
-                    .children((id == "claude").then(|| self.render_claude_organization(cx)).flatten())
                     .children(intro.clone().map(note))
                     .children(fields.iter().map(|key| self.render_credential_field(id, key, cx)))
                     .into_any_element(),
@@ -706,26 +700,6 @@ impl TokenMonitor {
             .children(usage)
             .children(self.render_limit_provider_settings_list(id, cx))
             .into_any_element()
-    }
-
-    /// `#claudeAccountStatus`: `claudeAccountStatusText` over the list
-    /// (`providerOwners/claude.js:115–119`), else the API-key status text.
-    pub(super) fn claude_account_status(&self) -> SharedString {
-        let web = self.claude_web_account();
-        let (auto_linked, auto_total) = self.automatic_summary("claude", &[]);
-        let web_linked = self
-            .local_limit_readings("claude")
-            .into_iter()
-            .any(|r| r.source == "web" && r.status == LimitStatus::Ok && !r.stale);
-        let total = auto_total + usize::from(web.is_some());
-        if total > 0 {
-            let linked = auto_linked + usize::from(web.is_some() && web_linked);
-            return t_with(
-                "settings.slots.connectedCount",
-                &[("linked", &linked.to_string()), ("total", &total.to_string())],
-            );
-        }
-        self.api_key_account_status_text("claude", "claudeWebCookie")
     }
 
     /// `apiKeyAccountStatusText(providerName, provider, configured, source,
@@ -780,76 +754,6 @@ impl TokenMonitor {
             "notChecked" => t("settings.common.notChecked"),
             _ => t("settings.common.error"),
         }
-    }
-
-    /// `renderClaudeWebAccounts` (`providerOwners/claude.js:121–166`): the
-    /// saved Web session (the legacy cookie, the one this build stores) and
-    /// `claudeAutomaticAccounts`, the OAuth / CLI logins this device reads
-    /// (`accountsFromReadings('claude', …)`, read only).
-    fn render_claude_accounts(&self) -> Option<AnyElement> {
-        let mut rows: Vec<AnyElement> = Vec::new();
-        if let Some((name, status, tone)) = self.claude_web_account() {
-            rows.push(options::account_row(
-                "limit-claude-web-account".into(),
-                Some(options::source_icon(tm_limits::accounts::SourceKind::Web)),
-                name,
-                t(self.claude_web_source_key()).to_string(),
-                status,
-                tone,
-            ));
-        }
-        rows.extend(self.automatic_account_rows("claude", &[]));
-        (!rows.is_empty()).then(|| {
-            div()
-                .id("limit-accounts-claude")
-                .flex()
-                .flex_col()
-                .border_1()
-                .border_color(alpha(theme::line_rgb(), 0.13))
-                .rounded(px(8.))
-                .children(rows)
-                .into_any_element()
-        })
-    }
-
-    /// The source a saved Claude Web session reads under: the environment
-    /// (`claudeWebLegacyCookieSource === 'env'`) or the pasted Web cookie.
-    fn claude_web_source_key(&self) -> &'static str {
-        if !self.settings_panel.limits.presence.get("claudeWebCookie").copied().unwrap_or(false)
-            && credential_env_present("claude", "claudeWebCookie")
-        {
-            "settings.limits.sources.env"
-        } else {
-            "settings.limits.sources.web"
-        }
-    }
-
-    /// The legacy Web account row (`id: 'legacy'`): its name, status and tone,
-    /// or `None` when no Web session is configured.
-    fn claude_web_account(&self) -> Option<(String, SharedString, Rgba)> {
-        let stored = self.settings_panel.limits.presence.get("claudeWebCookie").copied().unwrap_or(false);
-        if !stored && !credential_env_present("claude", "claudeWebCookie") {
-            return None;
-        }
-        let reading = self.local_limit_readings("claude").into_iter().find(|r| r.source == "web");
-        let name = reading
-            .and_then(|r| {
-                [&r.account_email, &r.account_name].into_iter().find(|v| !v.trim().is_empty()).map(|v| {
-                    if self.limits.prefs.mask_emails && v.contains('@') {
-                        crate::views::limits::present::mask_email_address(v)
-                    } else {
-                        v.trim().to_string()
-                    }
-                })
-            })
-            .unwrap_or_else(|| provider_settings_label("claude").to_string());
-        let (status, tone) = match reading {
-            Some(r) if r.status == LimitStatus::Unauthorized => (t("settings.slots.invalidCookie"), theme::red()),
-            Some(r) => options::slot_status(r, true),
-            None if self.limits.probing > 0 => (t("settings.slots.checking"), theme::muted()),
-            None => (t("settings.slots.unavailable"), theme::muted()),
-        };
-        Some((name, status, tone))
     }
 
     /// One credential field: label and status, a masked input, Save / Clear.
@@ -976,9 +880,6 @@ impl TokenMonitor {
         }
         if opening {
             self.prepare_limit_account_panel(id, cx);
-            if id == "claude" && self.settings_panel.limits.presence.get("claudeWebCookie").copied().unwrap_or(false) {
-                self.load_claude_organizations(cx);
-            }
             let registry = limits_registry();
             for key in registry.get(id).map(credential_fields).unwrap_or_default() {
                 if self.settings_panel.limits.inputs.contains_key(key) {
@@ -1004,8 +905,9 @@ impl TokenMonitor {
 
     /// `saveAccountCredential` (`app.js:14507–14560`) over main's
     /// `saveCredential` (`electron/limits/credentialCommands.js:107–231`):
-    /// the draft (`draftFor`: required / invalid format), Claude's
-    /// organization discovery, the save-time probe, and only then the store.
+    /// the draft (`draftFor`: required / invalid format), the save-time
+    /// probe, and only then the store. (Claude's Web sessions, the one form
+    /// with organization discovery, save through its account list.)
     fn save_limit_credential(
         &mut self,
         provider: &'static str,
@@ -1039,24 +941,6 @@ impl TokenMonitor {
             return refuse(self, text, cx);
         }
         let Some(path) = credential_path(provider, key) else { return };
-        let selection_key = form.and_then(|f| f["discover"]["selection"].as_str()).map(str::to_string);
-        let selection = selection_key
-            .as_ref()
-            .map(|_| {
-                let draft = self.settings_panel.limits.claude_org.clone();
-                if draft.is_empty() {
-                    self.settings
-                        .limits_provider_settings
-                        .get("claudeWebOrganizationId")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string()
-                } else {
-                    draft
-                }
-            })
-            .unwrap_or_default();
-        let discover = form.is_some_and(|f| f["discover"]["fn"] == "listClaudeWebOrganizations");
         let base = self.settings.limits_config().settings;
         let rejected_key = message_key("rejected", "settings.common.credentialRejected");
         self.settings_panel.limits.busy = Some(key);
@@ -1064,79 +948,38 @@ impl TokenMonitor {
         let checked_since = chrono::Utc::now().timestamp_millis();
         cx.notify();
         enum Outcome {
-            Saved { status: String, selection: String },
-            SelectionRequired,
+            Saved { status: String },
             Rejected,
             Failed(String),
         }
         cx.spawn_in(window, async move |this, cx| {
-            let (outcome, choices) = cx
+            let outcome = cx
                 .background_executor()
                 .spawn(async move {
-                    let mut candidate = value;
-                    let mut selection = selection;
-                    let mut choices = Vec::new();
-                    if discover {
-                        let renewed = std::cell::RefCell::new(String::new());
-                        let ctx = credential_store::probe_context();
-                        let on_renewed = |_: &str, next: &str| {
-                            *renewed.borrow_mut() = next.to_string();
-                            true
-                        };
-                        match tm_limits::providers::claude::list_claude_web_organizations(&ctx, &candidate, &on_renewed)
-                        {
-                            Err(e)
-                                if !tm_limits::credentials::credential_verdict(e.provider_status().as_str())
-                                    .saves() =>
-                            {
-                                return (Outcome::Rejected, choices);
-                            }
-                            Err(_) => {}
-                            Ok(found) => choices = found,
-                        }
-                        if !choices.is_empty() {
-                            if choices.len() == 1 && selection.is_empty() {
-                                selection = choices[0].id.clone();
-                            }
-                            if !choices.iter().any(|c| c.id == selection) {
-                                return (Outcome::SelectionRequired, choices);
-                            }
-                        }
-                        let renewed = renewed.into_inner();
-                        if !renewed.is_empty() {
-                            candidate =
-                                tm_limits::accounts::normalize_account_field(key, &renewed).unwrap_or(candidate);
-                        }
-                    }
+                    let candidate = value;
                     let Some(entry) = limits_registry().get(provider) else {
-                        return (Outcome::Failed(String::new()), choices);
+                        return Outcome::Failed(String::new());
                     };
                     let mut draft = tm_limits::account_slots::Values::new();
                     draft.insert(key.to_string(), candidate.clone());
-                    if discover {
-                        draft.insert("claudeWebOrganizationId".into(), selection.clone());
-                    }
                     let probe = credential_store::probe_draft(entry, &base, &draft);
                     if !probe.verdict().saves() {
-                        return (Outcome::Rejected, choices);
+                        return Outcome::Rejected;
                     }
                     let Some(store) = credential_store() else {
-                        return (Outcome::Failed("no credential store".into()), choices);
+                        return Outcome::Failed("no credential store".into());
                     };
                     match store.write(&path, &tm_limits::credentials::Secret::new(candidate)) {
-                        Ok(_) => (Outcome::Saved { status: probe.status, selection }, choices),
-                        Err(error) => (Outcome::Failed(error.to_string()), choices),
+                        Ok(_) => Outcome::Saved { status: probe.status },
+                        Err(error) => Outcome::Failed(error.to_string()),
                     }
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
                 let state = &mut this.settings_panel.limits;
                 state.busy = None;
-                if !choices.is_empty() {
-                    state.claude_choices = choices;
-                }
                 match outcome {
-                    Outcome::Saved { status, selection } => {
+                    Outcome::Saved { status } => {
                         state.presence.insert(key, true);
                         state.pending.insert(key, checked_since);
                         if let Some(input) = state.inputs.get(key).cloned() {
@@ -1156,17 +999,10 @@ impl TokenMonitor {
                             );
                             state.messages.insert(key, (note, false));
                         }
-                        if let Some(selection_key) = selection_key.filter(|_| !selection.is_empty()) {
-                            state.claude_org.clear();
-                            this.set_limit_setting(&selection_key, Value::String(selection), false, cx);
-                        }
                         if !this.enabled_limit_ids().contains(&provider) || !this.settings.limits_enabled {
                             this.activate_limit_provider(provider);
                         }
                         this.refresh_limit_provider(provider, "credential-save");
-                    }
-                    Outcome::SelectionRequired => {
-                        state.messages.insert(key, (t("settings.claude.organizationRequired"), false));
                     }
                     Outcome::Rejected => {
                         state.messages.insert(key, (t_with(&rejected_key, &[("provider", &name)]), true));
@@ -1181,117 +1017,6 @@ impl TokenMonitor {
             });
         })
         .detach();
-    }
-
-    /// `loadClaudeOrganizationChoices` (`providerOwners/claude.js:41–60`) over
-    /// main's `listOrganizationChoices` (`credentialCommands.js:249–262`):
-    /// the stored session's organizations, for the select.
-    fn load_claude_organizations(&mut self, cx: &mut Context<Self>) {
-        let selected = self
-            .settings
-            .limits_provider_settings
-            .get("claudeWebOrganizationId")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    let store = credential_store()?;
-                    let path = credential_path("claude", "claudeWebCookie")?;
-                    let cookie = store.read(&path).ok().flatten()?;
-                    let ctx = credential_store::probe_context();
-                    let on_renewed = |_: &str, _: &str| false;
-                    Some(tm_limits::providers::claude::list_claude_web_organizations(
-                        &ctx,
-                        cookie.expose(),
-                        &on_renewed,
-                    ))
-                })
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                let Some(result) = result else { return };
-                let state = &mut this.settings_panel.limits;
-                match result {
-                    Ok(choices) => {
-                        let available = choices.iter().any(|c| c.id == selected);
-                        if !available && (!selected.is_empty() || choices.len() > 1) {
-                            let key = if selected.is_empty() {
-                                "settings.claude.organizationSelect"
-                            } else {
-                                "settings.claude.organizationUnavailable"
-                            };
-                            state.messages.insert("claudeWebCookie", (t(key), false));
-                        }
-                        state.claude_choices = choices;
-                    }
-                    Err(_) => {
-                        state.messages.insert("claudeWebCookie", (t("settings.claude.organizationLoadFailed"), false));
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    /// `#claudeWebOrganizationRow` (H, `renderClaudeOrganizationChoices`):
-    /// shown once organizations are known; with a stored session and an
-    /// empty cookie field a pick saves at once (`saveAccountFormSetting`,
-    /// `app.js:14583–14592`).
-    fn render_claude_organization(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let state = &self.settings_panel.limits;
-        if state.claude_choices.is_empty() {
-            return None;
-        }
-        let stored = self
-            .settings
-            .limits_provider_settings
-            .get("claudeWebOrganizationId")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        let selected = if !state.claude_org.is_empty() { state.claude_org.clone() } else { stored.clone() };
-        let value = if state.claude_choices.iter().any(|c| c.id == selected) {
-            selected
-        } else if selected.is_empty() && state.claude_choices.len() == 1 {
-            state.claude_choices[0].id.clone()
-        } else {
-            String::new()
-        };
-        let mut options: Vec<(String, SharedString)> = vec![(String::new(), t("settings.claude.organizationChoose"))];
-        options.extend(state.claude_choices.iter().map(|c| {
-            let plan = {
-                let mut chars = c.plan.chars();
-                chars.next().map(|f| f.to_uppercase().chain(chars).collect::<String>()).unwrap_or_default()
-            };
-            let name = if c.name.is_empty() { c.id.clone() } else { c.name.clone() };
-            let label = [name, plan].into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join(" · ");
-            (c.id.clone(), SharedString::from(label))
-        }));
-        let pick: slots::PickFn = std::rc::Rc::new(move |this, value, window, cx| {
-            let typed = this
-                .settings_panel
-                .limits
-                .inputs
-                .get("claudeWebCookie")
-                .is_some_and(|i| !i.read(cx).value().trim().is_empty());
-            let stored = this.settings_panel.limits.presence.get("claudeWebCookie").copied().unwrap_or(false);
-            this.settings_panel.limits.claude_org = value.to_string();
-            if !value.is_empty() && stored && !typed {
-                this.settings_panel.limits.claude_org.clear();
-                this.settings_panel.limits.messages.remove("claudeWebCookie");
-                this.set_limit_setting("claudeWebOrganizationId", Value::String(value.to_string()), true, cx);
-                this.refresh_limit_provider("claude", "settings-change");
-            }
-            let _ = window;
-            cx.notify();
-        });
-        Some(self.editor_row(
-            t("settings.claude.organization"),
-            slots::dyn_select(self, "limit-claude-organization".into(), &value, options, pick, cx),
-        ))
     }
 
     /// Write (or remove, with `None`) one credential in the rewrite's own
@@ -1314,10 +1039,6 @@ impl TokenMonitor {
         if !saving {
             // `clearAccountCredential`: no pending check, no organizations.
             self.settings_panel.limits.pending.remove(key);
-            if provider == "claude" {
-                self.settings_panel.limits.claude_choices.clear();
-                self.settings_panel.limits.claude_org.clear();
-            }
         }
         cx.spawn(async move |this, cx| {
             let result = cx

@@ -62,8 +62,16 @@ pub(super) fn panel_kind(id: &str) -> Option<PanelKind> {
         _ => {}
     }
     let decl = limits_registry().get(id)?.declaration();
-    (decl.account_slots && !decl.account_slot_owner && form(id).is_some()).then_some(PanelKind::Slots)
+    // Claude's Web sessions are owner slots that the same panel lists
+    // (`providerOwners/claude.js` over `legacyAccountList` / `accountSlotsPanel`).
+    (decl.account_slots && (!decl.account_slot_owner || id == "claude") && form(id).is_some())
+        .then_some(PanelKind::Slots)
 }
+
+#[path = "limits_claude.rs"]
+mod claude;
+#[path = "limits_shell.rs"]
+pub(super) mod shell;
 
 /// The account form declarations (`accountForm(entry)` per provider).
 fn forms() -> &'static Map<String, Value> {
@@ -561,8 +569,15 @@ impl TokenMonitor {
         };
         match self.limit_account_panel_kind(id) {
             Some(PanelKind::Slots) => {
-                // `renderExternalProviderStatus` for generated forms (A:19239–19251).
-                let (linked, total) = self.slot_summary(id);
+                // `renderExternalProviderStatus` for generated forms (A:19239–19251);
+                // Claude's list also holds the OAuth / CLI logins it reads
+                // (`claudeAccountStatusText`, `providerOwners/claude.js:115–119`).
+                let (mut linked, mut total) = self.slot_summary(id);
+                if id == "claude" {
+                    let (auto_linked, auto_total) = self.automatic_summary(id, &self.slot_represented_keys(id));
+                    linked += auto_linked;
+                    total += auto_total;
+                }
                 if total > 0 {
                     return Some(connected(linked, total));
                 }
@@ -583,7 +598,6 @@ impl TokenMonitor {
             Some(_) => self.custom_panel_summary(id),
             None => {
                 match id {
-                    "claude" => return Some(self.claude_account_status()),
                     // Provider-owned lists (`providerOwners/{codex,antigravity,
                     // workbuddy}.js` `status.empty`): this build lists only the
                     // accounts read from local logins.
@@ -715,13 +729,31 @@ impl TokenMonitor {
 
     /// Saved and discovered rows (the owners remote rows are checked against).
     fn panel_local_rows(&self, id: &str) -> Vec<PublicSlot> {
-        self.settings_panel
+        let mut rows: Vec<PublicSlot> = self
+            .settings_panel
             .limits
             .panels
             .slots
             .get(id)
             .map(|p| p.slots.iter().cloned().chain(p.ambient.iter().map(ambient_slot)).collect())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        if id == "claude" {
+            rows.extend(self.claude_env_row(&rows));
+        }
+        rows
+    }
+
+    /// The keys the panel's own rows answer for (automatic rows skip them).
+    fn slot_represented_keys(&self, id: &str) -> Vec<String> {
+        self.panel_rows(id)
+            .iter()
+            .flat_map(|s| {
+                let mut keys = vec![slot_key(id, s)];
+                keys.extend(self.row_reading(id, s).map(|r| r.account_key.clone()));
+                keys.extend(s.account_key_aliases.iter().cloned());
+                keys
+            })
+            .collect()
     }
 
     /// `accountReading(slot)`: a remote row's own device reading, else the
@@ -756,12 +788,23 @@ impl TokenMonitor {
     /// into the list first, as upstream's `migrateAccountSlots` does).
     fn load_slots(&mut self, id: &'static str, cx: &mut Context<Self>) {
         let Some(decl) = limits_registry().get(id).map(|p| p.declaration().clone()) else { return };
+        let organization = self
+            .settings
+            .limits_provider_settings
+            .get("claudeWebOrganizationId")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
         cx.spawn(async move |this, cx| {
             let loaded = cx
                 .background_executor()
                 .spawn(async move {
                     let store = crate::views::limits::credential_store()?;
-                    let migrated = store::migrate_fixed_lane(store, &decl).unwrap_or(false);
+                    let migrated = if decl.id == "claude" {
+                        store::migrate_claude_legacy(store, &organization).unwrap_or(false)
+                    } else {
+                        store::migrate_fixed_lane(store, &decl).unwrap_or(false)
+                    };
                     let records = store::read_slots(store, decl.id);
                     let ambient_map = store::read_ambient(store, decl.id);
                     let ambient = limits_registry()
@@ -887,15 +930,7 @@ impl TokenMonitor {
         }
         // Accounts this device reads from local logins (environment rows),
         // not owned by a saved or discovered account.
-        let represented: Vec<String> = rows
-            .iter()
-            .flat_map(|s| {
-                let mut keys = vec![slot_key(id, s)];
-                keys.extend(self.row_reading(id, s).map(|r| r.account_key.clone()));
-                keys.extend(s.account_key_aliases.iter().cloned());
-                keys
-            })
-            .collect();
+        let represented = self.slot_represented_keys(id);
         list.extend(self.automatic_account_rows(id, &represented));
         if editor_owner == Some(None) {
             list.push(self.render_slot_editor(id, form, &label, cx));
@@ -1358,7 +1393,9 @@ impl TokenMonitor {
         let (s1, s2, s3, s4, s5, s6) = (sid.clone(), sid.clone(), sid.clone(), sid.clone(), sid.clone(), sid.clone());
         let enabled = slot.enabled;
         let discovered = is_discovered(&slot.id);
-        let remote = slot.source == "remote";
+        // Another device's account, or a session from the environment
+        // (`canPause: false`, `removable: false`, no replace).
+        let remote = slot.source == "remote" || slot.source == "environment";
         let menu_note = |key: &str, args: &[(&str, &str)]| {
             div()
                 .px(px(8.))
@@ -1490,7 +1527,8 @@ impl TokenMonitor {
                     })
                     // `slot-remote-note` (SP:727–729) and the discovered
                     // account's note (SP:1065–1068).
-                    .when(remote, |el| el.child(menu_note("settings.slots.remoteNote", &[])))
+                    .when(slot.source == "remote", |el| el.child(menu_note("settings.slots.remoteNote", &[])))
+                    .when(slot.source == "environment", |el| el.child(menu_note("settings.slots.environment", &[])))
                     .when(discovered, |el| {
                         el.child(menu_note("settings.slots.discovered", &[("source", &slot.source_name)]))
                     }),
@@ -1609,8 +1647,9 @@ impl TokenMonitor {
             self.commit_ambient(id, slot_id, Some(label), None, cx);
             return;
         }
-        if is_remote(slot_id) {
-            // Another device's account: only its shared name changes here.
+        if is_remote(slot_id) || slot.source == "environment" {
+            // Another device's account (or the environment's session): only
+            // its shared name changes here.
             cx.notify();
             return;
         }
@@ -1687,6 +1726,22 @@ impl TokenMonitor {
             });
             inputs.insert(key, input);
         }
+        if id == "claude" {
+            // `editClaudeWebAccount`: the saved account's own organization, or
+            // none until a new session's are discovered.
+            let org = existing.as_ref().and_then(|s| s.form_values.get("claudeWebOrganizationId").cloned());
+            self.settings_panel.limits.claude_choices = org
+                .filter(|o| !o.is_empty())
+                .map(|o| {
+                    let name = existing.as_ref().map(|s| s.account_name.clone()).filter(|n| !n.is_empty());
+                    vec![tm_limits::providers::claude::OrganizationChoice {
+                        name: name.unwrap_or_else(|| o.clone()),
+                        id: o,
+                        plan: String::new(),
+                    }]
+                })
+                .unwrap_or_default();
+        }
         let name = cx.new(|cx| InputState::new(window, cx).placeholder(t("settings.slots.optionalName")));
         let choice = form["credentialChoice"]["fields"][0].as_str().map(str::to_string);
         let panel = self.settings_panel.limits.panels.slots.entry(id).or_default();
@@ -1719,7 +1774,7 @@ impl TokenMonitor {
                 .child(title)
                 .into_any_element(),
         );
-        if !replacing {
+        if !replacing && id != "claude" {
             body.push(div().mb(px(12.)).flex().child(field_box(Some(&editor.name))).into_any_element());
         }
         // `form.credentialChoice`: which credential this account uses.
@@ -1792,7 +1847,9 @@ impl TokenMonitor {
             } else if let Some(key) = block["field"].as_str()
                 && let Some(field) = fields.get(key)
             {
-                if field["input"] == "select" {
+                if id == "claude" && key == "claudeWebOrganizationId" {
+                    body.extend(self.claude_organization_row(&selects, cx));
+                } else if field["input"] == "select" {
                     let options: Vec<(String, SharedString)> = field["options"]
                         .as_array()
                         .into_iter()
@@ -1924,6 +1981,9 @@ impl TokenMonitor {
     /// `as_new` adds a replacement that proved another account as its own
     /// account (`addDifferent`).
     fn submit_slot_editor(&mut self, id: &'static str, as_new: bool, cx: &mut Context<Self>) {
+        if id == "claude" {
+            return self.submit_claude_editor(as_new, cx);
+        }
         let Some(editor) = self.settings_panel.limits.panels.slots.get(id).and_then(|p| p.editor.as_ref()) else {
             return;
         };

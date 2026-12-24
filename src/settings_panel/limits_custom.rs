@@ -1,5 +1,7 @@
 //! The hand-built Limits account panels (upstream `index.html:1039–1390`
-//! and `limits/providerOwners/{opencode,cursor,mimo,minimax,thirdparty}.js`):
+//! and `limits/providerOwners/{opencode,cursor,mimo,minimax,thirdparty}.js`).
+//! MiniMax, OpenCode, third-party and MiMo draw their saved accounts with
+//! the shared account list (`limits_shell.rs`, upstream `legacyAccountList`):
 //!
 //! - MiniMax keys (`minimaxApiKeys.js`): billing type, API region, API key;
 //!   stored as `minimaxApiProfiles` at `providers.minimax.profiles`.
@@ -35,6 +37,7 @@ use tm_core::limits::{LimitProvider, LimitStatus};
 use super::super::controls::{note, switch};
 use super::limits_registry;
 use super::options::{account_row, action_button, slot_status, status_cell};
+use super::slots::shell::{ShellAction, ShellRow, ShellRun};
 use super::slots::{PickFn, dyn_select, field_box};
 use super::slots::{account_status, account_status_label};
 use crate::app::TokenMonitor;
@@ -42,9 +45,6 @@ use crate::assets::ui_icon;
 use crate::i18n::{t, t_with};
 use crate::theme::{self, alpha};
 use crate::views::limits::credential_store as store;
-
-/// A row button's handler.
-type RowAction = Rc<dyn Fn(&mut TokenMonitor, &mut Context<TokenMonitor>)>;
 
 /// One saved profile, without secrets.
 #[derive(Debug, Clone, Default)]
@@ -60,6 +60,8 @@ pub(crate) struct ProfileRow {
     /// OpenCode: holds the detected key, which no longer resolves
     /// (`ambientStale`, `opencode/accountService.js:253`).
     pub ambient_stale: bool,
+    /// Third-party: the profile's non-secret fields (the replace form).
+    pub fields: std::collections::BTreeMap<String, String>,
 }
 
 /// OpenCode's detected account (`hasAmbient`, `ambientKind`,
@@ -81,7 +83,6 @@ pub(crate) struct ProfilesPanel {
     selects: HashMap<&'static str, String>,
     message: Option<(SharedString, bool)>,
     busy: bool,
-    confirm_delete: Option<String>,
     /// OpenCode: the existing account a second credential would join.
     merge_into: Option<String>,
     /// The profile read failed (`profileLoadFailed`).
@@ -90,6 +91,8 @@ pub(crate) struct ProfilesPanel {
     ambient: Option<OpencodeAmbient>,
     /// MiMo: the MiMo Desktop session's account key (`mimoDetectedAccount`).
     desktop_key: Option<String>,
+    /// Third-party: the profile the open form replaces (`edit`, name fixed).
+    replacing: Option<String>,
 }
 
 fn s(v: &Value, key: &str) -> String {
@@ -109,7 +112,7 @@ fn profile_rows(provider: &str, profiles: &Map<String, Value>) -> Vec<ProfileRow
                     account_key: hash_key(&["minimax", &s(p, "apiKey")]),
                     detail: s(p, "billingMode"),
                     kinds: vec!["api"],
-                    ambient_stale: false,
+                    ..Default::default()
                 },
                 "opencode" => {
                     let mut kinds = Vec::new();
@@ -134,8 +137,28 @@ fn profile_rows(provider: &str, profiles: &Map<String, Value>) -> Vec<ProfileRow
                     enabled,
                     account_key: tm_limits::providers::thirdparty::third_party_account_key(id, p),
                     detail: s(p, "adapter"),
-                    kinds: Vec::new(),
-                    ambient_stale: false,
+                    fields: [
+                        "baseUrl",
+                        "userId",
+                        "endpointPath",
+                        "authMode",
+                        "remainingPath",
+                        "usedPath",
+                        "totalPath",
+                        "currency",
+                        "divisor",
+                    ]
+                    .into_iter()
+                    .filter_map(|k| {
+                        let v = match p.get(k) {
+                            Some(Value::String(v)) => v.trim().to_string(),
+                            Some(Value::Number(n)) => n.to_string(),
+                            _ => String::new(),
+                        };
+                        (!v.is_empty()).then(|| (k.to_string(), v))
+                    })
+                    .collect(),
+                    ..Default::default()
                 },
             }
         })
@@ -226,23 +249,6 @@ fn list_frame(id: &str, rows: Vec<AnyElement>, empty: Option<SharedString>) -> A
         .when(rows.is_empty(), |el| el.children(empty.map(|e| div().px(px(10.)).py(px(10.)).child(note(e)))))
         .children(rows)
         .into_any_element()
-}
-
-/// `.opencode-add-summary`: the `+ Add account` disclosure.
-fn add_toggle(id: SharedString, label: SharedString, open: bool) -> gpui_kit::base::ObservedElement<Stateful<Div>> {
-    div()
-        .id(id)
-        .test_support()
-        .flex()
-        .items_center()
-        .gap(px(6.))
-        .py(px(6.))
-        .text_size(theme::ts(11.))
-        .text_color(if open { theme::text() } else { theme::muted() })
-        .cursor_pointer()
-        .hover(|s| s.text_color(theme::text()))
-        .child(svg().path(ui_icon("actions", "plus")).size(px(12.)).text_color(theme::muted()))
-        .child(label)
 }
 
 fn steps(lines: Vec<String>) -> Div {
@@ -401,7 +407,73 @@ impl TokenMonitor {
         panel.add_open = open;
         panel.message = None;
         panel.merge_into = None;
+        panel.replacing = None;
         cx.notify();
+    }
+
+    /// The add form's Cancel (`cancel: () => set…AddExpanded(false)`).
+    fn close_profile_add(&mut self, id: &'static str) {
+        let panel = self.profiles_panel_mut(id);
+        panel.add_open = false;
+        panel.merge_into = None;
+        panel.replacing = None;
+        panel.message = None;
+    }
+
+    /// `add`: toggle the provider's add form.
+    fn shell_add(id: &'static str) -> ShellRun {
+        Rc::new(move |this, window, cx| this.toggle_profile_add(id, window, cx))
+    }
+
+    fn shell_cancel(id: &'static str) -> ShellRun {
+        Rc::new(move |this, _, _| this.close_profile_add(id))
+    }
+
+    /// `enabled(account, value)` as the menu's Pause / Resume.
+    fn pause_action(enabled: bool, run: ShellRun) -> ShellAction {
+        ShellAction {
+            key: "pause",
+            label: t(if enabled { "settings.slots.pause" } else { "settings.slots.resume" }),
+            destructive: false,
+            run,
+        }
+    }
+
+    /// `remove(account)` as the menu's Remove account.
+    fn remove_action(run: ShellRun) -> ShellAction {
+        ShellAction { key: "remove", label: t("settings.slots.remove"), destructive: true, run }
+    }
+
+    /// A profile map edit as a row command.
+    fn profile_edit_action(id: &'static str, target: String, edit: fn(&mut Map<String, Value>, &str)) -> ShellRun {
+        Rc::new(move |this, _, cx| {
+            let target = target.clone();
+            this.commit_profiles(
+                id,
+                move |map| {
+                    edit(map, &target);
+                    Ok(())
+                },
+                cx,
+                |_, _| {},
+            );
+        })
+    }
+
+    /// A shell row from a profile's status triple.
+    #[allow(clippy::too_many_arguments)]
+    fn shell_row(
+        id: String,
+        name: String,
+        detail: String,
+        icon: Option<SharedString>,
+        status: (&'static str, SharedString, Rgba),
+        enabled: bool,
+        account_key: String,
+        actions: Vec<ShellAction>,
+    ) -> ShellRow {
+        let (status_id, status, tone) = status;
+        ShellRow { id, name, detail, icon, status_id, status, tone, enabled, account_key, actions }
     }
 
     fn profile_input(&self, id: &str, key: &str, cx: &App) -> String {
@@ -486,78 +558,6 @@ impl TokenMonitor {
         let source = reading.map(crate::views::limits::present::source_label).unwrap_or_default();
         let text = if status == "connected" && !source.is_empty() { source.into() } else { text };
         (status, text, tone)
-    }
-
-    /// A profile row: name, detail, status, an enable switch and Delete
-    /// (click again to confirm).
-    #[allow(clippy::too_many_arguments)]
-    fn profile_row(
-        &self,
-        provider: &'static str,
-        row: &ProfileRow,
-        name: String,
-        detail: String,
-        status: (&'static str, SharedString, Rgba),
-        toggle: Option<RowAction>,
-        remove: Option<RowAction>,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let (status_id, status, tone) = status;
-        let confirming = self.profiles_panel(provider).and_then(|p| p.confirm_delete.as_ref()) == Some(&row.id);
-        let rid = row.id.clone();
-        let delete = remove.map(|remove| {
-            action_button(
-                SharedString::from(format!("limit-{provider}-delete-{}", row.id)),
-                t(if confirming { "settings.slots.confirmRemove" } else { "settings.slots.remove" }),
-            )
-            .text_color(theme::red())
-            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                let panel = this.profiles_panel_mut(provider);
-                if panel.confirm_delete.as_ref() != Some(&rid) {
-                    panel.confirm_delete = Some(rid.clone());
-                    cx.notify();
-                    return;
-                }
-                panel.confirm_delete = None;
-                remove(this, cx);
-            }))
-        });
-        let enabled = row.enabled;
-        div()
-            .id(SharedString::from(format!("limit-{provider}-row-{}", row.id)))
-            .test_support()
-            .flex()
-            .items_center()
-            .gap(px(8.))
-            .min_h(px(44.))
-            .px(px(10.))
-            .py(px(6.))
-            .border_b_1()
-            .border_color(theme::row_divider())
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_w_0()
-                    .child(
-                        div()
-                            .text_size(theme::ts(11.))
-                            .text_color(if enabled { theme::text() } else { theme::muted() })
-                            .truncate()
-                            .child(name),
-                    )
-                    .when(!detail.is_empty(), |el| {
-                        el.child(div().text_size(theme::ts(9.5)).text_color(theme::muted()).truncate().child(detail))
-                    }),
-            )
-            .child(super::options::status_cell_id(status_id, status, tone))
-            .children(toggle.map(|toggle| {
-                switch(SharedString::from(format!("limit-{provider}-enabled-{}", row.id)), enabled, false)
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| toggle(this, cx)))
-            }))
-            .children(delete)
-            .into_any_element()
     }
 
     /// The account status a hand-built panel puts on its provider row
@@ -664,7 +664,9 @@ impl TokenMonitor {
     pub(super) fn render_minimax_panel(&self, cx: &mut Context<Self>) -> AnyElement {
         let id = "minimax";
         let panel = self.profiles_panel(id);
-        let rows: Vec<AnyElement> = panel
+        let api_rows: Vec<&LimitProvider> =
+            self.local_limit_readings(id).into_iter().filter(|r| r.source == "api").collect();
+        let rows: Vec<ShellRow> = panel
             .map(|p| p.rows.clone())
             .unwrap_or_default()
             .iter()
@@ -672,112 +674,118 @@ impl TokenMonitor {
             .map(|(index, row)| {
                 let name =
                     t_with("settings.minimax.accountFallback", &[("number", &(index + 1).to_string())]).to_string();
-                let detail = t(if row.detail == "api" {
+                let billing = row.detail.clone();
+                let detail = t(if billing == "api" {
                     "settings.minimax.billingApi"
                 } else {
                     "settings.minimax.billingTokenPlan"
                 })
                 .to_string();
-                let (rid, rid2, enabled) = (row.id.clone(), row.id.clone(), row.enabled);
-                self.profile_row(
-                    id,
-                    row,
+                // `minimaxBillingUrl(key)`: the key's own region, else where
+                // its reading was answered.
+                let region = self
+                    .settings
+                    .limits_provider_settings
+                    .get("minimaxApiRegion")
+                    .and_then(Value::as_str)
+                    .unwrap_or("auto")
+                    .to_string();
+                let reading_region = api_rows
+                    .iter()
+                    .find(|r| r.account_key == row.account_key)
+                    .map(|r| r.region.clone())
+                    .unwrap_or_default();
+                let cn = region == "cn" || (region == "auto" && reading_region == "cn");
+                let url = Self::minimax_billing_url(&billing, if cn { "cn" } else { "intl" });
+                let enabled = row.enabled;
+                let toggle: fn(&mut Map<String, Value>, &str) = |map, target| {
+                    if let Some(p) = map.get_mut(target) {
+                        let on = p.get("enabled") != Some(&Value::Bool(false));
+                        p["enabled"] = json!(!on);
+                    }
+                };
+                let remove: fn(&mut Map<String, Value>, &str) = |map, target| {
+                    map.remove(target);
+                };
+                Self::shell_row(
+                    row.id.clone(),
                     name,
                     detail,
+                    Some(ui_icon("actions", "key")),
                     self.profile_status(id, row.enabled, self.reading_for_key(id, &row.account_key), "Key"),
-                    Some(Rc::new(move |this, cx| {
-                        let target = rid.clone();
-                        this.commit_profiles(
-                            id,
-                            move |map| {
-                                if let Some(p) = map.get_mut(&target) {
-                                    p["enabled"] = json!(!enabled);
-                                }
-                                Ok(())
-                            },
-                            cx,
-                            |_, _| {},
-                        );
-                    })),
-                    Some(Rc::new(move |this, cx| {
-                        let target = rid2.clone();
-                        this.commit_profiles(
-                            id,
-                            move |map| {
-                                map.remove(&target);
-                                Ok(())
-                            },
-                            cx,
-                            |_, _| {},
-                        );
-                    })),
-                    cx,
+                    enabled,
+                    row.account_key.clone(),
+                    vec![
+                        ShellAction {
+                            key: "open",
+                            label: t("settings.minimax.openBrowser"),
+                            destructive: false,
+                            run: Rc::new(move |_, _, cx| cx.open_url(&url)),
+                        },
+                        Self::pause_action(enabled, Self::profile_edit_action(id, row.id.clone(), toggle)),
+                        Self::remove_action(Self::profile_edit_action(id, row.id.clone(), remove)),
+                    ],
                 )
             })
             .collect();
         let open = panel.is_some_and(|p| p.add_open);
-        let mut body = div().flex().flex_col().gap(px(8.)).child(note(t("settings.minimax.note")));
-        body = body.child(list_frame(id, rows, None));
-        body =
-            body.child(add_toggle("limit-minimax-add".into(), t("settings.thirdparty.addProfile"), open).on_click(
-                cx.listener(|this, _: &ClickEvent, window, cx| this.toggle_profile_add("minimax", window, cx)),
-            ));
-        if open {
+        let editor = open.then(|| {
             let billing = self.select_value(id, "billingMode");
             let region = self.select_value(id, "apiRegion");
             let url = Self::minimax_billing_url(&billing, &region);
-            body = body.child(
+            let body = vec![
                 div()
                     .flex()
-                    .flex_col()
-                    .gap(px(8.))
                     .child(
-                        div().flex().child(
-                            action_button("limit-minimax-open", t("settings.minimax.openBrowser"))
-                                .on_click(move |_, _, cx| cx.open_url(&url)),
-                        ),
+                        action_button("limit-minimax-open", t("settings.minimax.openBrowser"))
+                            .on_click(move |_, _, cx| cx.open_url(&url)),
                     )
-                    .child(self.editor_row(
-                        t("settings.minimax.billingMode"),
-                        self.panel_select(
-                            id,
-                            "billingMode",
-                            vec![
-                                ("token-plan", "settings.minimax.billingTokenPlan"),
-                                ("api", "settings.minimax.billingApi"),
-                            ],
-                            cx,
-                        ),
-                    ))
-                    .child(self.editor_row(
-                        t("settings.minimax.apiRegion"),
-                        self.panel_select(
-                            id,
-                            "apiRegion",
-                            vec![
-                                ("auto", "settings.minimax.regionAuto"),
-                                ("cn", "settings.minimax.regionCn"),
-                                ("intl", "settings.minimax.regionIntl"),
-                            ],
-                            cx,
-                        ),
-                    ))
-                    .child(labeled(
-                        t("settings.limits.capability.apiKey"),
-                        div().flex().child(self.panel_input(id, "apiKey")),
-                    ))
-                    .child(
-                        div().flex().child(
-                            action_button("limit-minimax-save", t("settings.minimax.saveApiKey"))
-                                .text_color(theme::accent())
-                                .on_click(
-                                    cx.listener(|this, _: &ClickEvent, window, cx| this.save_minimax_key(window, cx)),
-                                ),
-                        ),
+                    .into_any_element(),
+                self.editor_row(
+                    t("settings.minimax.billingMode"),
+                    self.panel_select(
+                        id,
+                        "billingMode",
+                        vec![
+                            ("token-plan", "settings.minimax.billingTokenPlan"),
+                            ("api", "settings.minimax.billingApi"),
+                        ],
+                        cx,
                     ),
-            );
-        }
-        body.children(self.panel_message(id)).into_any_element()
+                ),
+                self.editor_row(
+                    t("settings.minimax.apiRegion"),
+                    self.panel_select(
+                        id,
+                        "apiRegion",
+                        vec![
+                            ("auto", "settings.minimax.regionAuto"),
+                            ("cn", "settings.minimax.regionCn"),
+                            ("intl", "settings.minimax.regionIntl"),
+                        ],
+                        cx,
+                    ),
+                ),
+                labeled(t("settings.limits.capability.apiKey"), div().flex().child(self.panel_input(id, "apiKey")))
+                    .into_any_element(),
+            ]
+            .into_iter()
+            .chain(self.panel_message(id).map(IntoElement::into_any_element))
+            .collect();
+            let submit = action_button("limit-minimax-save", t("settings.minimax.saveApiKey"))
+                .text_color(theme::accent())
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.save_minimax_key(window, cx)))
+                .into_any_element();
+            self.shell_editor(id, body, vec![submit], Self::shell_cancel(id), cx)
+        });
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(note(t("settings.minimax.note")))
+            .child(self.render_account_shell(id, rows, editor, Self::shell_add(id), None, cx))
+            .children((!open).then(|| self.panel_message(id)).flatten())
+            .into_any_element()
     }
 
     /// `minimaxApiKeys.addKey` (`electron/providers/minimax/apiKeys.js:59–66`):
@@ -856,119 +864,106 @@ impl TokenMonitor {
         let id = "opencode";
         let panel = self.profiles_panel(id);
         let readings = self.local_limit_readings(id);
-        let rows: Vec<AnyElement> = panel
-            .map(|p| p.rows.clone())
-            .unwrap_or_default()
-            .iter()
-            .map(|row| {
-                // The credentials this account holds (`opencode.js:241–250`); a
-                // detected-key reference that no longer resolves says so.
-                let mut detail = row
-                    .kinds
-                    .iter()
-                    .map(|k| match *k {
-                        "api" => t("settings.opencode.kindApi").to_string(),
-                        "cookie" => t("settings.opencode.kindCookie").to_string(),
-                        _ if row.ambient_stale => {
-                            format!("{} · {}", t("settings.opencode.ambientName"), t("settings.opencode.needsRebind"))
-                        }
-                        _ => t("settings.opencode.ambientName").to_string(),
-                    })
-                    .collect::<Vec<_>>()
-                    .join(" + ");
-                let reading = readings.iter().copied().find(|r| r.account_name == row.id || r.account_label == row.id);
-                // The profile's own check (`updateOpenCodeProfilesStatus`,
-                // `opencode.js:535–557`): a refused credential is "Expired".
-                if row.enabled && !row.ambient_stale && reading.is_some_and(|r| r.status == LimitStatus::Unauthorized) {
-                    detail = format!("{detail} · {}", t("settings.opencode.statusExpired"));
-                }
-                let status = self.profile_status(id, row.enabled, reading, "");
-                let (rid, rid2, enabled) = (row.id.clone(), row.id.clone(), row.enabled);
-                self.profile_row(
-                    id,
-                    row,
-                    row.id.clone(),
-                    detail,
-                    status,
-                    Some(Rc::new(move |this, cx| {
-                        let target = rid.clone();
-                        this.commit_profiles(
-                            id,
-                            move |map| {
-                                if let Some(p) = map.get_mut(&target) {
-                                    p["enabled"] = json!(!enabled);
-                                }
-                                Ok(())
-                            },
-                            cx,
-                            |_, _| {},
-                        );
-                    })),
-                    Some(Rc::new(move |this, cx| {
-                        let target = rid2.clone();
-                        this.commit_profiles(
-                            id,
-                            move |map| {
-                                map.remove(&target);
-                                Ok(())
-                            },
-                            cx,
-                            |_, _| {},
-                        );
-                    })),
-                    cx,
-                )
-            })
-            .collect();
+        let source_text = |reading: Option<&LimitProvider>| match reading.map(|r| r.source.as_str()) {
+            Some("web") => t("settings.limits.sources.web").to_string(),
+            Some("api") => t("settings.limits.sources.apiKey").to_string(),
+            _ => String::new(),
+        };
+        let mut rows: Vec<ShellRow> = Vec::new();
         // The detected account (`ambient:`, `opencode.js:367`): named after the
-        // detection, switchable (`opencodeAmbientEnabled`), never deletable.
+        // detection, switchable (`opencodeAmbientEnabled`), never removable.
         let ambient_on = self.limit_flag("opencodeAmbientEnabled");
         let profile_names: Vec<String> =
             panel.map(|p| p.rows.iter().map(|r| r.id.clone()).collect()).unwrap_or_default();
-        let ambient_row = panel.and_then(|p| p.ambient.clone()).map(|ambient| {
+        if let Some(ambient) = panel.and_then(|p| p.ambient.clone()) {
             let reading = readings.iter().copied().find(|r| {
                 (!ambient.account_key.is_empty() && r.account_key == ambient.account_key)
                     || (ambient.account_key.is_empty()
                         && !profile_names.iter().any(|n| *n == r.account_name || *n == r.account_label))
             });
-            let row = ProfileRow { id: "ambient".into(), enabled: ambient_on, ..Default::default() };
-            let source = t(if ambient.kind == "oauth" {
-                "settings.limits.sources.oauth"
+            let (source, icon) = if ambient.kind == "oauth" {
+                ("settings.limits.sources.oauth", ui_icon("sources", "lock"))
             } else {
-                "settings.limits.sources.file"
-            });
-            self.profile_row(
-                id,
-                &row,
+                ("settings.limits.sources.file", ui_icon("sources", "file"))
+            };
+            rows.push(Self::shell_row(
+                "ambient".into(),
                 t("settings.opencode.ambientName").to_string(),
-                source.to_string(),
+                t(source).to_string(),
+                Some(icon),
                 self.profile_status(id, ambient_on, reading, ""),
-                Some(Rc::new(move |this, cx| {
-                    this.set_limit_setting("opencodeAmbientEnabled", Value::Bool(!ambient_on), true, cx);
-                    this.refresh_limit_provider("opencode", "settings");
-                })),
-                None,
-                cx,
-            )
-        });
-        let rows: Vec<AnyElement> = ambient_row.into_iter().chain(rows).collect();
-        let open = panel.is_some_and(|p| p.add_open);
-        let empty = Some(t("settings.opencode.emptyList"));
-        let mut body = div().flex().flex_col().gap(px(8.)).child(list_frame(id, rows, empty));
-        body =
-            body.child(add_toggle("limit-opencode-add".into(), t("settings.opencode.addProfile"), open).on_click(
-                cx.listener(|this, _: &ClickEvent, window, cx| this.toggle_profile_add("opencode", window, cx)),
+                ambient_on,
+                ambient.account_key.clone(),
+                vec![Self::pause_action(
+                    ambient_on,
+                    Rc::new(move |this, _, cx| {
+                        this.set_limit_setting("opencodeAmbientEnabled", Value::Bool(!ambient_on), true, cx);
+                        this.refresh_limit_provider("opencode", "settings");
+                    }),
+                )],
             ));
-        if open {
+        }
+        for row in panel.map(|p| p.rows.clone()).unwrap_or_default() {
+            // The credentials this account holds (`opencode.js:241–250`); a
+            // detected-key reference that no longer resolves says so.
+            let mut detail = row
+                .kinds
+                .iter()
+                .map(|k| match *k {
+                    "api" => t("settings.opencode.kindApi").to_string(),
+                    "cookie" => t("settings.opencode.kindCookie").to_string(),
+                    _ if row.ambient_stale => {
+                        format!("{} · {}", t("settings.opencode.ambientName"), t("settings.opencode.needsRebind"))
+                    }
+                    _ => t("settings.opencode.ambientName").to_string(),
+                })
+                .collect::<Vec<_>>()
+                .join(" + ");
+            let reading = readings.iter().copied().find(|r| r.account_name == row.id || r.account_label == row.id);
+            // The profile's own check (`updateOpenCodeProfilesStatus`,
+            // `opencode.js:535–557`): a refused credential is "Expired".
+            if row.enabled && !row.ambient_stale && reading.is_some_and(|r| r.status == LimitStatus::Unauthorized) {
+                detail = format!("{detail} · {}", t("settings.opencode.statusExpired"));
+            }
+            let source = source_text(reading);
+            let (status_id, status, tone) = self.profile_status(id, row.enabled, reading, "");
+            let status = if status_id == "connected" && !source.is_empty() { source.into() } else { status };
+            let icon = match reading.map(|r| r.source.as_str()) {
+                Some("web") => Some(ui_icon("sources", "globe")),
+                _ => Some(ui_icon("actions", "key")),
+            };
+            let toggle: fn(&mut Map<String, Value>, &str) = |map, target| {
+                if let Some(p) = map.get_mut(target) {
+                    let on = p.get("enabled") == Some(&Value::Bool(true));
+                    p["enabled"] = json!(!on);
+                }
+            };
+            let remove: fn(&mut Map<String, Value>, &str) = |map, target| {
+                map.remove(target);
+            };
+            rows.push(Self::shell_row(
+                row.id.clone(),
+                row.id.clone(),
+                detail,
+                icon,
+                (status_id, status, tone),
+                row.enabled,
+                reading.map(|r| r.account_key.clone()).unwrap_or_default(),
+                vec![
+                    Self::pause_action(row.enabled, Self::profile_edit_action(id, row.id.clone(), toggle)),
+                    Self::remove_action(Self::profile_edit_action(id, row.id.clone(), remove)),
+                ],
+            ));
+        }
+        let open = panel.is_some_and(|p| p.add_open);
+        let editor = open.then(|| {
             let kind = self.select_value(id, "kind");
             let merge = panel.and_then(|p| p.merge_into.clone());
-            let mut form = div()
-                .flex()
-                .flex_col()
-                .gap(px(8.))
-                .child(note(t("settings.opencode.accountsNote")))
-                .child(
-                    div().flex().child(
+            let mut body: Vec<AnyElement> = vec![
+                note(t("settings.opencode.accountsNote")).into_any_element(),
+                div()
+                    .flex()
+                    .child(
                         // One button for both modes (`applyOpenCodeCredentialKind`,
                         // `opencode.js:605–614`).
                         action_button(
@@ -980,9 +975,9 @@ impl TokenMonitor {
                             }),
                         )
                         .on_click(|_, _, cx| cx.open_url("https://opencode.ai/auth")),
-                    ),
-                )
-                .child(self.editor_row(
+                    )
+                    .into_any_element(),
+                self.editor_row(
                     t("settings.opencode.credentialKind"),
                     self.panel_select(
                         id,
@@ -990,11 +985,13 @@ impl TokenMonitor {
                         vec![("api", "settings.opencode.kindApi"), ("cookie", "settings.opencode.kindCookie")],
                         cx,
                     ),
-                ))
-                .child(labeled(t("settings.opencode.profileName"), div().flex().child(self.panel_input(id, "name"))));
+                ),
+                labeled(t("settings.opencode.profileName"), div().flex().child(self.panel_input(id, "name")))
+                    .into_any_element(),
+            ];
             if kind == "cookie" {
-                form = form
-                    .child(steps(vec![
+                body.push(
+                    steps(vec![
                         format!(
                             "{} opencode.ai/console {}",
                             t("settings.opencode.step1Before"),
@@ -1007,33 +1004,44 @@ impl TokenMonitor {
                             t("settings.opencode.step3After")
                         ),
                         t("settings.opencode.step4").to_string(),
-                    ]))
-                    .child(div().flex().child(self.panel_input(id, "cookie")));
+                    ])
+                    .into_any_element(),
+                );
+                body.push(div().flex().child(self.panel_input(id, "cookie")).into_any_element());
             } else {
-                form = form
-                    .child(note(t("settings.opencode.apiHint")))
-                    .child(div().flex().child(self.panel_input(id, "apiKey")));
+                body.push(note(t("settings.opencode.apiHint")).into_any_element());
+                body.push(div().flex().child(self.panel_input(id, "apiKey")).into_any_element());
             }
-            let mut actions = div().flex().flex_wrap().gap(px(6.)).child(
+            body.extend(self.panel_message(id).map(IntoElement::into_any_element));
+            let mut submit = vec![
                 action_button("limit-opencode-save", t("settings.opencode.saveProfile"))
                     .text_color(theme::accent())
                     .on_click(
                         cx.listener(|this, _: &ClickEvent, window, cx| this.save_opencode_profile(false, window, cx)),
-                    ),
-            );
+                    )
+                    .into_any_element(),
+            ];
             if let Some(name) = merge {
-                actions = actions.child(
+                submit.push(
                     action_button("limit-opencode-merge", t_with("settings.opencode.mergeInto", &[("name", &name)]))
                         .on_click(
                             cx.listener(|this, _: &ClickEvent, window, cx| {
                                 this.save_opencode_profile(true, window, cx)
                             }),
-                        ),
+                        )
+                        .into_any_element(),
                 );
             }
-            body = body.child(form.child(actions));
-        }
-        body.children(self.panel_message(id)).into_any_element()
+            self.shell_editor(id, body, submit, Self::shell_cancel(id), cx)
+        });
+        let empty = Some(t("settings.opencode.emptyList"));
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(self.render_account_shell(id, rows, editor, Self::shell_add(id), empty, cx))
+            .children((!open).then(|| self.panel_message(id)).flatten())
+            .into_any_element()
     }
 
     /// `saveProfile(name, raw, kind, { merge })`: a second credential under
@@ -1121,10 +1129,10 @@ impl TokenMonitor {
     pub(super) fn render_thirdparty_panel(&self, cx: &mut Context<Self>) -> AnyElement {
         let id = "thirdparty";
         let panel = self.profiles_panel(id);
-        let rows: Vec<AnyElement> = panel
+        let rows: Vec<ShellRow> = panel
             .map(|p| p.rows.clone())
             .unwrap_or_default()
-            .iter()
+            .into_iter()
             .map(|row| {
                 use tm_limits::providers::thirdparty::*;
                 let detail = t(match row.detail.as_str() {
@@ -1134,60 +1142,48 @@ impl TokenMonitor {
                     _ => "settings.thirdparty.detailCustom",
                 })
                 .to_string();
-                let rid = row.id.clone();
-                let rid2 = row.id.clone();
-                let enabled = row.enabled;
-                self.profile_row(
-                    id,
-                    row,
+                let reading = self.reading_for_key(id, &row.account_key);
+                let kind = match row.detail.as_str() {
+                    NEWAPI_ACCOUNT_ADAPTER | SUB2API_ADAPTER => "Token",
+                    NEWAPI_TOKEN_ADAPTER => "Key",
+                    _ => "",
+                };
+                let word = if kind.is_empty() { "Key" } else { kind };
+                let toggle: fn(&mut Map<String, Value>, &str) = |map, target| {
+                    if let Some(p) = map.get_mut(target) {
+                        let on = p.get("enabled") != Some(&Value::Bool(false));
+                        p["enabled"] = json!(!on);
+                    }
+                };
+                let remove: fn(&mut Map<String, Value>, &str) = |map, target| {
+                    map.remove(target);
+                };
+                let replace_row = row.clone();
+                Self::shell_row(
+                    row.id.clone(),
                     row.id.clone(),
                     detail,
-                    {
-                        let reading = self.reading_for_key(id, &row.account_key);
-                        let kind = match row.detail.as_str() {
-                            NEWAPI_ACCOUNT_ADAPTER | SUB2API_ADAPTER => "Token",
-                            NEWAPI_TOKEN_ADAPTER => "Key",
-                            _ => "",
-                        };
-                        self.profile_status(id, row.enabled, reading, kind)
-                    },
-                    Some(Rc::new(move |this, cx| {
-                        let target = rid.clone();
-                        this.commit_profiles(
-                            id,
-                            move |map| {
-                                if let Some(p) = map.get_mut(&target) {
-                                    p["enabled"] = json!(!enabled);
-                                }
-                                Ok(())
-                            },
-                            cx,
-                            |_, _| {},
-                        );
-                    })),
-                    Some(Rc::new(move |this, cx| {
-                        let target = rid2.clone();
-                        this.commit_profiles(
-                            id,
-                            move |map| {
-                                map.remove(&target);
-                                Ok(())
-                            },
-                            cx,
-                            |_, _| {},
-                        );
-                    })),
-                    cx,
+                    Some(ui_icon("actions", "key")),
+                    self.profile_status(id, row.enabled, reading, kind),
+                    row.enabled,
+                    row.account_key.clone(),
+                    vec![
+                        ShellAction {
+                            key: "replace",
+                            label: t(&format!("settings.slots.replace{word}")),
+                            destructive: false,
+                            run: Rc::new(move |this, window, cx| {
+                                this.edit_thirdparty_profile(&replace_row, window, cx)
+                            }),
+                        },
+                        Self::pause_action(row.enabled, Self::profile_edit_action(id, row.id.clone(), toggle)),
+                        Self::remove_action(Self::profile_edit_action(id, row.id.clone(), remove)),
+                    ],
                 )
             })
             .collect();
         let open = panel.is_some_and(|p| p.add_open);
-        let mut body =
-            div().flex().flex_col().gap(px(8.)).child(list_frame(id, rows, Some(t("settings.thirdparty.emptyList"))));
-        body =
-            body.child(add_toggle("limit-thirdparty-add".into(), t("settings.thirdparty.addProfile"), open).on_click(
-                cx.listener(|this, _: &ClickEvent, window, cx| this.toggle_profile_add("thirdparty", window, cx)),
-            ));
+        let mut editor = None;
         if open {
             let platform = self.select_value(id, "platform");
             let mode = self.select_value(id, "mode");
@@ -1282,18 +1278,58 @@ impl TokenMonitor {
                         .child(input("currency", "settings.thirdparty.currency"));
                 }
             }
-            form = form.child(
-                div().flex().child(
-                    action_button("limit-thirdparty-save", t("settings.thirdparty.saveProfile"))
-                        .text_color(theme::accent())
-                        .on_click(
-                            cx.listener(|this, _: &ClickEvent, window, cx| this.save_thirdparty_profile(window, cx)),
-                        ),
-                ),
-            );
-            body = body.child(form);
+            let submit = action_button("limit-thirdparty-save", t("settings.thirdparty.saveProfile"))
+                .text_color(theme::accent())
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.save_thirdparty_profile(window, cx)))
+                .into_any_element();
+            let form = form.children(self.panel_message(id)).into_any_element();
+            editor = Some(self.shell_editor(id, vec![form], vec![submit], Self::shell_cancel(id), cx));
         }
-        body.children(self.panel_message(id)).into_any_element()
+        let empty = Some(t("settings.thirdparty.emptyList"));
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(self.render_account_shell(id, rows, editor, Self::shell_add(id), empty, cx))
+            .children((!open).then(|| self.panel_message(id)).flatten())
+            .into_any_element()
+    }
+
+    /// `edit(account)` (`thirdparty.js:220–238`): the form filled with the
+    /// profile's non-secret fields under its fixed name; secrets are pasted
+    /// again.
+    fn edit_thirdparty_profile(&mut self, row: &ProfileRow, window: &mut Window, cx: &mut Context<Self>) {
+        use tm_limits::providers::thirdparty::*;
+        let id = "thirdparty";
+        if !self.profiles_panel(id).is_some_and(|p| p.add_open) {
+            self.toggle_profile_add(id, window, cx);
+        }
+        self.clear_inputs(id, window, cx);
+        let (platform, mode) = match row.detail.as_str() {
+            NEWAPI_TOKEN_ADAPTER => ("newapi", "token"),
+            NEWAPI_ACCOUNT_ADAPTER => ("newapi", "account"),
+            SUB2API_ADAPTER => ("sub2api", "account"),
+            _ => ("custom", "account"),
+        };
+        let mut fields = row.fields.clone();
+        fields.insert("name".into(), row.id.clone());
+        let inputs: Vec<(&'static str, Entity<InputState>)> = self
+            .profiles_panel(id)
+            .map(|p| p.inputs.iter().map(|(k, v)| (*k, v.clone())).collect())
+            .unwrap_or_default();
+        for (key, input) in inputs {
+            if let Some(value) = fields.get(key) {
+                input.update(cx, |s, cx| s.set_value(value.clone(), window, cx));
+            }
+        }
+        let panel = self.profiles_panel_mut(id);
+        panel.selects.insert("platform", platform.into());
+        panel.selects.insert("mode", mode.into());
+        if let Some(auth) = row.fields.get("authMode") {
+            panel.selects.insert("authMode", auth.clone());
+        }
+        panel.replacing = Some(row.id.clone());
+        cx.notify();
     }
 
     /// `thirdparty.saveProfile` (`electron/providers/thirdparty/accountService.js:107–198`):
@@ -1303,7 +1339,10 @@ impl TokenMonitor {
     fn save_thirdparty_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         use tm_limits::providers::thirdparty::*;
         let id = "thirdparty";
-        let name = self.profile_input(id, "name", cx);
+        let name = self
+            .profiles_panel(id)
+            .and_then(|p| p.replacing.clone())
+            .unwrap_or_else(|| self.profile_input(id, "name", cx));
         let adapter = Self::thirdparty_adapter(&self.select_value(id, "platform"), &self.select_value(id, "mode"));
         let v = |key: &str| self.profile_input(id, key, cx);
         let custom = adapter == CUSTOM_BALANCE_ADAPTER;
@@ -1499,114 +1538,114 @@ impl TokenMonitor {
 
     pub(super) fn render_mimo_panel(&self, cx: &mut Context<Self>) -> AnyElement {
         let id = "mimo";
-        let presentation = self.limits.prefs.account_presentation.get(id).cloned().unwrap_or_default();
-        let rows: Vec<AnyElement> = self
+        let rows: Vec<ShellRow> = self
             .mimo_rows()
             .iter()
             .enumerate()
             .map(|(index, (account, removable))| {
-                let row = ProfileRow {
-                    id: s(account, "id"),
-                    enabled: account.get("enabled") != Some(&Value::Bool(false)),
-                    account_key: s(account, "accountKey"),
-                    ..Default::default()
-                };
-                let key = tm_core::limits::scope::account_selection_key(id, &row.account_key, "");
-                // `mimoSettingsAccountTitle` (`mimo.js:29–34`), under a chosen name.
+                let row_id = s(account, "id");
+                let enabled = account.get("enabled") != Some(&Value::Bool(false));
+                let account_key = s(account, "accountKey");
+                // `mimoSettingsAccountTitle` (`mimo.js:29–34`).
                 let email = s(account, "accountEmail");
-                let name = presentation
-                    .labels
-                    .get(&key)
-                    .cloned()
-                    .filter(|l| !l.is_empty())
-                    .or_else(|| Some(s(account, "label")).filter(|l| !l.is_empty()))
-                    .unwrap_or_else(|| {
-                        if !removable {
-                            t("settings.mimo.desktopAccount").to_string()
-                        } else if !email.is_empty() {
-                            if self.limits.prefs.mask_emails {
-                                crate::views::limits::present::mask_email_address(&email)
-                            } else {
-                                email.clone()
-                            }
-                        } else {
-                            format!("Account {}", index + 1)
-                        }
-                    });
-                let source =
-                    t(if *removable { "settings.limits.sources.web" } else { "settings.limits.sources.desktop" });
-                let reading = self.mimo_reading(&row.account_key);
+                let label = s(account, "label");
+                let name = if !label.is_empty() {
+                    label
+                } else if !removable {
+                    t("settings.mimo.desktopAccount").to_string()
+                } else if !email.is_empty() {
+                    if self.limits.prefs.mask_emails {
+                        crate::views::limits::present::mask_email_address(&email)
+                    } else {
+                        email.clone()
+                    }
+                } else {
+                    format!("Account {}", index + 1)
+                };
+                let (source, icon) = if *removable {
+                    ("settings.limits.sources.web", ui_icon("sources", "globe"))
+                } else {
+                    ("settings.limits.sources.desktop", ui_icon("sources", "monitor"))
+                };
+                let reading = self.mimo_reading(&account_key);
                 let kind = if reading.is_some_and(|r| r.source == "api") { "Key" } else { "" };
-                let status = self.profile_status(id, row.enabled, reading, kind);
-                let (rid, rid2, enabled) = (row.id.clone(), row.id.clone(), row.enabled);
-                self.profile_row(
-                    id,
-                    &row,
-                    name,
-                    source.to_string(),
-                    status,
-                    removable.then(|| -> RowAction {
-                        Rc::new(move |this, cx| {
+                let (status_id, status, tone) = self.profile_status(id, enabled, reading, kind);
+                // `sourceLabel`: a connected row names where it reads from.
+                let status = if status_id == "connected" { t(source) } else { status };
+                let mut actions = Vec::new();
+                if *removable {
+                    let (rid, rid2) = (row_id.clone(), row_id.clone());
+                    actions.push(Self::pause_action(
+                        enabled,
+                        Rc::new(move |this, _, cx| {
                             let mut accounts = this.mimo_accounts();
                             for a in accounts.iter_mut().filter(|a| a["id"].as_str() == Some(rid.as_str())) {
                                 a["enabled"] = json!(!enabled);
                             }
                             this.set_mimo_accounts(accounts, cx);
-                        })
-                    }),
-                    removable
-                        .then(|| -> RowAction { Rc::new(move |this, cx| this.remove_mimo_account(rid2.clone(), cx)) }),
-                    cx,
+                        }),
+                    ));
+                    actions.push(Self::remove_action(Rc::new(move |this, _, cx| {
+                        this.remove_mimo_account(rid2.clone(), cx)
+                    })));
+                }
+                Self::shell_row(
+                    row_id,
+                    name,
+                    String::new(),
+                    Some(icon),
+                    (status_id, status, tone),
+                    enabled,
+                    account_key,
+                    actions,
                 )
             })
             .collect();
         let panel = self.profiles_panel(id);
         let open = panel.is_some_and(|p| p.add_open);
         let busy = panel.is_some_and(|p| p.busy);
-        let mut body =
-            div().flex().flex_col().gap(px(8.)).child(list_frame(id, rows, Some(t("settings.mimo.emptyList"))));
-        body = body.child(
-            add_toggle("limit-mimo-add".into(), t("settings.mimo.addAccount"), open)
-                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.toggle_profile_add("mimo", window, cx))),
-        );
-        if open {
-            body = body.child(
+        let editor = open.then(|| {
+            let body: Vec<AnyElement> = vec![
                 div()
                     .flex()
-                    .flex_col()
-                    .gap(px(8.))
                     .child(
-                        div().flex().child(
-                            action_button("limit-mimo-open", t("settings.mimo.openConsole"))
-                                .on_click(|_, _, cx| cx.open_url(tm_limits::providers::mimo::MIMO_CONSOLE_URL)),
-                        ),
+                        action_button("limit-mimo-open", t("settings.mimo.openConsole"))
+                            .on_click(|_, _, cx| cx.open_url(tm_limits::providers::mimo::MIMO_CONSOLE_URL)),
                     )
-                    .child(steps(vec![
-                        t("settings.mimo.step1").to_string(),
-                        t("settings.mimo.step2").to_string(),
-                        format!("{} balance{}", t("settings.mimo.step3Before"), t("settings.mimo.step3After")),
-                        t("settings.mimo.step4").to_string(),
-                    ]))
-                    .child(div().flex().child(self.panel_input(id, "cookie")))
-                    .child(
-                        div().flex().child(
-                            // "Checking account…" while the probe runs (`mimo.js:107–118`).
-                            action_button(
-                                "limit-mimo-save",
-                                t(if busy { "settings.mimo.checking" } else { "settings.mimo.saveAccount" }),
-                            )
-                            .text_color(theme::accent())
-                            .when(busy, |el| el.opacity(0.6))
-                            .when(!busy, |el| {
-                                el.on_click(
-                                    cx.listener(|this, _: &ClickEvent, window, cx| this.save_mimo_account(window, cx)),
-                                )
-                            }),
-                        ),
-                    ),
-            );
-        }
-        body.children(self.panel_message(id)).into_any_element()
+                    .into_any_element(),
+                steps(vec![
+                    t("settings.mimo.step1").to_string(),
+                    t("settings.mimo.step2").to_string(),
+                    format!("{} balance{}", t("settings.mimo.step3Before"), t("settings.mimo.step3After")),
+                    t("settings.mimo.step4").to_string(),
+                ])
+                .into_any_element(),
+                div().flex().child(self.panel_input(id, "cookie")).into_any_element(),
+            ]
+            .into_iter()
+            .chain(self.panel_message(id).map(IntoElement::into_any_element))
+            .collect();
+            // "Checking account…" while the probe runs (`mimo.js:107–118`).
+            let submit = action_button(
+                "limit-mimo-save",
+                t(if busy { "settings.mimo.checking" } else { "settings.mimo.saveAccount" }),
+            )
+            .text_color(theme::accent())
+            .when(busy, |el| el.opacity(0.6))
+            .when(!busy, |el| {
+                el.on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.save_mimo_account(window, cx)))
+            })
+            .into_any_element();
+            self.shell_editor(id, body, vec![submit], Self::shell_cancel(id), cx)
+        });
+        let empty = Some(t("settings.mimo.emptyList"));
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(self.render_account_shell(id, rows, editor, Self::shell_add(id), empty, cx))
+            .children((!open).then(|| self.panel_message(id)).flatten())
+            .into_any_element()
     }
 
     /// `mimo.addAccount` (`electron/providers/mimo/accountService.js:103–145`):

@@ -164,15 +164,45 @@ pub(crate) fn public_slots(decl: &AccountDeclaration, records: &[Value]) -> Vec<
     normalize_account_slots(decl, Some(&Value::Array(records.to_vec())))
         .into_iter()
         .map(|slot| {
-            let fingerprint = account_values_fingerprint(&slot.values);
+            // An owner slot (Claude Web) keeps its facts in `owner.metadata`
+            // and has no form values to fingerprint (`fingerprint: id`).
+            let meta = |k: &str| {
+                slot.owner
+                    .as_ref()
+                    .and_then(|o| o.pointer(&format!("/metadata/{k}")))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string()
+            };
+            let fingerprint = if slot.owner.is_some() {
+                tm_core::limits::util::hash_key(&[decl.id, "owner-slot", &slot.id])
+            } else {
+                account_values_fingerprint(&slot.values)
+            };
+            let mut form_values: BTreeMap<String, String> =
+                slot.values.into_iter().filter(|(k, _)| !secret.contains(&k.as_str())).collect();
+            let mut account_name = slot.account_name;
+            if slot.owner.is_some() {
+                if decl.id == "claude" {
+                    form_values.insert("claudeWebOrganizationId".into(), meta("organizationId"));
+                }
+                if account_name.is_empty() {
+                    account_name = ["accountEmail", "accountName", "accountLabel"]
+                        .into_iter()
+                        .map(meta)
+                        .find(|v| !v.is_empty())
+                        .unwrap_or_default();
+                }
+            }
             PublicSlot {
                 id: slot.id,
                 label: slot.local_label.unwrap_or(slot.label),
                 enabled: slot.enabled,
                 account_key: slot.account_key,
                 account_key_aliases: slot.account_key_aliases,
-                account_name: slot.account_name,
-                form_values: slot.values.into_iter().filter(|(k, _)| !secret.contains(&k.as_str())).collect(),
+                account_name,
+                form_values,
                 fingerprint: fingerprint.chars().skip(7).take(12).collect(),
                 ..Default::default()
             }
@@ -189,6 +219,11 @@ pub(crate) fn redacted_records(decl: &AccountDeclaration, records: &[Value]) -> 
             .iter()
             .cloned()
             .map(|mut record| {
+                if let Some(owner) = record.get_mut("owner").and_then(Value::as_object_mut)
+                    && owner.get("credential").is_some_and(|c| !c.is_null())
+                {
+                    owner.insert("credential".into(), Value::String("•".into()));
+                }
                 if let Some(values) = record.get_mut("values").and_then(Value::as_object_mut) {
                     for key in &secret {
                         if values.contains_key(*key) {
@@ -501,6 +536,160 @@ pub(crate) fn edit_slot(records: &mut [Value], id: &str, edit: impl FnOnce(&mut 
     true
 }
 
+/// What a Claude Web check proved about a session (the Web row's identity).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct ClaudeIdentity {
+    pub account_key: String,
+    pub account_email: String,
+    pub account_name: String,
+    pub account_label: String,
+}
+
+/// The owner record of a saved Claude Web account: its stored cookie.
+pub(crate) fn claude_slot_cookie(records: &[Value], id: &str) -> Option<String> {
+    records
+        .iter()
+        .find(|r| r.get("id").and_then(Value::as_str) == Some(id))
+        .and_then(|r| r.pointer("/owner/credential"))
+        .and_then(|c| match c {
+            Value::String(s) => Some(s.clone()),
+            Value::Object(_) => c.get("cookie").and_then(Value::as_str).map(str::to_string),
+            _ => None,
+        })
+        .filter(|c| !c.is_empty())
+}
+
+/// `upsertClaudeManagedAccount` (`shared/providers/claude/webAccounts.js:24–41`)
+/// committed as an owner slot (`ownerSlotPersistence.commit`,
+/// `electron/limits/ownerSlotPersistence.js:40–57`): the account being
+/// replaced, else the saved one with this cookie and organization, else the
+/// one with this identity, else a new slot; any other slot with the same
+/// identity is dropped. Slot shape: `values: {}`, `owner: { metadata,
+/// credential }` (the cookie).
+pub(crate) fn upsert_claude_slot(
+    mut records: Vec<Value>,
+    cookie: &str,
+    organization_id: &str,
+    identity: &ClaudeIdentity,
+    replacing: Option<&str>,
+    label: &str,
+) -> Result<(Vec<Value>, String), SaveRefusal> {
+    let id_of = |r: &Value| r.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+    let meta =
+        |r: &Value, k: &str| r.pointer(&format!("/owner/metadata/{k}")).and_then(Value::as_str).map(str::to_string);
+    if let Some(id) = replacing
+        && !records.iter().any(|r| id_of(r) == id)
+    {
+        return Err(SaveRefusal::NotFound);
+    }
+    let same_cookie = records
+        .iter()
+        .find(|r| {
+            meta(r, "organizationId").unwrap_or_default() == organization_id
+                && claude_slot_cookie(std::slice::from_ref(r), &id_of(r)).as_deref() == Some(cookie)
+        })
+        .map(id_of);
+    let target = replacing.map(str::to_string).or(same_cookie);
+    let previous = target
+        .as_ref()
+        .and_then(|id| records.iter().find(|r| &id_of(r) == id))
+        .or_else(|| {
+            (!identity.account_key.is_empty())
+                .then(|| records.iter().find(|r| meta(r, "accountKey").as_deref() == Some(&identity.account_key)))
+                .flatten()
+        })
+        .cloned();
+    if previous.is_none() && records.len() >= MAX_ACCOUNT_SLOTS {
+        return Err(SaveRefusal::SlotLimit);
+    }
+    let now = now_iso();
+    let id = previous.as_ref().map(id_of).unwrap_or_else(random_id);
+    let mut metadata = json!({
+        "id": id,
+        "organizationId": organization_id,
+        "accountKey": identity.account_key,
+        "accountEmail": identity.account_email,
+        "accountName": identity.account_name,
+        "accountLabel": identity.account_label,
+        "enabled": true,
+        "addedAt": previous.as_ref().and_then(|p| meta(p, "addedAt")).unwrap_or_else(|| now.clone()),
+        "updatedAt": now,
+    });
+    // The same organization keeps what the earlier check learned when this
+    // one could not identify the session.
+    if let Some(previous) = &previous
+        && meta(previous, "organizationId").unwrap_or_default() == organization_id
+        && (identity.account_key.is_empty()
+            || meta(previous, "accountKey").as_deref() == Some(identity.account_key.as_str()))
+    {
+        for key in ["accountKey", "accountEmail", "accountName", "accountLabel"] {
+            if metadata[key].as_str().is_none_or(str::is_empty) {
+                metadata[key] = json!(meta(previous, key).unwrap_or_default());
+            }
+        }
+    }
+    let account_key = metadata["accountKey"].as_str().unwrap_or("").to_string();
+    let mut record = previous.clone().unwrap_or_else(|| {
+        json!({
+            "id": id,
+            "label": tm_core::limits::model::normalize_account_label(label),
+            "createdAt": now,
+            "accountKeyAliases": [],
+        })
+    });
+    record["id"] = json!(id);
+    record["enabled"] = json!(true);
+    record["values"] = json!({});
+    record["accountKey"] = json!(account_key);
+    record["serverIdentity"] = json!(!account_key.is_empty());
+    record["updatedAt"] = json!(now);
+    record["owner"] = json!({ "metadata": metadata, "credential": cookie });
+    match records.iter_mut().find(|r| id_of(r) == id) {
+        Some(slot) => *slot = record,
+        None => records.push(record),
+    }
+    if !account_key.is_empty() {
+        records.retain(|r| id_of(r) == id || meta(r, "accountKey").as_deref() != Some(account_key.as_str()));
+    }
+    Ok((records, id))
+}
+
+/// `migrateOwnerSlots` for Claude (`electron/limits/accountSlotMigration.js:242–308`):
+/// a Web cookie saved before multiple accounts becomes the owner slot
+/// `legacy-web-cookie` (with the organization chosen for it), and the
+/// fixed-lane copy is removed once the slot is written.
+pub(crate) fn migrate_claude_legacy(store: &CredentialStore, organization_id: &str) -> anyhow::Result<bool> {
+    let Some(path) = super::credential_path("claude", "claudeWebCookie") else { return Ok(false) };
+    let Some(cookie) = store.read(&path)?.map(|s| s.expose().to_string()).filter(|c| !c.trim().is_empty()) else {
+        return Ok(false);
+    };
+    let mut records = read_slots(store, "claude");
+    if !records.iter().any(|r| r.get("id").and_then(Value::as_str) == Some("legacy-web-cookie")) {
+        if records.len() >= MAX_ACCOUNT_SLOTS {
+            return Ok(false);
+        }
+        let now = now_iso();
+        records.push(json!({
+            "id": "legacy-web-cookie",
+            "label": "",
+            "enabled": true,
+            "values": {},
+            "accountKey": "",
+            "accountKeyAliases": [],
+            "serverIdentity": false,
+            "createdAt": now,
+            "updatedAt": now,
+            "owner": {
+                "metadata": { "id": "legacy-web-cookie", "organizationId": organization_id, "enabled": true },
+                "credential": cookie,
+            },
+        }));
+        write_slots(store, "claude", records)?;
+    }
+    store.remove(&path)?;
+    Ok(true)
+}
+
 /// `onAccountSlotResolved`: write a slot's resolved identity back to its
 /// record while the record still holds the values that were probed.
 pub(crate) fn slot_resolved_hook(registry: std::sync::Arc<Registry>) -> tm_limits::provider::SlotResolvedHook {
@@ -738,6 +927,45 @@ mod tests {
         let mut records = records;
         assert!(edit_slot(&mut records, &id, |r| r["enabled"] = json!(false)));
         assert!(!public_slots(&decl, &records)[0].enabled);
+    }
+
+    #[::core::prelude::v1::test]
+    fn claude_web_accounts_are_owner_slots() {
+        let decl = tm_limits::Registry::builtin().get("claude").unwrap().declaration().clone();
+        let alice = ClaudeIdentity {
+            account_key: "k-alice".into(),
+            account_email: "alice@example.com".into(),
+            ..Default::default()
+        };
+        let (records, a) = upsert_claude_slot(Vec::new(), "sessionKey=a", "org-1", &alice, None, "").unwrap();
+        let bob = ClaudeIdentity { account_key: "k-bob".into(), ..Default::default() };
+        let (records, b) = upsert_claude_slot(records, "sessionKey=b", "org-2", &bob, None, "").unwrap();
+        assert_eq!(records.len(), 2);
+        assert_ne!(a, b);
+        assert_eq!(claude_slot_cookie(&records, &b).as_deref(), Some("sessionKey=b"));
+        assert_eq!(records[1]["values"], json!({}));
+        // The same session and organization updates its slot; so does the
+        // same identity under a new cookie.
+        let (records, again) = upsert_claude_slot(records, "sessionKey=a", "org-1", &alice, None, "").unwrap();
+        assert_eq!((records.len(), again.as_str()), (2, a.as_str()));
+        let (records, renewed) = upsert_claude_slot(records, "sessionKey=a2", "org-1", &alice, None, "").unwrap();
+        assert_eq!((records.len(), renewed.as_str()), (2, a.as_str()));
+        assert_eq!(claude_slot_cookie(&records, &a).as_deref(), Some("sessionKey=a2"));
+        assert_eq!(upsert_claude_slot(records.clone(), "x", "", &bob, Some("gone"), ""), Err(SaveRefusal::NotFound));
+        let public = public_slots(&decl, &records);
+        assert_eq!(public.len(), 2);
+        assert_eq!(public[0].account_name, "alice@example.com");
+        assert_eq!(public[0].form_values["claudeWebOrganizationId"], "org-1");
+        assert_ne!(public[0].fingerprint, public[1].fingerprint);
+        let redacted = redacted_records(&decl, &records);
+        assert_eq!(redacted[0]["owner"]["credential"], "•");
+        // The runtime reads them as merged owner accounts.
+        let mut settings = Map::new();
+        settings.insert("claudeAccountSlots".into(), Value::Array(records));
+        let accounts = tm_limits::account_slots::merged_owner_accounts(&settings, "claude", &[]);
+        assert_eq!(accounts.len(), 2);
+        assert_eq!(accounts[1]["credentials"], "sessionKey=b");
+        assert_eq!(accounts[1]["organizationId"], "org-2");
     }
 
     #[::core::prelude::v1::test]

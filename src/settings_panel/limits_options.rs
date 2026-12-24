@@ -287,7 +287,13 @@ impl TokenMonitor {
         }
         let presence = &self.settings_panel.limits.presence;
         let rows = settings.into_iter().enumerate().map(|(index, setting)| {
-            let available = setting.requires.is_none_or(|key| presence.get(key).copied().unwrap_or(false));
+            let available = setting.requires.is_none_or(|key| {
+                if key == "claudeWebCookie" {
+                    self.claude_web_configured()
+                } else {
+                    presence.get(key).copied().unwrap_or(false)
+                }
+            });
             let stored = if setting.rs_opt_in {
                 self.settings.limits_provider_settings.get(setting.key).and_then(Value::as_bool).unwrap_or(false)
             } else {
