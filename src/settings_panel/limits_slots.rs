@@ -73,6 +73,8 @@ pub(crate) struct Editor {
     /// `form.credentialChoice`: the chosen credential field.
     choice: Option<String>,
     verdict: Option<SharedString>,
+    /// The replacement proved another account: offer `addDifferent`.
+    different: bool,
 }
 
 /// One provider's saved-accounts panel.
@@ -80,6 +82,8 @@ pub(crate) struct Editor {
 pub(crate) struct SlotPanel {
     pub(crate) loaded: bool,
     pub(crate) slots: Vec<PublicSlot>,
+    /// Accounts discovered in local logins with their remembered controls.
+    pub(crate) ambient: Vec<store::PublicAmbient>,
     editor: Option<Editor>,
     renaming: Option<(String, Entity<InputState>)>,
     menu: Option<String>,
@@ -232,6 +236,34 @@ fn credential_word(form: &Value) -> &'static str {
     }
 }
 
+/// A discovered account shown as an account row (`source: 'discovered'`).
+fn ambient_slot(account: &store::PublicAmbient) -> PublicSlot {
+    let name =
+        [&account.account_email, &account.account_name].into_iter().find(|v| !v.is_empty()).cloned().unwrap_or_else(
+            || {
+                if account.source_name.is_empty() {
+                    String::new()
+                } else {
+                    t_with("settings.slots.discoveredName", &[("source", &account.source_name)]).to_string()
+                }
+            },
+        );
+    PublicSlot {
+        id: account.id.clone(),
+        label: account.label.clone(),
+        enabled: account.enabled,
+        account_key: account.account_key.clone(),
+        account_key_aliases: account.account_key_aliases.clone(),
+        account_name: name,
+        form_values: BTreeMap::new(),
+        fingerprint: account.fingerprint.chars().skip(7).take(12).collect(),
+    }
+}
+
+fn is_discovered(id: &str) -> bool {
+    id.starts_with("discovered-")
+}
+
 /// The key a slot's readings carry: its resolved key, else the provisional
 /// `hashKey(id, 'account-slot', 'slot:<id>')`.
 fn slot_key(provider: &str, slot: &PublicSlot) -> String {
@@ -378,6 +410,64 @@ impl TokenMonitor {
             .then(|| status_pill(t("settings.limits.connection.autoDetect")).into_any_element())
     }
 
+    /// Saved and discovered account rows of a provider.
+    fn panel_rows(&self, id: &str) -> Vec<PublicSlot> {
+        self.settings_panel
+            .limits
+            .panels
+            .slots
+            .get(id)
+            .map(|p| p.slots.iter().cloned().chain(p.ambient.iter().map(ambient_slot)).collect())
+            .unwrap_or_default()
+    }
+
+    /// `mutate(provider, 'discovered-…', 'rename' | 'enabled')`: the
+    /// remembered controls of a discovered account, in the store.
+    fn commit_ambient(
+        &mut self,
+        id: &'static str,
+        account_id: &str,
+        label: Option<String>,
+        enabled: Option<bool>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(panel) = self.settings_panel.limits.panels.slots.get_mut(id) else { return };
+        let Some(account) = panel.ambient.iter_mut().find(|a| a.id == account_id) else { return };
+        let snapshot = account.clone();
+        if let Some(label) = &label {
+            account.label = label.clone();
+        }
+        if let Some(enabled) = enabled {
+            account.enabled = enabled;
+        }
+        panel.busy = true;
+        cx.spawn(async move |this, cx| {
+            let saved = cx
+                .background_executor()
+                .spawn(async move {
+                    let store = crate::views::limits::credential_store()?;
+                    let mut map = store::read_ambient(store, id);
+                    store::edit_ambient(&mut map, &snapshot, label.as_deref(), enabled);
+                    store::write_ambient(store, id, map).ok()
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                let panel = this.settings_panel.limits.panels.slots.entry(id).or_default();
+                panel.busy = false;
+                if saved.is_none() {
+                    panel.message = Some(t("settings.slots.failed"));
+                } else {
+                    this.reconfigure_limits();
+                    if enabled.is_some() {
+                        this.refresh_limit_provider(id, "settings-change");
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     /// The reading that answers for a saved account.
     fn slot_reading(&self, id: &str, slot: &PublicSlot) -> Option<&LimitProvider> {
         let key = slot_key(id, slot);
@@ -399,12 +489,23 @@ impl TokenMonitor {
                     let store = crate::views::limits::credential_store()?;
                     let migrated = store::migrate_fixed_lane(store, &decl).unwrap_or(false);
                     let records = store::read_slots(store, decl.id);
-                    Some((store::public_slots(&decl, &records), store::redacted_records(&decl, &records), migrated))
+                    let ambient_map = store::read_ambient(store, decl.id);
+                    let ambient = limits_registry()
+                        .get(decl.id)
+                        .map(|p| store::discover_ambient(p, &ambient_map, &records))
+                        .unwrap_or_default();
+                    Some((
+                        store::public_slots(&decl, &records),
+                        store::redacted_records(&decl, &records),
+                        migrated,
+                        ambient,
+                    ))
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                let Some((slots, redacted, migrated)) = loaded else { return };
+                let Some((slots, redacted, migrated, ambient)) = loaded else { return };
                 this.apply_slots(id, slots, redacted);
+                this.settings_panel.limits.panels.slots.entry(id).or_default().ambient = ambient;
                 if migrated {
                     this.settings_panel.limits.presence.retain(|key, _| !key.starts_with(id));
                     this.refresh_limit_provider(id, "settings-change");
@@ -430,9 +531,11 @@ impl TokenMonitor {
         &mut self,
         id: &'static str,
         refresh: bool,
-        edit: impl FnOnce(&AccountDeclaration, Vec<Value>) -> Result<Vec<Value>, SaveRefusal> + Send + 'static,
+        edit: impl FnOnce(&AccountDeclaration, Vec<Value>) -> Result<(Vec<Value>, Option<String>), SaveRefusal>
+        + Send
+        + 'static,
         cx: &mut Context<Self>,
-        done: impl FnOnce(&mut TokenMonitor, Result<(), SaveRefusal>, &mut Context<TokenMonitor>) + 'static,
+        done: impl FnOnce(&mut TokenMonitor, Result<Option<String>, SaveRefusal>, &mut Context<TokenMonitor>) + 'static,
     ) {
         let Some(decl) = limits_registry().get(id).map(|p| p.declaration().clone()) else { return };
         self.settings_panel.limits.panels.slots.entry(id).or_default().busy = true;
@@ -442,11 +545,12 @@ impl TokenMonitor {
                 .spawn(async move {
                     let store = crate::views::limits::credential_store().ok_or(None)?;
                     let records = store::read_slots(store, decl.id);
-                    let next = edit(&decl, records).map_err(Some)?;
+                    let (next, status) = edit(&decl, records).map_err(Some)?;
                     store::write_slots(store, decl.id, next.clone()).map_err(|_| None)?;
                     Ok::<_, Option<SaveRefusal>>((
                         store::public_slots(&decl, &next),
                         store::redacted_records(&decl, &next),
+                        status,
                     ))
                 })
                 .await;
@@ -454,14 +558,14 @@ impl TokenMonitor {
                 let panel = this.settings_panel.limits.panels.slots.entry(id).or_default();
                 panel.busy = false;
                 match result {
-                    Ok((slots, redacted)) => {
+                    Ok((slots, redacted, status)) => {
                         panel.message = None;
                         this.apply_slots(id, slots, redacted);
                         this.reconfigure_limits();
                         if refresh {
                             this.refresh_limit_provider(id, "settings-change");
                         }
-                        done(this, Ok(()), cx);
+                        done(this, Ok(status), cx);
                     }
                     Err(Some(refusal)) => done(this, Err(refusal), cx),
                     Err(None) => {
@@ -506,10 +610,15 @@ impl TokenMonitor {
                 list.push(self.render_slot_editor(id, form, &label, cx));
             }
         }
-        // Accounts this device reads from local logins (`discovered` /
-        // environment rows), not owned by a saved account.
+        let ambient: Vec<PublicSlot> = panel.map(|p| p.ambient.iter().map(ambient_slot).collect()).unwrap_or_default();
+        for slot in &ambient {
+            list.push(self.render_slot_row(id, form, slot, 0, 0, &presentation, provider_enabled, cx));
+        }
+        // Accounts this device reads from local logins (environment rows),
+        // not owned by a saved or discovered account.
         let represented: Vec<String> = slots
             .iter()
+            .chain(ambient.iter())
             .flat_map(|s| {
                 let mut keys = vec![slot_key(id, s)];
                 keys.extend(self.slot_reading(id, s).map(|r| r.account_key.clone()));
@@ -627,7 +736,8 @@ impl TokenMonitor {
                 None => (t("settings.slots.unavailable"), theme::muted()),
             }
         };
-        let invalid = reading.is_some_and(|r| r.status == LimitStatus::Unauthorized) && slot.enabled;
+        let invalid =
+            reading.is_some_and(|r| r.status == LimitStatus::Unauthorized) && slot.enabled && !is_discovered(&slot.id);
         let renaming =
             panel.and_then(|p| p.renaming.as_ref()).filter(|(sid, _)| *sid == slot.id).map(|(_, i)| i.clone());
         let slot_id = slot.id.clone();
@@ -775,6 +885,7 @@ impl TokenMonitor {
         let sid = slot.id.clone();
         let (s1, s2, s3, s4, s5, s6) = (sid.clone(), sid.clone(), sid.clone(), sid.clone(), sid.clone(), sid.clone());
         let enabled = slot.enabled;
+        let discovered = is_discovered(&slot.id);
         deferred(
             anchored().snap_to_window_with_margin(px(8.)).child(
                 div()
@@ -804,23 +915,29 @@ impl TokenMonitor {
                             this.start_slot_rename(id, &s1, window, cx);
                         },
                     )))
-                    .child(item("replace", t(&format!("settings.slots.replace{word}")), false).on_click(cx.listener(
-                        move |this, _: &ClickEvent, window, cx| {
-                            this.close_slot_menu(id);
-                            this.open_slot_editor(id, Some(s2.clone()), window, cx);
-                        },
-                    )))
+                    .when(!discovered, |el| {
+                        el.child(item("replace", t(&format!("settings.slots.replace{word}")), false).on_click(
+                            cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                this.close_slot_menu(id);
+                                this.open_slot_editor(id, Some(s2.clone()), window, cx);
+                            }),
+                        ))
+                    })
                     .child(
                         item("pause", t(if enabled { "settings.slots.pause" } else { "settings.slots.resume" }), false)
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                 this.close_slot_menu(id);
                                 let target = s3.clone();
+                                if is_discovered(&target) {
+                                    this.commit_ambient(id, &target, None, Some(!enabled), cx);
+                                    return;
+                                }
                                 this.commit_slots(
                                     id,
                                     true,
                                     move |_, mut records| {
                                         store::edit_slot(&mut records, &target, |r| r["enabled"] = json!(!enabled));
-                                        Ok(records)
+                                        Ok((records, None))
                                     },
                                     cx,
                                     |_, _, _| {},
@@ -844,41 +961,44 @@ impl TokenMonitor {
                             },
                         )))
                     })
-                    .child(separator())
-                    .child(
-                        item(
-                            "remove",
-                            t(if confirming { "settings.slots.confirmRemove" } else { "settings.slots.remove" }),
-                            true,
-                        )
-                        .when(confirming, |el| {
-                            el.bg({
-                                let mut c = theme::red();
-                                c.a = 0.12;
-                                c
-                            })
-                        })
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            let panel = this.settings_panel.limits.panels.slots.entry(id).or_default();
-                            if panel.confirm_remove.as_ref() != Some(&s6) {
-                                panel.confirm_remove = Some(s6.clone());
-                                cx.notify();
-                                return;
-                            }
-                            this.close_slot_menu(id);
-                            let target = s6.clone();
-                            this.commit_slots(
-                                id,
+                    .when(!discovered, |el| el.child(separator()))
+                    .when(!discovered, |el| {
+                        el.child(
+                            item(
+                                "remove",
+                                t(if confirming { "settings.slots.confirmRemove" } else { "settings.slots.remove" }),
                                 true,
-                                move |_, mut records| {
-                                    records.retain(|r| r.get("id").and_then(Value::as_str) != Some(target.as_str()));
-                                    Ok(records)
-                                },
-                                cx,
-                                |_, _, _| {},
-                            );
-                        })),
-                    ),
+                            )
+                            .when(confirming, |el| {
+                                el.bg({
+                                    let mut c = theme::red();
+                                    c.a = 0.12;
+                                    c
+                                })
+                            })
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                let panel = this.settings_panel.limits.panels.slots.entry(id).or_default();
+                                if panel.confirm_remove.as_ref() != Some(&s6) {
+                                    panel.confirm_remove = Some(s6.clone());
+                                    cx.notify();
+                                    return;
+                                }
+                                this.close_slot_menu(id);
+                                let target = s6.clone();
+                                this.commit_slots(
+                                    id,
+                                    true,
+                                    move |_, mut records| {
+                                        records
+                                            .retain(|r| r.get("id").and_then(Value::as_str) != Some(target.as_str()));
+                                        Ok((records, None))
+                                    },
+                                    cx,
+                                    |_, _, _| {},
+                                );
+                            })),
+                        )
+                    }),
             ),
         )
         .with_priority(2)
@@ -923,7 +1043,7 @@ impl TokenMonitor {
                         .and_then(|i| ids.iter().position(|x| x == i))
                         .unwrap_or(usize::MAX)
                 });
-                Ok(sorted)
+                Ok((sorted, None))
             },
             cx,
             |_, _, _| {},
@@ -932,15 +1052,7 @@ impl TokenMonitor {
 
     /// Inline rename (`editLabel`): Enter saves, Escape cancels.
     fn start_slot_rename(&mut self, id: &'static str, slot_id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(slot) = self
-            .settings_panel
-            .limits
-            .panels
-            .slots
-            .get(id)
-            .and_then(|p| p.slots.iter().find(|s| s.id == slot_id))
-            .cloned()
-        else {
+        let Some(slot) = self.panel_rows(id).into_iter().find(|s| s.id == slot_id) else {
             return;
         };
         let key = tm_core::limits::scope::account_selection_key(id, &slot_key(id, &slot), "");
@@ -983,7 +1095,7 @@ impl TokenMonitor {
             cx.notify();
             return;
         };
-        let Some(slot) = panel.slots.iter().find(|s| s.id == slot_id).cloned() else { return };
+        let Some(slot) = self.panel_rows(id).into_iter().find(|s| s.id == slot_id) else { return };
         if slot.label == label {
             cx.notify();
             return;
@@ -999,6 +1111,10 @@ impl TokenMonitor {
             },
             cx,
         );
+        if is_discovered(slot_id) {
+            self.commit_ambient(id, slot_id, Some(label), None, cx);
+            return;
+        }
         let target = slot_id.to_string();
         let saved = label.clone();
         self.commit_slots(
@@ -1009,7 +1125,7 @@ impl TokenMonitor {
                     r["label"] = json!(saved);
                     r["localLabel"] = json!(saved);
                 });
-                Ok(records)
+                Ok((records, None))
             },
             cx,
             |_, _, _| {},
@@ -1075,7 +1191,7 @@ impl TokenMonitor {
         let name = cx.new(|cx| InputState::new(window, cx).placeholder(t("settings.slots.optionalName")));
         let choice = form["credentialChoice"]["fields"][0].as_str().map(str::to_string);
         let panel = self.settings_panel.limits.panels.slots.entry(id).or_default();
-        panel.editor = Some(Editor { replacing, name, inputs, selects, choice, verdict: None });
+        panel.editor = Some(Editor { replacing, name, inputs, selects, choice, verdict: None, different: false });
         panel.message = None;
         cx.notify();
     }
@@ -1231,31 +1347,49 @@ impl TokenMonitor {
             );
         }
         let busy = self.settings_panel.limits.panels.slots.get(id).is_some_and(|p| p.busy);
-        actions =
-            actions
-                .child(
-                    action_button(SharedString::from(format!("limit-slot-save-{id}")), t(save_key))
-                        .border_color(alpha(theme::accent_rgb(), 0.4))
-                        .bg(alpha(theme::accent_rgb(), 0.14))
-                        .text_color(theme::accent())
-                        .when(busy, |el| el.opacity(0.5))
-                        .when(!busy, |el| {
-                            el.on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                this.submit_slot_editor(id, window, cx)
-                            }))
-                        }),
-                )
-                .child(
-                    action_button(SharedString::from(format!("limit-slot-cancel-{id}")), t("settings.slots.cancel"))
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            this.close_slot_editor(id);
-                            cx.notify();
-                        })),
-                );
+        actions = actions
+            .child(
+                action_button(SharedString::from(format!("limit-slot-save-{id}")), t(save_key))
+                    .border_color(alpha(theme::accent_rgb(), 0.4))
+                    .bg(alpha(theme::accent_rgb(), 0.14))
+                    .text_color(theme::accent())
+                    .when(busy, |el| el.opacity(0.5))
+                    .when(!busy, |el| {
+                        el.on_click(
+                            cx.listener(move |this, _: &ClickEvent, _, cx| this.submit_slot_editor(id, false, cx)),
+                        )
+                    }),
+            )
+            .child(
+                action_button(SharedString::from(format!("limit-slot-cancel-{id}")), t("settings.slots.cancel"))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.close_slot_editor(id);
+                        cx.notify();
+                    })),
+            );
         body.push(actions.into_any_element());
         if let Some(verdict) = editor.verdict.clone() {
             body.push(
                 div().mt(px(6.)).text_size(theme::ts(10.)).text_color(theme::red()).child(verdict).into_any_element(),
+            );
+        }
+        if editor.different {
+            body.push(
+                div()
+                    .mt(px(6.))
+                    .flex()
+                    .child(
+                        action_button(
+                            SharedString::from(format!("limit-slot-add-different-{id}")),
+                            t("settings.slots.addDifferent"),
+                        )
+                        .when(!busy, |el| {
+                            el.on_click(
+                                cx.listener(move |this, _: &ClickEvent, _, cx| this.submit_slot_editor(id, true, cx)),
+                            )
+                        }),
+                    )
+                    .into_any_element(),
             );
         }
         div()
@@ -1285,8 +1419,12 @@ impl TokenMonitor {
             .into_any_element()
     }
 
-    /// Save the editor's draft (`add` / `replace`).
-    fn submit_slot_editor(&mut self, id: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+    /// Save the editor's draft (`add` / `replace`): the provider checks
+    /// it first (`saveCredential`'s probe with `deps.probe`), a rejected
+    /// credential is not saved, an unanswered check saves with a note.
+    /// `as_new` adds a replacement that proved another account as its own
+    /// account (`addDifferent`).
+    fn submit_slot_editor(&mut self, id: &'static str, as_new: bool, cx: &mut Context<Self>) {
         let Some(editor) = self.settings_panel.limits.panels.slots.get(id).and_then(|p| p.editor.as_ref()) else {
             return;
         };
@@ -1306,42 +1444,65 @@ impl TokenMonitor {
         for (key, value) in &editor.selects {
             values.insert(key.clone(), value.clone());
         }
-        let replacing = editor.replacing.clone();
+        let replacing = if as_new { None } else { editor.replacing.clone() };
         let label = editor.name.read(cx).value().trim().to_string();
-        let inputs: Vec<Entity<InputState>> = editor.inputs.values().cloned().collect();
         let provider_label = tm_core::limits::catalog::provider_settings_label(id).to_string();
+        let messages = form(id).map(|f| f["messages"].clone()).unwrap_or(Value::Null);
         let activate = !self.enabled_limit_ids().contains(&id);
+        // The probe sees this app's non-secret provider settings plus the draft.
+        let base = self.settings.limits_config().settings;
+        if let Some(editor) = self.settings_panel.limits.panels.slots.get_mut(id).and_then(|p| p.editor.as_mut()) {
+            editor.verdict = None;
+            editor.different = false;
+        }
         self.commit_slots(
             id,
             true,
-            move |decl, records| store::save_slot(decl, records, &values, replacing.as_deref(), &label),
+            move |decl, records| {
+                let draft = store::draft_values(decl, &records, &values, replacing.as_deref())?;
+                let provider = limits_registry().get(decl.id).ok_or(SaveRefusal::NotFound)?;
+                let probe = store::probe_draft(provider, &base, &draft);
+                if !probe.verdict().saves() {
+                    return Err(SaveRefusal::Rejected(store::rejected_status(&probe.status)));
+                }
+                let next = store::save_slot(decl, records, &draft, replacing.as_deref(), &label, Some(&probe))?;
+                Ok((next, Some(probe.status)))
+            },
             cx,
             move |this, result, cx| {
                 let panel = this.settings_panel.limits.panels.slots.entry(id).or_default();
                 match result {
-                    Ok(()) => {
+                    Ok(status) => {
                         panel.editor = None;
-                        panel.message = Some(t_with(
-                            "settings.common.credentialSavedUnconfirmed",
-                            &[("provider", &provider_label)],
-                        ));
+                        let valid = status.as_deref().map(tm_limits::credentials::credential_verdict)
+                            == Some(tm_limits::credentials::CredentialVerdict::Valid);
+                        panel.message = (!valid).then(|| {
+                            t_with("settings.common.credentialSavedUnconfirmed", &[("provider", &provider_label)])
+                        });
                         // A saved credential turns collection on for its provider.
                         if activate {
-                            let mut list: Vec<String> =
-                                this.enabled_limit_ids().into_iter().map(String::from).collect();
-                            list.push(id.into());
-                            this.settings.limit_providers = Some(list);
-                            this.settings.limits_enabled = true;
-                            this.save_settings();
-                            this.reconfigure_limits();
+                            this.activate_limit_provider(id);
                         }
                     }
                     Err(refusal) => {
+                        let override_key = |name: &str| messages[name].as_str().map(str::to_string);
+                        let mut different = false;
                         let verdict = match refusal {
                             SaveRefusal::Required => {
-                                t_with("settings.common.credentialRequired", &[("provider", &provider_label)])
+                                let key = override_key("required")
+                                    .unwrap_or_else(|| "settings.common.credentialRequired".into());
+                                t_with(&key, &[("provider", &provider_label)])
+                            }
+                            SaveRefusal::Rejected(_) => {
+                                let key = override_key("rejected")
+                                    .unwrap_or_else(|| "settings.common.credentialRejected".into());
+                                t_with(&key, &[("provider", &provider_label)])
                             }
                             SaveRefusal::Duplicate => t("settings.slots.duplicate"),
+                            SaveRefusal::DifferentAccount => {
+                                different = true;
+                                t("settings.slots.differentAccount")
+                            }
                             SaveRefusal::SlotLimit => t_with(
                                 "settings.slots.slotLimit",
                                 &[("limit", &tm_limits::account_slots::MAX_ACCOUNT_SLOTS.to_string())],
@@ -1350,15 +1511,13 @@ impl TokenMonitor {
                         };
                         if let Some(editor) = panel.editor.as_mut() {
                             editor.verdict = Some(verdict);
+                            editor.different = different;
                         }
                     }
                 }
                 cx.notify();
             },
         );
-        for input in inputs {
-            input.update(cx, |s, cx| s.set_value("", window, cx));
-        }
     }
 }
 
