@@ -1391,6 +1391,31 @@ mod mac {
             ok
         }
 
+        /// [`Self::mask`] once the window's queued frame change has landed
+        /// (both go through [`crate::edge_dock::native::on_main_later`], in
+        /// order): an `NSVisualEffectView` whose mask image is smaller than
+        /// the view does not clip to it, so a mask committed for the next
+        /// frame inside the window's previous, taller bounds showed a bare
+        /// material slab below the card. Upstream applies bounds and mask
+        /// together (`positionSurface`). `failed` is raised if it fails.
+        pub fn mask_after_frame(
+            &self,
+            commands: &[Cmd],
+            width: f64,
+            height: f64,
+            scale: f64,
+            failed: std::rc::Rc<std::cell::Cell<bool>>,
+        ) {
+            let mask = shape_mask(commands, width, height, scale);
+            let window = self.window.clone();
+            crate::edge_dock::native::on_main_later(Box::new(move || {
+                if !apply_vibrancy_mask(ptr(&window), &mask, width, height) {
+                    failed.set(true);
+                }
+                debug_dump("shaped", ptr(&window));
+            }));
+        }
+
         /// `win.setHasShadow(on)`
         pub fn set_has_shadow(&self, on: bool) {
             if has_shadow(ptr(&self.window)) != on {
@@ -1473,6 +1498,9 @@ mod inert {
         pub fn dispose_glass(&mut self) {}
         pub fn mask(&self, _: &[Cmd], _: f64, _: f64, _: f64) -> bool {
             false
+        }
+        pub fn mask_after_frame(&self, _: &[Cmd], _: f64, _: f64, _: f64, failed: std::rc::Rc<std::cell::Cell<bool>>) {
+            failed.set(true);
         }
         pub fn set_has_shadow(&self, _: bool) {}
     }

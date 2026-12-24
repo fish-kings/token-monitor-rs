@@ -76,26 +76,41 @@ mod imp {
         Some(buttons & 1 == 1)
     }
 
+    #[link(name = "CoreFoundation", kind = "framework")]
     unsafe extern "C" {
-        static _dispatch_main_q: std::ffi::c_void;
-        fn dispatch_async_f(
-            queue: *const std::ffi::c_void,
-            context: *mut std::ffi::c_void,
-            work: extern "C" fn(*mut std::ffi::c_void),
+        static kCFRunLoopCommonModes: *const std::ffi::c_void;
+        fn CFRunLoopGetMain() -> *mut std::ffi::c_void;
+        fn CFRunLoopPerformBlock(
+            run_loop: *mut std::ffi::c_void,
+            mode: *const std::ffi::c_void,
+            block: &block2::Block<dyn Fn()>,
         );
+        fn CFRunLoopWakeUp(run_loop: *mut std::ffi::c_void);
     }
 
-    extern "C" fn run_boxed(context: *mut std::ffi::c_void) {
-        let f = unsafe { Box::from_raw(context as *mut Box<dyn FnOnce()>) };
-        f();
-    }
-
-    /// Run `f` on the main queue's next turn, outside any GPUI borrow: a
-    /// frame change re-enters GPUI's resize callback, which must not find
-    /// the app already borrowed by the poll that moved the window.
+    /// Run `f` on the main run loop as soon as the current callout returns,
+    /// outside any GPUI borrow: a frame change re-enters GPUI's resize
+    /// callback, which must not find the app already borrowed by the poll
+    /// or the frame that moved the window.
+    ///
+    /// A run-loop block, not the main dispatch queue: while a window
+    /// animates, GPUI's display-link frames keep the run loop busy and the
+    /// main queue was only drained after the motion settled, so the card's
+    /// window held its old bounds (stale height and arrow position) for the
+    /// whole spring. Blocks run on every run-loop pass, right after the
+    /// frame that queued them, before Core Animation commits.
     pub fn on_main_later(f: Box<dyn FnOnce()>) {
-        let context = Box::into_raw(Box::new(f)) as *mut std::ffi::c_void;
-        unsafe { dispatch_async_f(&raw const _dispatch_main_q, context, run_boxed) };
+        let slot = std::cell::Cell::new(Some(f));
+        let block = block2::RcBlock::new(move || {
+            if let Some(f) = slot.take() {
+                f();
+            }
+        });
+        unsafe {
+            let main = CFRunLoopGetMain();
+            CFRunLoopPerformBlock(main, kCFRunLoopCommonModes, &block);
+            CFRunLoopWakeUp(main);
+        }
     }
 
     /// `NSHapticFeedbackManager.defaultPerformer`

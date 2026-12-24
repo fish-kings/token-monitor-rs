@@ -50,6 +50,8 @@ pub struct SurfaceMaterial {
     native: bool,
     refresh_mode: bool,
     shape_key: String,
+    /// Raised by a deferred mask that could not be applied.
+    mask_failed: std::rc::Rc<std::cell::Cell<bool>>,
 }
 
 impl SurfaceMaterial {
@@ -63,6 +65,7 @@ impl SurfaceMaterial {
         liquid: Option<&DockGlass>,
         refresh_mode: bool,
     ) {
+        self.take_mask_failure(surface);
         let key = if !glass || !cfg!(target_os = "macos") {
             Key::None
         } else if liquid.is_some() {
@@ -147,6 +150,7 @@ impl SurfaceMaterial {
         scale: f64,
         liquid: Option<&DockGlass>,
     ) {
+        self.take_mask_failure(surface);
         let key = format!("{commands:?}|{width}|{height}|{scale}");
         if self.shape_key == key {
             return;
@@ -175,12 +179,25 @@ impl SurfaceMaterial {
             // `hasShadow: macMaterial` (the window's own setup clears it first).
             m.set_has_shadow(true);
         }
-        if self.built != Some(Key::None) && self.native && !m.mask(commands, width, height, scale) {
-            self.native = false;
+        if self.built != Some(Key::None) && self.native {
+            // After the window takes this frame's bounds (queued first by
+            // `DockState::apply`), never inside the previous ones.
+            m.mask_after_frame(commands, width, height, scale, self.mask_failed.clone());
+        }
+    }
+
+    /// A failed mask drops the material (`positionSurface`'s fallback).
+    fn take_mask_failure(&mut self, surface: Surface) {
+        if !self.mask_failed.replace(false) || !self.native {
+            return;
+        }
+        self.native = false;
+        self.shape_key.clear();
+        if let Some(m) = self.material.as_mut() {
             m.set_vibrancy(false);
             m.set_has_shadow(false);
-            eprintln!("[edge-dock] {surface:?} native material mask unavailable; showing the tinted silhouette only");
         }
+        eprintln!("[edge-dock] {surface:?} native material mask unavailable; showing the tinted silhouette only");
     }
 
     /// `payload.glass`: the surface has native material behind it.
