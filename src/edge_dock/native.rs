@@ -238,6 +238,60 @@ mod imp {
             }
         }
 
+        /// Run `f` inside one Core Animation transaction with implicit
+        /// actions off: everything it changes (the window frame, the
+        /// material's mask, a frame GPUI presents with the transaction)
+        /// reaches the screen in the same commit.
+        pub fn in_transaction(&self, f: impl FnOnce()) {
+            unsafe {
+                let _: () = msg_send![objc2::class!(CATransaction), begin];
+                let _: () = msg_send![objc2::class!(CATransaction), setDisableActions: true];
+            }
+            f();
+            unsafe {
+                let _: () = msg_send![objc2::class!(CATransaction), commit];
+            }
+        }
+
+        /// [`Self::set_frame`], then draw the GPUI view at once
+        /// (`displayLayer:`, which GPUI presents with the transaction)
+        /// instead of on the next display-link tick, so the new bounds
+        /// never show the previous frame's content.
+        pub fn set_frame_and_draw(&self, rect: Rect) {
+            let layer = self.gpui_layer();
+            unsafe {
+                if !layer.is_null() {
+                    let _: () = msg_send![layer, setNeedsDisplay];
+                }
+            }
+            self.set_frame(rect);
+            unsafe {
+                if !layer.is_null() {
+                    let _: () = msg_send![layer, displayIfNeeded];
+                }
+            }
+        }
+
+        /// The layer of GPUI's view (a subview of the content view).
+        fn gpui_layer(&self) -> *mut AnyObject {
+            unsafe {
+                let content: *mut AnyObject = msg_send![&*self.0, contentView];
+                if content.is_null() {
+                    return std::ptr::null_mut();
+                }
+                let subviews: *mut AnyObject = msg_send![content, subviews];
+                let count: usize = if subviews.is_null() { 0 } else { msg_send![subviews, count] };
+                for i in 0..count {
+                    let view: *mut AnyObject = msg_send![subviews, objectAtIndex: i];
+                    let name = std::ffi::CStr::from_ptr(objc2::ffi::object_getClassName(view as *const _));
+                    if name.to_bytes() == b"GPUIView" {
+                        return msg_send![view, layer];
+                    }
+                }
+                std::ptr::null_mut()
+            }
+        }
+
         pub fn set_alpha(&self, alpha: f64) {
             unsafe {
                 let _: () = msg_send![&*self.0, setAlphaValue: alpha];
@@ -318,6 +372,10 @@ mod imp {
             None
         }
         pub fn set_frame(&self, _: Rect) {}
+        pub fn in_transaction(&self, f: impl FnOnce()) {
+            f();
+        }
+        pub fn set_frame_and_draw(&self, _: Rect) {}
         pub fn set_alpha(&self, _: f64) {}
         pub fn set_ignores_mouse(&self, _: bool) {}
         pub fn make_borderless(&self) {}

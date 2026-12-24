@@ -319,6 +319,15 @@ pub struct DockState {
     windows: Vec<AnyWindowHandle>,
     natives: [Option<NativeWindow>; 3],
     applied: [Option<(Rect, f64, bool)>; 3],
+    /// The card frame its window last took: the card paints and masks this
+    /// frame, so the window bounds, the material's mask and GPUI's body
+    /// always agree (upstream `positionSurface` sets bounds and mask in
+    /// one step).
+    pub bubble_committed: Rc<std::cell::Cell<Option<BubbleBounds>>>,
+    /// A card frame change is queued and not yet applied.
+    bubble_pending: Rc<std::cell::Cell<bool>>,
+    bubble_window: Option<AnyWindowHandle>,
+    async_cx: AsyncApp,
     last_paint: Option<LastPaint>,
     /// The card being crossfaded out after a switch (`cardSwitch.js`).
     pub card_switch: Option<CardSwitch>,
@@ -370,6 +379,10 @@ impl DockState {
             windows: Vec::new(),
             natives: [None, None, None],
             applied: [None; 3],
+            bubble_committed: Rc::default(),
+            bubble_pending: Rc::default(),
+            bubble_window: None,
+            async_cx: cx.to_async(),
             last_paint: None,
             card_switch: None,
             placed: None,
@@ -394,6 +407,9 @@ impl DockState {
             n.prepare();
         }
         self.windows.push(handle);
+        if surface == Surface::Bubble {
+            self.bubble_window = Some(handle);
+        }
         self.natives[surface as usize] = native;
         self.applied[surface as usize] = None;
     }
@@ -517,8 +533,21 @@ impl DockState {
         let Some(frames) = self.ctrl.frame(now) else { return };
         let mut ops: Vec<NativeOp> = Vec::new();
         for (i, frame) in frames.iter().enumerate() {
-            let Some(native) = &self.natives[i] else { continue };
-            let next = (frame.bounds, frame.opacity, frame.takes_pointer && frame.opacity > 0.0);
+            let Some(native) = self.natives[i].clone() else { continue };
+            let mut next = (frame.bounds, frame.opacity, frame.takes_pointer && frame.opacity > 0.0);
+            let prev = self.applied[i];
+            let old = prev.map(|p| p.0);
+            if i == Surface::Bubble as usize && self.bubble_window.is_some() && old != Some(next.0) {
+                // The card's bounds take their own committed step (alpha
+                // and pointer still go below). One at a time: while one is
+                // queued, a newer frame retries on the next apply.
+                if !self.bubble_pending.get() {
+                    self.commit_bubble_frame(native.clone(), next.0, now);
+                    self.applied[i] = Some((next.0, prev.map_or(next.1, |p| p.1), prev.map_or(next.2, |p| p.2)));
+                } else if let Some(old) = old {
+                    next.0 = old;
+                }
+            }
             let prev = self.applied[i];
             let bounds = (prev.map(|p| p.0) != Some(next.0)).then_some(next.0);
             let alpha = (prev.map(|p| p.1) != Some(next.1)).then_some(next.1);
@@ -543,6 +572,29 @@ impl DockState {
                     native.set_ignores_mouse(i);
                 }
             }
+        }));
+    }
+
+    /// Move the card's window to `bounds` the way upstream's
+    /// `positionSurface` does: in one main-thread step outside any GPUI
+    /// borrow, the window takes the frame, GPUI draws the card for exactly
+    /// that frame (which masks the material to it), and one Core Animation
+    /// transaction commits the bounds, the mask and the drawn frame
+    /// together, so no composite ever pairs a mask with other bounds.
+    fn commit_bubble_frame(&self, native: NativeWindow, bounds: Rect, now: f64) {
+        let Some(handle) = self.bubble_window else { return };
+        let paint = self.ctrl.bubble_paint(now).filter(|b| b.rect == bounds);
+        let (committed, pending, mut cx) =
+            (self.bubble_committed.clone(), self.bubble_pending.clone(), self.async_cx.clone());
+        pending.set(true);
+        native::on_main_later(Box::new(move || {
+            native.in_transaction(|| {
+                committed.set(paint);
+                // The card re-renders for the committed frame.
+                handle.update(&mut cx, |_, window, _| window.refresh()).ok();
+                native.set_frame_and_draw(bounds);
+            });
+            pending.set(false);
         }));
     }
 

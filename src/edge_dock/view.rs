@@ -496,7 +496,10 @@ impl SurfaceView {
         // The silhouette follows the spring; the content keeps the target's
         // size and is clipped by the moving outline (`contentBounds` /
         // `contentTarget`).
-        let frame = dock.ctrl.bubble_paint(now).unwrap_or(target);
+        // The frame the window holds (see `DockState::commit_bubble_frame`):
+        // the body and the material's mask follow the window's bounds, so a
+        // frame drawn before the window moves never meets a mismatched mask.
+        let frame = dock.bubble_committed.get().or_else(|| dock.ctrl.bubble_paint(now)).unwrap_or(target);
         let bm = super::geometry::scaled_metrics(dock.ctrl.bubble_scale());
         let left = layout.side == Side::Left;
         let (fw, fh) = (frame.rect.width, frame.rect.height);

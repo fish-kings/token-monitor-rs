@@ -180,9 +180,18 @@ impl SurfaceMaterial {
             m.set_has_shadow(true);
         }
         if self.built != Some(Key::None) && self.native {
-            // After the window takes this frame's bounds (queued first by
-            // `DockState::apply`), never inside the previous ones.
-            m.mask_after_frame(commands, width, height, scale, self.mask_failed.clone());
+            if surface == Surface::Bubble {
+                // The card paints the frame its window holds, inside the
+                // transaction that moved it: mask it in the same commit.
+                if !m.mask(commands, width, height, scale) {
+                    self.mask_failed.set(true);
+                    self.take_mask_failure(surface);
+                }
+            } else {
+                // After the window takes this frame's bounds (queued first
+                // by `DockState::apply`), never inside the previous ones.
+                m.mask_after_frame(commands, width, height, scale, self.mask_failed.clone());
+            }
         }
     }
 
