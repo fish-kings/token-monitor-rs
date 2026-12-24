@@ -209,7 +209,6 @@ impl TokenMonitor {
 
     /// `openSettingsPanel('notch')`: expand the Window section on a page (the
     /// notch menu's "Settings…" entry).
-    #[allow(dead_code)] // the tray menu still opens the panel without a section
     pub(crate) fn open_settings_on_display_surface(
         &mut self,
         surface: DisplaySurface,

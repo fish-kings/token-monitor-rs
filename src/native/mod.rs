@@ -48,7 +48,7 @@ pub struct NativeState {
     shortcut: Option<shortcuts::Registration>,
     /// `recentPopoverBlur`: when the popover hid on blur.
     hidden_by_blur_at: Option<Instant>,
-    persist_bounds: Option<Task<()>>,
+    pub(crate) persist_bounds: Option<Task<()>>,
     /// The pointer is over `.utility-actions`.
     utility_hovered: bool,
     /// The settings the window was last configured from.
@@ -173,7 +173,10 @@ impl TokenMonitor {
             }
         });
         self.native._subscriptions.push(sub);
-        let sub = cx.observe_window_bounds(window, |this, window, cx| this.persist_bounds_soon(window, cx));
+        let sub = cx.observe_window_bounds(window, |this, window, cx| {
+            this.persist_bounds_soon(window, cx);
+            this.track_window_maximized(window);
+        });
         self.native._subscriptions.push(sub);
 
         self.apply_window_settings(window, cx);
@@ -191,6 +194,12 @@ impl TokenMonitor {
     pub(crate) fn apply_window_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings.window.normalize();
         let w = self.settings.window.clone();
+        // `enterTrayMode` / `exitTrayMode` (main.js:5742–5746, 5776).
+        match self.native.applied.as_ref().map(|a| a.tray_mode) {
+            Some(false) if w.tray_mode => self.suspend_window_maximized(window),
+            Some(true) if !w.tray_mode && window_behavior::is_shown(window) => self.restore_window_maximized(window),
+            _ => {}
+        }
         window_behavior::apply_profile(window, window_behavior::profile(&w.window_behavior));
         if w.show_tray_icon && self.native.tray.is_none() {
             self.native.tray = self.native.tray_tx.clone().and_then(Tray::new);
@@ -340,6 +349,8 @@ impl TokenMonitor {
         }
         self.apply_activation_policy(true, cx);
         window_behavior::show(window);
+        // `restoreWindowMaximized` after `mainWindow.show()` (main.js:4488, 5776).
+        self.restore_window_maximized(window);
         cx.notify();
     }
 

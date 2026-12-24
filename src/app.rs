@@ -173,6 +173,8 @@ impl TokenMonitor {
             },
             ..ProjectsState::default()
         };
+        // `state.period` / `state.breakdown` from `lastViewState` (A:363).
+        let (initial_period, initial_view) = settings.view_state.initial();
         let mut this = Self {
             settings,
             tokscale,
@@ -180,12 +182,12 @@ impl TokenMonitor {
             data,
             collected_at: None,
             error: None,
-            period: PeriodKind::Today,
+            period: initial_period,
             period_menu_open: false,
             period_menu_closed_at: None,
             week_starts_on,
             range_fallback: BTreeMap::new(),
-            view: View::Tools,
+            view: initial_view,
             home_return_visible: false,
             view_menu_open: false,
             settings_open: false,
@@ -290,6 +292,14 @@ impl TokenMonitor {
     /// what is tracked again and snapshot the removed clients from the last
     /// collected record (only a real collection, never the demo or a
     /// preview-only state).
+    ///
+    /// No `tracking-scan-pending` guard (`assertClientArchiveCaptureReady`,
+    /// main.js:2105–2114): upstream refuses an untrack in sync mode because
+    /// `localDeviceRecord()` can be a Hub aggregate before the first local
+    /// collection. Here the source is only ever the local collector's
+    /// `summary` (the restored anchor `Preview` = upstream's
+    /// `anchorSeedDevice`, or a `Tick`); the Hub aggregate lives apart in
+    /// `sync.summary` and is never captured, so that state cannot occur.
     fn update_archived_clients(&mut self) {
         let next = self.settings.collect.clients.clone();
         let previous = std::mem::replace(&mut self.collector_clients, next.clone());
@@ -1449,6 +1459,7 @@ impl Render for TokenMonitor {
         self.sync_limits_demand();
         self.sync_shell_settings();
         self.ensure_visible_period();
+        self.publish_view_state();
         self.viewport_width = f32::from(window.viewport_size().width);
         crate::shell::begin_rows_frame();
         // M7d: while collapsed, the main window is the floating bubble.

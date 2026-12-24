@@ -1076,23 +1076,37 @@ impl TokenMonitor {
             .when_some(failure.filter(|_| state == "disconnected"), |el, f| {
                 el.child(div().text_size(theme::ts(10.)).text_color(theme::red()).child(f))
             });
+        // H:1508 `#syncConnectionEdit` carries the "Change connection" label, but
+        // as a direct child of `.sync-node` it is drawn icon-only: styles.css
+        // 2540–2551 (`font-size: 0`, 26×26, `margin: -1px -4px 0 0`, muted →
+        // text on hover; the label is the aria-label only).
         let edit_button = (configured && !editing).then(|| {
             div()
                 .id("sync-connection-edit")
                 .test_support()
+                .group("sync-connection-edit")
                 .flex_none()
+                .self_start()
                 .size(px(26.))
+                .mt(px(-1.))
+                .mr(px(-4.))
                 .flex()
                 .items_center()
                 .justify_center()
-                .rounded(px(6.))
+                .rounded(px(4.))
                 .cursor_pointer()
                 .hover(|s| s.bg(alpha(theme::overlay_rgb(), 0.06)))
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                     this.settings_panel.sync.editing = true;
                     cx.notify();
                 }))
-                .child(svg().path(ui_icon("actions", "pencil-line")).size(px(12.)).text_color(theme::muted()))
+                .child(
+                    svg()
+                        .path(ui_icon("actions", "pencil-line"))
+                        .size(px(12.))
+                        .text_color(theme::muted())
+                        .group_hover("sync-connection-edit", |s| s.text_color(theme::text())),
+                )
         });
         let node = sync_node(node_icon(ui_icon("sync", signal), color, false), text).children(edit_button);
         div().flex().flex_col().min_w_0().child(node).children(notice.map(|n| div().mt(px(8.)).pl(px(40.)).child(n)))
@@ -1105,6 +1119,9 @@ impl TokenMonitor {
         let (status, tone) = if let Some((code, message)) = &host.error {
             let code = if code == "EADDRINUSE" {
                 t_with("settings.sync.portInUse", &[("port", &port.to_string())]).to_string()
+            } else if code.is_empty() {
+                // A:10409: `info.error.code || t('settings.common.error')`.
+                t("settings.common.error").to_string()
             } else {
                 code.clone()
             };

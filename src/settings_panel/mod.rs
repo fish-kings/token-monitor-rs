@@ -147,6 +147,9 @@ pub struct SettingsPanelState {
     pub scroll: ScrollHandle,
     pub trend_anchor: Option<std::time::Instant>,
     pub trend_focus: Option<FocusHandle>,
+    /// Failed settings writes, so a reset can tell its own save failed
+    /// (`controls::run_reset`).
+    pub save_failures: u64,
     pub(crate) _subscriptions: Vec<Subscription>,
 }
 
@@ -154,6 +157,7 @@ impl TokenMonitor {
     /// Persist `self.settings` (`rs-settings.json`, see `Settings::save`).
     pub(crate) fn save_settings(&mut self) {
         if let Err(error) = self.settings.save() {
+            self.settings_panel.save_failures += 1;
             self.error = Some(format!("Could not save settings: {error}").into());
         }
     }
@@ -218,6 +222,20 @@ impl TokenMonitor {
             Section::Window => self.window_settings_summary(),
             Section::Appearance => self.settings.appearance.summary(crate::settings::appearance::applied_scheme()),
             Section::Collection => {
+                // settingsSectionSummary('tools') (A:1019–1024): health counts first.
+                if let Some((healthy, review, unavailable)) = collection::health::health_counts_for_tracked(
+                    self.client_health.as_ref(),
+                    &self.settings.collect.clients,
+                ) {
+                    return t_with(
+                        "settings.summary.toolsHealth",
+                        &[
+                            ("healthy", &healthy.to_string()),
+                            ("review", &review.to_string()),
+                            ("unavailable", &unavailable.to_string()),
+                        ],
+                    );
+                }
                 let tracked = self.settings.collect.clients.len();
                 let count = |csv: &str| csv.split(',').filter(|s| !s.trim().is_empty()).count();
                 let visible = tm_core::catalog::CLIENTS.len().saturating_sub(count(&self.settings.hidden_clients));

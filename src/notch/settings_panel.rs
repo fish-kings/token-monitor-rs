@@ -200,9 +200,11 @@ impl TokenMonitor {
         let title = div().flex().items_center().gap(px(2.)).min_w_0().child(div().min_w_0().child(t(title))).when(
             on != default,
             |el| {
-                el.child(reset_button(reset_id).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    *flag(&mut this.settings.notch) = default;
-                    this.notch_changed(cx);
+                el.child(reset_button(reset_id).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    crate::settings_panel::controls::run_reset(this, window, cx, |this, _, cx| {
+                        *flag(&mut this.settings.notch) = default;
+                        this.notch_changed(cx);
+                    })
                 })))
             },
         );

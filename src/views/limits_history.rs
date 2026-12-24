@@ -69,7 +69,8 @@ pub struct HistoryState {
     read_task: Option<Task<()>>,
     /// Row bounds (window coordinates) by history key, from the last paint.
     row_bounds: Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
-    /// `limitsHistoryWindows`: the window last read per provider (session).
+    /// `limitsHistoryWindows`: the window last read per provider, seeded
+    /// from settings on every open and saved on every pick.
     remembered: Rc<RefCell<HashMap<String, String>>>,
     owner_subscriptions: Vec<Subscription>,
 }
@@ -354,6 +355,10 @@ impl TokenMonitor {
         state.active = Some(payload.key.clone());
         state.in_card = false;
         let generation = state.generation;
+        // `preferredWindow: limitsHistoryWindow(settings.limitsHistoryWindows, …)`
+        // (main.js:2519): the card reads the saved map.
+        *state.remembered.borrow_mut() =
+            self.settings.view_state.limits_history_windows.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
         let remembered = state.remembered.clone();
         let height = card_height(&payload, theme::text_scale()).max(250.);
         let work = placement.work_area;
@@ -769,6 +774,9 @@ impl HistoryCard {
     fn select(&mut self, key: String, cx: &mut Context<Self>) {
         // Clicking the visible fallback also replaces the saved preference.
         self.remembered.borrow_mut().insert(self.payload.provider.clone(), key.clone());
+        // `limitsHistory:rememberWindow` → `rememberLimitsHistoryWindow`.
+        let (provider, window_key) = (self.payload.provider.clone(), key.clone());
+        let _ = self.owner.update(cx, |this, _| this.remember_limits_history_window(&provider, &window_key));
         if self.selected != key {
             self.selected = key;
             self.hovered_bucket = None;

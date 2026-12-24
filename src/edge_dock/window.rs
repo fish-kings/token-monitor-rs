@@ -41,6 +41,8 @@ pub enum DockEvent {
     Refresh,
     /// `onToggleRateMode` (the live-rate card's figure).
     ToggleRateMode,
+    /// `edgeDock:rememberLimitHistoryWindow` (controller.js:1972–1975).
+    RememberHistoryWindow(String, String),
 }
 /// One window's pending frame / alpha / click-through change.
 type NativeOp = (NativeWindow, Option<Rect>, Option<f64>, Option<bool>);
@@ -53,6 +55,8 @@ pub struct HistorySource {
     pub demo: bool,
     /// Changes whenever a snapshot is published (`limitHistoryChanged`).
     pub stamp: String,
+    /// `settings.limitsHistoryWindows` (the `preferredWindow` of each read).
+    pub windows: HashMap<String, String>,
 }
 
 /// Keeps the dock alive for the app's lifetime.
@@ -142,6 +146,7 @@ impl EdgeDock {
                 store: m.limit_history_store(),
                 demo: crate::app::demo_mode_requested() || matches!(m.data, crate::app::DataState::Demo),
                 stamp: format!("{:?}|{}", limits.updated_at, limits.providers.len()),
+                windows: s.view_state.limits_history_windows.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
             };
             (s.edge_dock.clone(), build_cells(&input), s.show_limit_used, glass, liquid, source)
         };
@@ -248,6 +253,10 @@ fn handle_event(monitor: &WeakEntity<TokenMonitor>, event: DockEvent, cx: &mut A
         // `toggleDockRateMode()`
         DockEvent::ToggleRateMode => {
             monitor.update(cx, |m, cx| m.toggle_token_rate_mode(cx)).ok();
+            return;
+        }
+        DockEvent::RememberHistoryWindow(provider, window_key) => {
+            monitor.update(cx, |m, _| m.remember_limits_history_window(&provider, &window_key)).ok();
             return;
         }
     };
@@ -484,6 +493,8 @@ impl DockState {
     /// unfolded history.
     fn set_history_source(&mut self, source: HistorySource, cx: &mut Context<Self>) {
         let changed = source.stamp != self.history_source.stamp;
+        // The saved map replaces the dock's copy (picks are saved at once).
+        self.history_windows = source.windows.clone();
         self.history_source = source;
         if changed && let Some(open) = &self.history {
             let (key, interactive) = (open.key.clone(), open.interactive);
@@ -625,6 +636,7 @@ impl DockState {
     pub fn history_select(&mut self, window_key: String, cx: &mut Context<Self>) {
         if let Some(open) = &mut self.history {
             self.history_windows.insert(open.provider.clone(), window_key.clone());
+            (self.on_event)(DockEvent::RememberHistoryWindow(open.provider.clone(), window_key.clone()), cx);
             if open.selected != window_key {
                 open.selected = window_key;
                 open.hovered_bucket = None;

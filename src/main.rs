@@ -83,6 +83,10 @@ fn main() {
             window.set_native_titlebar_visibility(false);
             settings.appearance.install(window, cx);
             let monitor = cx.new(|cx| app::TokenMonitor::new(settings, window, cx));
+            // `restoreMaximized` on the first reveal (main.js:6957–6960, 7038).
+            if show {
+                monitor.read(cx).restore_window_maximized(window);
+            }
             if let Some(mode) = onboarding_mode {
                 let (source, main) = (monitor.clone(), window.window_handle());
                 cx.defer(move |cx| onboarding::open(source, main, mode, cx));

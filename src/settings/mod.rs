@@ -15,6 +15,7 @@ pub mod collection;
 pub mod home;
 pub mod limits;
 pub mod sync;
+pub mod view_state;
 pub mod window;
 
 use tm_collector::graph::normalize_history_interval_ms;
@@ -165,6 +166,8 @@ pub struct Settings {
     pub home: home::HomeSettings,
     /// M11 WP-Collection keys (see [`collection`]).
     pub collection: collection::CollectionSettings,
+    /// M11 S1: `lastViewState`, `limitsHistoryWindows`, `windowMaximized`.
+    pub view_state: view_state::ViewStateSettings,
     /// The upstream `settings.json`, when one was read.
     pub source: Option<PathBuf>,
     /// Where `save` writes (`<data dir>/rs-settings.json`).
@@ -268,6 +271,7 @@ impl Default for Settings {
             codex_dots_enabled: std::env::var("TOKEN_MONITOR_CODEX_LOCAL_USAGE").is_ok_and(|v| v == "1"),
             home: home::HomeSettings::default(),
             collection: collection::CollectionSettings::default(),
+            view_state: view_state::ViewStateSettings::default(),
             source: None,
             rs_path: None,
         }
@@ -290,6 +294,7 @@ impl Settings {
         let mut merged = upstream.clone().unwrap_or_default();
         let sync = sync::SyncSettings::from_json(&overlay);
         let window_bounds = window::bounds_from(&overlay);
+        let window_maximized = view_state::ViewStateSettings::maximized_from_overlay(&overlay);
         let dashboard_bounds = crate::dashboard::settings::DashboardSettings::from_json(&overlay).window_bounds;
         let bubble_bounds = crate::floating_bubble::settings::bounds_from(&overlay);
         let app_update = crate::updater::settings::AppUpdateSettings::from_overlay(&overlay);
@@ -299,6 +304,7 @@ impl Settings {
         let mut settings = Self::from_json(&Value::Object(merged));
         settings.sync = sync;
         settings.window.window_bounds = window_bounds;
+        settings.view_state.window_maximized = window_maximized;
         settings.dashboard.window_bounds = dashboard_bounds;
         settings.floating_bubble.bounds = bubble_bounds;
         settings.app_update = app_update;
@@ -450,6 +456,7 @@ impl Settings {
         settings.window = window::WindowSettings::from_json(saved);
         settings.home = home::HomeSettings::from_json(saved);
         settings.collection = collection::CollectionSettings::from_json(saved);
+        settings.view_state = view_state::ViewStateSettings::from_json(saved);
         if let Some(map) = saved.as_object() {
             settings.edge_dock = crate::edge_dock::settings::EdgeDockSettings::from_json(map);
             settings.notch = crate::notch::settings::NotchSettings::from_json(map);
@@ -616,6 +623,7 @@ impl Settings {
         self.dashboard.write_json(out);
         self.home.write_json(out);
         self.collection.write_json(out);
+        self.view_state.write_json(out);
         limits::write_json(self, out);
     }
 

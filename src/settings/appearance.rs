@@ -564,7 +564,7 @@ pub fn scheme_of(appearance: WindowAppearance) -> Scheme {
 
 /// Map a CSS font-family list to a family GPUI can load: CSS generic and
 /// system aliases map to the macOS faces, other names must be installed.
-fn font_name(css: &str, cx: &App) -> SharedString {
+pub(crate) fn font_name(css: &str, cx: &App) -> SharedString {
     static INSTALLED: OnceLock<Vec<String>> = OnceLock::new();
     for family in presets::font_family_list(css) {
         match family.to_ascii_lowercase().as_str() {

@@ -6,12 +6,35 @@ use gpui_kit::*;
 
 use crate::app::TokenMonitor;
 use crate::assets::ui_icon;
+use crate::i18n::t;
 use crate::theme::{self, alpha};
 
 /// A change handler for a select or option group.
 pub(crate) type OnPick = fn(&mut TokenMonitor, &str, &mut Window, &mut Context<TokenMonitor>);
 /// A click handler without a value.
 pub(crate) type OnAct = fn(&mut TokenMonitor, &mut Window, &mut Context<TokenMonitor>);
+
+/// `createSettingReset`'s click (A:11471–11484): run the reset and, when its
+/// settings write fails, `window.alert(t('settings.common.resetSettingFailed'))`.
+pub(crate) fn run_reset(
+    this: &mut TokenMonitor,
+    window: &mut Window,
+    cx: &mut Context<TokenMonitor>,
+    reset: impl FnOnce(&mut TokenMonitor, &mut Window, &mut Context<TokenMonitor>),
+) {
+    let before = this.settings_panel.save_failures;
+    reset(this, window, cx);
+    if this.settings_panel.save_failures != before {
+        // The alert has one button, so its answer is not awaited.
+        drop(window.prompt(
+            PromptLevel::Warning,
+            &t("settings.common.resetSettingFailed"),
+            None,
+            &[PromptButton::Ok("OK".into())],
+            cx,
+        ));
+    }
+}
 
 pub(crate) struct SelectOption {
     pub value: SharedString,
@@ -116,7 +139,9 @@ pub(crate) fn item_title(
                     .cursor_pointer()
                     .text_color(theme::muted())
                     .hover(|s| s.text_color(theme::text()))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| on_reset(this, window, cx)))
+                    .on_click(
+                        cx.listener(move |this, _: &ClickEvent, window, cx| run_reset(this, window, cx, on_reset)),
+                    )
                     .child(svg().path(ui_icon("actions", "undo-2")).size(px(10.)).text_color(theme::muted())),
             )
         },

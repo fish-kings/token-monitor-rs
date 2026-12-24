@@ -134,6 +134,26 @@ pub fn health_entry<'a>(health: Option<&'a Value>, client: &str) -> Option<&'a V
     health?.get("clients")?.as_object()?.get(&client.trim().to_lowercase())
 }
 
+/// `clientHealthCountsForTracked` (clientHealthPresentation.js:102–117): the
+/// healthy / review / unavailable counts, only when they partition every
+/// tracked tool (`waiting` + `attention` share "review"); `None` falls back to
+/// the plain settings summary.
+pub fn health_counts_for_tracked(health: Option<&Value>, tracked: &[String]) -> Option<(usize, usize, usize)> {
+    health?.get("clients")?.as_object()?;
+    let ids: std::collections::BTreeSet<String> =
+        tracked.iter().map(|id| id.trim().to_lowercase()).filter(|id| !id.is_empty()).collect();
+    let (mut healthy, mut review, mut unavailable) = (0, 0, 0);
+    for id in &ids {
+        match health_entry(health, id).and_then(|e| e.get("overall")).and_then(Value::as_str) {
+            Some("healthy") => healthy += 1,
+            Some("waiting" | "attention") => review += 1,
+            Some("unavailable") => unavailable += 1,
+            _ => return None,
+        }
+    }
+    Some((healthy, review, unavailable))
+}
+
 /// `mergeSourceChecks`: canonical checks first (their state is the wire's),
 /// local paths only explain them.
 pub fn merge_source_checks(checks: &[(String, bool)], sources: &[Source]) -> Vec<Check> {
@@ -661,7 +681,7 @@ impl TokenMonitor {
     }
 
     /// `clientRescans.begin` + `rescanClient`: a Today tick targeted at this
-/// tool with its self-sync forced (`main.js:8360`, `collector.js:4016–4038`).
+    /// tool with its self-sync forced (`main.js:8360`, `collector.js:4016–4038`).
     fn begin_rescan(&mut self, id: &str, repair: Option<&'static str>, cx: &mut Context<Self>) {
         let state = &mut self.settings_panel.collection;
         state.rescan_seq += 1;
@@ -1616,6 +1636,24 @@ mod tests {
         assert_eq!(merged.periods[2].1, 6);
         assert!(matches!(merged.collection, CollectionGroup::Editions(ref e) if e.len() == 2));
         assert_eq!(merged.source_state, "detected");
+    }
+
+    #[::core::prelude::v1::test]
+    fn health_counts_partition_tracked_tools() {
+        let health = json!({ "clients": {
+            "claude": { "overall": "healthy" }, "codex": { "overall": "waiting" },
+            "gemini": { "overall": "attention" }, "qwen": { "overall": "unavailable" },
+            "kimi": { "overall": "unknown" }
+        }});
+        let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            health_counts_for_tracked(Some(&health), &ids(&["Claude", "codex", "gemini", "qwen"])),
+            Some((1, 2, 1))
+        );
+        assert_eq!(health_counts_for_tracked(Some(&health), &ids(&["claude", "kimi"])), None);
+        assert_eq!(health_counts_for_tracked(Some(&health), &ids(&["claude", "missing"])), None);
+        assert_eq!(health_counts_for_tracked(None, &ids(&["claude"])), None);
+        assert_eq!(health_counts_for_tracked(Some(&health), &[]), Some((0, 0, 0)));
     }
 
     #[::core::prelude::v1::test]

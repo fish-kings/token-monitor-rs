@@ -20,7 +20,7 @@ use tm_collector::graph::HISTORY_INTERVAL_VALUES_MS;
 use tm_core::catalog::{self, Vendor};
 use tm_core::client_prefs;
 
-mod health;
+pub(super) mod health;
 mod models;
 
 use std::collections::BTreeMap;
@@ -996,7 +996,11 @@ impl TokenMonitor {
             let title = item_title(t("settings.collection.trendInterval"), reset, cx);
             let options = HISTORY_INTERVAL_VALUES_MS
                 .iter()
-                .map(|ms| SelectOption::new(ms.to_string(), format!("{}m", ms / 60_000)))
+                // A:11584–11586: `settings.collection.trendIntervalMinutes` per option.
+                .map(|ms| {
+                    let n = (ms / 60_000).to_string();
+                    SelectOption::new(ms.to_string(), t_with("settings.collection.trendIntervalMinutes", &[("n", &n)]))
+                })
                 .collect();
             let select = self.render_select(
                 "trend-interval",

@@ -368,7 +368,9 @@ impl TokenMonitor {
                 let parsed = presets::parse_hex_lenient(&text);
                 ui(|u| {
                     if let Some(p) = &mut u.picker {
-                        p.invalid = parsed.is_none() && !text.trim().is_empty();
+                        // appearanceColorPicker.js:244–249: `parseHex` failed (an
+                        // empty field too) shows the invalid-HEX status.
+                        p.invalid = parsed.is_none();
                         if let Some(c) = parsed {
                             p.hsv = presets::to_hsv(c);
                         }
@@ -451,6 +453,8 @@ impl TokenMonitor {
                 let p = u.picker.as_mut()?;
                 p.hsv.saturation = x as f64;
                 p.hsv.value = 1.0 - y as f64;
+                // `paint()` hides the error (appearanceColorPicker.js:111).
+                p.invalid = false;
                 Some(presets::from_hsv(p.hsv))
             });
             if let Some(c) = next {
@@ -500,6 +504,8 @@ impl TokenMonitor {
             let next = ui(|u| {
                 let p = u.picker.as_mut()?;
                 p.hsv.hue = (x as f64 * 359.0).floor();
+                // `paint()` hides the error (appearanceColorPicker.js:111).
+                p.invalid = false;
                 Some(presets::from_hsv(p.hsv))
             });
             if let Some(c) = next {
@@ -613,6 +619,10 @@ impl TokenMonitor {
                             .min_w_0(),
                     ),
             )
+            // `#appearanceColorError` (styles.css:4176: red, .625rem).
+            .when(invalid, |el| {
+                el.child(div().text_size(ts(10.)).text_color(theme::red()).child(t("settings.appearance.invalidHex")))
+            })
             .into_any_element()
     }
 
@@ -1126,16 +1136,31 @@ impl TokenMonitor {
         let saved = if role == FontRole::Interface { &a.interface_font_family } else { &a.display_font_family };
         let custom_forced = ui(|u| u.custom_font[index]);
         let preset = if custom_forced { "custom" } else { presets::preset_for_font_family(saved, role) };
-        let mut options: Vec<(&'static str, SharedString)> = Vec::new();
-        if role == FontRole::Display {
-            options.push(("follow", t("settings.appearance.fontPresetFollow")));
-        }
-        options.extend([
-            ("app", t("settings.appearance.fontPresetApp")),
-            ("system", t("settings.appearance.fontPresetSystem")),
-            ("mono", t("settings.appearance.fontPresetMono")),
-            ("custom", t("settings.appearance.fontPresetCustom")),
-        ]);
+        // H:606–628: each option has `data-select-description`, and the
+        // select draws it in `fontFamilyForPreset(value, '', role)`
+        // (appSelects.js:23–29; `follow` and `custom` give '' = inherit).
+        let presets_for_role: &[(&'static str, &str)] = if role == FontRole::Display {
+            &[("follow", "Follow"), ("app", "App"), ("system", "System"), ("mono", "Mono"), ("custom", "Custom")]
+        } else {
+            &[("app", "App"), ("system", "System"), ("mono", "Mono"), ("custom", "Custom")]
+        };
+        let options: Vec<MetaOption> = presets_for_role
+            .iter()
+            .map(|(value, key)| {
+                let css = presets::font_family_for_preset(value, "", role);
+                let font = (!css.is_empty()).then(|| crate::settings::appearance::font_name(&css, cx));
+                MetaOption {
+                    value,
+                    label: t(&format!("settings.appearance.fontPreset{key}")),
+                    description: Some(t(&format!("settings.appearance.fontPreset{key}Desc"))),
+                    font,
+                }
+            })
+            .collect();
+        // A:10275–10278: the reset shows while the family is not the default
+        // ('' for Interface, `DEFAULT_DISPLAY_FONT` for Display).
+        let default_family = if role == FontRole::Interface { "" } else { presets::DEFAULT_DISPLAY_FONT };
+        let resettable = presets::normalize_font_family(saved) != default_family;
         let (id, label) = match role {
             FontRole::Interface => ("interface-font", t("settings.appearance.fontInterface")),
             FontRole::Display => ("display-font", t("settings.appearance.fontDisplay")),
@@ -1158,11 +1183,28 @@ impl TokenMonitor {
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .child(div().flex_1().min_w_0().text_color(theme::text()).child(label))
-                    .child(div().w(relative(0.57)).flex_none().child(self.appearance_select(
+                    .child(
+                        // `.settings-reset-heading`
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(2.))
+                            .text_color(theme::text())
+                            .child(div().min_w_0().truncate().child(label))
+                            .when(resettable, |el| {
+                                el.child(reset_button(SharedString::from(format!("{id}-reset"))).on_click(
+                                    cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                        this.appearance_reset_font(role, window, cx)
+                                    }),
+                                ))
+                            }),
+                    )
+                    .child(div().w(relative(0.57)).flex_none().child(self.appearance_select_meta(
                         id,
                         preset,
-                        &options,
+                        options,
                         true,
                         move |this, value, window, cx| this.appearance_pick_font_preset(role, value, window, cx),
                         cx,
@@ -1288,6 +1330,23 @@ impl TokenMonitor {
     }
 
     /// `handleFontPresetChange`
+    /// `resetInterfaceFont` / `resetDisplayFont` (A:10251–10264): preset back
+    /// to App default, the custom field cleared, Interface saved as '' and
+    /// Display as `DEFAULT_DISPLAY_FONT`.
+    fn appearance_reset_font(&mut self, role: FontRole, window: &mut Window, cx: &mut Context<Self>) {
+        let index = role_index(role);
+        ui(|u| u.custom_font[index] = false);
+        if let Some(input) = ui(|u| u.font_inputs[index].clone()) {
+            input.update(cx, |state, cx| state.set_value("", window, cx));
+        }
+        let a = &mut self.settings.appearance;
+        match role {
+            FontRole::Interface => a.interface_font_family = String::new(),
+            FontRole::Display => a.display_font_family = presets::DEFAULT_DISPLAY_FONT.to_string(),
+        }
+        self.appearance_changed(window, cx);
+    }
+
     fn appearance_pick_font_preset(
         &mut self,
         role: FontRole,
@@ -1654,8 +1713,25 @@ impl TokenMonitor {
         on_pick: impl Fn(&mut Self, &'static str, &mut Window, &mut Context<Self>) + Clone + 'static,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let options: Vec<MetaOption> =
+            options.iter().map(|(v, l)| MetaOption { value: v, label: l.clone(), description: None, font: None }).collect();
+        self.appearance_select_meta(id, value, options, full, on_pick, cx)
+    }
+
+    /// The select with `getOptionMeta` (appSelects.js:23–29): a description
+    /// line and, for the font presets, each option drawn in its own font.
+    fn appearance_select_meta(
+        &self,
+        id: &'static str,
+        value: &str,
+        options: Vec<MetaOption>,
+        full: bool,
+        on_pick: impl Fn(&mut Self, &'static str, &mut Window, &mut Context<Self>) + Clone + 'static,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let has_descriptions = options.iter().any(|o| o.description.is_some());
         let open = ui(|u| u.open_select == Some(id));
-        let label = options.iter().find(|(v, _)| *v == value).map(|(_, l)| l.clone()).unwrap_or_default();
+        let label = options.iter().find(|o| o.value == value).map(|o| o.label.clone()).unwrap_or_default();
         let trigger = div()
             .id(SharedString::from(format!("{id}-select")))
             .test_support()
@@ -1690,8 +1766,8 @@ impl TokenMonitor {
                 cx.notify();
             }));
         let popup = open.then(|| {
-            let items = options.iter().map(|(v, l)| {
-                let v = *v;
+            let items = options.into_iter().map(|option| {
+                let v = option.value;
                 let selected = v == value;
                 let on_pick = on_pick.clone();
                 // `.select-control-option`
@@ -1700,9 +1776,11 @@ impl TokenMonitor {
                     .test_support()
                     .min_h(px(26.))
                     .flex()
-                    .items_center()
+                    .flex_col()
+                    .gap(px(3.))
+                    .justify_center()
                     .px(px(8.))
-                    .py(px(4.))
+                    .py(px(if option.description.is_some() { 6. } else { 4. }))
                     .rounded(px(5.))
                     .map(crate::native::glass_chrome::menu_item)
                     .cursor_pointer()
@@ -1714,7 +1792,17 @@ impl TokenMonitor {
                             el.text_color(theme::text()).hover(|s| s.bg(alpha(theme::overlay_rgb(), 0.07)))
                         }
                     })
-                    .child(l.clone())
+                    .child(div().when_some(option.font.clone(), |el, f| el.font_family(f)).child(option.label.clone()))
+                    .when_some(option.description.clone(), |el, d| {
+                        // `.select-control-option-description`
+                        el.child(
+                            div()
+                                .text_size(ts(9.5))
+                                .line_height(relative(1.45))
+                                .text_color(theme::muted())
+                                .child(d),
+                        )
+                    })
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         ui(|u| u.open_select = None);
                         on_pick(this, v, window, cx);
@@ -1729,6 +1817,7 @@ impl TokenMonitor {
                         .occlude()
                         .mt(px(4.))
                         .min_w(px(150.))
+                        .when(has_descriptions, |el| el.w(px(220.)))
                         .p(px(4.))
                         .flex()
                         .flex_col()
@@ -1758,6 +1847,14 @@ impl TokenMonitor {
 }
 
 // ------------------------------------------------------------------ helpers
+
+/// One `appearance_select_meta` option (`getOptionMeta`).
+struct MetaOption {
+    value: &'static str,
+    label: SharedString,
+    description: Option<SharedString>,
+    font: Option<SharedString>,
+}
 
 /// A pointer area reporting the pointer as fractions (0–1) of its bounds on
 /// press and drag; the settings are saved when the drag ends.
