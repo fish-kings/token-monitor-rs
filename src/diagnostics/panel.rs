@@ -3,9 +3,8 @@
 //! Generate report, then Copy report / View report / Regenerate, the
 //! privacy note, the status line and the monospace preview.
 //!
-//! Upstream nests this in the About card; the rest of About (identity,
-//! star, website and issue links) is M11's settings work, so the link and
-//! details sit in their own card for now.
+//! Nested in the About card (`settings_panel/general.rs`): the link sits in
+//! `.about-settings-links`, the details below the links.
 
 use std::cell::RefCell;
 
@@ -14,7 +13,6 @@ use gpui_kit::*;
 
 use crate::app::TokenMonitor;
 use crate::i18n::{t, t_with};
-use crate::settings_panel::controls::page_card;
 use crate::theme::{self, alpha};
 
 #[derive(Default)]
@@ -62,7 +60,7 @@ fn status_text(s: &PanelState) -> String {
 fn action(id: &'static str, label: SharedString, link: bool, disabled: bool) -> Stateful<Div> {
     let el = div().id(id).flex_none().text_size(theme::ts(10.));
     let el = if link {
-        el.text_color(theme::accent()).when(!disabled, |el| el.hover(|s| s.underline()))
+        el.text_color(theme::blue()).when(!disabled, |el| el.hover(|s| s.text_color(theme::text())))
     } else {
         el.px(px(9.))
             .min_h(px(24.))
@@ -143,27 +141,27 @@ impl TokenMonitor {
         cx.notify();
     }
 
-    /// The Diagnostics link and its details.
-    pub(crate) fn render_diagnostics_card(&mut self, cx: &mut Context<Self>) -> Div {
-        let (busy, open, has_report, preview_open, status, tone, text) = with(|s| {
-            (s.busy, s.details_open, !s.text.is_empty(), s.preview_open, status_text(s), s.status_tone, s.text.clone())
-        });
-        // `.about-settings-link-diagnostics`
-        let toggle = div()
+    /// `#diagnosticToggleButton` (`.about-settings-link-diagnostics`).
+    pub(crate) fn render_diagnostics_link(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::base::ObservedElement<Stateful<Div>> {
+        let busy = with(|s| s.busy);
+        div()
             .id("diagnostic-toggle")
             .test_support()
             .flex()
             .items_center()
             .gap(px(4.))
             .text_size(theme::ts(10.))
-            .text_color(theme::accent())
-            .map(|el| if busy { el.opacity(0.45) } else { el.cursor_pointer().hover(|s| s.underline()) })
+            .text_color(theme::blue())
+            .map(|el| if busy { el.opacity(0.45) } else { el.cursor_pointer().hover(|s| s.text_color(theme::text())) })
             .child(
                 svg()
                     .path(crate::assets::ui_icon("actions", "stethoscope"))
                     .size(px(11.))
                     .flex_none()
-                    .text_color(theme::accent()),
+                    .text_color(theme::blue()),
             )
             .child(t("settings.about.diagnostics.toggle"))
             .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
@@ -178,8 +176,15 @@ impl TokenMonitor {
                     }
                 });
                 cx.notify();
-            }));
-        let details = open.then(|| {
+            }))
+    }
+
+    /// `#diagnosticDetails` (`.about-settings-diagnostics`), while open.
+    pub(crate) fn render_diagnostics_details(&mut self, cx: &mut Context<Self>) -> Option<Div> {
+        let (busy, open, has_report, preview_open, status, tone, text) = with(|s| {
+            (s.busy, s.details_open, !s.text.is_empty(), s.preview_open, status_text(s), s.status_tone, s.text.clone())
+        });
+        open.then(|| {
             let generate = (!has_report).then(|| {
                 action(
                     "generate-diagnostic",
@@ -328,9 +333,6 @@ impl TokenMonitor {
                         .child(status),
                 )
                 .children(preview)
-        });
-        page_card()
-            .child(div().flex().flex_wrap().items_center().gap_x(px(14.)).gap_y(px(6.)).child(toggle))
-            .children(details)
+        })
     }
 }

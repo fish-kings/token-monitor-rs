@@ -137,6 +137,8 @@ pub struct SettingsPanelState {
     pub shortcut: window::ShortcutRecorder,
     /// The Main section's per-visit state (`main_screen.rs`).
     pub main: main_screen::MainPanelState,
+    /// The General section's per-visit state (`general.rs`).
+    pub general: general::GeneralPanelState,
     /// `.settings-panel` scroll, and `anchorSettingsScroll`'s pin of the
     /// trend-collection switch (until the deadline) with its focus ring.
     pub scroll: ScrollHandle,
@@ -192,6 +194,7 @@ impl TokenMonitor {
         self.open_limits_settings(window, cx);
         self.open_sync_settings(window, cx);
         self.open_main_settings(window, cx);
+        self.open_general_settings(window, cx);
     }
 
     fn toggle_section(&mut self, section: Section, cx: &mut Context<Self>) {
@@ -203,13 +206,7 @@ impl TokenMonitor {
     /// `settingsSectionSummary(section)`
     fn section_summary(&self, section: Section) -> SharedString {
         match section {
-            Section::General => {
-                if crate::native::autostart::supported() && self.settings.window.start_at_login {
-                    t("settings.startup.startAtLogin")
-                } else {
-                    format!("v{}", env!("CARGO_PKG_VERSION")).into()
-                }
-            }
+            Section::General => self.general_settings_summary(),
             Section::Main => {
                 let (visible, total) = self.view_counts();
                 t_with("settings.summary.views", &[("visible", &visible.to_string()), ("total", &total.to_string())])
