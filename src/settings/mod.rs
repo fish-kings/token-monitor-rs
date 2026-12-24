@@ -11,6 +11,8 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
 pub mod appearance;
+pub mod home;
+pub mod limits;
 pub mod sync;
 pub mod window;
 
@@ -158,6 +160,8 @@ pub struct Settings {
     pub seeded_client_splits: String,
     /// `codexDotsEnabled`: run the Codex Dots live observer.
     pub codex_dots_enabled: bool,
+    /// M11 WP-Main keys (see [`home`]).
+    pub home: home::HomeSettings,
     /// The upstream `settings.json`, when one was read.
     pub source: Option<PathBuf>,
     /// Where `save` writes (`<data dir>/rs-settings.json`).
@@ -259,6 +263,7 @@ impl Default for Settings {
             seeded_client_splits: String::new(),
             // `codexDotsEnabled: env.TOKEN_MONITOR_CODEX_LOCAL_USAGE === '1'`.
             codex_dots_enabled: std::env::var("TOKEN_MONITOR_CODEX_LOCAL_USAGE").is_ok_and(|v| v == "1"),
+            home: home::HomeSettings::default(),
             source: None,
             rs_path: None,
         }
@@ -439,6 +444,7 @@ impl Settings {
         settings.client_display_order = saved.get("clientDisplayOrder").and_then(id_list).unwrap_or_default();
         settings.appearance = appearance::AppearanceSettings::from_json(saved);
         settings.window = window::WindowSettings::from_json(saved);
+        settings.home = home::HomeSettings::from_json(saved);
         if let Some(map) = saved.as_object() {
             settings.edge_dock = crate::edge_dock::settings::EdgeDockSettings::from_json(map);
             settings.notch = crate::notch::settings::NotchSettings::from_json(map);
@@ -512,6 +518,7 @@ impl Settings {
             let on = saved.get(key).and_then(Value::as_bool).unwrap_or(false);
             settings.limits_provider_settings.insert(key.into(), json!(on));
         }
+        limits::load_into(&mut settings, saved);
         settings
     }
 
@@ -602,6 +609,8 @@ impl Settings {
         self.floating_bubble.write_json(out);
         self.app_update.write_json(out);
         self.dashboard.write_json(out);
+        self.home.write_json(out);
+        limits::write_json(self, out);
     }
 
     /// Write `rs-settings.json` (never the upstream `settings.json`).

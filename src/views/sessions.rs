@@ -10,8 +10,8 @@
 //! `tm_collector::session_detail`; live evidence (turn state, context,
 //! prompt cache) in `tm_collector::session_activity`. This file draws them.
 //!
-//! `sessionContextMetric` and `sessionTitlesEnabled` use their upstream
-//! defaults (`used`, on) until the settings model carries them (M11).
+//! `sessionContextMetric` and `sessionTitlesEnabled` are read from
+//! `settings.home` (the Main inspector's Sessions rows, M11).
 
 use std::collections::HashSet;
 use std::rc::Rc;
@@ -34,10 +34,6 @@ use crate::ui::{empty_message, tabular_nums, vendor_fill};
 use crate::views::limits::nodes::Entry;
 use crate::views::limits::render::with_tooltip;
 
-/// `sessionContextMetric` default (`used`).
-const SHOW_CONTEXT_USED: bool = true;
-/// `sessionTitlesEnabled` default.
-const SESSION_TITLES_ENABLED: bool = true;
 /// How often the live evidence is re-read while a session surface is open.
 const LIVE_READ_MS: u64 = 2000;
 /// `SESSION_DETAIL_GHOST_ROWS`
@@ -238,7 +234,7 @@ impl TokenMonitor {
         let mut options = ListOptions::new(clock(), self.sessions.sort);
         options.live = &self.sessions.live;
         options.history = vec![&self.summary.today, &self.summary.month, &self.summary.all_time];
-        options.titles_enabled = SESSION_TITLES_ENABLED;
+        options.titles_enabled = self.settings.home.session_titles_enabled;
         options
     }
 
@@ -654,7 +650,8 @@ impl TokenMonitor {
         let cache_minutes = status.prompt_cache.map(|c| c.2);
         let gauge: Option<AnyElement> = match (status.context, cache_minutes) {
             (Some(context), _) => {
-                let percent = if SHOW_CONTEXT_USED { context.percent_used } else { context.percent_left };
+                let percent =
+                    if self.settings.home.context_shows_used() { context.percent_used } else { context.percent_left };
                 let tone = match context.tone {
                     "low" => Some(theme::orange()),
                     "caution" => Some(theme::yellow()),
@@ -1298,7 +1295,7 @@ impl TokenMonitor {
         // follows the session.
         let title = match (&open.heading, open.title_follows) {
             (Some(heading), false) => heading.clone(),
-            _ if !SESSION_TITLES_ENABLED => String::new(),
+            _ if !self.settings.home.session_titles_enabled => String::new(),
             _ => session.map(|s| rules::title_for_display(&s.client, &s.title)).unwrap_or_default(),
         };
         let back_label = match &open.return_to {

@@ -135,6 +135,8 @@ pub struct SettingsPanelState {
     pub sync: sync::SyncPanelState,
     /// The Window section's shortcut recorder.
     pub shortcut: window::ShortcutRecorder,
+    /// The Main section's per-visit state (`main_screen.rs`).
+    pub main: main_screen::MainPanelState,
     /// `.settings-panel` scroll, and `anchorSettingsScroll`'s pin of the
     /// trend-collection switch (until the deadline) with its focus ring.
     pub scroll: ScrollHandle,
@@ -189,6 +191,7 @@ impl TokenMonitor {
         self.sync_rate_input(window, cx);
         self.open_limits_settings(window, cx);
         self.open_sync_settings(window, cx);
+        self.open_main_settings(window, cx);
     }
 
     fn toggle_section(&mut self, section: Section, cx: &mut Context<Self>) {

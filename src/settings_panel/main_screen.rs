@@ -3,19 +3,68 @@
 //! settings in `#mainViewInspector`) and the Stats & currency card.
 //!
 //! View ordering follows `viewDisplayPreferences.js` and
-//! `shownViewDisplayOrder` / `onViewDisplayReorder` in `app.js`. The default
-//! usage range (`periodMonthModeInput`) is offered; custom period tab
-//! layouts (`periodTabOrder`) are not ported yet.
+//! `shownViewDisplayOrder` / `onViewDisplayReorder` in `app.js`. The
+//! inspectors follow `MAIN_VIEW_SETTINGS` (`app.js:11989`): Home
+//! (`main_home.rs`), Limits, Models, Projects, Sessions and Status. The
+//! Stats & currency card carries the usage range buttons editor
+//! (`#periodTabSettings`, `periodTabOrder`), the default usage range,
+//! currency and exchange rate.
 
+use gpui_kit::component::input::InputState;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
+use serde_json::json;
+use tm_core::PeriodKind;
 
-use super::controls::{OnAct, SelectOption, inline_options, item_desc, item_title, settings_item, switch};
+use super::controls::{OnAct, SelectOption, inline_options, item_desc, item_title, note, settings_item, switch};
 use crate::app::TokenMonitor;
+use crate::assets::ui_icon;
 use crate::i18n::{t, t_with};
 use crate::settings::defaults;
 use crate::theme::{self, alpha};
 use crate::views::View;
+
+#[path = "main_home.rs"]
+mod home;
+
+/// The Main section's per-visit UI state.
+#[derive(Default)]
+pub struct MainPanelState {
+    /// `HOME_MODULE_SUBGROUPS` whose nested settings are open (kept across
+    /// visits, like upstream's `state.home*SettingsExpanded`).
+    pub home_expanded: Vec<&'static str>,
+    /// `state.homeLimitProvidersOpen`: the Home limit providers sub-page.
+    pub home_limit_providers_open: bool,
+    /// The Home page's number fields (`homeModuleCounts`, `homeLimitAccountCount`).
+    pub count_inputs: Vec<(&'static str, Entity<InputState>)>,
+    /// `#periodTabsError` is showing.
+    pub period_tabs_error: bool,
+    pub subscriptions: Vec<Subscription>,
+}
+
+/// `PERIOD_TAB_OPTIONS`
+const PERIOD_TAB_OPTIONS: [PeriodKind; 7] = [
+    PeriodKind::Today,
+    PeriodKind::Yesterday,
+    PeriodKind::Week,
+    PeriodKind::Last7,
+    PeriodKind::Month,
+    PeriodKind::Last30,
+    PeriodKind::AllTime,
+];
+/// `MIN_PERIOD_TABS` / `MAX_PERIOD_TABS`
+const MIN_PERIOD_TABS: usize = 3;
+const MAX_PERIOD_TABS: usize = 6;
+/// `SERVICE_STATUS_REFRESH_OPTIONS`
+const SERVICE_STATUS_REFRESH_DEFAULT: u64 = 60_000;
+
+/// `periodLabelKey(period)`: the range's full name.
+fn period_label_key(period: PeriodKind) -> String {
+    match period {
+        PeriodKind::Today | PeriodKind::AllTime => format!("trayComposer.period.{}", period.id()),
+        other => format!("periodRange.{}", other.id()),
+    }
+}
 
 /// `VIEW_DISPLAY_OPTIONS` ids, in upstream default order.
 pub const VIEW_IDS: [&str; 10] =
@@ -145,8 +194,25 @@ impl TokenMonitor {
         match view {
             View::Trends => !self.settings.history_enabled,
             View::Projects => !self.settings.collect.projects,
+            // `limitViewAvailable()`: some provider is switched on.
+            View::Limits => {
+                !self.settings.limits_enabled
+                    || self
+                        .settings
+                        .limit_providers
+                        .as_deref()
+                        .is_some_and(|l| tm_core::limits::catalog::parse_limit_providers(Some(l)).is_empty())
+            }
             _ => false,
         }
+    }
+
+    /// Called when the panel opens (`resetMainViewSettings`), and to create
+    /// the Home page's number fields, which need the window.
+    pub(crate) fn open_main_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings_panel.main.home_limit_providers_open = false;
+        self.settings_panel.main.period_tabs_error = false;
+        self.ensure_home_count_inputs(window, cx);
     }
 
     /// Every ported-or-planned view in the saved display order.
@@ -370,7 +436,9 @@ impl TokenMonitor {
                     .pr(px(2.))
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        // `selectMainSettingsView` also leaves a sub-page.
                         this.settings_panel.main_view = Some(view);
+                        this.settings_panel.main.home_limit_providers_open = false;
                         cx.notify();
                     }))
                     .child(svg().path(view.icon()).size(px(13.)).flex_none().text_color(if current {
@@ -444,11 +512,27 @@ impl TokenMonitor {
 
     /// `#mainViewInspector`
     fn render_main_view_inspector(&mut self, view: View, shown: &[View], cx: &mut Context<Self>) -> Div {
+        let inspector = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .pt(px(10.))
+            .px(px(10.))
+            .pb(px(6.))
+            .border_1()
+            .border_color(alpha(theme::line_rgb(), 0.13))
+            .rounded(px(10.))
+            .bg(alpha(theme::overlay_rgb(), 0.035));
+        if view == View::Home && self.settings_panel.main.home_limit_providers_open {
+            // `.main-view-inspector.is-subpage`
+            return inspector.child(self.render_home_limit_provider_page(cx));
+        }
         let off = !shown.contains(&view);
         let last_visible = !off && shown.len() == 1;
-        let unavailable = view == View::Trends && self.view_disabled(view);
+        let unavailable = matches!(view, View::Trends | View::Limits) && self.view_disabled(view);
         let status: Option<SharedString> = if unavailable {
-            Some(t("home.historyDisabled"))
+            Some(t(if view == View::Trends { "home.historyDisabled" } else { "settings.views.limitsUnavailable" }))
         } else if last_visible {
             Some(t("settings.views.lastVisible"))
         } else if off {
@@ -498,26 +582,292 @@ impl TokenMonitor {
                 el.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.toggle_view_visibility(view, cx)))
             }));
 
+        // `.main-view-link` to Usage collection while Trends is unavailable.
+        let trend_link = (view == View::Trends && unavailable).then(|| {
+            div()
+                .id("main-view-trend-collection-link")
+                .test_support()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .min_h(px(28.))
+                .mx(px(-4.))
+                .px(px(4.))
+                .rounded(px(6.))
+                .text_size(theme::ts(11.))
+                .text_color(theme::text())
+                .cursor_pointer()
+                .hover(|s| s.bg(alpha(theme::overlay_rgb(), 0.05)).text_color(theme::accent()))
+                .on_click(
+                    cx.listener(|this, _: &ClickEvent, window, cx| this.open_trend_collection_settings(window, cx)),
+                )
+                .child(div().flex_1().min_w_0().truncate().child(t("settings.collection.usageCollection")))
+                .child(
+                    svg()
+                        .path(ui_icon("actions", "chevron-down"))
+                        .size(px(9.))
+                        .flex_none()
+                        .text_color(theme::muted())
+                        .with_transformation(Transformation::rotate(radians(-std::f32::consts::FRAC_PI_2))),
+                )
+        });
         let settings: Option<Div> = match view {
+            View::Home => Some(self.render_home_settings_list(cx)),
+            View::Limits => Some(self.render_limits_view_settings(cx)),
             View::Models => Some(self.render_model_view_settings(cx)),
             View::Projects => Some(self.render_project_view_settings(cx)),
-            View::Home => Some(self.render_home_limit_settings(cx)),
+            View::Sessions => Some(self.render_session_view_settings(cx)),
+            View::Status => Some(self.render_service_provider_list(cx)),
             _ => None,
         };
+        inspector
+            .child(header)
+            .children(trend_link)
+            .children(settings.map(|s| s.border_t_1().border_color(theme::row_divider())))
+    }
+
+    /// `renderLimitsViewSettingsList`: the quota history card's open mode.
+    fn render_limits_view_settings(&mut self, cx: &mut Context<Self>) -> Div {
+        let mode = crate::settings::home::normalize_history_open_mode(&self.settings.home.limits_history_open_mode);
+        let reset: Option<(&'static str, OnAct)> = (mode != "hover").then_some((
+            "reset-limits-history-open-mode",
+            (|this: &mut TokenMonitor, _: &mut Window, cx: &mut Context<TokenMonitor>| {
+                this.set_limits_history_open_mode("hover", cx)
+            }) as OnAct,
+        ));
+        let options = [("hover", "openModeHover"), ("click", "openModeClick"), ("off", "openModeOff")]
+            .into_iter()
+            .map(|(value, key)| SelectOption::new(value, t(&format!("limits.history.{key}"))))
+            .collect();
+        let select = self
+            .render_select(
+                "limits-history-open-mode",
+                mode,
+                options,
+                |this, value, _, cx| this.set_limits_history_open_mode(value, cx),
+                cx,
+            )
+            .max_w(relative(1.));
+        div().flex().flex_col().child(nested_item(item_title(t("limits.history.openMode"), reset, cx), select))
+    }
+
+    fn set_limits_history_open_mode(&mut self, value: &str, cx: &mut Context<Self>) {
+        let mode = crate::settings::home::normalize_history_open_mode(value);
+        self.settings.home.limits_history_open_mode = mode.into();
+        self.limits.prefs = self.limits.prefs.with("limitsHistoryOpenMode", Some(json!(mode)));
+        self.save_settings();
+        cx.notify();
+    }
+
+    /// `renderSessionSettingsList`: titles and the context gauge's metric.
+    fn render_session_view_settings(&mut self, cx: &mut Context<Self>) -> Div {
+        let titles = self.settings.home.session_titles_enabled;
+        let titles_row = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(10.))
+            .min_h(px(30.))
+            .text_size(theme::ts(11.))
+            .text_color(theme::text())
+            .child(div().min_w_0().child(t("settings.session.showTitles")))
+            .child(switch("session-titles-enabled", titles, false).on_click(cx.listener(
+                move |this, _: &ClickEvent, _, cx| {
+                    this.settings.home.session_titles_enabled = !titles;
+                    this.save_settings();
+                    cx.notify();
+                },
+            )));
+        let metric = if self.settings.home.context_shows_used() { "used" } else { "remaining" };
+        let reset: Option<(&'static str, OnAct)> = (metric != "used").then_some((
+            "reset-session-context-metric",
+            (|this: &mut TokenMonitor, _: &mut Window, cx: &mut Context<TokenMonitor>| {
+                this.set_session_context_metric("used", cx)
+            }) as OnAct,
+        ));
+        let options = ["used", "remaining"]
+            .into_iter()
+            .map(|m| SelectOption::new(m, t(&format!("settings.session.contextMetric.{m}"))))
+            .collect();
+        let control = inline_options(
+            "session-context-metric",
+            metric,
+            options,
+            |this, value, _, cx| this.set_session_context_metric(value, cx),
+            cx,
+        );
         div()
             .flex()
             .flex_col()
-            .flex_1()
+            .child(titles_row)
+            .child(note(t("settings.session.showTitlesNote")))
+            .child(settings_item(item_title(t("settings.session.contextMetric"), reset, cx), control, false))
+    }
+
+    fn set_session_context_metric(&mut self, value: &str, cx: &mut Context<Self>) {
+        self.settings.home.session_context_metric = if value == "remaining" { "remaining" } else { "used" }.into();
+        self.save_settings();
+        cx.notify();
+    }
+
+    /// `renderServiceProviderList`: note + reset, the re-check interval, and
+    /// the providers (eye to show/hide, handle to reorder).
+    fn render_service_provider_list(&mut self, cx: &mut Context<Self>) -> Div {
+        use crate::service_status::prefs as sp;
+        let order = self.settings.service_provider_display_order.clone();
+        let hidden_csv = sp::normalize_hidden(&self.settings.hidden_service_providers);
+        let hidden: Vec<&str> = hidden_csv.split(',').filter(|s| !s.is_empty()).collect();
+        let providers = sp::normalize_order(&order);
+        let has_custom = sp::has_custom_order(&order);
+        let count = providers.len();
+        let header = div()
+            .mb(px(2.))
+            .flex()
+            .items_center()
+            .gap(px(8.))
             .min_w_0()
-            .pt(px(10.))
-            .px(px(10.))
-            .pb(px(6.))
-            .border_1()
-            .border_color(alpha(theme::line_rgb(), 0.13))
-            .rounded(px(10.))
-            .bg(alpha(theme::overlay_rgb(), 0.035))
-            .child(header)
-            .children(settings.map(|s| s.border_t_1().border_color(theme::row_divider())))
+            .child(note(t("serviceStatus.providersNote")).flex_1().min_w_0())
+            .child(tool_header_action("reset-service-provider-order", !has_custom).when(has_custom, |el| {
+                el.on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.settings.service_provider_display_order.clear();
+                    this.save_settings();
+                    cx.notify();
+                }))
+            }));
+        let current = self.settings.service_status_refresh_ms;
+        let reset: Option<(&'static str, OnAct)> = (current != SERVICE_STATUS_REFRESH_DEFAULT).then_some((
+            "reset-service-status-refresh",
+            (|this: &mut TokenMonitor, _: &mut Window, cx: &mut Context<TokenMonitor>| {
+                this.set_service_status_refresh(SERVICE_STATUS_REFRESH_DEFAULT, cx)
+            }) as OnAct,
+        ));
+        let options = crate::service_status::REFRESH_VALUES
+            .iter()
+            .map(|ms| {
+                let label = if *ms == 0 {
+                    t("serviceStatus.refreshManual")
+                } else {
+                    t_with("serviceStatus.refreshMinutes", &[("n", &(ms / 60_000).to_string())])
+                };
+                SelectOption::new(ms.to_string(), label)
+            })
+            .collect();
+        let select = self.render_select(
+            "service-status-refresh",
+            &current.to_string(),
+            options,
+            |this, value, _, cx| this.set_service_status_refresh(value.parse().unwrap_or(0), cx),
+            cx,
+        );
+        // `.status-provider-interval`
+        let interval = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.))
+            .min_w_0()
+            .min_h(px(28.))
+            .text_size(theme::ts(11.))
+            .text_color(theme::text())
+            .child(div().flex_1().min_w_0().child(item_title(t("serviceStatus.refreshEvery"), reset, cx)))
+            .child(select);
+        let rows: Vec<AnyElement> = providers
+            .iter()
+            .copied()
+            .enumerate()
+            .map(|(index, id)| {
+                let is_hidden = hidden.contains(&id);
+                let label: SharedString = crate::service_status::provider(id).map(|p| p.label).unwrap_or(id).into();
+                let dragged = DraggedPref { kind: PrefKind::StatusProvider, id, label: label.clone() };
+                // `.status-provider-row`
+                div()
+                    .id(SharedString::from(format!("status-provider-row-{id}")))
+                    .test_support()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .min_w_0()
+                    .min_h(px(24.))
+                    .rounded(px(6.))
+                    .on_drag(dragged, |dragged, _, _, cx| cx.new(|_| dragged.clone()))
+                    .drag_over::<DraggedPref>(|s, d, _, _| {
+                        if d.kind == PrefKind::StatusProvider { s.bg(alpha(theme::accent_rgb(), 0.06)) } else { s }
+                    })
+                    .on_drop(cx.listener(move |this, dragged: &DraggedPref, _, cx| {
+                        if dragged.kind == PrefKind::StatusProvider {
+                            let next =
+                                sp::reorder_order(&this.settings.service_provider_display_order, dragged.id, index);
+                            if next != sp::normalize_order(&this.settings.service_provider_display_order).join(",") {
+                                this.settings.service_provider_display_order = next;
+                                this.save_settings();
+                                cx.notify();
+                            }
+                        }
+                    }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(theme::ts(11.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::text())
+                            .when(is_hidden, |el| el.opacity(0.45))
+                            .child(label),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .gap(px(4.))
+                            .child(
+                                eye_button(SharedString::from(format!("status-provider-eye-{id}")), is_hidden)
+                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                        this.toggle_service_provider(id, cx)
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .w(px(22.))
+                                    .h(px(22.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .when(count <= 1, |el| el.opacity(0.34))
+                                    .child(drag_dots()),
+                            ),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+        div().flex().flex_col().min_w_0().child(header).child(interval).children(rows)
+    }
+
+    fn set_service_status_refresh(&mut self, ms: u64, cx: &mut Context<Self>) {
+        self.settings.service_status_refresh_ms =
+            if crate::service_status::REFRESH_VALUES.contains(&ms) { ms } else { SERVICE_STATUS_REFRESH_DEFAULT };
+        self.save_settings();
+        cx.notify();
+    }
+
+    /// `onServiceProviderVisibilityToggle`: showing one fetches it at once.
+    fn toggle_service_provider(&mut self, id: &'static str, cx: &mut Context<Self>) {
+        let hidden_csv = crate::service_status::prefs::normalize_hidden(&self.settings.hidden_service_providers);
+        let mut hidden: Vec<&str> = hidden_csv.split(',').filter(|s| !s.is_empty()).collect();
+        let showing = hidden.contains(&id);
+        if showing {
+            hidden.retain(|h| *h != id);
+        } else {
+            hidden.push(id);
+        }
+        self.settings.hidden_service_providers = hidden.join(",");
+        self.save_settings();
+        if showing {
+            self.refresh_service_status(true, cx);
+        }
+        cx.notify();
     }
 
     /// `renderModelViewSettingsList`: Model ranking.
@@ -627,13 +977,204 @@ impl TokenMonitor {
             .border_color(theme::line())
             .rounded(px(12.))
             .child(div().text_size(theme::ts(10.)).text_color(theme::muted()).child(t("settings.main.statsCurrency")))
-            .child(
-                settings_item(range_title, range_select, false)
-                    .mt(px(8.))
-                    .child(item_desc(t("periodRange.settingsNote"))),
-            )
+            .child(self.render_period_tab_settings(cx))
+            // The default range belongs to the legacy MONTH slot only.
+            .when(self.settings.appearance.period_tab_order.is_empty(), |el| {
+                el.child(
+                    settings_item(range_title, range_select, false).child(item_desc(t("periodRange.settingsNote"))),
+                )
+            })
             .child(settings_item(title, select, false).mt(px(8.)))
             .children(rate_row)
+    }
+
+    /// `shownPeriodOrder()`: the custom tabs, else the legacy three.
+    fn shown_period_order(&self) -> Vec<PeriodKind> {
+        let custom = self.custom_period_tabs();
+        if !custom.is_empty() {
+            return custom;
+        }
+        let middle = if self.period.slot() == PeriodKind::Month { self.period } else { self.settings.month_mode() };
+        vec![PeriodKind::Today, middle, PeriodKind::AllTime]
+    }
+
+    /// `savePeriodTabOrder(order)`: normalized (fewer than three restores the
+    /// legacy tabs), then the selection follows (`setRendererSettings`).
+    fn save_period_tab_order(&mut self, order: Vec<PeriodKind>, cx: &mut Context<Self>) {
+        let restoring = !self.settings.appearance.period_tab_order.is_empty();
+        let ids: Vec<&str> = order.iter().map(|p| p.id()).collect();
+        self.settings.appearance.period_tab_order = crate::app::normalize_period_tab_order(Some(&json!(ids)));
+        if self.settings.appearance.period_tab_order.is_empty() {
+            if restoring && self.period.slot() == PeriodKind::Month {
+                let default = self.settings.month_mode();
+                if self.period != default {
+                    self.period = default;
+                    self.period_menu_open = false;
+                }
+            }
+        } else {
+            self.ensure_visible_period();
+        }
+        self.settings_panel.main.period_tabs_error = self.settings.save().is_err();
+        cx.notify();
+    }
+
+    /// A chip click: show or hide the range.
+    fn toggle_period_tab(&mut self, period: PeriodKind, cx: &mut Context<Self>) {
+        let mut order = self.shown_period_order();
+        let limit = if order.contains(&period) { MIN_PERIOD_TABS } else { MAX_PERIOD_TABS };
+        if order.len() == limit {
+            return;
+        }
+        if order.contains(&period) {
+            order.retain(|p| *p != period);
+        } else {
+            order.push(period);
+        }
+        self.save_period_tab_order(order, cx);
+    }
+
+    /// A chip dropped on a shown chip: reorder, or insert one from below.
+    fn drop_period_tab(&mut self, dragged: &DraggedPeriod, index: usize, cx: &mut Context<Self>) {
+        let mut order = self.shown_period_order();
+        match order.iter().position(|p| *p == dragged.period) {
+            Some(from) => {
+                if from == index {
+                    return;
+                }
+                let item = order.remove(from);
+                order.insert(index.min(order.len()), item);
+            }
+            None => {
+                if order.len() >= MAX_PERIOD_TABS {
+                    return;
+                }
+                order.insert(index.min(order.len()), dragged.period);
+            }
+        }
+        self.save_period_tab_order(order, cx);
+    }
+
+    /// `#periodTabSettings`: the shown row (drag to reorder), the ranges not
+    /// shown, the hint and the save error.
+    fn render_period_tab_settings(&mut self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let order = self.shown_period_order();
+        let custom = !self.settings.appearance.period_tab_order.is_empty();
+        let available: Vec<PeriodKind> = PERIOD_TAB_OPTIONS.into_iter().filter(|p| !order.contains(p)).collect();
+        // `.edge-dock-composer-heading`
+        let heading = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.))
+            .min_h(px(22.))
+            .text_size(theme::ts(11.))
+            .text_color(theme::text())
+            .child(div().min_w_0().truncate().child(t("periodRange.tabsTitle")))
+            .when(custom, |el| {
+                el.child(
+                    div()
+                        .id("reset-period-tabs")
+                        .test_support()
+                        .flex_none()
+                        .px(px(6.))
+                        .py(px(2.))
+                        .rounded(px(6.))
+                        .text_size(theme::ts(10.))
+                        .text_color(theme::accent())
+                        .cursor_pointer()
+                        .hover(|s| s.bg(alpha(theme::accent_rgb(), 0.12)))
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.save_period_tab_order(Vec::new(), cx)))
+                        .child(t("settings.edgeDock.reset")),
+                )
+            });
+        let shown_count = order.len();
+        let shown_chips: Vec<AnyElement> =
+            order
+                .iter()
+                .copied()
+                .enumerate()
+                .map(|(index, period)| {
+                    let locked = shown_count == MIN_PERIOD_TABS;
+                    period_chip(period, true, locked)
+                        .on_drag(DraggedPeriod { period, shown: true }, |d, _, _, cx| cx.new(|_| d.clone()))
+                        .drag_over::<DraggedPeriod>(|s, _, _, _| s.border_color(theme::accent()))
+                        .on_drop(cx.listener(move |this, dragged: &DraggedPeriod, _, cx| {
+                            this.drop_period_tab(dragged, index, cx)
+                        }))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.toggle_period_tab(period, cx)))
+                        .into_any_element()
+                })
+                .collect();
+        let available_chips: Vec<AnyElement> = available
+            .iter()
+            .copied()
+            .map(|period| {
+                let locked = shown_count == MAX_PERIOD_TABS;
+                period_chip(period, false, locked)
+                    .when(!locked, |el| {
+                        el.on_drag(DraggedPeriod { period, shown: false }, |d, _, _, cx| cx.new(|_| d.clone()))
+                    })
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.toggle_period_tab(period, cx)))
+                    .into_any_element()
+            })
+            .collect();
+        // `.period-tab-list-shown`
+        let shown = div()
+            .id("shown-period-tabs")
+            .flex()
+            .flex_wrap()
+            .gap(px(3.))
+            .p(px(3.))
+            .border_1()
+            .border_color(theme::line())
+            .rounded(px(10.))
+            .bg(alpha(theme::overlay_rgb(), 0.026))
+            .on_drop(cx.listener(|this, dragged: &DraggedPeriod, _, cx| {
+                // Dropped past the last chip: append one from below.
+                if !dragged.shown {
+                    let len = this.shown_period_order().len();
+                    if !this.shown_period_order().contains(&dragged.period) {
+                        this.drop_period_tab(dragged, len, cx);
+                    }
+                }
+            }))
+            .children(shown_chips);
+        let available_list = div()
+            .id("available-period-tabs")
+            .flex()
+            .flex_wrap()
+            .gap(px(3.))
+            .min_h(px(24.))
+            .rounded(px(4.))
+            .when(shown_count > MIN_PERIOD_TABS, |el| {
+                el.drag_over::<DraggedPeriod>(
+                    |s, d, _, _| {
+                        if d.shown { s.border_1().border_color(theme::accent()) } else { s }
+                    },
+                )
+            })
+            .on_drop(cx.listener(|this, dragged: &DraggedPeriod, _, cx| {
+                // A shown chip dropped below is hidden (keeping at least three).
+                let order = this.shown_period_order();
+                if dragged.shown && order.len() > MIN_PERIOD_TABS && order.contains(&dragged.period) {
+                    let next = order.into_iter().filter(|p| *p != dragged.period).collect();
+                    this.save_period_tab_order(next, cx);
+                }
+            }))
+            .children(available_chips);
+        div()
+            .id("period-tab-settings")
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .mt(px(8.))
+            .pb(px(8.))
+            .child(heading)
+            .child(div().flex().child(shown))
+            .child(available_list)
+            .child(note(t("periodRange.tabsHint")))
+            .when(self.settings_panel.main.period_tabs_error, |el| el.child(note(t("periodRange.tabsSaveFailed"))))
     }
 
     /// `#currencyRateRow`
@@ -806,6 +1347,139 @@ pub(crate) fn tool_header_action(id: &'static str, disabled: bool) -> gpui_kit::
             }
         })
         .child("↺")
+}
+
+/// Which nested Main list a dragged row belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PrefKind {
+    HomeModule,
+    HomeLimitProvider,
+    StatusProvider,
+}
+
+/// A row being dragged in a nested Main list (also its drag preview).
+#[derive(Clone)]
+pub(crate) struct DraggedPref {
+    pub kind: PrefKind,
+    pub id: &'static str,
+    pub label: SharedString,
+}
+
+impl Render for DraggedPref {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        // `.home-module-preference-row.dragging`
+        div()
+            .h(px(26.))
+            .w(px(140.))
+            .px(px(8.))
+            .flex()
+            .items_center()
+            .rounded(px(6.))
+            .bg(alpha(theme::panel_rgb(), 0.96))
+            .border_1()
+            .border_color(alpha(theme::accent_rgb(), 0.62))
+            .text_size(theme::ts(11.))
+            .font_family(theme::ui_font())
+            .text_color(theme::text())
+            .child(div().min_w_0().truncate().child(self.label.clone()))
+    }
+}
+
+/// A usage range chip being dragged (`periodTabDrag` / native drag).
+#[derive(Clone)]
+pub(crate) struct DraggedPeriod {
+    period: PeriodKind,
+    /// Dragged from the shown row (else from the ranges not shown).
+    shown: bool,
+}
+
+impl Render for DraggedPeriod {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .h(px(24.))
+            .min_w(px(30.))
+            .px(px(5.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_full()
+            .border_1()
+            .border_color(alpha(theme::accent_rgb(), 0.62))
+            .bg(alpha(theme::panel_rgb(), 0.96))
+            .text_size(theme::ts(9.))
+            .font_family(theme::ui_font())
+            .text_color(theme::text())
+            .child(self.period.tab_label())
+    }
+}
+
+/// `.tab.period-tab-chip` with its full-name tooltip.
+fn period_chip(period: PeriodKind, shown: bool, locked: bool) -> Stateful<Div> {
+    let el = div()
+        .id(SharedString::from(format!("period-tab-chip-{}", period.id())))
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .min_w(px(30.))
+        .h(px(24.))
+        .px(px(5.))
+        .rounded_full()
+        .border_1()
+        .border_color(theme::line())
+        .text_size(theme::ts(9.))
+        .whitespace_nowrap()
+        .map(|el| {
+            if shown {
+                el.bg(alpha(theme::overlay_rgb(), 0.08)).text_color(theme::text()).cursor_grab()
+            } else {
+                el.text_color(theme::muted())
+                    .when(!locked, |el| el.cursor_grab().hover(|s| s.text_color(theme::text())))
+            }
+        })
+        .child(period.tab_label());
+    crate::views::limits::render::with_tooltip(
+        el,
+        vec![crate::views::limits::nodes::Entry::full(t(&period_label_key(period)).to_string())],
+        None,
+        false,
+    )
+}
+
+/// A nested `.settings-item` (`.settings-nested-list > .settings-item`:
+/// 24px rows with 2px padding).
+pub(crate) fn nested_item(title: impl IntoElement, control: impl IntoElement) -> Div {
+    settings_item(title, control, false).min_h(px(24.)).py(px(2.))
+}
+
+/// `.tool-visibility-button`: eye while shown, eye-off while hidden.
+pub(crate) fn eye_button(id: SharedString, hidden: bool) -> gpui_kit::base::ObservedElement<Stateful<Div>> {
+    div()
+        .id(id)
+        .test_support()
+        .size(px(22.))
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .rounded(px(6.))
+        .border_1()
+        .border_color(transparent_black())
+        .cursor_pointer()
+        .map(|el| {
+            if hidden {
+                el.text_color(theme::muted()).hover(|s| s.border_color(theme::line_strong()).text_color(theme::text()))
+            } else {
+                el.text_color(theme::accent())
+                    .hover(|s| s.border_color(alpha(theme::accent_rgb(), 0.28)).bg(alpha(theme::accent_rgb(), 0.06)))
+            }
+        })
+        .child(
+            svg()
+                .path(ui_icon("actions", if hidden { "eye-off" } else { "eye" }))
+                .size(px(13.))
+                .text_color(if hidden { theme::muted() } else { theme::accent() }),
+        )
 }
 
 /// The handle's 2 × 3 dot grid (`.preference-order-handle::before`).

@@ -2,9 +2,10 @@
 //! saved order (`serviceProviderDisplayOrder`) and hidden set
 //! (`hiddenServiceProviders`), both comma lists of known ids.
 //!
-//! `has_custom_order` / `move_order` / `reorder_order` serve the Main
-//! settings screen's nested provider list (`renderServiceProviderList`),
-//! whose row UI is M11's settings work.
+//! `has_custom_order` / `reorder_order` serve the Main settings screen's
+//! nested provider list (`renderServiceProviderList`,
+//! `settings_panel/main_screen.rs`); `move_order` is the handles' Up/Down
+//! keyboard path (`onServiceProviderMove`).
 
 use super::PROVIDERS;
 
@@ -35,7 +36,6 @@ pub fn normalize_order(value: &str) -> Vec<&'static str> {
 }
 
 /// `hasCustomOrder(value)`
-#[allow(dead_code)] // M11 settings rows
 pub fn has_custom_order(value: &str) -> bool {
     csv_items(value).next().is_some()
 }
@@ -65,7 +65,6 @@ pub fn move_order(value: &str, id: &str, up: bool) -> String {
 }
 
 /// `reorderOrder(value, options, id, targetIndex)`
-#[allow(dead_code)] // M11 settings rows
 pub fn reorder_order(value: &str, id: &str, target: usize) -> String {
     let order = normalize_order(value);
     let id = id.trim();

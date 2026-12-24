@@ -25,9 +25,6 @@ use crate::views::limits::{
     reset_remaining_ms,
 };
 
-/// `homeLimitAccountCount` default.
-const ACCOUNT_LIMIT: usize = 3;
-
 /// One window line of an account.
 struct WindowLine {
     label: String,
@@ -178,19 +175,32 @@ fn window_rank(provider: &str, window: &LimitWindow) -> usize {
 }
 
 impl TokenMonitor {
-    /// `homeLimitRows`: accounts sorted by their lowest remaining share.
+    /// `homeLimitRows`: accounts sorted by their lowest remaining share, or
+    /// in `homeLimitProviderOrder` once one is saved; providers hidden from
+    /// Home are left out and `homeLimitAccountCount` caps the list.
     fn home_limit_rows(&self, now: i64, compact: bool) -> Vec<AccountRow> {
-        self.limit_account_rows(now, compact, ACCOUNT_LIMIT, "")
+        let home = &self.settings.home;
+        let hidden = home.hidden_limit_providers();
+        let names = home.provider_names_shown(self.settings.show_tool_icons);
+        let order = home.home_limit_provider_order.clone();
+        self.limit_account_rows(now, compact, home.home_limit_account_count, &order, &hidden, names)
     }
 
     /// `homeLimitRows`, or the Dashboard's quota list (M8a: every account,
     /// least remaining first unless `dashboardQuotaProviderOrder` sets one).
-    fn limit_account_rows(&self, now: i64, compact: bool, limit: usize, order: &str) -> Vec<AccountRow> {
-        let icons = self.settings.show_tool_icons;
+    fn limit_account_rows(
+        &self,
+        now: i64,
+        compact: bool,
+        limit: usize,
+        order: &str,
+        hidden: &[&str],
+        names: bool,
+    ) -> Vec<AccountRow> {
         let used = self.settings.show_limit_used;
         let ordered = ordered_limit_providers(self.displayed_limits(), self.settings.limit_providers.as_deref());
         let mut rows: Vec<(usize, AccountRow)> = Vec::new();
-        for (id, entries) in &ordered {
+        for (id, entries) in ordered.iter().filter(|(id, _)| !hidden.contains(id)) {
             for (i, provider) in entries.iter().enumerate() {
                 let mut windows: Vec<&LimitWindow> = provider.windows.iter().collect();
                 // The classic layouts keep their compact pick: rank only, at
@@ -236,7 +246,7 @@ impl TokenMonitor {
                 let title = provider_label(id).to_string();
                 let name = if entries.len() > 1 {
                     let account = account_title(provider, i);
-                    if icons { account } else { format!("{title} · {account}") }
+                    if names { format!("{title} · {account}") } else { account }
                 } else {
                     title
                 };
@@ -280,10 +290,10 @@ impl TokenMonitor {
         let heading =
             Some(t(if used { "settings.limits.barsUsed" } else { "settings.limits.barsRemaining" }).to_string());
         if mode != "rows" {
-            let body = classic_limits_body(rows, icons, mode == "bars", used, self.limits.prefs.show_home_limit_bars);
+            let body = classic_limits_body(rows, icons, mode == "bars", used, self.settings.home.show_home_limit_bars);
             return self.home_module_shell("limits", "home.limits", View::Limits, heading, body, cx);
         }
-        let highlight = self.limits.prefs.show_home_limit_bars;
+        let highlight = self.settings.home.show_home_limit_bars;
         let body = self.limit_rows_body(rows, highlight, cx);
         self.home_module_shell("limits", "home.limits", View::Limits, heading, body, cx)
     }
@@ -291,7 +301,8 @@ impl TokenMonitor {
     /// The Dashboard's Limits card body (`renderQuotas`, which draws Home's
     /// `.home-module-limits` rows): `None` when no account has a reading.
     pub(crate) fn dashboard_limits_body(&self, highlight: bool, order: &str, cx: &mut Context<Self>) -> Option<Div> {
-        let rows = self.limit_account_rows(now_ms(), false, usize::MAX, order);
+        let names = !self.settings.show_tool_icons;
+        let rows = self.limit_account_rows(now_ms(), false, usize::MAX, order, &[], names);
         (!rows.is_empty()).then(|| self.limit_rows_body(rows, highlight, cx))
     }
 
@@ -305,6 +316,8 @@ impl TokenMonitor {
         let mut rolls = self.limits.home_rolls.borrow_mut();
         rolls.begin_frame();
         let roll_mode = crate::notch::number_roll::normalize(self.limits.prefs.token_number_animation.as_deref());
+        // `homeVendorColors`: the meters take each account's colour.
+        let vendor_colors = self.settings.home.home_vendor_colors;
         let animate = !self.limits.prefs.reduce_motion;
         let body = div().flex().flex_col().min_w_0().children(rows.into_iter().enumerate().map(|(i, row)| {
             let head = account_head(&row, icons);
@@ -330,7 +343,7 @@ impl TokenMonitor {
                         Default::default()
                     };
                     let value = home_reading(&mut rolls, &line, used, roll_mode, animate);
-                    home_limit_window(line, used, highlight, frame, &group, vendor, value)
+                    home_limit_window(line, used, highlight, frame, &group, vendor, vendor_colors, value)
                 })))
         }));
         motion.end();
@@ -387,6 +400,7 @@ fn home_reading(
 /// `.home-limit-window`: label, reset, meter, reading on shared columns;
 /// with `showHomeLimitBars` a low (< 20 %) window reads yellow and an
 /// exhausted one red (`app.js:7436–7452`).
+#[allow(clippy::too_many_arguments)]
 fn home_limit_window(
     line: WindowLine,
     used: bool,
@@ -394,6 +408,7 @@ fn home_limit_window(
     frame: crate::views::limits::motion::HomeFrame,
     group: &SharedString,
     vendor: Rgba,
+    vendor_colors: bool,
     value: AnyElement,
 ) -> AnyElement {
     let untouched = line.remaining == Some(100.0) && !line.fixed;
@@ -446,7 +461,16 @@ fn home_limit_window(
         .child(match line.remaining {
             Some(_) => {
                 let pace = line.pace.filter(|_| !line.fixed).map(|p| if percent_used { 100.0 - p } else { p });
-                home_limit_track(frame, untouched, bar, warning == Some(Warning::Low), pace, group, vendor)
+                home_limit_track(
+                    frame,
+                    untouched,
+                    bar,
+                    warning == Some(Warning::Low),
+                    pace,
+                    group,
+                    vendor,
+                    vendor_colors,
+                )
             }
             None => div().flex_1().into_any_element(),
         })
@@ -611,6 +635,7 @@ fn mix(a: Rgba, b: Rgba, p: f32) -> Rgba {
 /// tail (status colour when highlighted, vendor colour while the account is
 /// hovered), the draining ghost, the refill sheen, the lit tip, and the
 /// even-pace tick shown on hover.
+#[allow(clippy::too_many_arguments)]
 fn home_limit_track(
     frame: crate::views::limits::motion::HomeFrame,
     untouched: bool,
@@ -619,8 +644,9 @@ fn home_limit_track(
     pace: Option<f64>,
     group: &SharedString,
     vendor: Rgba,
+    vendor_colors: bool,
 ) -> AnyElement {
-    let bar = status.unwrap_or_else(theme::text);
+    let bar = status.unwrap_or(if vendor_colors { vendor } else { theme::text() });
     let fraction = (frame.fill / 100.0).clamp(0.0, 1.0) as f32;
     let gradient = |bar: Rgba| {
         linear_gradient(90., linear_color_stop(Rgba { a: bar.a * 0.72, ..bar }, 0.7), linear_color_stop(bar, 1.))

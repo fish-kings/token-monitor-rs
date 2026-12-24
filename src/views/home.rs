@@ -97,18 +97,42 @@ fn neutral_mark() -> Rgba {
     alpha(theme::overlay_rgb(), 0.5)
 }
 
+/// `homeNearBlackColor`: relative luminance under 0.12.
+fn near_black(color: u32) -> bool {
+    let [r, g, b] = [16, 8, 0].map(|shift| ((color >> shift) & 0xff) as f32 / 255.);
+    0.2126 * r + 0.7152 * g + 0.0722 * b < 0.12
+}
+
+/// `homeListMarkColor(color)`: one neutral ink unless `homeVendorColors` is
+/// on; then the vendor colour, near-black ones taking the theme ink
+/// (`homeVendorRevealColor`).
+fn home_mark_color(vendor: bool, paint: catalog::BarPaint) -> Rgba {
+    if !vendor {
+        return neutral_mark();
+    }
+    match paint {
+        catalog::BarPaint::Rgb(c) if !near_black(c) => rgb(c),
+        _ => alpha(theme::overlay_rgb(), 0.55),
+    }
+}
+
+/// `clientColors[id]` as a paint.
+fn client_paint(client: &str) -> catalog::BarPaint {
+    catalog::vendor(client).map(|v| v.bar_paint()).unwrap_or(catalog::BarPaint::Rgb(catalog::DEFAULT_VENDOR_COLOR))
+}
+
 /// `iconKindFor(…, 'tool')` on Home.
-fn client_mark(client: &str, icons: bool) -> Mark {
+fn client_mark(client: &str, icons: bool, vendor: bool) -> Mark {
     match catalog::client(client).filter(|_| icons) {
         Some(v) => Mark::Icon(brand_icon(v.icon)),
-        None => Mark::Dot(neutral_mark()),
+        None => Mark::Dot(home_mark_color(vendor, client_paint(client))),
     }
 }
 
 /// `iconKindFor(…, 'model')`: the vendor mark, else Token Monitor's.
-fn model_mark(model: &str, icons: bool) -> Mark {
+fn model_mark(model: &str, icons: bool, vendor: bool) -> Mark {
     if !icons || model == "unknown" {
-        return Mark::Dot(neutral_mark());
+        return Mark::Dot(home_mark_color(vendor, model_vendor::model_paint(model)));
     }
     let icon = model_vendor::model_vendor_for(model)
         .and_then(model_vendor::vendor_mark)
@@ -118,7 +142,7 @@ fn model_mark(model: &str, icons: bool) -> Mark {
 }
 
 /// `homeToolRows(homeToolSourceRows(period), period.totalTokens, count)`.
-fn tool_rows(period: &Period, limit: usize, icons: bool) -> Vec<SplitRow> {
+fn tool_rows(period: &Period, limit: usize, icons: bool, vendor: bool) -> Vec<SplitRow> {
     let total = period.totals.tokens;
     let mut rows: Vec<(String, u64)> =
         period.clients.iter().filter(|(_, t)| t.tokens > 0).map(|(k, t)| (k.clone(), t.tokens)).collect();
@@ -130,7 +154,7 @@ fn tool_rows(period: &Period, limit: usize, icons: bool) -> Vec<SplitRow> {
         .into_iter()
         .map(|(key, value)| SplitRow {
             name: crate::views::devices::device_client_label(&key),
-            mark: client_mark(&key, icons),
+            mark: client_mark(&key, icons, vendor),
             key,
             value,
             share: 0.0,
@@ -142,9 +166,9 @@ fn tool_rows(period: &Period, limit: usize, icons: bool) -> Vec<SplitRow> {
 }
 
 /// `homeModelRows(modelRowsForPeriod(period, 'tokens'), …)`.
-fn model_rows(period: &Period, limit: usize, icons: bool) -> Vec<SplitRow> {
+fn model_rows(period: &Period, limit: usize, icons: bool, vendor: bool) -> Vec<SplitRow> {
     if period.models.is_empty() {
-        return tool_rows(period, limit, icons);
+        return tool_rows(period, limit, icons, vendor);
     }
     let mut rows: Vec<SplitRow> = period
         .models
@@ -155,7 +179,7 @@ fn model_rows(period: &Period, limit: usize, icons: bool) -> Vec<SplitRow> {
             name: name.clone(),
             value: t.tokens,
             share: 0.0,
-            mark: model_mark(name, icons),
+            mark: model_mark(name, icons, vendor),
         })
         .collect();
     rows.sort_by(|a, b| b.value.cmp(&a.value).then(a.name.cmp(&b.name)));
@@ -225,7 +249,11 @@ impl TokenMonitor {
         let rows = tm_core::sessions::list_rows(&sources, &options);
         let name_of = |key: &str| {
             let s = sources.sessions.get(key);
-            let title = s.map(|s| tm_core::sessions::title_for_display(&s.client, &s.title)).unwrap_or_default();
+            // `sessionTitlesEnabled: false` strips titles (`withoutSessionTitleStats`).
+            let title = s
+                .filter(|_| self.settings.home.session_titles_enabled)
+                .map(|s| tm_core::sessions::title_for_display(&s.client, &s.title))
+                .unwrap_or_default();
             let project = s.map(|s| s.project_label.trim().to_string()).unwrap_or_default();
             let id: String = s.map(|s| s.session_id.chars().take(12).collect()).unwrap_or_default();
             [title, project, id].into_iter().find(|v| !v.is_empty()).unwrap_or_else(|| "—".into())
@@ -431,15 +459,23 @@ impl TokenMonitor {
         let ghost = |width: f32, height: f32| {
             div().flex_none().w(px(width)).h(px(height)).rounded(px(4.)).bg(alpha(theme::line_rgb(), 0.09))
         };
-        let rows = (0..count.min(GHOST_ROWS)).map(|i| {
-            list_row()
-                .child(mark_cell(
-                    div().size(px(6.)).rounded_full().bg(alpha(theme::line_rgb(), 0.14)).into_any_element(),
-                ))
-                .child(div().flex_1().min_w_0().child(ghost(if i % 2 == 1 { 68. } else { 92. }, 7.)))
-                .child(div().min_w(px(42.)).flex().justify_end().child(ghost(34., 7.)))
-                .when(kind != "device", |el| el.child(div().min_w(px(31.)).flex().justify_end().child(ghost(24., 6.))))
-        });
+        // The Detailed session setting gives every ghost its details line.
+        let detailed = kind == "session" && self.settings.home.session_detailed();
+        let rows =
+            (0..count.min(GHOST_ROWS)).map(|i| {
+                let line = list_row()
+                    .child(mark_cell(
+                        div().size(px(6.)).rounded_full().bg(alpha(theme::line_rgb(), 0.14)).into_any_element(),
+                    ))
+                    .child(div().flex_1().min_w_0().child(ghost(if i % 2 == 1 { 68. } else { 92. }, 7.)))
+                    .child(div().min_w(px(42.)).flex().justify_end().child(ghost(34., 7.)))
+                    .when(kind != "device" && !detailed, |el| {
+                        el.child(div().min_w(px(31.)).flex().justify_end().child(ghost(24., 6.)))
+                    });
+                div().flex().flex_col().gap(px(2.)).child(line).when(detailed, |el| {
+                    el.child(div().pl(px(34.)).child(ghost(if i % 2 == 1 { 80. } else { 110. }, 6.)))
+                })
+            });
         let body = module_body().children(rows);
         self.home_module_shell(kind, title, view, Some(reason.to_string()), body, cx)
     }
@@ -460,7 +496,12 @@ impl TokenMonitor {
         }
         let period = self.aliased_period();
         let period = period.as_ref();
-        let rows = if kind == "tool" { tool_rows(period, count, icons) } else { model_rows(period, count, icons) };
+        let vendor = self.settings.home.home_vendor_colors;
+        let rows = if kind == "tool" {
+            tool_rows(period, count, icons, vendor)
+        } else {
+            model_rows(period, count, icons, vendor)
+        };
         if rows.is_empty() {
             let reason = t(if kind == "tool" { "home.noTools" } else { "home.noModels" });
             return self.home_ghost_module(kind, title, view, &reason, count, cx);
@@ -511,12 +552,13 @@ impl TokenMonitor {
         let total: u64 = all.iter().map(|(_, d)| d.period.total_tokens).sum();
         // A lone device owns 100%, which says nothing: shares need two.
         let has_share = all.len() > 1;
+        let vendor_colors = self.settings.home.home_vendor_colors;
         let body = module_body().children(all.into_iter().take(count).map(|(_, d)| {
             let local = local_id.as_deref() == Some(d.device_id.as_str());
-            let color = rgb(if d.stale { device::DEVICE_STALE_COLOR } else { device::DEVICE_ACCENT });
+            let color = if d.stale { device::DEVICE_STALE_COLOR } else { device::DEVICE_ACCENT };
             let mark = match OsMark::for_platform(&d.platform).filter(|_| icons) {
                 Some(os) => Mark::Icon(os.icon_path().into()),
-                None => Mark::Dot(if d.stale { color } else { neutral_mark() }),
+                None => Mark::Dot(home_mark_color(vendor_colors, catalog::BarPaint::Rgb(color))),
             };
             let name_color = if d.stale { theme::muted() } else { theme::text() };
             list_row()
@@ -583,12 +625,26 @@ impl TokenMonitor {
         let running = rows.iter().filter(|r| r.state == ActivityState::Running).count();
         let meta =
             (running > 0).then(|| t_with("home.runningSessions", &[("count", &running.to_string())]).to_string());
-        // `homeSessionDisplayMode` default (`compact`): live rows lead with
-        // their details, the rest close the list one line each.
-        let (live, quiet): (Vec<_>, Vec<_>) = rows.into_iter().partition(|r| r.live());
-        let has_live = !live.is_empty();
+        // `homeSessionDisplayMode`: `compact` (default) leads with the live
+        // rows and their details, the rest close the list one line each;
+        // `detailed` keeps every row's details, in the order received.
+        let detailed = self.settings.home.session_detailed();
+        let ordered: Vec<SessionRow> = if detailed {
+            rows
+        } else {
+            let (live, quiet): (Vec<_>, Vec<_>) = rows.into_iter().partition(|r| r.live());
+            live.into_iter().chain(quiet).collect()
+        };
         let mut children: Vec<AnyElement> = Vec::new();
-        for (index, row) in live.into_iter().enumerate() {
+        let mut previous_live = false;
+        for (index, row) in ordered.into_iter().enumerate() {
+            let live = row.live();
+            let starts_recent = !(detailed || live) && index > 0 && previous_live;
+            previous_live = live;
+            if !(detailed || live) {
+                children.push(self.home_session_compact_row(row, starts_recent, icons, now));
+                continue;
+            }
             let age = age_short(row.last_ms, now);
             let model = row.row.model_label.clone();
             let effort = row.row.shown_effort().map(str::to_string);
@@ -630,7 +686,7 @@ impl TokenMonitor {
                 }
                 description.push(div().child(text).into_any_element());
             }
-            let status = home_session_status(&row.row, index);
+            let status = home_session_status(&row.row, index, self.settings.home.context_shows_used());
             let device = row
                 .remote
                 .as_ref()
@@ -677,8 +733,21 @@ impl TokenMonitor {
                     .into_any_element(),
             );
         }
-        for (index, row) in quiet.into_iter().enumerate() {
-            let starts_recent = has_live && index == 0;
+        self.home_session_module_shell(meta, children, cx)
+    }
+
+    fn home_session_module_shell(
+        &self,
+        meta: Option<String>,
+        children: Vec<AnyElement>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        self.home_module_shell("session", "home.sessions", View::Sessions, meta, module_body().children(children), cx)
+    }
+
+    /// `.home-session-row.is-compact`: one line (name, device, age, tokens).
+    fn home_session_compact_row(&self, row: SessionRow, starts_recent: bool, icons: bool, now: i64) -> AnyElement {
+        {
             let line = list_row()
                 .gap(px(7.))
                 .child(mark_cell(render_mark(session_mark(&row.client, icons))))
@@ -697,36 +766,32 @@ impl TokenMonitor {
             let line = line.id(SharedString::from(format!("home-session-row-{}", row.key)));
             if starts_recent {
                 // `.home-session-row.starts-recent` with its "Recent" heading.
-                children.push(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .mt(px(4.))
-                        .pt(px(9.))
-                        .border_t_1()
-                        .border_color(theme::row_divider())
-                        .child(
-                            div()
-                                .mb(px(2.))
-                                .text_size(theme::ts(9.))
-                                .line_height(theme::ts(10.8))
-                                .text_color(theme::readable_muted())
-                                .child(t("session.recent")),
-                        )
-                        .child(line)
-                        .into_any_element(),
-                );
-            } else {
-                children.push(line.into_any_element());
+                return div()
+                    .flex()
+                    .flex_col()
+                    .mt(px(4.))
+                    .pt(px(9.))
+                    .border_t_1()
+                    .border_color(theme::row_divider())
+                    .child(
+                        div()
+                            .mb(px(2.))
+                            .text_size(theme::ts(9.))
+                            .line_height(theme::ts(10.8))
+                            .text_color(theme::readable_muted())
+                            .child(t("session.recent")),
+                    )
+                    .child(line)
+                    .into_any_element();
             }
+            line.into_any_element()
         }
-        self.home_module_shell("session", "home.sessions", View::Sessions, meta, module_body().children(children), cx)
     }
 }
 
 /// `sessionStatusNode` with the `home-session` prefix: the context gauge
 /// while live, else the prompt-cache estimate (each with its tooltip).
-fn home_session_status(row: &tm_core::sessions::SessionRow, index: usize) -> Option<AnyElement> {
+fn home_session_status(row: &tm_core::sessions::SessionRow, index: usize, show_used: bool) -> Option<AnyElement> {
     use crate::views::limits::nodes::Entry;
     let status = row.status_row();
     let cache = status.prompt_cache.map(|c| c.2);
@@ -745,8 +810,8 @@ fn home_session_status(row: &tm_core::sessions::SessionRow, index: usize) -> Opt
         entries
     };
     if let Some(context) = status.context {
-        // `sessionContextMetric` default: used.
-        let percent = context.percent_used;
+        // `sessionContextMetric`
+        let percent = if show_used { context.percent_used } else { context.percent_left };
         let tone = match context.tone {
             "low" => Some(theme::orange()),
             "caution" => Some(theme::yellow()),
