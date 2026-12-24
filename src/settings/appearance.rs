@@ -6,6 +6,9 @@
 
 use std::sync::{OnceLock, RwLock};
 
+#[path = "appearance_extra.rs"]
+pub mod extra;
+
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::*;
 use serde_json::{Map, Value};
@@ -70,6 +73,10 @@ pub struct AppearanceSettings {
     pub reduce_motion: String,
     /// `tokenNumberAnimation`: `roll` | `count`.
     pub token_number_animation: String,
+    /// `zoomFactor` (0.7–1.6): the main window's zoom (`clampZoom`).
+    pub zoom_factor: f64,
+    /// `vendorColors`: per-vendor colour overrides (`migrateVendorColors`).
+    pub vendor_colors: Overrides,
     // Shell keys kept beside appearance so they round-trip with it (the
     // Settings UI for them is M11).
     /// `periodTabOrder`: the titlebar's custom range tabs (`fixedPeriodRanges`).
@@ -111,6 +118,8 @@ impl Default for AppearanceSettings {
             background_image_opacity: 28.0,
             reduce_motion: "system".into(),
             token_number_animation: "roll".into(),
+            zoom_factor: 1.0,
+            vendor_colors: Overrides::new(),
             period_tab_order: Vec::new(),
             proxy_url: String::new(),
             no_proxy: String::new(),
@@ -187,6 +196,8 @@ impl AppearanceSettings {
             background_image_opacity: percent(saved.get("backgroundImageOpacity"), 28.0),
             reduce_motion: normalize_reduce_motion(str_of("reduceMotion")).into(),
             token_number_animation: crate::notch::number_roll::normalize(str_of("tokenNumberAnimation")).into(),
+            zoom_factor: extra::clamp_zoom(saved.get("zoomFactor")),
+            vendor_colors: extra::migrate_vendor_colors(saved.get("vendorColors")),
             period_tab_order: crate::app::normalize_period_tab_order(saved.get("periodTabOrder")),
             proxy_url: str_of("proxyUrl").unwrap_or("").to_string(),
             no_proxy: str_of("noProxy").unwrap_or("").to_string(),
@@ -223,6 +234,8 @@ impl AppearanceSettings {
         out.insert("backgroundImageOpacity".into(), json_number(self.background_image_opacity));
         out.insert("reduceMotion".into(), self.reduce_motion.clone().into());
         out.insert("tokenNumberAnimation".into(), self.token_number_animation.clone().into());
+        out.insert("zoomFactor".into(), json_number(self.zoom_factor));
+        out.insert("vendorColors".into(), extra::vendor_colors_json(&self.vendor_colors));
         out.insert("periodTabOrder".into(), self.period_tab_order.clone().into());
         out.insert("proxyUrl".into(), self.proxy_url.clone().into());
         out.insert("noProxy".into(), self.no_proxy.clone().into());
@@ -311,11 +324,18 @@ impl AppearanceSettings {
         if self.follow_system { Some("system") } else { presets::matching_preset_id(&self.theme_colors) }
     }
 
-    /// `appearanceSummary()` (without vendor colours): the preset or "Custom".
+    /// `appearanceSummary()`: the preset or "Custom", plus the number of
+    /// custom vendor colours (`settings.summary.appearance`).
     pub fn summary(&self, scheme: Scheme) -> SharedString {
-        match presets::matching_preset_id(&self.palette(self.slot(scheme))) {
+        let theme = match presets::matching_preset_id(&self.palette(self.slot(scheme))) {
             Some(id) => crate::i18n::t(&format!("settings.appearance.preset.{id}")),
             None => crate::i18n::t("settings.appearance.custom"),
+        };
+        let vendors = extra::normalized_overrides(&self.vendor_colors).len();
+        if vendors > 0 {
+            crate::i18n::t_with("settings.summary.appearance", &[("theme", &theme), ("vendors", &vendors.to_string())])
+        } else {
+            theme
         }
     }
 
@@ -347,7 +367,9 @@ impl AppearanceSettings {
             chart_bar_rgb: resolved.chart_bar,
             chart_heat: resolved.chart_heat,
             light: resolved.light,
-            text_scale: presets::text_scale_for_size(Some(&self.text_size)),
+            // `webContents.setZoomFactor`: GPUI has no runtime UI scale, so the
+            // zoom scales the rem-based type (`ts`) on top of the text size.
+            text_scale: presets::text_scale_for_size(Some(&self.text_size)) * self.zoom_factor as f32,
             ui_font: font_name(&ui_font, cx),
             display_font: font_name(&display_font, cx),
             ..Tokens::default()
@@ -363,6 +385,7 @@ impl AppearanceSettings {
         let tokens = self.material_tokens(tokens, &material_cell().read().unwrap().clone());
         let light = tokens.light;
         theme::set_tokens(tokens);
+        extra::apply_vendor_overrides(&self.vendor_colors);
         *current().write().unwrap() = Some(self.clone());
         // The native material replaces GPUI's own blur (`applyNativeMaterial`).
         window.set_background_appearance(WindowBackgroundAppearance::Transparent);

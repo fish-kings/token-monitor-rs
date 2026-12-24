@@ -41,12 +41,19 @@ struct Picker {
     hsv: Hsv,
     hex_input: Entity<InputState>,
     invalid: bool,
+    /// A Vendor Colours row (`key` is the vendor id), not a theme colour.
+    vendor: bool,
 }
 
 #[derive(Default)]
 struct Ui {
     colors_open: bool,
     advanced_open: bool,
+    /// `#themeVendorGroup` expanded.
+    vendors_open: bool,
+    /// `backgroundImageBusy` / `backgroundImageError` (a failed import).
+    background_busy: bool,
+    background_error: bool,
     open_select: Option<&'static str>,
     /// When a dropdown was closed by a click outside it (so the click that
     /// closed it on its own trigger does not reopen it).
@@ -115,6 +122,8 @@ impl TokenMonitor {
             .child(self.render_appearance_material(cx))
             .child(self.render_appearance_type(cx))
             .child(self.render_appearance_usage(cx))
+            .child(self.render_appearance_motion(cx))
+            .child(self.render_appearance_vendors(cx))
             .child(self.render_appearance_advanced(cx))
             .into_any_element()
     }
@@ -257,7 +266,7 @@ impl TokenMonitor {
         let slot = a.slot(applied_scheme());
         let colors = presets::merge_theme_colors(&a.palette(slot));
         let base = slot.base_colors(&a.theme_base);
-        let picker_key = ui(|u| u.picker.as_ref().map(|p| p.key));
+        let picker_key = ui(|u| u.picker.as_ref().filter(|p| !p.vendor).map(|p| p.key));
         div().mt(px(8.)).flex().flex_col().children(presets::COLOR_GRID_KEYS.iter().enumerate().map(|(i, &key)| {
             let value = colors.get(key).unwrap_or(0);
             let overridden = value != base.get(key).unwrap_or(0);
@@ -334,7 +343,19 @@ impl TokenMonitor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if ui(|u| u.picker.as_ref().is_some_and(|p| p.key == key)) {
+        self.appearance_open_picker(slot, key, value, false, window, cx);
+    }
+
+    fn appearance_open_picker(
+        &mut self,
+        slot: PaletteSlot,
+        key: &'static str,
+        value: u32,
+        vendor: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if ui(|u| u.picker.as_ref().is_some_and(|p| p.key == key && p.vendor == vendor)) {
             self.appearance_close_color_picker(cx);
             return;
         }
@@ -364,7 +385,8 @@ impl TokenMonitor {
             _ => {}
         });
         ui(|u| {
-            u.picker = Some(Picker { slot, key, hsv: presets::to_hsv(value), hex_input: input, invalid: false });
+            u.picker =
+                Some(Picker { slot, key, hsv: presets::to_hsv(value), hex_input: input, invalid: false, vendor });
             u.subscriptions.push(sub);
         });
         cx.notify();
@@ -383,9 +405,20 @@ impl TokenMonitor {
 
     /// Set the picked colour; `sync_hex` rewrites the HEX field.
     fn appearance_picker_set_color(&mut self, color: u32, sync_hex: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((slot, key, input)) = ui(|u| u.picker.as_ref().map(|p| (p.slot, p.key, p.hex_input.clone()))) else {
+        let Some((slot, key, input, vendor)) =
+            ui(|u| u.picker.as_ref().map(|p| (p.slot, p.key, p.hex_input.clone(), p.vendor)))
+        else {
             return;
         };
+        if vendor {
+            // `previewVendorColor` / `saveVendorColor` (saved on close).
+            self.settings.appearance.vendor_colors.insert(key.into(), presets::hex(color));
+            if sync_hex {
+                input.update(cx, |state, cx| state.set_value(presets::hex(color).to_uppercase(), window, cx));
+            }
+            self.appearance_preview(window, cx);
+            return;
+        }
         if key == SUBSCRIPTION_PICKER {
             // M8c `subscriptionAppearance.js`: `preview: chooseColor`.
             if let Some(editor) = self.subscriptions.editor.as_mut() {
@@ -406,8 +439,8 @@ impl TokenMonitor {
 
     /// `.appearance-color-picker`, shown under its swatch row.
     pub(crate) fn render_appearance_color_picker(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let Some((key, hsv, input, invalid)) =
-            ui(|u| u.picker.as_ref().map(|p| (p.key, p.hsv, p.hex_input.clone(), p.invalid)))
+        let Some((key, hsv, input, invalid, vendor)) =
+            ui(|u| u.picker.as_ref().map(|p| (p.key, p.hsv, p.hex_input.clone(), p.invalid, p.vendor)))
         else {
             return Empty.into_any_element();
         };
@@ -536,6 +569,8 @@ impl TokenMonitor {
                     .child(div().text_size(ts(12.)).font_weight(FontWeight::BOLD).text_color(theme::text()).child(
                         if key == SUBSCRIPTION_PICKER {
                             t("subscriptions.appearance.customColor")
+                        } else if vendor {
+                            vendor_name(key)
                         } else {
                             t(&format!("settings.appearance.color.{key}"))
                         },
@@ -821,8 +856,132 @@ impl TokenMonitor {
                     native_managed,
                     native_managed.then(|| t("settings.appearance.nativeBlurManaged")),
                     cx,
-                )),
+                ))
+                .child(self.render_appearance_background_image(cx))
+                .when(crate::shell::background_image_state() == crate::shell::BackgroundState::Active, |el| {
+                    let opacity = self.settings.appearance.background_image_opacity;
+                    el.child(self.appearance_slider_row(
+                        "background-image-opacity",
+                        t("settings.appearance.backgroundImageOpacity"),
+                        opacity,
+                        opacity != d.background_image_opacity,
+                        |a, v| a.background_image_opacity = v,
+                        false,
+                        None,
+                        cx,
+                    ))
+                }),
         )
+    }
+
+    /// `.background-image-setting`: status line, Choose image… and Remove
+    /// (`syncBackgroundImageStatus` / `changeBackgroundImage`).
+    fn render_appearance_background_image(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        use crate::native::glass::MaterialType;
+        use crate::shell::BackgroundState;
+        let state = crate::shell::background_image_state();
+        let (busy, failed) = ui(|u| (u.background_busy, u.background_error));
+        let material = crate::settings::appearance::native_material();
+        let active = state == BackgroundState::Active;
+        let status = if failed || state == BackgroundState::Error {
+            "settings.appearance.backgroundImageError"
+        } else if active {
+            if material.reduced_transparency || material.kind == MaterialType::Opaque {
+                "settings.appearance.backgroundImageAccessibilityHidden"
+            } else if material.kind == MaterialType::LiquidGlass {
+                "settings.appearance.backgroundImageNativeOverlay"
+            } else {
+                "settings.appearance.backgroundImageActive"
+            }
+        } else {
+            "settings.appearance.backgroundImageNone"
+        };
+        settings_row()
+            .border_t_1()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(div().text_color(theme::text()).child(t("settings.appearance.backgroundImage")))
+                    .child(
+                        div()
+                            .text_size(ts(9.5))
+                            .line_height(ts(14.25))
+                            .text_color(if failed { theme::red() } else { theme::muted() })
+                            .child(t(status)),
+                    ),
+            )
+            .child(
+                // `.background-image-actions`
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        text_button("background-image-choose", t("settings.appearance.backgroundImageChoose"), busy)
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.appearance_change_background_image(false, cx)
+                            })),
+                    )
+                    .when(active, |el| {
+                        el.child(
+                            text_button("background-image-clear", t("settings.appearance.backgroundImageClear"), busy)
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.appearance_change_background_image(true, cx)
+                                })),
+                        )
+                    }),
+            )
+    }
+
+    /// `changeBackgroundImage(clear)`: pick a PNG/JPEG and import it, or
+    /// remove the saved copy; one change at a time.
+    fn appearance_change_background_image(&mut self, clear: bool, cx: &mut Context<Self>) {
+        if ui(|u| std::mem::replace(&mut u.background_busy, true)) {
+            return;
+        }
+        cx.notify();
+        if clear {
+            let ok = crate::shell::clear_background_image().is_ok();
+            ui(|u| {
+                u.background_busy = false;
+                u.background_error = !ok;
+            });
+            cx.notify();
+            return;
+        }
+        let paths =
+            cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: false, prompt: None });
+        cx.spawn(async move |this, cx| {
+            let picked = match paths.await {
+                Ok(Ok(Some(paths))) => paths.into_iter().next(),
+                _ => None,
+            };
+            let result = match picked {
+                None => None,
+                Some(path) if !crate::shell::is_background_image_path(&path) => Some(false),
+                Some(path) => Some(
+                    cx.background_executor()
+                        .spawn(async move { crate::shell::import_background_image(&path).is_ok() })
+                        .await,
+                ),
+            };
+            let _ = this.update(cx, |_, cx| {
+                crate::shell::invalidate_background_image();
+                ui(|u| {
+                    u.background_busy = false;
+                    if let Some(ok) = result {
+                        u.background_error = !ok;
+                    }
+                });
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// `.settings-slider-item`: title (+ reset), range (0–100), readout.
@@ -838,12 +997,15 @@ impl TokenMonitor {
         desc: Option<SharedString>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let fraction = (value / 100.0).clamp(0.0, 1.0) as f32;
+        // `<input type=range>`: 0–100 step 1, zoom 70–160 step 5.
+        let (min, max, step) = if id == "zoom" { (70.0, 160.0, 5.0) } else { (0.0, 100.0, 1.0) };
+        let fraction = ((value - min) / (max - min)).clamp(0.0, 1.0) as f32;
         let track = drag_area(id, cx, move |this, x, _, window, cx| {
             if disabled {
                 return;
             }
-            set(&mut this.settings.appearance, (x * 100.0).round() as f64);
+            let v = min + ((x as f64 * (max - min)) / step).round() * step;
+            set(&mut this.settings.appearance, v.clamp(min, max));
             this.appearance_preview(window, cx);
         })
         .when(disabled, |el| el.opacity(0.5))
@@ -878,6 +1040,8 @@ impl TokenMonitor {
                 }]),
         );
         let default = match id {
+            "zoom" => 100.0,
+            "background-image-opacity" => appearance_defaults().background_image_opacity,
             "glass" => appearance_defaults().glass_opacity,
             "mac-glass-tint" => appearance_defaults().mac_glass_tint,
             "mac-clear-glass-tint" => appearance_defaults().mac_clear_glass_tint,
@@ -940,6 +1104,16 @@ impl TokenMonitor {
                         ))
                         .child(row_desc(t("settings.appearance.textSizeNote"))),
                 )
+                .child(self.appearance_slider_row(
+                    "zoom",
+                    t("settings.appearance.zoom"),
+                    (a.zoom_factor * 100.0).round(),
+                    a.zoom_factor != 1.0,
+                    |a, v| a.zoom_factor = crate::settings::appearance::extra::clamp_zoom_f64(v / 100.0),
+                    false,
+                    None,
+                    cx,
+                ))
                 .child(self.appearance_font_field(FontRole::Interface, cx))
                 .child(self.appearance_font_field(FontRole::Display, cx)),
         )
@@ -1144,11 +1318,17 @@ impl TokenMonitor {
 
     // -------------------------------------------------------------- usage
 
-    /// `.settings-appearance-usage`: the compact total chip and, in Chinese,
-    /// Japanese and Korean, the compact unit family. Compact detail tokens and
-    /// the live token rate arrive with M8.
+    /// `.settings-appearance-usage`: the compact total chip, compact detail
+    /// tokens, (in Chinese, Japanese and Korean) the compact unit family, the
+    /// live token rate and, in a shared sync mode, its scope.
     fn render_appearance_usage(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let a = &self.settings.appearance;
+        let scopes = [
+            ("all", t("settings.appearance.liveTokenRateScopeAll")),
+            ("device", t("settings.appearance.liveTokenRateScopeDevice")),
+        ];
+        // `liveRateHasScope`
+        let has_scope = a.show_live_token_rate && self.settings.sync.hub_mode.is_shared();
         let localizable = tm_core::compact::supports_localized(crate::i18n::resolved_language());
         let units = [
             ("western", t("settings.appearance.compactTokenUnitsWestern")),
@@ -1168,6 +1348,20 @@ impl TokenMonitor {
                         },
                     )),
                 ))
+                .child(
+                    settings_row()
+                        .border_t_1()
+                        .child(row_title(t("settings.appearance.detailCompactTokens")))
+                        .child(switch("detail-compact-switch", a.detail_tokens_use_compact_units).on_click(
+                            cx.listener(|this, _: &ClickEvent, window, cx| {
+                                let a = &mut this.settings.appearance;
+                                a.detail_tokens_use_compact_units = !a.detail_tokens_use_compact_units;
+                                crate::shell::set_detail_compact_enabled(a.detail_tokens_use_compact_units);
+                                this.appearance_changed(window, cx);
+                            }),
+                        ))
+                        .child(row_desc(t("settings.appearance.detailCompactTokensNote"))),
+                )
                 .when(localizable, |el| {
                     el.child(
                         settings_row().border_t_1().child(row_title(t("settings.appearance.compactTokenUnits"))).child(
@@ -1185,8 +1379,205 @@ impl TokenMonitor {
                             ),
                         ),
                     )
+                })
+                .child(
+                    settings_row()
+                        .border_t_1()
+                        .child(row_title(t("settings.appearance.liveTokenRate")))
+                        .child(switch("live-token-rate-switch", a.show_live_token_rate).on_click(cx.listener(
+                            |this, _: &ClickEvent, window, cx| {
+                                let a = &mut this.settings.appearance;
+                                a.show_live_token_rate = !a.show_live_token_rate;
+                                this.appearance_changed(window, cx);
+                            },
+                        )))
+                        .child(row_desc(t("settings.appearance.liveTokenRateNote"))),
+                )
+                .when(has_scope, |el| {
+                    el.child(
+                        settings_row()
+                            .border_t_1()
+                            .child(row_title(t("settings.appearance.liveTokenRateScope")))
+                            .child(self.appearance_select(
+                                "live-rate-scope",
+                                &a.live_token_rate_scope,
+                                &scopes,
+                                false,
+                                |this, value, window, cx| {
+                                    this.settings.appearance.live_token_rate_scope = value.into();
+                                    this.appearance_changed(window, cx);
+                                },
+                                cx,
+                            )),
+                    )
                 }),
         )
+    }
+
+    // -------------------------------------------------------------- motion
+
+    /// `.settings-appearance-motion`: Reduce Motion (system / on / off) and
+    /// the token number animation (`motionPreference.js`,
+    /// `tokenNumberAnimation.js`).
+    fn render_appearance_motion(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let a = &self.settings.appearance;
+        let current = a.reduce_motion.clone();
+        let options = [
+            ("system", "settings.appearance.motion.system"),
+            ("on", "settings.appearance.motion.on"),
+            ("off", "settings.appearance.motion.off"),
+        ];
+        let animations = [
+            ("roll", t("settings.appearance.tokenNumberAnimation.roll")),
+            ("count", t("settings.appearance.tokenNumberAnimation.count")),
+        ];
+        card().child(group_header(t("settings.appearance.group.motion"))).child(
+            div()
+                .mt(px(4.))
+                .flex()
+                .flex_col()
+                .child(
+                    settings_row()
+                        .child(row_title(t("settings.appearance.reduceMotion")))
+                        .child(div().flex().items_center().gap(px(2.)).children(options.map(|(value, key)| {
+                            inline_option(
+                                SharedString::from(format!("reduce-motion-{value}")),
+                                t(key),
+                                current == value,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _: &ClickEvent, window, cx| {
+                                    this.settings.appearance.reduce_motion = value.into();
+                                    crate::theme::set_reduce_motion_preference(value);
+                                    this.appearance_changed(window, cx);
+                                },
+                            ))
+                        })))
+                        .child(row_desc(t("settings.appearance.reduceMotionNote"))),
+                )
+                .child(
+                    settings_row().border_t_1().child(row_title(t("settings.appearance.tokenNumberAnimation"))).child(
+                        self.appearance_select(
+                            "token-number-animation",
+                            &a.token_number_animation,
+                            &animations,
+                            false,
+                            |this, value, window, cx| {
+                                this.settings.appearance.token_number_animation = value.into();
+                                crate::shell::set_number_mode(value);
+                                this.appearance_changed(window, cx);
+                            },
+                            cx,
+                        ),
+                    ),
+                ),
+        )
+    }
+
+    // -------------------------------------------------------------- vendors
+
+    /// `#themeVendorGroup`: the Vendor Colours accordion (note, reset to
+    /// brand, one swatch row per vendor + "Other tools").
+    fn render_appearance_vendors(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let open = ui(|u| u.vendors_open);
+        let picker_key = ui(|u| u.picker.as_ref().filter(|p| p.vendor).map(|p| p.key));
+        let overrides =
+            crate::settings::appearance::extra::normalized_overrides(&self.settings.appearance.vendor_colors);
+        card()
+            .child(accordion_toggle(
+                "theme-vendor-toggle",
+                t("settings.appearance.vendorTitle"),
+                open,
+                cx.listener(|_, _: &ClickEvent, _, cx| {
+                    ui(|u| {
+                        u.vendors_open = !u.vendors_open;
+                        u.picker = None;
+                    });
+                    cx.notify();
+                }),
+            ))
+            .when(open, |el| {
+                let rows = crate::settings::appearance::extra::picker_ids()
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, id)| {
+                        let value = overrides
+                            .get(id)
+                            .and_then(|v| presets::parse_hex(v))
+                            .unwrap_or_else(|| crate::settings::appearance::extra::brand_color(id));
+                        let overridden = overrides.contains_key(id);
+                        let open = picker_key == Some(id);
+                        div()
+                            .flex()
+                            .flex_col()
+                            .when(i > 0, |el| el.border_t_1().border_color(theme::row_divider()))
+                            .child(
+                                // `.vendor-color-row`
+                                div()
+                                    .min_h(px(32.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.))
+                                    .text_color(theme::text())
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(2.))
+                                            .min_w_0()
+                                            .child(div().min_w_0().truncate().child(vendor_name(id)))
+                                            .when(overridden, |el| {
+                                                el.child(
+                                                    reset_button(SharedString::from(format!(
+                                                        "vendor-color-reset-{id}"
+                                                    )))
+                                                    .on_click(
+                                                        cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                                            ui(|u| u.picker = None);
+                                                            this.settings.appearance.vendor_colors.remove(id);
+                                                            this.appearance_changed(window, cx);
+                                                        }),
+                                                    ),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        swatch(SharedString::from(format!("vendor-color-{id}")), value, open).on_click(
+                                            cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                                this.appearance_open_picker(
+                                                    PaletteSlot::Manual,
+                                                    id,
+                                                    value,
+                                                    true,
+                                                    window,
+                                                    cx,
+                                                );
+                                            }),
+                                        ),
+                                    ),
+                            )
+                            .when(open, |el| el.child(self.render_appearance_color_picker(cx)))
+                    })
+                    .collect::<Vec<_>>();
+                el.child(
+                    div()
+                        .mt(px(8.))
+                        .flex()
+                        .items_start()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(note(t("settings.appearance.vendorNote")).flex_1().min_w_0())
+                        .child(header_action("vendor-reset-all", "↺").on_click(cx.listener(
+                            |this, _: &ClickEvent, window, cx| {
+                                ui(|u| u.picker = None);
+                                this.settings.appearance.vendor_colors.clear();
+                                this.appearance_changed(window, cx);
+                            },
+                        ))),
+                )
+                .child(div().mt(px(4.)).flex().flex_col().children(rows))
+            })
     }
 
     // -------------------------------------------------------------- advanced
@@ -1493,6 +1884,76 @@ fn accordion_toggle(
                 .with_transformation(Transformation::rotate(radians(if open { std::f32::consts::PI } else { 0. }))),
         )
         .on_click(on_click)
+}
+
+/// A Vendor Colours row label (`vendorLabel`, `vendorDefault`).
+fn vendor_name(id: &str) -> SharedString {
+    if id == "default" {
+        t("settings.appearance.vendorDefault")
+    } else {
+        crate::settings::appearance::extra::vendor_label(id).into()
+    }
+}
+
+/// `.color-picker-swatch`
+fn swatch(id: SharedString, value: u32, open: bool) -> ObservedElement<Stateful<Div>> {
+    div()
+        .id(id)
+        .test_support()
+        .flex_none()
+        .w(px(32.))
+        .h(px(24.))
+        .p(px(3.))
+        .border_1()
+        .rounded(px(6.))
+        .cursor_pointer()
+        .border_color(if open { theme::line_strong() } else { theme::line() })
+        .hover(|s| s.border_color(theme::line_strong()))
+        .bg(alpha(theme::overlay_rgb(), theme::control_alpha()))
+        .child(div().size_full().border_1().border_color(alpha(theme::line_rgb(), 0.18)).rounded(px(3.)).bg(rgb(value)))
+}
+
+/// `.inline-option` (a radio pill).
+fn inline_option(id: SharedString, label: SharedString, checked: bool) -> ObservedElement<Stateful<Div>> {
+    div()
+        .id(id)
+        .test_support()
+        .px(px(10.))
+        .py(px(4.))
+        .rounded_full()
+        .text_size(ts(11.))
+        .cursor_pointer()
+        .map(|el| {
+            if checked {
+                el.bg(alpha(theme::overlay_rgb(), 0.12)).text_color(theme::text())
+            } else {
+                el.text_color(theme::muted()).hover(|s| s.text_color(theme::text()))
+            }
+        })
+        .child(label)
+}
+
+/// A settings text button (`.background-image-actions button`).
+fn text_button(id: &'static str, label: SharedString, disabled: bool) -> ObservedElement<Stateful<Div>> {
+    div()
+        .id(id)
+        .test_support()
+        .flex_none()
+        .min_h(px(26.))
+        .flex()
+        .items_center()
+        .px(px(7.))
+        .py(px(4.))
+        .border_1()
+        .border_color(theme::line())
+        .rounded(px(6.))
+        .bg(alpha(theme::overlay_rgb(), theme::control_alpha()))
+        .text_size(ts(11.))
+        .text_color(theme::text())
+        .map(|el| {
+            if disabled { el.opacity(0.5) } else { el.cursor_pointer().hover(|s| s.border_color(theme::line_strong())) }
+        })
+        .child(label)
 }
 
 /// `.tool-header-action`: a 24px glyph button.

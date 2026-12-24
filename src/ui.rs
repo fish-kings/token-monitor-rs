@@ -15,7 +15,10 @@ pub fn tabular_nums() -> FontFeatures {
 
 /// The bar colour for a client or vendor id (`vendorPresentation`).
 pub fn vendor_fill(id: &str) -> Rgba {
-    match catalog::vendor(id).map(|v| v.bar_paint()) {
+    match crate::settings::appearance::extra::vendor_override(id)
+        .map(BarPaint::Rgb)
+        .or(catalog::vendor(id).map(|v| v.bar_paint()))
+    {
         Some(BarPaint::Ink) => theme::text(),
         Some(BarPaint::Rgb(c)) => rgb(c),
         None => rgb(catalog::DEFAULT_VENDOR_COLOR),

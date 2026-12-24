@@ -233,7 +233,7 @@ pub fn client_color(id: &str) -> Rgba {
 
 /// `modelColor(model)`
 pub fn model_color(model: &str) -> Rgba {
-    match tm_core::model_vendor::model_paint(model) {
+    match crate::settings::appearance::extra::model_paint(model) {
         tm_core::catalog::BarPaint::Ink => theme::text(),
         tm_core::catalog::BarPaint::Rgb(c) => rgb(c),
     }

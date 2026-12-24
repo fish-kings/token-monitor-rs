@@ -359,7 +359,6 @@ pub fn cubic_bezier(x1: f32, y1: f32, x2: f32, y2: f32, t: f32) -> f32 {
 /// The rewrite's copy of upstream `background-image.png` (never upstream's file).
 pub const BACKGROUND_FILE: &str = "rs-background-image";
 /// `MAX_SOURCE_BYTES` / `MAX_SAVED_BYTES`
-#[allow(dead_code)] // the Settings → Appearance buttons are M11
 const MAX_SOURCE_BYTES: u64 = 12 * 1024 * 1024;
 const MAX_SAVED_BYTES: u64 = 8 * 1024 * 1024;
 
@@ -421,9 +420,8 @@ pub fn convert_background_image(bytes: &[u8]) -> std::io::Result<Vec<u8>> {
 }
 
 /// `importBackgroundImage(sourcePath)`: read (≤ 12 MB), decode, fit
-/// 2000px, store as PNG atomically beside the other `rs-*` files (the
-/// Settings button is M11).
-#[allow(dead_code)] // the Settings → Appearance buttons are M11
+/// 2000px, store as PNG atomically beside the other `rs-*` files
+/// (Settings → Appearance → Choose image…).
 pub fn import_background_image(source: &std::path::Path) -> std::io::Result<()> {
     let bytes = read_regular(source, MAX_SOURCE_BYTES)?;
     let png = convert_background_image(&bytes)?;
@@ -437,7 +435,6 @@ pub fn import_background_image(source: &std::path::Path) -> std::io::Result<()> 
 }
 
 /// `clearBackgroundImage()`
-#[allow(dead_code)] // the Settings → Appearance buttons are M11
 pub fn clear_background_image() -> std::io::Result<()> {
     if let Some(path) = background_image_path() {
         match std::fs::remove_file(path) {
@@ -458,8 +455,9 @@ thread_local! {
     static BACKGROUND_CHECKED: RefCell<Option<Instant>> = const { RefCell::new(None) };
 }
 
-#[allow(dead_code)] // the Settings → Appearance buttons are M11
-fn invalidate_background_image() {
+/// Re-read the saved image on the next frame (call on the UI thread: the
+/// decoded image is cached per thread).
+pub fn invalidate_background_image() {
     BACKGROUND_CHECKED.with(|c| *c.borrow_mut() = None);
 }
 
@@ -482,12 +480,43 @@ pub fn background_image() -> Option<Arc<Image>> {
     BACKGROUND.with(|b| b.borrow().as_ref().and_then(|(_, i)| i.clone()))
 }
 
+/// `backgroundImageActive` / `backgroundImageError` for the Settings row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackgroundState {
+    None,
+    Active,
+    /// A saved file that could not be read or decoded.
+    Error,
+}
+
+/// The saved image's state (`syncBackgroundImageStatus`).
+pub fn background_image_state() -> BackgroundState {
+    if background_image().is_some() {
+        return BackgroundState::Active;
+    }
+    let saved = BACKGROUND.with(|b| b.borrow().as_ref().is_some_and(|(at, _)| at.is_some()));
+    if saved { BackgroundState::Error } else { BackgroundState::None }
+}
+
+/// The background image extensions the picker accepts (`filters`).
+pub fn is_background_image_path(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| ["png", "jpg", "jpeg"].contains(&e.to_ascii_lowercase().as_str()))
+}
+
 /// `.shell.has-custom-background::before`: the image is its own layer over
 /// the glass (`background-size: cover`, an 18% glass wash, the
 /// `backgroundImageOpacity` alpha); hidden under Reduce Transparency.
 pub fn background_layer(opacity: f64, glass_rgb: u32, radius: Pixels) -> Option<AnyElement> {
     let image = background_image()?;
-    if crate::notch::blur::reduce_transparency() {
+    // Hidden under Reduce Transparency and over an opaque material
+    // (`backgroundImageAccessibilityHidden`).
+    let material = crate::settings::appearance::native_material();
+    if crate::notch::blur::reduce_transparency()
+        || material.reduced_transparency
+        || material.kind == crate::native::glass::MaterialType::Opaque
+    {
         return None;
     }
     let alpha = (opacity.clamp(0.0, 100.0) / 100.0) as f32;
@@ -538,6 +567,13 @@ mod tests {
         let back = image::load_from_memory(&png).unwrap();
         assert_eq!((back.width(), back.height()), (2000, 500));
         assert!(convert_background_image(b"not an image").is_err());
+    }
+
+    #[::core::prelude::v1::test]
+    fn picker_extensions() {
+        assert!(is_background_image_path(std::path::Path::new("/a/b.PNG")));
+        assert!(is_background_image_path(std::path::Path::new("x.jpeg")));
+        assert!(!is_background_image_path(std::path::Path::new("x.gif")));
     }
 
     #[::core::prelude::v1::test]
