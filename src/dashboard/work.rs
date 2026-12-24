@@ -798,9 +798,6 @@ impl TokenMonitor {
             SegSize::Sm,
         );
         let by_cost = metric == Metric::Cost;
-        // Narrow view: the name takes the room; the session count stays
-        // in the row's drawer.
-        let narrow = self.dashboard_narrow();
         let sorted = |rows: &[UsageRow]| -> Vec<UsageRow> {
             let mut rows = rows.to_vec();
             if by_cost {
@@ -879,6 +876,7 @@ impl TokenMonitor {
                                 .px(px(7.))
                                 .mx(px(-7.))
                                 .rounded(px(8.))
+                                .overflow_hidden()
                                 .text_size(ts(12.))
                                 .relative()
                                 .top(px(m.offset))
@@ -894,18 +892,19 @@ impl TokenMonitor {
                                         .flex()
                                         .items_center()
                                         .gap(px(7.))
-                                        .map(|el| {
-                                            if narrow {
-                                                el.flex_1().min_w_0()
-                                            } else {
-                                                el.flex_basis(relative(0.36)).flex_shrink(1.).min_w(px(90.))
-                                            }
-                                        })
+                                        // `.dash-breakdown .dash-bd-row[data-bd-kind]`:
+                                        // `minmax(90px, 1.35fr) minmax(48px, 1fr) 82px 44px`
+                                        // at every width (dashboard.css:2292).
+                                        .flex_grow(1.35)
+                                        .flex_shrink(1.)
+                                        .flex_basis(px(0.))
+                                        .min_w(px(90.))
+                                        .whitespace_nowrap()
                                         .opacity(0.92)
                                         .overflow_hidden()
                                         .child(mark)
                                         .child(div().min_w_0().truncate().child(r.label.clone()))
-                                        .children(meta.filter(|_| !narrow).map(|m| {
+                                        .children(meta.map(|m| {
                                             div()
                                                 .flex_none()
                                                 .text_size(ts(10.5))
@@ -916,9 +915,10 @@ impl TokenMonitor {
                                 )
                                 .child(
                                     div()
-                                        .map(|el| {
-                                            if narrow { el.w(px(44.)).flex_none() } else { el.flex_1().min_w(px(48.)) }
-                                        })
+                                        .flex_grow(1.)
+                                        .flex_shrink(1.)
+                                        .flex_basis(px(0.))
+                                        .min_w(px(48.))
                                         .h(px(5.))
                                         .rounded_full()
                                         .bg(alpha(theme::overlay_rgb(), 0.06))
@@ -936,7 +936,7 @@ impl TokenMonitor {
                                 )
                                 .child(
                                     div()
-                                        .w(px(if narrow { 58. } else { 82. }))
+                                        .w(px(82.))
                                         .flex_none()
                                         .text_right()
                                         .text_size(ts(11.5))
@@ -951,7 +951,7 @@ impl TokenMonitor {
                                 )
                                 .child(
                                     div()
-                                        .w(px(if narrow { 36. } else { 44. }))
+                                        .w(px(44.))
                                         .flex_none()
                                         .text_right()
                                         .text_size(ts(11.))

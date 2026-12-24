@@ -30,6 +30,8 @@ pub const HEAT_CELL_MS: f32 = 280.;
 /// Row slide and enter fade (`animateListSnapshot`).
 pub const SLIDE_MS: f32 = 300.;
 pub const ENTER_MS: f32 = 160.;
+/// Slot changes under this many pixels are measurement noise.
+const SLOT_EPSILON: f32 = 0.5;
 /// `--segment-motion`
 pub const SEGMENT_MS: f32 = 220.;
 
@@ -85,6 +87,10 @@ thread_local! {
     /// Each animated list's row tops of the last frame (relative to the
     /// first row) and the keys drawn there.
     static LIST_TOPS: RefCell<HashMap<String, ListTops>> = RefCell::new(HashMap::new());
+    /// Each animated list's row offsets applied this frame: the measured
+    /// bounds include them (`top` on a relative row moves its box), so
+    /// [`record_list`] takes them back out to record the rows' layout slots.
+    static APPLIED: RefCell<HashMap<String, Vec<f32>>> = RefCell::new(HashMap::new());
 }
 
 thread_local! {
@@ -157,7 +163,16 @@ pub fn follow(key: &str, value: f32, duration_ms: f32) -> f32 {
 /// A row's vertical offset while it slides from its old place
 /// (`translateY(oldTop - newTop)` → `none`): add it to the row's top.
 pub fn slide(key: &str, top: f32) -> f32 {
-    tween(&format!("slide:{key}"), top, None, SLIDE_MS, 0., false) - top
+    let key = format!("slide:{key}");
+    // Layout snaps boxes to device pixels, so a slot measured under a
+    // fractional offset wobbles by a fraction of a pixel; retargeting on
+    // that would restart the slide every frame and never let it settle.
+    // Upstream also ignores moves under half a pixel (`Math.abs(dy) >= 0.5`).
+    let to = TWEENS
+        .with(|t| t.borrow().get(&key).map(|tw| tw.to))
+        .filter(|current| (current - top).abs() < SLOT_EPSILON)
+        .unwrap_or(top);
+    tween(&key, to, None, SLIDE_MS, 0., false) - to
 }
 
 /// A new row's opacity (`[{ opacity: 0 }]`, 160ms, `min(index, 6) * 8ms`
@@ -194,6 +209,7 @@ pub fn reset_all() {
     TWEENS.with(|t| t.borrow_mut().clear());
     SEG_BOUNDS.with(|b| b.borrow_mut().clear());
     LIST_TOPS.with(|l| l.borrow_mut().clear());
+    APPLIED.with(|a| a.borrow_mut().clear());
 }
 
 /// Drops tweens not drawn for a while (rows that left).
@@ -215,7 +231,8 @@ pub fn list(list_key: &str, keys: &[String]) -> Vec<RowMotion> {
     let (old_keys, old_tops) = LIST_TOPS.with(|l| l.borrow().get(list_key).cloned()).unwrap_or_default();
     let pitch = if old_tops.len() > 1 { old_tops[old_tops.len() - 1] / (old_tops.len() - 1) as f32 } else { 0. };
     let mut entering = 0;
-    keys.iter()
+    let motions: Vec<RowMotion> = keys
+        .iter()
         .enumerate()
         .map(|(i, key)| {
             let id = format!("{list_key}/{key}");
@@ -237,14 +254,24 @@ pub fn list(list_key: &str, keys: &[String]) -> Vec<RowMotion> {
                 RowMotion { offset: 0., opacity }
             }
         })
-        .collect()
+        .collect();
+    APPLIED.with(|a| {
+        a.borrow_mut().insert(list_key.to_string(), motions.iter().map(|m| m.offset).collect());
+    });
+    motions
 }
 
 /// Records a list's row tops (from `on_children_prepainted`).
+/// The bounds carry this frame's slide offsets; recording them as slots
+/// would feed each offset back into the next frame's target, so a row
+/// would chase its own displacement and stay stuck away from its place
+/// (the gaps and overlaps after a range change).
 pub fn record_list(list_key: &str, keys: Vec<String>, bounds: &[Bounds<Pixels>]) {
+    let applied = APPLIED.with(|a| a.borrow().get(list_key).cloned()).unwrap_or_default();
+    let slot = |i: usize, b: &Bounds<Pixels>| f32::from(b.origin.y) - applied.get(i).copied().unwrap_or(0.);
     let Some(first) = bounds.first() else { return };
-    let base = f32::from(first.origin.y);
-    let tops: Vec<f32> = bounds.iter().take(keys.len()).map(|b| f32::from(b.origin.y) - base).collect();
+    let base = slot(0, first);
+    let tops: Vec<f32> = bounds.iter().take(keys.len()).enumerate().map(|(i, b)| slot(i, b) - base).collect();
     LIST_TOPS.with(|l| {
         l.borrow_mut().insert(list_key.to_string(), (keys, tops));
     });
@@ -320,6 +347,33 @@ mod tests {
         assert!(next[0].offset > 0. && next[0].offset <= 30.);
         assert!(next[1].offset < 0.);
         assert!(next[2].opacity < 1.);
+    }
+
+    #[::core::prelude::v1::test]
+    fn recorded_slots_exclude_the_applied_offsets() {
+        reset_all();
+        let keys = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        list("m", &keys(&["a", "b"]));
+        record_list("m", keys(&["a", "b"]), &[bounds(0.), bounds(30.)]);
+        let moved = list("m", &keys(&["b", "a"]));
+        // The rows are drawn displaced; the container reports the
+        // displaced boxes over the unchanged 0 / 30 layout.
+        let drawn = [bounds(moved[0].offset), bounds(30. + moved[1].offset)];
+        record_list("m", keys(&["b", "a"]), &drawn);
+        let tops = LIST_TOPS.with(|l| l.borrow().get("m").cloned()).unwrap().1;
+        assert!((tops[0]).abs() < 1e-3 && (tops[1] - 30.).abs() < 1e-3, "{tops:?}");
+    }
+
+    #[::core::prelude::v1::test]
+    fn sub_pixel_slot_noise_does_not_restart_a_slide() {
+        reset_all();
+        assert_eq!(slide("j", 10.), 0.);
+        // Settled at 10: a 0.3px wobble keeps the slot, no motion.
+        let _ = take_pending();
+        assert_eq!(slide("j", 10.3), 0.);
+        assert!(!take_pending());
+        // A real move still slides.
+        assert!(slide("j", 40.) < 0.);
     }
 
     fn bounds(y: f32) -> Bounds<Pixels> {
