@@ -42,7 +42,11 @@ pub(crate) mod present;
 pub(crate) mod render;
 pub(crate) mod rows;
 
-/// The demand owner for the main window's limits surfaces.
+/// The demand owner for the desktop app. Upstream's core limits runtime
+/// never pauses (its `limitsDemand` gates plugin limits only), so the app
+/// demands limits for its whole life: tray, notch, edge dock and settings
+/// all need fresh readings, and a credential change's refresh must run
+/// while the settings panel is open.
 const MAIN_DEMAND: &str = "main.limits";
 
 /// Limits state on `TokenMonitor` (`self.limits`).
@@ -55,7 +59,6 @@ pub struct LimitsState {
     /// Probes in flight (from runtime events), for the refresh spinner.
     pub probing: usize,
     service: Option<LimitsService>,
-    demanded: bool,
     _task: Option<Task<()>>,
     /// The quota history card and store.
     pub(crate) history: HistoryState,
@@ -477,11 +480,10 @@ impl TokenMonitor {
             on_slot_resolved: Some(credential_store::slot_resolved_hook(registry.clone())),
             on_credential_renewed: Some(credential_renewer()),
             snapshot_path: crate::settings::shared_data_dir().map(|d| d.join(SNAPSHOT_FILE)),
-            initial_demand: Vec::new(),
+            initial_demand: vec![MAIN_DEMAND.into()],
         });
         let updates = service.updates();
         self.limits.service = Some(service);
-        self.limits.demanded = false;
         self.limits._task = Some(cx.spawn(async move |this, cx| {
             while let Ok(update) = updates.recv().await {
                 let alive = this
@@ -527,14 +529,9 @@ impl TokenMonitor {
         }));
     }
 
-    /// `syncPluginLimitsDemand`: limits are demanded while the Limits view
-    /// or Home's limits module is on screen and Settings is closed.
+    /// The entry / settle motion of the Limits view and Home's limits
+    /// module as they come on and off screen.
     pub(crate) fn sync_limits_demand(&mut self) {
-        let home =
-            self.view == View::Home && !self.settings.hidden_home_modules.split(',').any(|m| m.trim() == "limits");
-        // M8a: the in-window Dashboard's Limits card.
-        let dashboard = self.dashboard.open && self.settings.dashboard.show_quotas;
-        let wants = ((self.view == View::Limits || home) && !self.settings_open) || dashboard;
         // `renderBreakdownChange`: bars grow from zero on the way in.
         let on_view = self.view == View::Limits && !self.settings_open;
         if on_view && !self.limits.on_view {
@@ -548,13 +545,6 @@ impl TokenMonitor {
             self.limits.home_motion.borrow_mut().start_entry();
         }
         self.limits.on_home = on_home;
-        if wants == self.limits.demanded {
-            return;
-        }
-        self.limits.demanded = wants;
-        if let Some(service) = &self.limits.service {
-            service.demand(MAIN_DEMAND, wants);
-        }
     }
 
     /// Manual refresh of every provider (the refresh button).
