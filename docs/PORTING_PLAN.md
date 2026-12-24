@@ -121,6 +121,11 @@ token-monitor-rs/
 - **M9：已完成。** `crates/tm-cli` 二进制 `tm`：Agent / Hub / Agent + Hub 角色（`rs-cli-config.json`）、setup/settings 交互、采集运行（扫描超时、只读预览回放、找不到 tokscale 时按上游清单下载并校验 SHA-256）、`tm hub`、标题同步、`tm doctor`、更新检查（本项目 Release）、ratatui 仪表盘；应用与 CLI 共用 `rs-collector-lock.sqlite`（与上游一致：CLI 运行时桌面版拒绝采集）。顺延：`tm update` 安装 → M7.5；不读取上游保存的密钥（隐私规则）。
 - 验证（M8/M9 收尾）：fmt / clippy 0 警告 / 1210 个测试通过。
 - 用户决定（2026-12-24）：M11 不做应用内登录（OAuth/网页/设备码/Cursor 导入），只保留手动粘贴与只读读取本机工具登录。
+- **M11：已完成。** 设置面板逐项对齐上游（`docs/agents/M11_SETTINGS_AUDIT.md`）：常规（高级、关于+诊断、更新说明、星标动画）、主画面（两栏布局，Home/Limits/Sessions/Status 检查器、Home 额度提供者、时段标签编辑、键盘排序）、窗口（显示方式页签与各表面卡片、edge/notch/bubble/tray 选项、重置按钮）、外观（背景图、缩放、紧凑单位、实时速率范围、动效、厂商色、字体说明）、采集与同步（工具健康明细、Qoder/Codex Dots、WSL、模型别名、自定义定价写入 rs tokscale 配置、单工具重扫）、AI 工具额度（显示来源、邮箱遮罩、用量项、账号槽面板、MiniMax/OpenCode/第三方/MiMo 面板、状态提示与保存校验、18 个自动检测 provider 的已连接账号行）。
+  - 覆盖率（复查后）：设置 i18n 键 77.8%（其余为上游未用、仅无障碍、插件、Cursor、应用内登录、M7.5 等），settings.json 键 97.9%；剩余项在 §11 中逐条列明阻碍。
+  - 用户决定：Cursor 并入 Grok（去掉 Cursor 客户端与额度，旧 Cursor CLI 会话只读显示在 Grok 下）；不做应用内登录；Factory/Copilot 保持上游行为。
+  - 已知限制：界面缩放只缩放文字（GPUI 无运行时整体缩放）；按下缩小等元素缩放效果；无障碍标签。
+  - 验证：fmt / clippy 0 警告 / 1247 个测试通过。
 - 工具链：GPUI 0.3 依赖 Rust 1.100 才稳定的标准库 API，项目通过 `rust-toolchain.toml` 固定在 1.100，并带上 rustfmt / clippy 组件（`rustfmt.toml` 设定行宽 120）；`cargo clippy --workspace --all-targets --features driver` 无警告。
 
 ## 5. 无法“像素级一致”的地方（提前说明）
