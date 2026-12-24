@@ -1,7 +1,10 @@
-//! The display settings the Limits surfaces honour but whose controls are
-//! not ported yet (M11): read from the same merged settings object the app
-//! loads (upstream `settings.json` overlaid with `rs-settings.json`), by
-//! upstream key and with upstream's defaults.
+//! The display settings the Limits surfaces honour: read from the same
+//! merged settings object the app loads (upstream `settings.json` overlaid
+//! with `rs-settings.json`), by upstream key and with upstream's defaults.
+//! The settings panel (`settings_panel/limits*.rs`) writes them through
+//! `settings::limits` and refreshes this copy with [`LimitViewPrefs::with`];
+//! saved account records (credential store) are projected in without their
+//! secret values so the account order can see them.
 //!
 //! | key | upstream reader |
 //! | --- | --- |
@@ -140,6 +143,18 @@ impl LimitViewPrefs {
             merged.insert(key, value);
         }
         Self::from_json(&merged)
+    }
+
+    /// The settings panel's write path: the same keys re-read with `key`
+    /// set to `value` (or removed with `None`), so the Limits surfaces follow
+    /// a change without reloading the settings files.
+    pub(crate) fn with(&self, key: &str, value: Option<Value>) -> Self {
+        let mut raw = self.raw.clone();
+        match value {
+            Some(value) => raw.insert(key.to_string(), value),
+            None => raw.remove(key),
+        };
+        Self::from_json(&raw)
     }
 
     /// `hiddenUsageItemSet(limitProviderHiddenItems, provider)`.

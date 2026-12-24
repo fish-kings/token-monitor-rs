@@ -31,6 +31,7 @@ use crate::views::View;
 pub(crate) mod history;
 use history::HistoryState;
 
+pub(crate) mod credential_store;
 pub(crate) mod forecast;
 pub(crate) mod motion;
 pub(crate) mod nodes;
@@ -371,23 +372,7 @@ pub(crate) fn credential_fields(provider: &std::sync::Arc<dyn tm_limits::LimitsP
 #[allow(clippy::result_large_err)] // `ConfigResolver`'s error type is tm-limits' `ProbeError`.
 fn credential_resolver(registry: std::sync::Arc<Registry>) -> tm_limits::service::ConfigResolver {
     std::sync::Arc::new(move |scope, mut settings| {
-        let Some(store) = credential_store() else { return Ok(settings) };
-        for provider in registry.iter() {
-            if !scope.provider.is_empty() && scope.provider != provider.id() {
-                continue;
-            }
-            for key in credential_fields(provider) {
-                let present = settings.get(key).and_then(serde_json::Value::as_str).is_some_and(|v| !v.is_empty());
-                if present {
-                    continue;
-                }
-                if let Some(path) = credential_path(provider.id(), key)
-                    && let Ok(Some(secret)) = store.read(&path)
-                {
-                    settings.insert(key.into(), serde_json::Value::String(secret.expose().to_string()));
-                }
-            }
-        }
+        credential_store::resolve_stored(&registry, &scope.provider, &mut settings);
         Ok(settings)
     })
 }
@@ -488,7 +473,7 @@ impl TokenMonitor {
             config: self.settings.limits_config(),
             env: tm_limits::process_env(),
             resolver: Some(credential_resolver(registry.clone())),
-            on_slot_resolved: None,
+            on_slot_resolved: Some(credential_store::slot_resolved_hook(registry.clone())),
             on_credential_renewed: Some(credential_renewer()),
             snapshot_path: crate::settings::shared_data_dir().map(|d| d.join(SNAPSHOT_FILE)),
             initial_demand: Vec::new(),

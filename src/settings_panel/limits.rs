@@ -2,19 +2,21 @@
 //! `renderer/index.html`, `renderLimitProviderCheckboxesNow` and the
 //! `.limit-provider-*` rules in `styles.css`): the provider list (enabled
 //! group in display order, drag or move to reorder; disabled group
-//! collapsed), per-provider credential entry for the fields a provider
-//! declares, then the Updates (refresh interval, refresh now) and Display
-//! (bars show remaining / used) cards.
+//! collapsed, with the devices that still read a disabled provider), each
+//! provider's options (connection card, accounts, automatic accounts,
+//! visible usage items, provider settings: `limits_options.rs`,
+//! `limits_slots.rs`, `limits_custom.rs`), then the Updates (refresh
+//! interval, refresh now) and Display (Show Source, Mask account emails,
+//! bars show remaining / used) cards.
 //!
 //! Credentials are written only to the rewrite's own store
 //! (`crate::views::limits::credential_store`: keychain service
 //! `Token Monitor RS`, else `rs-credentials.json`), off the UI thread, and
 //! never shown back: a stored field reads "Configured".
 //!
-//! Left out on purpose: Show Source / Mask account emails (the Limits view
-//! has no source tags and shows titles unmasked yet), per-provider usage
-//! items, account slots and connection-source pickers (tm-limits has no
-//! settings metadata for them yet).
+//! Not offered (user decision 2026-12-24): in-app provider logins (Codex
+//! managed login, Antigravity / WorkBuddy OAuth, Copilot device flow,
+//! Cursor import); their panels keep only the manual-entry paths.
 
 use std::collections::HashMap;
 
@@ -33,6 +35,19 @@ use crate::i18n::{t, t_with};
 use crate::theme::{self, alpha};
 use crate::views::limits::{credential_fields, credential_path, credential_store, provider_icon, status_label};
 
+#[path = "limits_custom.rs"]
+mod custom;
+#[path = "limits_options.rs"]
+mod options;
+#[path = "limits_slots.rs"]
+mod slots;
+
+/// The built-in provider registry, built once (declarations are static).
+pub(super) fn limits_registry() -> &'static tm_limits::Registry {
+    static REGISTRY: std::sync::OnceLock<tm_limits::Registry> = std::sync::OnceLock::new();
+    REGISTRY.get_or_init(tm_limits::Registry::builtin)
+}
+
 /// Per-visit state of the Limits section.
 #[derive(Default)]
 pub struct LimitsPanelState {
@@ -50,6 +65,10 @@ pub struct LimitsPanelState {
     /// The last save/clear outcome per field: text and whether it failed.
     messages: HashMap<&'static str, (SharedString, bool)>,
     busy: Option<&'static str>,
+    /// `state.antigravityQuotaSourcePending`: a source awaiting confirmation.
+    pub(crate) antigravity_pending: Option<&'static str>,
+    /// Saved-account and hand-built account panels.
+    pub(crate) panels: slots::PanelsState,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -81,7 +100,7 @@ impl Render for DraggedProvider {
 }
 
 /// `t(primary)`, or `t(fallback)` when the primary key has no string.
-fn t_or(primary: &str, fallback: &str) -> SharedString {
+pub(super) fn t_or(primary: &str, fallback: &str) -> SharedString {
     let text = t(primary);
     if text.as_ref() == primary { t(fallback) } else { text }
 }
@@ -143,7 +162,7 @@ impl TokenMonitor {
     /// The providers this build can read, in catalog order (a provider the
     /// runtime cannot probe would be a switch that does nothing).
     fn limit_settings_ids(&self) -> Vec<&'static str> {
-        let registry = tm_limits::Registry::builtin();
+        let registry = limits_registry();
         provider_ids().filter(|id| registry.contains(id)).collect()
     }
 
@@ -166,6 +185,7 @@ impl TokenMonitor {
         let state = &mut self.settings_panel.limits;
         state.query.clear();
         state.expanded = None;
+        state.antigravity_pending = None;
         state.disabled_expanded = false;
         state.messages.clear();
         if let Some(input) = state.search.clone() {
@@ -186,7 +206,7 @@ impl TokenMonitor {
 
     /// Which credential fields have a stored value (presence only).
     fn load_credential_presence(&mut self, cx: &mut Context<Self>) {
-        let registry = tm_limits::Registry::builtin();
+        let registry = limits_registry();
         let fields: Vec<(&'static str, &'static str)> =
             registry.iter().flat_map(|p| credential_fields(p).into_iter().map(move |k| (p.id(), k))).collect();
         cx.spawn(async move |this, cx| {
@@ -236,47 +256,6 @@ impl TokenMonitor {
             .child(self.render_limit_provider_list(cx))
             .child(self.render_limits_updates(cx).mt(px(10.)))
             .child(self.render_limits_display(cx).mt(px(10.)))
-            .child(self.render_limit_cli_fallbacks(cx).mt(px(10.)))
-    }
-
-    /// This app's own opt-ins (default off) for the lanes that run another
-    /// tool's CLI: Claude Code's `/usage` PTY probe and `codex app-server`.
-    fn render_limit_cli_fallbacks(&mut self, cx: &mut Context<Self>) -> Div {
-        let rows = [
-            (
-                tm_limits::providers::claude::ALLOW_CLI_FALLBACK_SETTING,
-                "settings.limits.claudeCliFallback",
-                "settings.limits.rsClaudeCliFallbackNote",
-            ),
-            (
-                tm_limits::providers::codex::ALLOW_APP_SERVER_SETTING,
-                "settings.limits.rsCodexAppServerFallback",
-                "settings.limits.rsCodexAppServerFallbackNote",
-            ),
-        ];
-        let mut card = page_card().child(group_header(t("settings.limits.rsCliFallbackGroup")));
-        for (index, (key, title, warning)) in rows.into_iter().enumerate() {
-            let on =
-                self.settings.limits_provider_settings.get(key).and_then(serde_json::Value::as_bool).unwrap_or(false);
-            let control = switch(SharedString::from(format!("limit-cli-fallback-{key}")), on, false)
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.set_limit_cli_fallback(key, !on, cx)));
-            card = card.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .mt(px(4.))
-                    .child(settings_item(item_title(t(title), None, cx), control, index > 0))
-                    .child(note(t(warning)).pb(px(4.))),
-            );
-        }
-        card
-    }
-
-    fn set_limit_cli_fallback(&mut self, key: &'static str, on: bool, cx: &mut Context<Self>) {
-        self.settings.limits_provider_settings.insert(key.into(), serde_json::Value::Bool(on));
-        self.save_settings();
-        self.reconfigure_limits();
-        cx.notify();
     }
 
     /// `.settings-list-search`
@@ -437,9 +416,7 @@ impl TokenMonitor {
         count: usize,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let registry = tm_limits::Registry::builtin();
-        let fields = registry.get(id).map(credential_fields).unwrap_or_default();
-        let has_options = enabled && !fields.is_empty();
+        let has_options = self.limit_provider_has_options(id, enabled);
         let expanded = has_options && self.settings_panel.limits.expanded == Some(id);
         let record: Option<&LimitProvider> = self.limits.summary.providers.iter().find(|p| p.provider == id);
         let ink = if enabled { theme::text() } else { theme::muted() };
@@ -550,8 +527,10 @@ impl TokenMonitor {
                             .child(provider_settings_label(id)),
                     )
                     .child(div().flex_1())
-                    .children(status),
+                    .children(status)
+                    .children(enabled.then(|| self.render_limit_row_pill(id)).flatten()),
             )
+            .children((!enabled).then(|| self.render_limit_reading_devices(id)).flatten())
             .children(movers)
             .child(div().ml(px(2.)).h(px(22.)).flex().items_center().child(
                 switch(SharedString::from(format!("limit-provider-enabled-{id}")), enabled, false).on_click(
@@ -577,20 +556,51 @@ impl TokenMonitor {
             .flex_col()
             .min_w_0()
             .child(row)
-            .child(self.render_limit_provider_options(id, &fields, cx))
+            .child(self.render_limit_provider_options(id, enabled, cx))
             .into_any_element()
     }
 
-    /// `.limit-provider-options-inner`: the connection note, then one
-    /// credential form per declared field.
-    fn render_limit_provider_options(
-        &self,
-        id: &'static str,
-        fields: &[&'static str],
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    /// `hasOptions`: an account panel, provider settings, declared sources
+    /// or (while enabled) usage items.
+    fn limit_provider_has_options(&self, id: &'static str, enabled: bool) -> bool {
+        let registry = limits_registry();
+        let Some(provider) = registry.get(id) else { return false };
+        !provider.declaration().sources.is_empty()
+            || !credential_fields(provider).is_empty()
+            || self.limit_account_panel_kind(id).is_some()
+            || options::has_provider_settings(id)
+            || (enabled && !self.limit_usage_item_rows(id).is_empty())
+    }
+
+    /// `.limit-provider-options-inner`: the connection card, the account
+    /// panel (saved accounts, a hand-built panel, or the credential fields),
+    /// the automatic account list, visible usage items, provider settings.
+    fn render_limit_provider_options(&self, id: &'static str, enabled: bool, cx: &mut Context<Self>) -> AnyElement {
+        let registry = limits_registry();
+        let provider = registry.get(id);
+        let fields = provider.map(credential_fields).unwrap_or_default();
+        let sources = provider.map(|p| p.declaration().sources.clone()).unwrap_or_default();
         let intro = t_or(&format!("settings.{id}.note"), &format!("settings.limits.connection.{id}"));
         let intro = (!intro.starts_with("settings.")).then_some(intro);
+        let panel = self.limit_account_panel_kind(id);
+        let account_panel: Option<AnyElement> = match panel {
+            Some(kind) => self.render_limit_account_panel(id, kind, cx),
+            None if !fields.is_empty() => Some(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .children(intro.clone().map(note))
+                    .children(fields.iter().map(|key| self.render_credential_field(id, key, cx)))
+                    .into_any_element(),
+            ),
+            None => None,
+        };
+        let automatic = (account_panel.is_none() && options::has_automatic_source(&sources))
+            .then(|| self.render_automatic_accounts(id))
+            .flatten();
+        let usage = if enabled { self.limit_usage_item_rows(id) } else { Vec::new() };
+        let usage = (!usage.is_empty()).then(|| self.render_limit_usage_items(id, usage, cx));
         div()
             .id(SharedString::from(format!("limit-provider-options-{id}")))
             .flex()
@@ -605,8 +615,11 @@ impl TokenMonitor {
             .border_color(alpha(theme::line_rgb(), 0.13))
             .rounded(px(8.))
             .bg(alpha(theme::overlay_rgb(), 0.035))
-            .children(intro.map(note))
-            .children(fields.iter().map(|key| self.render_credential_field(id, key, cx)))
+            .children(self.render_limit_connection_card(id, cx))
+            .children(account_panel)
+            .children(automatic)
+            .children(usage)
+            .children(self.render_limit_provider_settings_list(id, cx))
             .into_any_element()
     }
 
@@ -726,8 +739,12 @@ impl TokenMonitor {
     fn toggle_limit_provider_options(&mut self, id: &'static str, window: &mut Window, cx: &mut Context<Self>) {
         let opening = self.settings_panel.limits.expanded != Some(id);
         self.settings_panel.limits.expanded = opening.then_some(id);
+        if id != "antigravity" {
+            self.settings_panel.limits.antigravity_pending = None;
+        }
         if opening {
-            let registry = tm_limits::Registry::builtin();
+            self.prepare_limit_account_panel(id, cx);
+            let registry = limits_registry();
             for key in registry.get(id).map(credential_fields).unwrap_or_default() {
                 if self.settings_panel.limits.inputs.contains_key(key) {
                     continue;
@@ -959,48 +976,35 @@ impl TokenMonitor {
             |this, value, _, cx| this.set_show_limit_used(value == "used", cx),
             cx,
         );
+        let source = self.limit_flag("showLimitSource");
+        let source_reset: Option<(&'static str, super::controls::OnAct)> = source.then_some((
+            "reset-show-limit-source",
+            (|this: &mut TokenMonitor, _: &mut Window, cx: &mut Context<TokenMonitor>| {
+                this.set_limit_setting("showLimitSource", serde_json::Value::Bool(false), false, cx)
+            }) as super::controls::OnAct,
+        ));
+        let mask = self.limit_flag("maskLimitAccountEmails");
+        let source_switch =
+            switch("show-limit-source", source, false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                this.set_limit_setting("showLimitSource", serde_json::Value::Bool(!source), false, cx)
+            }));
+        let mask_switch = switch("mask-limit-account-emails", mask, false).on_click(cx.listener(
+            move |this, _: &ClickEvent, _, cx| {
+                this.set_limit_setting("maskLimitAccountEmails", serde_json::Value::Bool(!mask), false, cx)
+            },
+        ));
         page_card()
             .child(group_header(t("settings.limits.displayGroup")))
-            .child(settings_item(item_title(t("settings.limits.barsShow"), reset, cx), control, false).mt(px(4.)))
+            .child(
+                settings_item(item_title(t("settings.limits.showSource"), source_reset, cx), source_switch, false)
+                    .mt(px(4.)),
+            )
+            .child(settings_item(item_title(t("settings.limits.maskAccountEmails"), None, cx), mask_switch, true))
+            .child(settings_item(item_title(t("settings.limits.barsShow"), reset, cx), control, true))
     }
 
     fn set_show_limit_used(&mut self, used: bool, cx: &mut Context<Self>) {
         self.settings.show_limit_used = used;
-        self.save_settings();
-        cx.notify();
-    }
-
-    /// `renderHomeLimitSettings`'s Limit display select (Home inspector).
-    pub(crate) fn render_home_limit_settings(&mut self, cx: &mut Context<Self>) -> Div {
-        let stored = crate::settings::normalize_home_limit_display_mode(&self.settings.home_limit_display_mode);
-        // `rows` is not offered while it is the recommendation.
-        let value = if stored == "rows" { "default" } else { stored };
-        let reset: Option<(&'static str, super::controls::OnAct)> = (value != "default").then_some((
-            "reset-home-limit-display",
-            (|this: &mut TokenMonitor, w: &mut Window, cx: &mut Context<TokenMonitor>| {
-                this.set_home_limit_display_mode("default", w, cx)
-            }) as super::controls::OnAct,
-        ));
-        let options = ["default", "text", "bars"]
-            .into_iter()
-            .map(|mode| SelectOption::new(mode, t(&format!("settings.home.limitDisplayMode.{mode}"))))
-            .collect();
-        let select = self.render_select(
-            "home-limit-display",
-            value,
-            options,
-            |this, v, w, cx| this.set_home_limit_display_mode(v, w, cx),
-            cx,
-        );
-        div().flex().flex_col().child(settings_item(
-            item_title(t("settings.home.limitDisplayMode"), reset, cx),
-            select,
-            false,
-        ))
-    }
-
-    fn set_home_limit_display_mode(&mut self, value: &str, _: &mut Window, cx: &mut Context<Self>) {
-        self.settings.home_limit_display_mode = crate::settings::normalize_home_limit_display_mode(value).into();
         self.save_settings();
         cx.notify();
     }

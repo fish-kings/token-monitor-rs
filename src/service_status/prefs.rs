@@ -52,7 +52,6 @@ pub fn normalize_hidden(value: &str) -> String {
 }
 
 /// `moveOrder(value, options, id, direction)`
-#[allow(dead_code)] // M11 settings rows
 pub fn move_order(value: &str, id: &str, up: bool) -> String {
     let mut order = normalize_order(value);
     let Some(index) = order.iter().position(|k| *k == id.trim()) else { return order.join(",") };
