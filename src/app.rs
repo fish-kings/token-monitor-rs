@@ -464,7 +464,9 @@ impl TokenMonitor {
                                 this.summary = summary;
                                 this.data = DataState::Live;
                                 this.collected_at = full_scan_at;
+                                this.refresh_local_display_limits();
                                 this.refresh_range_fallback();
+                                this.record_limit_history(cx);
                             }
                             CollectorEvent::Tick(report) => {
                                 this.client_status = report.client_status;
@@ -473,6 +475,7 @@ impl TokenMonitor {
                                 }
                                 this.summary = report.summary;
                                 this.data = DataState::Live;
+                                this.refresh_local_display_limits();
                                 this.collected_at = Some(report.collected_at);
                                 this.error = None;
                                 if report.kind == TickKind::Full && this.settings_panel.full_scan == FullScan::Running {
@@ -480,6 +483,7 @@ impl TokenMonitor {
                                 }
                                 this.refresh_range_fallback();
                                 this.publish_local_device(false);
+                                this.record_limit_history(cx);
                             }
                             CollectorEvent::History { history, .. } => {
                                 if !this.settings.history_enabled {
@@ -487,9 +491,11 @@ impl TokenMonitor {
                                 }
                                 this.trends.history = Some(history);
                                 this.trends.pending = false;
+                                this.refresh_local_display_limits();
                                 this.trends.error = None;
                                 this.refresh_range_fallback();
                                 this.publish_local_device(false);
+                                this.record_limit_history(cx);
                             }
                             CollectorEvent::Error { reason, message } => {
                                 if reason == "watch" {

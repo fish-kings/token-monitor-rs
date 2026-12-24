@@ -504,6 +504,8 @@ impl TokenMonitor {
                 self.sync.hub_stats = Some(stats);
                 crate::diagnostics::note_hub_stats();
                 self.recompose_sync_stats();
+                // A Hub stats push records history too (main.js:3912-3914).
+                self.record_limit_history(cx);
             }
             SyncEvent::Connected => {
                 let was = self.sync.stream_connected;
@@ -543,6 +545,7 @@ impl TokenMonitor {
                 crate::diagnostics::note_hub_stats();
                 self.publish_local_device(false);
                 self.recompose_sync_stats();
+                self.record_limit_history(cx);
                 self.refresh_subscriptions(true, cx);
             }
             SyncEvent::HostFailed { code, message } => {

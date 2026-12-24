@@ -53,6 +53,8 @@ pub struct HistorySource {
     pub providers: Rc<Vec<LimitProvider>>,
     pub store: Option<Arc<LimitsHistoryStore>>,
     pub demo: bool,
+    /// `currentHubStatsIdentity()` the read queries (main.js:2481).
+    pub scope: String,
     /// Changes whenever a snapshot is published (`limitHistoryChanged`).
     pub stamp: String,
     /// `settings.limitsHistoryWindows` (the `preferredWindow` of each read).
@@ -145,7 +147,13 @@ impl EdgeDock {
                 providers: Rc::new(limits.providers.clone()),
                 store: m.limit_history_store(),
                 demo: crate::app::demo_mode_requested() || matches!(m.data, crate::app::DataState::Demo),
-                stamp: format!("{:?}|{}", limits.updated_at, limits.providers.len()),
+                scope: crate::views::limits::history::hub_stats_identity(&s.sync),
+                stamp: format!(
+                    "{:?}|{}|{}",
+                    limits.updated_at,
+                    limits.providers.len(),
+                    crate::views::limits::history::hub_stats_identity(&s.sync)
+                ),
                 windows: s.view_state.limits_history_windows.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
             };
             (s.edge_dock.clone(), build_cells(&input), s.show_limit_used, glass, liquid, source)
@@ -584,7 +592,8 @@ impl DockState {
             return;
         };
         let (store, demo) = (self.history_source.store.clone(), self.history_source.demo);
-        let read = cx.background_spawn(async move { super::history::read(store, demo, &provider) });
+        let scope = self.history_source.scope.clone();
+        let read = cx.background_spawn(async move { super::history::read(store, demo, &scope, &provider) });
         let provider_id = self
             .history_source
             .providers

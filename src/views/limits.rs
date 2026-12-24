@@ -54,6 +54,10 @@ const MAIN_DEMAND: &str = "main.limits";
 pub struct LimitsState {
     /// The latest published snapshot.
     pub summary: LimitsSummary,
+    /// Local mode's `stats.limits`: the snapshot run through
+    /// `aggregateLimits([localDevice])` (see [`local_display_limits`]).
+    /// `None` until the runtime publishes (demo data shows `summary`).
+    pub(crate) local_display: Option<LimitsSummary>,
     /// Whether the runtime has published at least once this session.
     pub received: bool,
     /// Probes in flight (from runtime events), for the refresh spinner.
@@ -307,6 +311,23 @@ pub(crate) fn account_title(provider: &LimitProvider, index: usize) -> String {
         })
 }
 
+/// Local mode's `stats.limits` (`main.js` `composeLocalOnlySummary` →
+/// `aggregateDevices([localDevice], 0)` → `aggregateLimits`): this
+/// machine's snapshot as its only device. Upstream never shows the raw
+/// runtime snapshot; the aggregate drops a keyless non-ok row (e.g. a
+/// retained anonymous `provider:*` identity the runtime keeps re-marking
+/// `unavailable` as not-returned) once the provider has a configured
+/// account, collapses device-local identities and stamps `stale`.
+pub(crate) fn local_display_limits(summary: &LimitsSummary, device_id: String, now: i64) -> LimitsSummary {
+    let device = tm_core::limits::model::DeviceLimits {
+        device_id,
+        limits: summary.clone(),
+        stale: false,
+        sync_upload_interval_ms: None,
+    };
+    tm_sync::limits::aggregate_limits(&[device], 0, now)
+}
+
 /// The providers the views list, in order (`orderedLimitProviders` over
 /// the enabled set), each with its accounts. An explicitly enabled provider
 /// with no reading yet gets a status row; the implicit "every provider"
@@ -423,7 +444,25 @@ impl TokenMonitor {
     pub(crate) fn displayed_limits(&self) -> &tm_core::limits::model::LimitsSummary {
         // A layout fixture (demo only) wins over the demo aggregate.
         let fixture = std::env::var_os("TOKEN_MONITOR_LIMITS_FIXTURE").is_some() && crate::app::demo_mode_requested();
-        self.sync.limits.as_ref().filter(|_| self.sync.active() && !fixture).unwrap_or(&self.limits.summary)
+        self.sync
+            .limits
+            .as_ref()
+            .filter(|_| self.sync.active() && !fixture)
+            .or(self.limits.local_display.as_ref())
+            .unwrap_or(&self.limits.summary)
+    }
+
+    /// Rebuild local mode's `stats.limits` from the latest snapshot. Upstream
+    /// recomposes it on every local publication (`main.js` `onRecord` →
+    /// `composeLocalOnlySummary`, and `coldLocalStats` for previews), i.e. on
+    /// collector records as well as limits updates, so `stale` follows the
+    /// clock. Demo data (no runtime) keeps showing `summary` as is.
+    pub(crate) fn refresh_local_display_limits(&mut self) {
+        if !self.limits.received || self.limits.service.is_none() {
+            return;
+        }
+        let device_id = self.local_device_id().unwrap_or_default();
+        self.limits.local_display = Some(local_display_limits(&self.limits.summary, device_id, now_ms()));
     }
 
     /// Push changed limits settings (providers, refresh) to the runtime.
@@ -492,8 +531,9 @@ impl TokenMonitor {
                             LimitsUpdate::Snapshot(summary) => {
                                 this.limits.summary = summary;
                                 this.limits.received = true;
-                                this.record_limit_history(cx);
+                                this.refresh_local_display_limits();
                                 this.publish_local_device(true);
+                                this.record_limit_history(cx);
                             }
                             LimitsUpdate::Event(event) => {
                                 use tm_limits::runtime::RuntimeEvent;
@@ -810,6 +850,39 @@ mod tests {
         assert_eq!(remaining_percent(&w), Some(25.0));
         assert!(window_value(&w, 25.0, true, false).starts_with("25% "));
         assert!(window_value(&w, 75.0, true, true).starts_with("75% "));
+    }
+
+    /// A retained anonymous `grok:*` identity (re-marked `unavailable` as
+    /// not-returned on every refresh) beside the keyed CLI reading: local
+    /// mode shows only the account, as upstream's `aggregateLimits` does.
+    #[test]
+    fn local_display_drops_a_keyless_row_beside_a_configured_account() {
+        let snapshot = tm_core::limits::normalize_limits_summary(&serde_json::json!({
+            "updatedAt": "2026-12-24T11:44:08.086Z",
+            "refreshMs": 300_000,
+            "providers": [
+                { "provider": "grok", "status": "unavailable", "updatedAt": "2026-12-24T11:44:08.086Z", "windows": [] },
+                { "provider": "grok", "accountKey": format!("sha256:{}", "a".repeat(64)), "accountLabel": "SuperGrok",
+                  "planLabel": "Free", "status": "ok", "source": "rpc", "sourceDetail": "cli",
+                  "updatedAt": "2026-12-24T11:44:01.805Z",
+                  "windows": [{ "kind": "weekly", "label": "Weekly", "usedPercent": 5 }] }
+            ]
+        }));
+        assert_eq!(snapshot.providers.len(), 2);
+        let now = parse_iso_ms("2026-12-24T11:45:00.000Z").unwrap();
+        let shown = super::local_display_limits(&snapshot, "mac".into(), now);
+        assert_eq!(shown.providers.len(), 1);
+        let row = &shown.providers[0];
+        assert_eq!((row.status, row.source.as_str()), (LimitStatus::Ok, "rpc"));
+        assert!(row.account_key.starts_with("sha256:"));
+        assert_eq!(row.source_device_id, "mac");
+        assert!(!row.stale);
+        // Recomposed later (a collector tick) with no new snapshot: past two
+        // refresh intervals the same reading reads stale (`isProviderStale`).
+        let later = parse_iso_ms("2026-12-24T11:54:02.000Z").unwrap();
+        let mut keyed = snapshot.clone();
+        keyed.providers.retain(|p| !p.account_key.is_empty());
+        assert!(super::local_display_limits(&keyed, "mac".into(), later).providers[0].stale);
     }
 
     #[test]

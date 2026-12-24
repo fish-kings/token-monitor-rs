@@ -255,8 +255,9 @@ impl TokenMonitor {
     /// as the JSON rows the binding ladder reads.
     pub(crate) fn subscription_accounts(&self) -> Vec<Value> {
         let mut out: Vec<Value> = Vec::new();
-        let shared = self.sync.limits.as_ref().filter(|_| self.sync.active()).map(|l| l.providers.as_slice());
-        for p in self.limits.summary.providers.iter().chain(shared.unwrap_or(&[])) {
+        // This device's raw rows, then `state.stats.limits.providers` (the
+        // aggregate, in local mode too) — app.js:3819-3827.
+        for p in self.limits.summary.providers.iter().chain(&self.displayed_limits().providers) {
             let Ok(v) = serde_json::to_value(p) else { continue };
             let same = |o: &Value| {
                 o.get("provider") == v.get("provider")

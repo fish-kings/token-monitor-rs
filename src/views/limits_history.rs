@@ -38,8 +38,20 @@ use crate::theme::{self, alpha};
 use crate::ui::tabular_nums;
 use crate::views::View;
 
-/// `currentHubStatsIdentity()` for the local, hub-less app.
-const SCOPE: &str = "local|none";
+/// `currentHubStatsIdentity()` (main.js:2688-2691 over `effectiveHubConfig`,
+/// main.js:2888-2900): the limits-history scope, `<hubMode>|<hub url>` with
+/// one trailing slash dropped. Local and iCloud have no URL (`…|none`); Host
+/// is its loopback address; Client its saved `hubUrl`.
+pub(crate) fn hub_stats_identity(sync: &crate::settings::sync::SyncSettings) -> String {
+    use crate::settings::sync::HubMode;
+    let url = match sync.hub_mode {
+        HubMode::Host => format!("http://127.0.0.1:{}", sync.hub_host_port),
+        HubMode::Client => sync.hub_url.trim().to_string(),
+        HubMode::Local | HubMode::Icloud => String::new(),
+    };
+    let url = if url.is_empty() { "none" } else { url.as_str() };
+    format!("{}|{}", sync.hub_mode.id(), url.strip_suffix('/').unwrap_or(url))
+}
 /// `historyBounds`: card width before zoom.
 const CARD_WIDTH: f32 = 310.;
 /// The pointer must rest on a row this long before the card opens.
@@ -162,6 +174,10 @@ impl TokenMonitor {
 
     /// Record a published snapshot (`getLimitsHistoryStore().record`) and
     /// refresh an open card.
+    ///
+    /// Called on every equivalent of a stats push (`sendPush`, main.js:3912-
+    /// 3914: unguarded by `cachedHubStats` / `localOverlay`): limits
+    /// snapshots, collector records and Hub stats.
     pub(crate) fn record_limit_history(&mut self, cx: &mut Context<Self>) {
         if crate::app::demo_mode_requested() {
             return;
@@ -176,7 +192,11 @@ impl TokenMonitor {
             options.on_error = Arc::new(|error| eprintln!("[limits-history] {error}"));
             Arc::new(LimitsHistoryStore::open(options))
         });
-        store.record(SCOPE, &self.limits.summary);
+        let store = store.clone();
+        // `record(currentHubStatsIdentity(), visibleStats.limits)`: the
+        // displayed (aggregated) `stats.limits` under the current scope.
+        store.record(&hub_stats_identity(&self.settings.sync), self.displayed_limits());
+        // `limitsHistoryController?.refresh()`.
         if let Some(key) = self.limits.history.active.clone() {
             self.read_limit_history(key, None, cx);
         }
@@ -310,7 +330,8 @@ impl TokenMonitor {
     /// Read the payload for `key` (off the UI thread) and show it: in a new
     /// window at `placement`, or in the open card.
     fn read_limit_history(&mut self, key: String, placement: Option<Placement>, cx: &mut Context<Self>) {
-        let Some(provider) = self.limits.summary.providers.iter().find(|p| history_row_key(p) == key).cloned() else {
+        let Some(provider) = self.displayed_limits().providers.iter().find(|p| history_row_key(p) == key).cloned()
+        else {
             if placement.is_none() {
                 self.hide_limit_history(cx);
             }
@@ -319,10 +340,13 @@ impl TokenMonitor {
         let generation = self.limits.history.generation;
         let store = self.limits.history.store.clone();
         let demo = crate::app::demo_mode_requested() || matches!(self.data, crate::app::DataState::Demo);
+        // `limitsHistoryPayload`: the scope is fixed when the read starts.
+        let scope = hub_stats_identity(&self.settings.sync);
+        let read_scope = scope.clone();
         let read = cx.background_spawn(async move {
             let now = now_ms();
             let query = match (&store, demo) {
-                (Some(store), false) => store.query(SCOPE, &provider, None),
+                (Some(store), false) => store.query(&read_scope, &provider, None),
                 _ => demo_query(&provider, now),
             };
             build_payload(&provider, &key, query)
@@ -333,6 +357,8 @@ impl TokenMonitor {
                 if this.limits.history.generation != generation {
                     return;
                 }
+                // `scope !== currentHubStatsIdentity()` → null (main.js:2494).
+                let payload = payload.filter(|_| hub_stats_identity(&this.settings.sync) == scope);
                 match (payload, placement) {
                     (None, _) => this.hide_limit_history(cx),
                     (Some(payload), Some(placement)) => this.show_limit_history(payload, placement, cx),
@@ -1207,6 +1233,26 @@ mod tests {
     use tm_core::limits::demo::demo_limits_summary;
     use tm_core::limits::util::now_ms;
     use tm_limits::history::history_row_key;
+
+    /// `currentHubStatsIdentity()`: the scope follows the sync mode, so a
+    /// card read after switching sync on or off reads that mode's history.
+    #[test]
+    fn history_scope_follows_the_hub_mode() {
+        use crate::settings::sync::{HubMode, SyncSettings};
+        let mut sync =
+            SyncSettings { hub_url: "https://hub.example.com/".into(), hub_host_port: 8787, ..Default::default() };
+        let scope = |sync: &SyncSettings| super::hub_stats_identity(sync);
+        sync.hub_mode = HubMode::Local;
+        assert_eq!(scope(&sync), "local|none");
+        sync.hub_mode = HubMode::Client;
+        assert_eq!(scope(&sync), "client|https://hub.example.com");
+        sync.hub_url = "  ".into();
+        assert_eq!(scope(&sync), "client|none");
+        sync.hub_mode = HubMode::Host;
+        assert_eq!(scope(&sync), "host|http://127.0.0.1:8787");
+        sync.hub_mode = HubMode::Icloud;
+        assert_eq!(scope(&sync), "icloud|none");
+    }
 
     fn payloads() -> Vec<HistoryPayload> {
         let now = now_ms();

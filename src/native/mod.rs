@@ -502,7 +502,9 @@ impl TokenMonitor {
             today: &self.summary.today,
             month: &self.summary.month,
             all_time: &self.summary.all_time,
-            providers: &self.limits.summary.providers,
+            // `formatTrayText(desktopQuotaStats(...latestStats))`: the
+            // aggregated `stats.limits` (main.js:4096-4100).
+            providers: &self.displayed_limits().providers,
         };
         let options = tray_text::TrayTextOptions {
             limit_providers: self.settings.limit_providers.clone(),

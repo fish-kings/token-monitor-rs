@@ -26,8 +26,6 @@ use tm_limits::history::{
 use crate::i18n::{resolved_language, t};
 use crate::theme::{self, alpha};
 
-/// `currentHubStatsIdentity()` for the local, hub-less app (as the Limits view).
-const SCOPE: &str = "local|none";
 const RECENT_DAYS: i64 = 14;
 /// A hover rests this long before a row unfolds, and leaving folds it after
 /// the same delay (`historyCollapseTimer`).
@@ -51,11 +49,12 @@ pub struct InlineHistory {
 pub fn read(
     store: Option<Arc<LimitsHistoryStore>>,
     demo: bool,
+    scope: &str,
     provider: &LimitProvider,
 ) -> Option<(Vec<WindowHistory>, bool)> {
     let now = tm_core::limits::util::now_ms();
     let query = match (store, demo) {
-        (Some(store), false) => store.query(SCOPE, provider, None),
+        (Some(store), false) => store.query(scope, provider, None),
         (_, true) => demo_query(provider, now),
         (None, false) => return None,
     };
@@ -454,10 +453,10 @@ mod tests {
     fn demo_history_reads_and_selects_weekly_first() {
         let summary = tm_core::limits::demo::demo_limits_summary(1_765_000_000_000);
         let claude = summary.providers.iter().find(|p| p.provider == "claude").unwrap();
-        let (windows, persistent) = read(None, true, claude).unwrap();
+        let (windows, persistent) = read(None, true, "local|none", claude).unwrap();
         assert!(persistent && windows.len() >= 2);
         let history = InlineHistory::new("k".into(), false, "claude", windows, persistent, &HashMap::new());
         assert_eq!(history.current().unwrap().window.kind, tm_core::limits::WindowKind::Weekly);
-        assert!(read(None, false, claude).is_none());
+        assert!(read(None, false, "local|none", claude).is_none());
     }
 }
