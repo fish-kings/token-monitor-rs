@@ -455,6 +455,12 @@ impl TokenMonitor {
                 }
                 self.show_main_window(window, cx);
             }
+            TrayEvent::OpenNotchSettings => {
+                // `openSettingsPanel('notch')`: Window expanded on the Notch page.
+                self.view_menu_open = false;
+                self.open_settings_on_display_surface(crate::settings_panel::window::DisplaySurface::Notch, window, cx);
+                self.show_main_window(window, cx);
+            }
             TrayEvent::Quit => cx.quit(),
         }
     }

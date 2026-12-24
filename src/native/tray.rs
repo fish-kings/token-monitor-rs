@@ -21,6 +21,9 @@ pub enum TrayEvent {
     /// `onSetNotch(patch)`: one `notch*` key and its new value.
     SetNotch(&'static str, serde_json::Value),
     OpenSettings,
+    /// The notch submenu's "Settings…": open on Window → Notch
+    /// (`callback('onOpenSettings')('notch')`).
+    OpenNotchSettings,
     Quit,
 }
 
@@ -104,7 +107,7 @@ fn notch_menu(n: &NotchMenuState, t: &dyn Fn(&str) -> String) -> MenuEntry {
             label: t("trayMenu.settings"),
             enabled: true,
             checked: None,
-            event: Some(TrayEvent::OpenSettings),
+            event: Some(TrayEvent::OpenNotchSettings),
             quit_key: false,
         },
     ]);
@@ -549,6 +552,6 @@ mod tests {
                 ..
             }
         ));
-        assert!(matches!(&items[8], MenuEntry::Item { event: Some(TrayEvent::OpenSettings), .. }));
+        assert!(matches!(&items[8], MenuEntry::Item { event: Some(TrayEvent::OpenNotchSettings), .. }));
     }
 }
