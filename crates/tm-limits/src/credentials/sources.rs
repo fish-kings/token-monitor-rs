@@ -28,11 +28,59 @@ pub fn mac_keychain_generic_password(service: &str) -> Result<Option<Secret>> {
 }
 
 pub fn mac_keychain_generic_password_with(service: &str, timeout: Duration) -> Result<Option<Secret>> {
-    if !cfg!(target_os = "macos") || service.trim().is_empty() {
+    if service.trim().is_empty() {
+        return Ok(None);
+    }
+    keychain_password(&["-s", service], timeout)
+}
+
+/// The password of the one item `service` holds for `account`. macOS may ask
+/// the user first, so `timeout` has to leave time for an answer.
+pub fn mac_keychain_account_password(service: &str, account: &str, timeout: Duration) -> Result<Option<Secret>> {
+    if service.trim().is_empty() || account.trim().is_empty() {
+        return Ok(None);
+    }
+    keychain_password(&["-s", service, "-a", account], timeout)
+}
+
+/// When the item of `service` / `account` was last modified, as an opaque
+/// stamp to compare. Reads attributes only, which never asks the user.
+/// `Ok(None)` when the item does not exist or off macOS.
+pub fn mac_keychain_item_modified(service: &str, account: &str) -> Result<Option<String>> {
+    if service.trim().is_empty() || account.trim().is_empty() {
+        return Ok(None);
+    }
+    let Some(bytes) = find_generic_password(&["-s", service, "-a", account], KEYCHAIN_LOOKUP_TIMEOUT)? else {
+        return Ok(None);
+    };
+    Ok(Some(modified_stamp(&String::from_utf8_lossy(&bytes))))
+}
+
+/// The `"mdat"<timedate>=…` value of `security`'s attribute listing.
+fn modified_stamp(listing: &str) -> String {
+    listing
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("\"mdat\""))
+        .and_then(|rest| rest.split_once('='))
+        .map(|(_, value)| value.trim().to_string())
+        .unwrap_or_default()
+}
+
+fn keychain_password(selector: &[&str], timeout: Duration) -> Result<Option<Secret>> {
+    let args: Vec<&str> = selector.iter().copied().chain(["-w"]).collect();
+    let Some(bytes) = find_generic_password(&args, timeout)? else { return Ok(None) };
+    let text = String::from_utf8(bytes).map_err(|_| anyhow!("keychain item is not UTF-8"))?;
+    Ok(Secret::new(text).trimmed())
+}
+
+/// Run `security find-generic-password <args>`; `Ok(None)` for a missing item.
+fn find_generic_password(args: &[&str], timeout: Duration) -> Result<Option<Vec<u8>>> {
+    if !cfg!(target_os = "macos") {
         return Ok(None);
     }
     let mut child = Command::new("/usr/bin/security")
-        .args(["find-generic-password", "-s", service, "-w"])
+        .arg("find-generic-password")
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -74,8 +122,7 @@ pub fn mac_keychain_generic_password_with(service: &str, timeout: Duration) -> R
             if detail.is_empty() { format!("security exited {}", status.code().unwrap_or(-1)) } else { detail.into() }
         );
     }
-    let text = String::from_utf8(bytes).map_err(|_| anyhow!("keychain item is not UTF-8"))?;
-    Ok(Secret::new(text).trimmed())
+    Ok(Some(bytes))
 }
 
 /// A JSON credential file another tool owns (read-only, no symlink at the
@@ -133,6 +180,19 @@ mod tests {
         // A throwaway service name nobody creates.
         let missing = mac_keychain_generic_password("Token Monitor RS Test Missing Item 7f3a").unwrap();
         assert!(missing.is_none());
+        let service = "Token Monitor RS Test Missing Item 7f3a";
+        assert!(mac_keychain_item_modified(service, "nobody").unwrap().is_none());
+        assert!(mac_keychain_account_password(service, "nobody", KEYCHAIN_LOOKUP_TIMEOUT).unwrap().is_none());
+    }
+
+    #[test]
+    fn modification_stamp_of_a_listing() {
+        let listing = concat!(
+            "attributes:\n    \"acct\"<blob>=\"https://github.com:octocat:github\"\n",
+            "    \"mdat\"<timedate>=0x3230  \"20261225025206Z\\000\"\n    \"nega\"<sint32>=<NULL>\n",
+        );
+        assert_eq!(modified_stamp(listing), "0x3230  \"20261225025206Z\\000\"");
+        assert_eq!(modified_stamp("nothing"), "");
     }
 
     #[test]

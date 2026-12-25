@@ -212,6 +212,8 @@ pub(super) fn source_for_reading<'a>(
     if detail.is_empty() && source.is_empty() {
         return None;
     }
+    // Copilot's pasted and environment tokens report `api` for its `oauth` lane.
+    let source = if source == "api" && reading.provider == "copilot" { "oauth".to_string() } else { source };
     let declared = sources.iter().find(|s| s.id == source);
     if source == "rpc" && declared.is_some_and(|d| d.kind == SourceKind::Desktop) {
         return declared;
@@ -866,6 +868,9 @@ pub(super) fn slot_status(reading: &LimitProvider, enabled: bool) -> (SharedStri
     if !enabled {
         return (t("settings.slots.paused"), theme::muted());
     }
+    if reading.action_required == "keychainAccess" && !reading.stale {
+        return (t("settings.limits.status.rsKeychainAccess"), theme::yellow());
+    }
     match reading.status {
         LimitStatus::Disabled => (t("settings.limits.status.disabled"), theme::muted()),
         LimitStatus::Unauthorized => (t("settings.limits.status.signInAgain"), theme::red()),
@@ -1069,6 +1074,38 @@ mod tests {
         }))
         .unwrap();
         assert!(accounts_from_readings("claude", &[&web], &[]).is_empty());
+    }
+
+    /// The Copilot CLI's login is an automatic row through the CLI lane; a
+    /// refused keychain read says so instead of asking to sign in again.
+    #[::core::prelude::v1::test]
+    fn copilot_cli_login_row() {
+        let decl = limits_registry().get("copilot").unwrap().declaration();
+        let reading = |value: Value| tm_core::limits::model::normalize_limit_provider(&value).unwrap();
+        let cli = reading(serde_json::json!({
+            "provider": "copilot", "status": "ok", "source": "cli", "accountKey": "k", "accountName": "octocat",
+        }));
+        assert_eq!(source_for_reading(&decl.sources, &cli).unwrap().kind, SourceKind::Cli);
+        assert_eq!(accounts_from_readings("copilot", &[&cli], &[]).len(), 1);
+        assert_eq!(slot_status(&cli, true).0, t("settings.slots.connected"));
+        let denied = reading(serde_json::json!({
+            "provider": "copilot", "status": "unauthorized", "source": "cli", "accountKey": "k",
+            "actionRequired": "keychainAccess",
+        }));
+        assert_eq!(slot_status(&denied, true).0, t("settings.limits.status.rsKeychainAccess"));
+        assert_eq!(
+            crate::views::limits::present::provider_status_key(&denied, false).0,
+            "settings.limits.status.rsKeychainAccess"
+        );
+        assert_eq!(
+            crate::views::limits::present::failure_label(&denied),
+            t("settings.limits.status.rsKeychainAccess").to_string()
+        );
+        // A token from the environment keeps its lane; no login, no row.
+        let api = reading(serde_json::json!({ "provider": "copilot", "status": "ok", "source": "api" }));
+        assert_eq!(source_for_reading(&decl.sources, &api).unwrap().kind, SourceKind::OAuth);
+        let none = reading(serde_json::json!({ "provider": "copilot", "status": "notConfigured", "source": "api" }));
+        assert!(accounts_from_readings("copilot", &[&none], &[]).is_empty());
     }
 
     #[::core::prelude::v1::test]

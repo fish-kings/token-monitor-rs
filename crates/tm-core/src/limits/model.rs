@@ -175,7 +175,9 @@ const VALID_SOURCES: [&str; 6] = ["oauth", "cli", "web", "rpc", "local", "api"];
 const VALID_WINDOW_SOURCES: [&str; 2] = ["web", "local"];
 const VALID_BOUNDARY_KINDS: [&str; 3] = ["reset", "expiry", "mixed"];
 const VALID_SOURCE_DETAILS: [&str; 5] = ["app", "cli", "ide", "managed", "unknown"];
-const VALID_ACTION_REQUIREMENTS: [&str; 2] = ["accountVerification", "appSessionEncrypted"];
+/// `keychainAccess` is this app's own: macOS has not let it read the Copilot
+/// CLI's login (a deliberate difference, `providers/copilot/cli_login.rs`).
+const VALID_ACTION_REQUIREMENTS: [&str; 3] = ["accountVerification", "appSessionEncrypted", "keychainAccess"];
 
 fn is_false(v: &bool) -> bool {
     !*v

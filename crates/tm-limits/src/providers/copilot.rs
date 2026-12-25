@@ -8,16 +8,28 @@
 //! identity, the runtime-remembered legacy identity, account-scoped
 //! refreshes, fallback-row retirement and `isCopilotServerAccountKey`.
 //!
+//! Deliberate difference (user decision, 2026-12-25): with no saved account,
+//! legacy profile or environment token, the GitHub Copilot CLI's own login is
+//! read ([`cli_login`], read-only) and shown as a `cli` row, so signing in
+//! with `copilot login` is enough. Upstream ignores that login. It follows
+//! the environment's rule (`environment_when_saved = false`): any saved
+//! account, enabled or not, takes its place. Its token is sent only to the
+//! host the CLI signed in to, and is never stored or logged.
+//!
 //! Not ported: the device-flow sign-in (`deviceFlow.js`, a login flow) and
 //! the Electron account-service compatibility API; a token is added as a
 //! saved slot instead.
 
+mod cli_login;
+
+use std::fmt;
 use std::sync::OnceLock;
 
 use serde_json::{Map, Value, json};
 use tm_core::limits::LimitStatus;
 use tm_core::limits::util::{hash_key, now_ms, parse_iso_ms};
 
+use self::cli_login::{CliLogin, CliLoginReader};
 use super::group_b_util::{clean_secret_str, iso_ms};
 use crate::Env;
 use crate::account_slots::Values;
@@ -33,13 +45,25 @@ const COPILOT_USER_AGENT: &str = "GitHubCopilotChat/0.26.7";
 const COPILOT_TOKEN_NAMES: [&str; 2] = ["COPILOT_API_TOKEN", "GITHUB_COPILOT_TOKEN"];
 const FETCH_TIMEOUT_MS: u64 = 12_000;
 
+/// The row source of the Copilot CLI's login.
+const CLI_SOURCE: &str = "cli";
+/// `actionRequired` while macOS has not allowed that login to be read.
+const KEYCHAIN_ACCESS: &str = "keychainAccess";
+
 /// The GitHub Copilot provider.
-#[derive(Default)]
-pub struct CopilotLimits;
+pub struct CopilotLimits {
+    cli: CliLoginReader,
+}
 
 impl CopilotLimits {
     pub fn new() -> Self {
-        CopilotLimits
+        CopilotLimits { cli: CliLoginReader::system() }
+    }
+}
+
+impl Default for CopilotLimits {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -52,12 +76,20 @@ fn declaration() -> &'static AccountDeclaration {
     DECL.get_or_init(|| {
         let mut decl = AccountDeclaration::new(
             "copilot",
-            vec![AccountSource {
-                id: "oauth",
-                kind: SourceKind::OAuth,
-                relation: SourceRelation::Single,
-                products: &["copilot"],
-            }],
+            vec![
+                AccountSource {
+                    id: "oauth",
+                    kind: SourceKind::OAuth,
+                    relation: SourceRelation::Alternative,
+                    products: &["copilot"],
+                },
+                AccountSource {
+                    id: CLI_SOURCE,
+                    kind: SourceKind::Cli,
+                    relation: SourceRelation::Alternative,
+                    products: &["copilot"],
+                },
+            ],
         );
         decl.fields = vec![
             AccountField { kind: FieldKind::Setting, config: false, ..AccountField::setting("copilotProfiles") },
@@ -84,7 +116,7 @@ impl LimitsProvider for CopilotLimits {
     }
 
     fn fetch(&self, options: &ProbeOptions, ctx: &ProbeContext) -> Result<Vec<Value>, ProbeError> {
-        fetch_copilot_limits(options, ctx, now_ms())
+        fetch_copilot_limits(options, ctx, now_ms(), &self.cli)
     }
 
     /// `isCopilotServerAccountKey`.
@@ -462,13 +494,25 @@ fn fetch_usage(ctx: &ProbeContext, token: &str, host: &str) -> Result<CopilotUsa
 }
 
 /// One account to read.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 struct Account {
     token: String,
     enterprise_host: String,
     account_key: String,
     account_name: String,
     source_detail: String,
+}
+
+impl fmt::Debug for Account {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Account")
+            .field("token", &"<redacted>")
+            .field("enterprise_host", &self.enterprise_host)
+            .field("account_key", &self.account_key)
+            .field("account_name", &self.account_name)
+            .field("source_detail", &self.source_detail)
+            .finish()
+    }
 }
 
 /// `fetchCopilotAccountLimits(options, deps)`.
@@ -633,6 +677,54 @@ fn configured_accounts(settings: &Map<String, Value>, env: &Env) -> Vec<Profile>
     accounts
 }
 
+/// The Copilot CLI's login as one row, or `None` without one.
+fn fetch_cli_row(cli: &CliLoginReader, ctx: &ProbeContext, now: i64) -> Result<Option<Value>, ProbeError> {
+    let (user, token) = match cli.read(ctx)? {
+        CliLogin::None => return Ok(None),
+        CliLogin::Found(user, token) => (user, Some(token)),
+        CliLogin::NeedsAccess(user) => (user, None),
+    };
+    // The key GitHub's own answer gives, so a saved account of this user is
+    // the same account.
+    let account_key = copilot_account_key(&user.login, &user.host);
+    let Some(token) = token else {
+        return Ok(Some(json!({
+            "provider": "copilot", "accountKey": account_key, "accountName": user.login, "source": CLI_SOURCE,
+            "status": LimitStatus::Unauthorized.as_str(), "actionRequired": KEYCHAIN_ACCESS,
+            "updatedAt": iso_ms(now as f64).unwrap_or_default(), "windows": []
+        })));
+    };
+    let account = Account {
+        token: token.expose().to_string(),
+        enterprise_host: user.host,
+        account_key,
+        account_name: user.login,
+        source_detail: String::new(),
+    };
+    let mut row = fetch_account(ctx, &account, now, false)?;
+    row["source"] = json!(CLI_SOURCE);
+    Ok(Some(row))
+}
+
+/// Retire the row of a CLI login that is no longer the one read (another
+/// user, signed out, or a token that takes its place).
+fn retire_cli_rows(mut rows: Vec<Value>, options: &ProbeOptions) -> Vec<Value> {
+    if options.refresh_scope.as_ref().is_some_and(|s| s.provider == "copilot" && !s.account_key.is_empty()) {
+        return rows;
+    }
+    for previous in &options.previous_limits {
+        let key = previous.account_key.as_str();
+        if previous.provider == "copilot"
+            && previous.source == CLI_SOURCE
+            && !key.is_empty()
+            && !rows.iter().any(|r| r["accountKey"].as_str() == Some(key))
+        {
+            rows.push(json!({ "provider": "copilot", "accountKey": key, "removed": true }));
+        }
+    }
+    rows
+}
+
 fn retire_fallbacks(mut rows: Vec<Value>, accounts: &[Profile], options: &ProbeOptions) -> Vec<Value> {
     if options.refresh_scope.as_ref().is_some_and(|s| s.provider == "copilot" && !s.account_key.is_empty()) {
         return rows;
@@ -652,8 +744,14 @@ fn retire_fallbacks(mut rows: Vec<Value>, accounts: &[Profile], options: &ProbeO
     rows
 }
 
-/// `fetchCopilotLimits(options, deps)`.
-pub fn fetch_copilot_limits(options: &ProbeOptions, ctx: &ProbeContext, now: i64) -> Result<Vec<Value>, ProbeError> {
+/// `fetchCopilotLimits(options, deps)`, then the Copilot CLI's login when
+/// nothing else is configured.
+fn fetch_copilot_limits(
+    options: &ProbeOptions,
+    ctx: &ProbeContext,
+    now: i64,
+    cli: &CliLoginReader,
+) -> Result<Vec<Value>, ProbeError> {
     let slot_saved = ctx.slot.as_ref().is_some_and(|s| s.values.is_some());
     if slot_saved {
         // A saved slot is judged on its own values.
@@ -667,6 +765,15 @@ pub fn fetch_copilot_limits(options: &ProbeOptions, ctx: &ProbeContext, now: i64
     let scope = options.refresh_scope.as_ref().filter(|s| s.provider == "copilot");
     let scope_key = scope.map(|s| s.account_key.clone()).unwrap_or_default();
     let configured = configured_accounts(&options.settings, &ctx.env);
+    if configured.is_empty()
+        && !ctx.credential_probe
+        && let Some(row) = fetch_cli_row(cli, ctx, now)?
+    {
+        if !scope_key.is_empty() && row["accountKey"].as_str() != Some(scope_key.as_str()) {
+            return Ok(Vec::new());
+        }
+        return Ok(retire_cli_rows(vec![row], options));
+    }
     let scoped_key = |a: &Account| {
         if !scope_key.is_empty() && scope_key == copilot_account_key(&a.token, &a.enterprise_host) {
             scope_key.clone()
@@ -686,7 +793,7 @@ pub fn fetch_copilot_limits(options: &ProbeOptions, ctx: &ProbeContext, now: i64
         if !scope_key.is_empty() && row["accountKey"].as_str() != Some(scope_key.as_str()) {
             return Ok(Vec::new());
         }
-        return Ok(retire_fallbacks(vec![row], &configured, options));
+        return Ok(retire_cli_rows(retire_fallbacks(vec![row], &configured, options), options));
     }
     let mut prioritized = configured.clone();
     if !scope_key.is_empty() {
@@ -725,7 +832,7 @@ pub fn fetch_copilot_limits(options: &ProbeOptions, ctx: &ProbeContext, now: i64
         seen.push(key);
         selected.push(row);
     }
-    Ok(retire_fallbacks(selected, &accounts, options))
+    Ok(retire_cli_rows(retire_fallbacks(selected, &accounts, options), options))
 }
 
 #[cfg(test)]
@@ -733,6 +840,11 @@ mod tests {
     use super::*;
     use crate::http::{FixtureTransport, Response};
     use tm_core::limits::normalize_limit_provider;
+
+    /// These environments have no home, so no CLI login is looked for.
+    fn fetch(options: &ProbeOptions, ctx: &ProbeContext, now: i64) -> Result<Vec<Value>, ProbeError> {
+        fetch_copilot_limits(options, ctx, now, &CliLoginReader::system())
+    }
 
     #[test]
     fn tokens_and_hosts() {
@@ -831,12 +943,12 @@ mod tests {
     #[test]
     fn fetch_paths() {
         let ctx = ProbeContext::for_test(Env::new(), FixtureTransport::new());
-        assert_eq!(fetch_copilot_limits(&opts(""), &ctx, 0).unwrap()[0]["status"], "notConfigured");
+        assert_eq!(fetch(&opts(""), &ctx, 0).unwrap()[0]["status"], "notConfigured");
         let t = FixtureTransport::new();
         t.respond_json("https://api.github.com/copilot_internal/user", 200, &usage_body());
         t.respond_json("https://api.github.com/user", 200, &json!({ "login": "octocat", "id": 42 }));
         let ctx = ProbeContext::for_test(Env::new(), t.clone());
-        let rows = fetch_copilot_limits(&opts("gho-token"), &ctx, 0).unwrap();
+        let rows = fetch(&opts("gho-token"), &ctx, 0).unwrap();
         let p = normalize_limit_provider(&rows[0]).unwrap();
         assert_eq!((p.status.as_str(), p.account_name.as_str(), p.account_label.as_str()), ("ok", "octocat", "Free"));
         assert_eq!(p.account_key, copilot_account_key("octocat", ""));
@@ -853,7 +965,7 @@ mod tests {
         t2.respond("https://api.github.com/copilot_internal/user", Ok(Response::new(401, vec![], b"{}".to_vec())));
         let mut ctx2 = ProbeContext::for_test(Env::new(), t2);
         ctx2.runtime_state = ctx.runtime_state.clone();
-        let rows = fetch_copilot_limits(&opts("gho-token"), &ctx2, 0).unwrap();
+        let rows = fetch(&opts("gho-token"), &ctx2, 0).unwrap();
         assert_eq!(rows[0]["status"], "unauthorized");
         assert_eq!(rows[0]["accountKey"], copilot_account_key("octocat", ""));
         assert_eq!(rows[0]["accountName"], "octocat");
@@ -881,7 +993,7 @@ mod tests {
             .unwrap(),
         ];
         let ctx = ProbeContext::for_test(Env::new(), t.clone());
-        let rows = fetch_copilot_limits(&o, &ctx, 0).unwrap();
+        let rows = fetch(&o, &ctx, 0).unwrap();
         assert_eq!(rows[0]["accountKey"], "sha256:saved-a");
         assert_eq!(rows[0]["sourceDetail"], "managed");
         assert_eq!(rows.len(), 2);

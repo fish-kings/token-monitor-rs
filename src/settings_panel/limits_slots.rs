@@ -576,9 +576,10 @@ impl TokenMonitor {
             Some(PanelKind::Slots) => {
                 // `renderExternalProviderStatus` for generated forms (A:19239–19251);
                 // Claude's list also holds the OAuth / CLI logins it reads
-                // (`claudeAccountStatusText`, `providerOwners/claude.js:115–119`).
+                // (`claudeAccountStatusText`, `providerOwners/claude.js:115–119`),
+                // and so does Copilot's its CLI login (this app's own lane).
                 let (mut linked, mut total) = self.slot_summary(id);
-                if id == "claude" {
+                if matches!(id, "claude" | "copilot") {
                     let (auto_linked, auto_total) = self.automatic_summary(id, &self.slot_represented_keys(id));
                     linked += auto_linked;
                     total += auto_total;
@@ -976,6 +977,11 @@ impl TokenMonitor {
             }))
             .child(t_with("settings.slots.add", &[("provider", &label)]));
         let message = panel.and_then(|p| p.message.clone());
+        let access = self
+            .automatic_accounts(id, &represented)
+            .iter()
+            .any(|r| r.action_required == "keychainAccess")
+            .then(|| t("settings.copilot.rsKeychainNote"));
         div()
             .flex()
             .flex_col()
@@ -991,6 +997,7 @@ impl TokenMonitor {
                     .child(add),
             )
             .children(message.map(|m| note(m).mt(px(4.))))
+            .children(access.map(|m| note(m).mt(px(4.))))
             .into_any_element()
     }
 

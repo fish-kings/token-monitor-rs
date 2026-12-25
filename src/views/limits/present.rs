@@ -45,6 +45,9 @@ pub(crate) fn failure_label(provider: &LimitProvider) -> String {
         "workbuddy" if provider.action_required == "appSessionEncrypted" => {
             return t("settings.limits.status.appSessionEncrypted").to_string();
         }
+        "copilot" if provider.action_required == "keychainAccess" => {
+            return t("settings.limits.status.rsKeychainAccess").to_string();
+        }
         _ => {}
     }
     super::status_label(provider.status)
@@ -106,6 +109,13 @@ pub(crate) fn provider_status_key(provider: &LimitProvider, no_synced: bool) -> 
         }
         "workbuddy" if provider.action_required == "appSessionEncrypted" => {
             return ("settings.limits.status.appSessionEncrypted", StatusTone::Warn);
+        }
+        // The Copilot CLI's login (this app's own lane, not upstream's).
+        "copilot" if provider.action_required == "keychainAccess" => {
+            return ("settings.limits.status.rsKeychainAccess", StatusTone::Warn);
+        }
+        "copilot" if source == "cli" && status == LimitStatus::Unauthorized => {
+            return ("settings.limits.status.signInAgain", StatusTone::Setup);
         }
         "minimax" if source == "oauth" && matches!(status, LimitStatus::Unauthorized | LimitStatus::NotConfigured) => {
             let key = if status == LimitStatus::Unauthorized {

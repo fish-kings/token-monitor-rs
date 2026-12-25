@@ -135,6 +135,15 @@ token-monitor-rs/
 - **动画**：弹簧动画和数字滚动效果用 GPUI 的 `Animation` 重新实现，曲线参数沿用上游常量。
 - **插件 UI**：不移植（见 M10，用户决定不做）。
 
+### 有意与上游不同：Copilot 读取 Copilot CLI 的登录（用户决定，2026-12-25）
+
+上游只认手动添加的 token 和 `COPILOT_API_TOKEN` / `GITHUB_COPILOT_TOKEN`。重写版在两者都没有时，只读地使用 GitHub Copilot CLI 自己的登录（`crates/tm-limits/src/providers/copilot/cli_login.rs`）：
+
+- **来源**：`$COPILOT_HOME|~/.copilot/config.json` 里的当前用户（`lastLoggedInUser`），token 在 macOS 登录钥匙串的 `copilot-cli` 项（账户名 `<host>:<login>:github`）；CLI 用明文保存时读同一 `config.json`。Windows / Linux 的系统凭据库未接入，只支持明文方式。不读 IDE 的 `apps.json`，也不读 `gh` 的登录。
+- **顺序**：已保存账号 / 旧配置档 → 环境变量 → CLI 登录。只要有已保存账号（停用的也算），就不读 CLI 登录，与环境变量规则相同（`environment_when_saved = false`）。
+- **授权**：通过 `/usr/bin/security` 读取，macOS 可能弹窗。每次运行最多问一次；被拒绝或未回答时显示“需要钥匙串授权”，只有用户手动刷新或 CLI 重新登录后才会再问。
+- **隐私**：token 只在内存里，只发给该用户登录的 GitHub 主机；不写入、不刷新、不删除 CLI 的登录。
+
 ## 6. 每个里程碑的验收方式
 
 1. 与上游截图（`.github/assets/showcase/*.png`）并排对比。
