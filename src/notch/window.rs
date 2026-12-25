@@ -886,7 +886,7 @@ fn open_window(state: Entity<NotchState>, cx: &mut Context<NotchState>) {
         is_resizable: false,
         is_minimizable: false,
         window_background: WindowBackgroundAppearance::Transparent,
-        app_id: Some("com.javis603.token-monitor".into()),
+        app_id: Some("com.llmeiflower.token-monitor-rs".into()),
         // The panel never becomes key, so GPUI's default inactive cap (~30
         // fps) would hold every spring frame; upstream's page runs at the
         // display rate (`requestAnimationFrame`).

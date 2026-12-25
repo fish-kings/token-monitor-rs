@@ -74,7 +74,7 @@ fn main() {
             app_owns_titlebar_drag: true,
             window_background: WindowBackgroundAppearance::Transparent,
             window_min_size: Some(size(px(MIN_WINDOW.0), px(MIN_WINDOW.1))),
-            app_id: Some("com.javis603.token-monitor".into()),
+            app_id: Some("com.llmeiflower.token-monitor-rs".into()),
             show,
             focus: show,
             ..Default::default()

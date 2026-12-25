@@ -40,7 +40,7 @@ signs inside out (tokscale, helper, extension, app).
   the signing team, so no provisioning profile and no registration on Apple's
   site are needed (Apple: "Accessing app group containers"). A `group.` name
   would need a profile, which expires after 7 days on a free team.
-- The extension's id must stay inside the app's: `com.javis.tokenmonitor.rs.widget`.
+- The extension's id must stay inside the app's: `com.llmeiflower.token-monitor-rs.widget`.
 - Brand SVGs come from `assets/icons/brands` (a folder reference in the project).
 - If a valid certificate is not listed by `security find-identity -v -p
   codesigning`, Apple's WWDR intermediate (G3) is probably missing.

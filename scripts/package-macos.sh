@@ -15,7 +15,7 @@
 set -euo pipefail
 
 APP_NAME="Token Monitor RS"
-BUNDLE_ID="com.javis.tokenmonitor.rs"
+BUNDLE_ID="com.llmeiflower.token-monitor-rs"
 WIDGET_ID="$BUNDLE_ID.widget"
 WIDGET_KIND="com.tokenmonitor-rs.dashboard" # src/mac_widget/reload.rs
 WIDGET_SCHEMA_VERSION=10
