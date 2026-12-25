@@ -7,7 +7,7 @@ final class WidgetSnapshotDecodingTests: XCTestCase {
         let root = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent().deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent()
-        let url = root.appendingPathComponent("assets/icons/gemini.svg")
+        let url = root.appendingPathComponent("assets/icons/brands/gemini.svg")
         // Use the Widget's SVG normalization before asking AppKit to rasterize.
         let source = try String(contentsOf: url, encoding: .utf8)
             .replacingOccurrences(

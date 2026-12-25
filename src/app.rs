@@ -48,10 +48,10 @@ pub(crate) enum DataState {
 }
 
 impl DataState {
-    /// Demo figures standing in until the scanner is downloaded, as opposed
-    /// to the requested demo mode: they must never be published or saved.
-    fn is_placeholder(&self, demo_requested: bool) -> bool {
-        matches!(self, DataState::Demo) && !demo_requested
+    /// Demo figures only when asked for (`TOKEN_MONITOR_DEMO=1`): a start
+    /// without a scanner has no usage to show until one is downloaded.
+    fn initial(demo_requested: bool) -> Self {
+        if demo_requested { DataState::Demo } else { DataState::Loading }
     }
 }
 
@@ -131,8 +131,8 @@ pub struct TokenMonitor {
     /// (`summary`, the synced summary, the trends history): the edge dock
     /// and notch re-project on it instead of on every repaint.
     pub(crate) usage_revision: u64,
-    /// The pinned scanner could not be downloaded (first launch without one).
-    pub(crate) scanner_failed: bool,
+    /// The pinned scanner's download (first launch without one).
+    pub(crate) scanner_fetch: crate::native::scanner::ScannerFetch,
     /// The footer update card (`src/updater/pill.rs`).
     pub(crate) update_card: crate::updater::pill::CardState,
     /// `window.innerWidth` of the last frame (popover sizing).
@@ -173,10 +173,8 @@ impl TokenMonitor {
     pub fn new(settings: Settings, window: &mut Window, cx: &mut Context<Self>) -> Self {
         // An installed scanner, else the verified pinned build (M9 follow-up).
         let tokscale = if demo_mode_requested() { None } else { crate::native::scanner::locate().map(Arc::new) };
-        let (summary, data) = match tokscale {
-            Some(_) => (UsageSummary::default(), DataState::Loading),
-            None => (demo::summary(), DataState::Demo),
-        };
+        let data = DataState::initial(demo_mode_requested());
+        let summary = if matches!(data, DataState::Demo) { demo::summary() } else { UsageSummary::default() };
         let week_starts_on = ranges::week_starts_on(&crate::i18n::calendar_locale());
         let (collector_task, collector, archive_hook) = match tokscale.clone() {
             Some(tokscale) => {
@@ -248,7 +246,7 @@ impl TokenMonitor {
             tab_indicator_index: 0,
             screen_ui_suspended: false,
             usage_revision: 0,
-            scanner_failed: false,
+            scanner_fetch: Default::default(),
             update_card: Default::default(),
             viewport_width: 340.,
             dashboard: crate::dashboard::DashboardState::default(),
@@ -294,31 +292,22 @@ impl TokenMonitor {
         );
     }
 
-    /// Whether [`DataState::is_placeholder`] holds right now.
-    pub(crate) fn placeholder_data(&self) -> bool {
-        self.data.is_placeholder(demo_mode_requested())
+    /// No scanner yet (and no demo asked for): the usage is not known, so
+    /// its zeros must not be exported or shared.
+    pub(crate) fn scanner_missing(&self) -> bool {
+        self.tokscale.is_none() && !demo_mode_requested()
     }
 
-    /// The scanner arrived after a start without one: drop every placeholder
-    /// figure, then start what [`Self::new`] skipped (collector, limits).
+    /// The scanner arrived after a start without one: start the collector,
+    /// which [`Self::new`] skipped.
     pub(crate) fn go_live(&mut self, scanner: Tokscale, cx: &mut Context<Self>) {
         if self.tokscale.is_some() {
             return;
         }
         self.tokscale = Some(Arc::new(scanner));
-        self.summary = UsageSummary::default();
-        self.data = DataState::Loading;
-        self.collected_at = None;
-        self.trends = TrendsState::default();
-        self.sessions.clear_demo();
-        self.refresh_range_fallback();
+        self.scanner_fetch = Default::default();
         self.usage_revision += 1;
-        // The live rate must not measure from the demo counters.
-        self.tick_live_rates(cx);
         self.restart_collector(cx);
-        self.hide_limit_history(cx);
-        self.limits.clear_demo();
-        self.start_limits(cx);
         cx.notify();
     }
 
@@ -1347,6 +1336,8 @@ impl TokenMonitor {
             (self.settings.appearance.show_compact_total_tokens && total >= tm_core::compact::threshold(units, &locale))
                 .then(|| format!("≈ {}", tm_core::compact::format_tokens(total as f64, units, &locale)))
         };
+        let missing = self.scanner_missing() && loading;
+        let unknown = unknown || missing;
         let number = if unknown { "—".to_string() } else { format::number(total) };
         let size = Self::total_font_size(window, &number, compact.as_deref());
         // `animateTotalNumber`: the total rolls (or counts over 1000ms) to a
@@ -1408,10 +1399,11 @@ impl TokenMonitor {
                     .gap(px(8.))
                     .child(
                         // `.cost`
-                        div()
-                            .text_size(ts(12.))
-                            .text_color(theme::readable_muted())
-                            .child(format::cost_label(period.totals.cost_usd, period.totals.unpriced)),
+                        div().text_size(ts(12.)).text_color(theme::readable_muted()).child(if missing {
+                            "—".to_string()
+                        } else {
+                            format::cost_label(period.totals.cost_usd, period.totals.unpriced)
+                        }),
                     )
                     .children(actions),
             )
@@ -1788,6 +1780,7 @@ impl Render for TokenMonitor {
                 self.render_total(window, cx).into_any_element()
             }
         });
+        let scanner_notice = (!self.settings_open).then(|| self.render_scanner_notice(cx)).flatten();
         let subscription_sheet = self.render_subscription_sheet(window, cx);
         let back_row = (!self.settings_open && !dashboard && self.view != View::Home && self.home_return_visible)
             .then(|| self.render_back_row(cx).into_any_element());
@@ -1824,6 +1817,7 @@ impl Render for TokenMonitor {
             .child(titlebar)
             .children(total)
             .children(back_row)
+            .children(scanner_notice)
             .child(body)
             .child(footer)
             .children(subscription_sheet)
@@ -1848,11 +1842,8 @@ mod tests {
     use super::DataState;
 
     #[::core::prelude::v1::test]
-    fn only_unrequested_demo_data_is_a_placeholder() {
-        assert!(DataState::Demo.is_placeholder(false));
-        // `TOKEN_MONITOR_DEMO=1` keeps its demo fleet.
-        assert!(!DataState::Demo.is_placeholder(true));
-        assert!(!DataState::Loading.is_placeholder(false));
-        assert!(!DataState::Live.is_placeholder(false));
+    fn demo_data_shows_only_when_requested() {
+        assert!(matches!(DataState::initial(false), DataState::Loading));
+        assert!(matches!(DataState::initial(true), DataState::Demo));
     }
 }

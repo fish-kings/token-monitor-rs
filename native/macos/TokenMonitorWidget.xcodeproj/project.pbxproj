@@ -48,7 +48,7 @@
 		200000000000000000000010 /* Localizable.xcstrings */ = {isa = PBXFileReference; lastKnownFileType = text.json.xcstrings; path = Localizable.xcstrings; sourceTree = "<group>"; };
 		200000000000000000000011 /* WidgetDemandMarker.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WidgetDemandMarker.swift; sourceTree = "<group>"; };
 		200000000000000000000012 /* WidgetDashboardViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WidgetDashboardViews.swift; sourceTree = "<group>"; };
-		200000000000000000000013 /* icons */ = {isa = PBXFileReference; lastKnownFileType = folder; name = icons; path = ../../assets/icons; sourceTree = SOURCE_ROOT; };
+		200000000000000000000013 /* icons */ = {isa = PBXFileReference; lastKnownFileType = folder; name = brands; path = ../../assets/icons/brands; sourceTree = SOURCE_ROOT; };
 		200000000000000000000014 /* WidgetActivityViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WidgetActivityViews.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 

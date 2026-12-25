@@ -17,9 +17,10 @@
 //! being placed) beside the snapshot; with neither marker fresh, no snapshot
 //! work runs. A lease that appears primes the first snapshot at once.
 //!
-//! Not ported: the WidgetKit reload helper (`reloader.js`; WidgetKit's
-//! timeline policy picks the new file up). See `native/macos/README.md`.
+//! After a changed snapshot [`reload`] asks WidgetKit for new timelines
+//! (`reloader.js`). See `native/macos/README.md`.
 
+mod reload;
 pub mod snapshot;
 
 use std::path::{Path, PathBuf};
@@ -258,6 +259,9 @@ struct MacWidget {
     path: PathBuf,
     demand: Demand,
     pending: Option<Task<()>>,
+    reloader: reload::Reloader,
+    /// A throttled reload waiting for its turn.
+    trailing_reload: Option<Task<()>>,
     _observe: Subscription,
     _demand_poll: Task<()>,
 }
@@ -280,7 +284,15 @@ impl MacWidget {
             }
         });
         let demand = Demand::new(path.parent().map(Path::to_path_buf).unwrap_or_default());
-        let mut this = MacWidget { path, demand, pending: None, _observe: observe, _demand_poll: demand_poll };
+        let mut this = MacWidget {
+            path,
+            demand,
+            pending: None,
+            reloader: reload::Reloader::from_bundle(),
+            trailing_reload: None,
+            _observe: observe,
+            _demand_poll: demand_poll,
+        };
         this.schedule(monitor.downgrade(), cx);
         this
     }
@@ -294,8 +306,7 @@ impl MacWidget {
         self.pending = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_millis(WRITE_DEBOUNCE_MS)).await;
             let now = chrono::Utc::now();
-            let Ok(snapshot) = monitor.read_with(cx, |m, _| (!m.placeholder_data()).then(|| snapshot_of(m, now)))
-            else {
+            let Ok(snapshot) = monitor.read_with(cx, |m, _| (!m.scanner_missing()).then(|| snapshot_of(m, now))) else {
                 return;
             };
             let Some(snapshot) = snapshot else {
@@ -303,10 +314,38 @@ impl MacWidget {
                 return;
             };
             let written = cx.background_executor().spawn(async move { write_snapshot(&path, &snapshot, now) }).await;
-            if let Err(err) = written {
+            let changed = written.unwrap_or_else(|err| {
                 eprintln!("[mac-widget] snapshot write failed: {err}");
-            }
-            this.update(cx, |this, _| this.pending = None).ok();
+                false
+            });
+            this.update(cx, |this, cx| {
+                this.pending = None;
+                if changed {
+                    this.request_reload(cx);
+                }
+            })
+            .ok();
+        }));
+    }
+
+    /// `requestMacWidgetReload`: at once, or when the interval since the last
+    /// reload is over (one trailing request covers every change until then).
+    fn request_reload(&mut self, cx: &mut Context<Self>) {
+        if self.trailing_reload.is_some() {
+            return;
+        }
+        let wait = self.reloader.wait(std::time::Instant::now());
+        if wait.is_zero() {
+            self.reloader.reload();
+            return;
+        }
+        self.trailing_reload = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(wait).await;
+            this.update(cx, |this, _| {
+                this.trailing_reload = None;
+                this.reloader.reload();
+            })
+            .ok();
         }));
     }
 }

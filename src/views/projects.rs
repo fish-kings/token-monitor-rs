@@ -46,7 +46,7 @@ impl TokenMonitor {
         let rows = self.projects_rows();
         if rows.is_empty() {
             return empty_message(t(match self.data {
-                DataState::Loading => "home.usageCollecting",
+                DataState::Loading => self.usage_pending_key(),
                 _ => "projects.empty",
             }));
         }

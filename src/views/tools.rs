@@ -98,7 +98,7 @@ impl TokenMonitor {
         let rows = self.tool_rows();
         if rows.is_empty() {
             let message = t(match self.data {
-                DataState::Loading => "home.usageCollecting",
+                DataState::Loading => self.usage_pending_key(),
                 _ => "home.noTools",
             });
             return div()

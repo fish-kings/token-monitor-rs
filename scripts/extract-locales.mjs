@@ -27,7 +27,7 @@ if (!api || !api.MESSAGES || !api.LANGUAGE_OPTIONS) throw new Error(`${src}: une
 // Keys that exist only in the rewrite (no upstream message); their current
 // translations are carried over from the existing files.
 const RS_ONLY_KEYS = ['settings.appUpdate.noSource', 'dashboard.tab.ipCheck'];
-const RS_ONLY_PREFIXES = ['ipCheck.'];
+const RS_ONLY_PREFIXES = ['ipCheck.', 'scanner.'];
 // Our own keys inside upstream's groups: `settings.limits.rsCliFallbackGroup`.
 const rsOnly = (key) =>
   RS_ONLY_KEYS.includes(key) || RS_ONLY_PREFIXES.some((prefix) => key.startsWith(prefix)) || /\.rs[A-Z]/.test(key);

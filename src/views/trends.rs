@@ -47,7 +47,7 @@ pub struct BarMotion {
 impl TokenMonitor {
     /// Demo mode: a history shaped like the demo totals.
     pub(crate) fn ensure_demo_history(&mut self) {
-        if self.tokscale.is_some() || self.trends.history.is_some() || !self.settings.history_enabled {
+        if !crate::app::demo_mode_requested() || self.trends.history.is_some() || !self.settings.history_enabled {
             return;
         }
         let month = self.summary.month.totals.tokens;
@@ -77,7 +77,7 @@ impl TokenMonitor {
                 self.settings.history_enabled && (self.trends.pending || matches!(self.data, DataState::Loading));
             let reason: SharedString = match (&self.trends.error, pending) {
                 (Some(error), false) => error.clone(),
-                (_, true) => t("home.historyLoading"),
+                (_, true) => t(self.scanner_message_key().unwrap_or("home.historyLoading")),
                 _ => t("trends.empty"),
             };
             return panel.children(trends_ghost(reason)).into_any_element();

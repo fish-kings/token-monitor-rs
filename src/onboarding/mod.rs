@@ -249,13 +249,10 @@ impl Onboarding {
     /// `getLatestDiscovery()` from the live summary and limits.
     fn refresh_discovery(&mut self, cx: &mut Context<Self>) {
         let m = self.monitor.read(cx);
-        let next = if m.placeholder_data() {
-            // Still fetching the scanner: the demo tools are not this Mac's.
-            state::discover(&Default::default(), &[], m.scanner_failed)
-        } else {
-            let complete = matches!(m.data, crate::app::DataState::Live | crate::app::DataState::Demo);
-            state::discover(&m.summary, &m.limits.summary.providers, complete)
-        };
+        // A failed scanner download ends the scan; a retry resumes it.
+        let complete = matches!(m.data, crate::app::DataState::Live | crate::app::DataState::Demo)
+            || m.scanner_fetch == crate::native::scanner::ScannerFetch::Failed;
+        let next = state::discover(&m.summary, &m.limits.summary.providers, complete);
         if next != self.discovery {
             for tool in &next.tools {
                 if !self.seen.iter().any(|(id, _)| *id == tool.client_id) {

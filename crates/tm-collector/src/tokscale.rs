@@ -46,12 +46,13 @@ pub struct Tokscale {
 }
 
 impl Tokscale {
-    /// Find a scanner: `TOKSCALE_BIN`, an installed Token Monitor bundle, then
-    /// `PATH`.
+    /// Find a scanner: `TOKSCALE_BIN`, the pinned copy shipped inside our own
+    /// `.app`, an installed upstream Token Monitor bundle, then `PATH`.
     pub fn locate() -> Option<Self> {
         let bin = std::env::var_os("TOKSCALE_BIN")
             .map(PathBuf::from)
             .filter(|p| p.is_file())
+            .or_else(own_bundled)
             .or_else(bundled_candidates)
             .or_else(|| on_path("tokscale"))?;
         Some(Self::new(bin))
@@ -329,6 +330,21 @@ fn possible_client_values(stderr: &str) -> Option<Vec<String>> {
     Some(stderr[start..end].split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect())
 }
 
+/// The scanner `scripts/package-macos.sh` puts beside our executable.
+fn own_bundled() -> Option<PathBuf> {
+    bundled_beside(&std::env::current_exe().ok()?)
+}
+
+/// `tokscale` beside `exe`, only inside an `.app/Contents/MacOS` directory: a
+/// stray binary next to a development build is not ours.
+pub fn bundled_beside(exe: &Path) -> Option<PathBuf> {
+    let dir = exe.parent()?;
+    let contents = dir.parent()?;
+    let app = contents.parent()?;
+    let in_app = dir.file_name()? == "MacOS" && contents.file_name()? == "Contents" && app.extension()? == "app";
+    Some(dir.join("tokscale")).filter(|p| in_app && p.is_file())
+}
+
 fn bundled_candidates() -> Option<PathBuf> {
     let arch = if cfg!(target_arch = "aarch64") { "arm64" } else { "x64" };
     let mut candidates: Vec<PathBuf> = Vec::new();
@@ -356,6 +372,22 @@ fn on_path(name: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_shipped_scanner_is_only_taken_from_an_app_bundle() {
+        let root = std::env::temp_dir().join(format!("tm-bundled-{}", std::process::id()));
+        let app = root.join("Token Monitor RS.app/Contents/MacOS");
+        let bare = root.join("target/release");
+        for dir in [&app, &bare] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(bare.join("tokscale"), "x").unwrap();
+        assert_eq!(bundled_beside(&bare.join("token-monitor")), None);
+        assert_eq!(bundled_beside(&app.join("token-monitor")), None, "not shipped");
+        std::fs::write(app.join("tokscale"), "x").unwrap();
+        assert_eq!(bundled_beside(&app.join("token-monitor")), Some(app.join("tokscale")));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn parses_clap_possible_values() {

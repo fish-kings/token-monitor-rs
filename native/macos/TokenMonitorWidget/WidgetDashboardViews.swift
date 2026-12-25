@@ -725,7 +725,7 @@ struct WidgetVendorMark: View {
 
     private var image: NSImage? {
         let name = vendorPalette.iconName(for: vendorID, model: isModel)
-        guard let url = Bundle.main.url(forResource: name, withExtension: "svg", subdirectory: "icons") else { return nil }
+        guard let url = Bundle.main.url(forResource: name, withExtension: "svg", subdirectory: "brands") else { return nil }
         guard
             let data = try? Data(contentsOf: url),
             var source = String(data: data, encoding: .utf8)

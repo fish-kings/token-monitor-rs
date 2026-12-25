@@ -129,6 +129,7 @@ impl TokenMonitor {
                 View::Projects => Some("periodRange.projectUnavailable"),
                 _ => None,
             },
+            RangeSource::Loading if self.scanner_missing() => self.scanner_message_key(),
             RangeSource::Loading => Some(match self.view {
                 View::Sessions => "periodRange.sessionLoading",
                 View::Projects => "periodRange.projectLoading",

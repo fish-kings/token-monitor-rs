@@ -179,7 +179,7 @@ impl TokenMonitor {
     /// 3914: unguarded by `cachedHubStats` / `localOverlay`): limits
     /// snapshots, collector records and Hub stats.
     pub(crate) fn record_limit_history(&mut self, cx: &mut Context<Self>) {
-        if crate::app::demo_mode_requested() || self.placeholder_data() {
+        if crate::app::demo_mode_requested() {
             return;
         }
         let store = self.limits.history.store.get_or_insert_with(|| {

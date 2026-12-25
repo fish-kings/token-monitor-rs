@@ -973,7 +973,7 @@ impl TokenMonitor {
     /// it for the Hub (client), ingest it (host) and recompose the stats.
     /// `limits_only` marks a limits-only change the scheduler may defer.
     pub(crate) fn publish_local_device(&mut self, limits_only: bool) {
-        if matches!(self.data, crate::app::DataState::Loading) || self.placeholder_data() {
+        if matches!(self.data, crate::app::DataState::Loading) {
             return;
         }
         if !self.sync.running.is_shared() && !crate::app::demo_mode_requested() {

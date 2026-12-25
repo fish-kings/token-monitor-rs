@@ -307,7 +307,7 @@ impl TokenMonitor {
                 "model" => Some(self.home_split_module("model", "home.models", View::Models, loading, cx)),
                 "session" => Some(self.home_session_module(loading, cx)),
                 "device" => Some(self.home_device_module(loading, cx)),
-                "limits" => Some(self.home_limits_module(loading, cx)),
+                "limits" => Some(self.home_limits_module(loading && !self.scanner_missing(), cx)),
                 "trends" => Some(self.home_trends_module(loading, cx)),
                 // M8c `renderHomeSubscriptionsModule`: nothing until a record exists.
                 "subscriptions" => self.render_home_subscriptions(3, cx).map(|(meta, body)| {
@@ -492,7 +492,7 @@ impl TokenMonitor {
         let icons = self.settings.show_tool_icons;
         let count = self.settings.home_module_count(kind);
         if loading {
-            return self.home_ghost_module(kind, title, view, &t("home.usageCollecting"), count, cx);
+            return self.home_ghost_module(kind, title, view, &t(self.usage_pending_key()), count, cx);
         }
         let period = self.aliased_period();
         let period = period.as_ref();
@@ -526,7 +526,7 @@ impl TokenMonitor {
                 "device",
                 "home.devices",
                 View::Devices,
-                &t("home.usageCollecting"),
+                &t(self.usage_pending_key()),
                 count,
                 cx,
             );
@@ -600,7 +600,7 @@ impl TokenMonitor {
                 "session",
                 "home.sessions",
                 View::Sessions,
-                &t("home.usageCollecting"),
+                &t(self.usage_pending_key()),
                 count,
                 cx,
             );

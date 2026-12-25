@@ -179,7 +179,7 @@ impl TokenMonitor {
                 return self.render_tools(cx);
             }
             return empty_message(t(match self.data {
-                DataState::Loading => "home.usageCollecting",
+                DataState::Loading => self.usage_pending_key(),
                 _ => "home.noModels",
             }));
         }

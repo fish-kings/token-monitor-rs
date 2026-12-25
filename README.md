@@ -14,11 +14,25 @@ The toolchain is pinned to Rust 1.100 in `rust-toolchain.toml`: GPUI 0.3
 uses standard-library APIs that are not stable on older compilers.
 
 Usage comes from the `tokscale` scanner. The app looks for it in this order:
-`TOKSCALE_BIN`, an installed Token Monitor app bundle, then `PATH`. Without a
-scanner it shows demo data. Tracked tools, the All Time start date, the
+`TOKSCALE_BIN`, the copy shipped inside the packaged app, an installed
+upstream Token Monitor app bundle, `PATH`, then its own cache. If there is
+none it downloads the pinned build. Tracked tools, the All Time start date, the
 refresh interval, `deviceId`, `showToolIcons` and the Home layout
 (`homeModuleOrder`, `hiddenHomeModules`, `homeModuleCounts`) are read from the
 upstream app's `settings.json` when present.
+
+### Package for macOS
+
+```sh
+scripts/package-macos.sh
+```
+
+This makes `target/package/Token Monitor RS.app` and a DMG, with the tokscale
+build pinned in `crates/tm-collector/vendor/tokscale.json` inside. With
+Xcode and an Apple Development certificate (a free Apple ID is enough) the app
+is signed with it and includes the desktop widget; without a certificate it is
+signed ad hoc and has no widget. `--no-widget` leaves it out. Not notarized. See
+[native/macos/README.md](native/macos/README.md) and `--help`.
 
 ### Demo mode
 

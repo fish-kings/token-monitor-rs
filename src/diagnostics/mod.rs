@@ -285,7 +285,8 @@ fn arch() -> &'static str {
 fn tokscale_info(m: &TokenMonitor) -> (String, String) {
     let Some(t) = m.tokscale.as_ref() else { return ("unknown".into(), "unknown".into()) };
     let path = t.path();
-    let bundled = path.to_string_lossy().contains("app.asar.unpacked");
+    let own = std::env::current_exe().ok().and_then(|exe| tm_collector::tokscale::bundled_beside(&exe));
+    let bundled = own.as_deref() == Some(path) || path.to_string_lossy().contains("app.asar.unpacked");
     // `@tokscale/cli-<platform>/package.json` beside `bin/`.
     let version = path
         .parent()

@@ -228,7 +228,7 @@ impl TokenMonitor {
                 s.today = None;
             });
         }
-        if !enabled || self.placeholder_data() && !self.sync.active() {
+        if !enabled || self.scanner_missing() && !self.sync.active() {
             return;
         }
         let today = self.discord_today();

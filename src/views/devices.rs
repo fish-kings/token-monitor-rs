@@ -116,7 +116,7 @@ impl TokenMonitor {
         let devices = self.device_records();
         if devices.is_empty() {
             return empty_message(t(match self.data {
-                DataState::Loading => "home.usageCollecting",
+                DataState::Loading => self.usage_pending_key(),
                 _ => "home.noDevices",
             }));
         }

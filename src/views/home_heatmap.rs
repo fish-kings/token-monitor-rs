@@ -365,7 +365,7 @@ impl TokenMonitor {
         let active_days = history.as_ref().map(|h| h.summary.active_days).unwrap_or(0);
         if loading {
             // Before the first snapshot the module waits on it.
-            return self.home_trends_ghost(&t("home.usageCollecting"), true, false, cx);
+            return self.home_trends_ghost(&t(self.usage_pending_key()), true, false, cx);
         }
         if !enabled || (raw.is_empty() && active_days == 0) {
             let pending = enabled && (self.trends.pending || matches!(self.data, DataState::Loading));
