@@ -367,6 +367,7 @@
   "ipCheck.row.crawler": "크롤러/봇",
   "ipCheck.row.honeypot": "HTTP 허니팟 목록",
   "ipCheck.row.honeypot.tip": "HTTP 허니팟 블랙리스트는 유인 사이트로 수집한 위협 정보입니다. 댓글 봇, 콘텐츠 수집, 양식 스팸, 무차별 대입, 스캔, SQL 인젝션, 민감한 파일 탐색, 스팸 메일 발송 등을 추적합니다. 위협 값은 0~10이며 높을수록 위험합니다.",
+  "ipCheck.row.ip": "IP 주소",
   "ipCheck.row.ipv4Count": "ASN IPv4 총수",
   "ipCheck.row.marks": "표시",
   "ipCheck.row.native": "IP 출처",

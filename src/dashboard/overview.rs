@@ -5,7 +5,7 @@
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
-use super::ip_check::network_lines;
+use super::ip_check::{NetworkTable, network_lines};
 use super::model::{self, Metric};
 use super::ui::{self, SegItem, SegSize};
 use super::work::{Accounting, Overview};
@@ -61,8 +61,33 @@ pub(super) fn token_kind_color(key: &str) -> Rgba {
 
 /// A digit of the hero figure, as a share of its size.
 const NUMBER_ADVANCE: f32 = 0.6;
-/// The same on average, with the commas.
-const NUMBER_WIDTH: f32 = 0.56;
+
+/// Where the TOTAL TOKENS card shows the network block, and how wide.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum NetworkPlace {
+    /// The labelled table, between the number and the stats.
+    Table(f32),
+    /// The compact lines, above the stats.
+    Lines(f32),
+    /// The compact lines, below the number.
+    Below,
+}
+
+/// On either side of the table: from the number, and around the divider.
+const TABLE_MARGIN: f32 = 12.;
+const DIVIDER_MARGIN: f32 = 10.;
+const LINES_MARGIN: f32 = 16.;
+
+/// Picks the block's place from the `room` right of the number, the width of
+/// the stats, and the least and the wanted width of the table.
+fn network_place(room: f32, stats: f32, least: f32, wanted: f32) -> NetworkPlace {
+    let table = room - TABLE_MARGIN - stats - 2. * DIVIDER_MARGIN - 1.;
+    if table >= least {
+        return NetworkPlace::Table(table.min(wanted));
+    }
+    let lines = room - LINES_MARGIN;
+    if lines >= 170. { NetworkPlace::Lines(lines.min(300.)) } else { NetworkPlace::Below }
+}
 
 impl TokenMonitor {
     /// `#activityPane`
@@ -70,7 +95,7 @@ impl TokenMonitor {
         let o = self.dashboard_overview();
         let show_velocity = self.settings.dashboard.show_velocity;
         let show_quotas = self.settings.dashboard.show_quotas;
-        let hero = self.render_dashboard_hero(&o, cx);
+        let hero = self.render_dashboard_hero(&o, window, cx);
         let velocity = show_velocity.then(|| self.render_dashboard_velocity(&o, cx));
         let stage = self.render_dashboard_stage(&o, window, cx);
         let quotas = show_quotas.then(|| self.render_dashboard_quotas(cx));
@@ -112,7 +137,7 @@ impl TokenMonitor {
     }
 
     /// `#dashHero`
-    fn render_dashboard_hero(&mut self, o: &Overview, cx: &mut Context<Self>) -> AnyElement {
+    fn render_dashboard_hero(&mut self, o: &Overview, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let active = if self.settings.dashboard.show_velocity { 0 } else { o.running };
         let unavailable = o.accounting == Accounting::Unavailable;
         let tokens = if unavailable { "—".to_string() } else { exact(o.tokens) };
@@ -159,6 +184,26 @@ impl TokenMonitor {
         // card is too narrow for the whole number.
         let ems = NUMBER_ADVANCE * tokens.chars().count() as f32;
         let figure = (self.viewport_width * 0.036).clamp(30., 46.).min(self.hero_width().max(60.) / ems);
+        // The widths the network block has to leave alone.
+        let measure = |text: &str, family: SharedString, size: Pixels| {
+            let font = Font { family, weight: FontWeight::SEMIBOLD, features: tabular_nums(), ..Font::default() };
+            f32::from(crate::app::text_width(window, text, font, size))
+        };
+        let number_width = {
+            // As if "≈ 3B" were "≈ 3.0B": the total grows without flicker.
+            let approx = approx.as_ref().map_or(0., |text| {
+                8. + measure(text, theme::ui_font(), ts(12.)).max(measure("≈ 8.8B", theme::ui_font(), ts(12.)))
+            });
+            (measure(&tokens, theme::display_font(), px(figure)) + approx).ceil() + 2.
+        };
+        let stats_width = [(&messages, "dashboard.stat.messages"), (&active_time, "trends.activeTime")]
+            .map(|(value, label)| {
+                let label = 11. + 4. + measure(&t(label), theme::ui_font(), ts(11.));
+                measure(value, theme::display_font(), ts(15.)).max(label)
+            })
+            .into_iter()
+            .fold(0., f32::max)
+            .ceil();
         let anatomy_tip = Tip {
             head: None,
             rows: o.anatomy.segments.iter().map(|s| (None, t(s.label_key).to_string(), exact(s.tokens))).collect(),
@@ -265,16 +310,21 @@ impl TokenMonitor {
                         .child(t_with("dashboard.fleet.activeAgents", &[("count", &active.to_string())])),
                 )
             });
-        // Rewrite only: the network block beside the number, or below it where
-        // the number leaves too little room.
+        // Rewrite only: the network block, a table where one fits.
         let state = &self.dashboard.ip_check;
         let left =
             div().flex_1().min_w_0().flex().flex_col().justify_between().gap(px(9.)).child(eyebrow).child(reading);
-        // The number, "≈ 3.1B" and the gaps after them.
-        let taken = figure * NUMBER_WIDTH * tokens.chars().count() as f32 + 8. + 50. + 16.;
-        let room = self.hero_width() - taken;
-        let head = if room >= 170. {
-            div().flex().gap(px(16.)).child(left).child(
+        let table = NetworkTable::new(state, window);
+        let head = match network_place(self.hero_width() - number_width, stats_width, table.least, table.wanted) {
+            NetworkPlace::Table(width) => {
+                // The stats stand on each other, as high as the table.
+                let activity = activity.flex_none().flex_col().flex_nowrap().justify_between();
+                let rule = div().w(px(1.)).flex_none().bg(theme::row_divider());
+                let side = div().flex().flex_none().gap(px(DIVIDER_MARGIN));
+                let side = side.child(table.render().flex_none().w(px(width))).child(rule).child(activity);
+                div().flex().gap(px(TABLE_MARGIN)).child(left).child(side)
+            }
+            NetworkPlace::Lines(width) => div().flex().gap(px(LINES_MARGIN)).child(left).child(
                 div()
                     .flex()
                     .flex_none()
@@ -283,18 +333,19 @@ impl TokenMonitor {
                     .gap(px(5.))
                     .child(network_lines(state, true).w_full())
                     .child(activity.w_full())
-                    .w(px(room.min(300.))),
-            )
-        } else {
-            let below = div()
-                .flex()
-                .flex_wrap()
-                .items_end()
-                .gap_x(px(24.))
-                .gap_y(px(10.))
-                .child(network_lines(state, false).flex_grow(1.).flex_basis(px(210.)))
-                .child(activity.flex_none().max_w_full().justify_start());
-            div().flex().flex_col().gap(px(9.)).child(left).child(below)
+                    .w(px(width)),
+            ),
+            NetworkPlace::Below => {
+                let below = div()
+                    .flex()
+                    .flex_wrap()
+                    .items_end()
+                    .gap_x(px(24.))
+                    .gap_y(px(10.))
+                    .child(network_lines(state, false).flex_grow(1.).flex_basis(px(210.)))
+                    .child(activity.flex_none().max_w_full().justify_start());
+                div().flex().flex_col().gap(px(9.)).child(left).child(below)
+            }
         };
 
         ui::glass_card()
@@ -1094,4 +1145,26 @@ fn render_stat_cards(
                 })
         }))
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    #[::core::prelude::v1::test]
+    fn the_network_block_is_a_table_where_one_fits() {
+        use super::{NetworkPlace::*, network_place};
+        let place = |room| network_place(room, 58., 250., 290.);
+        // 12 + 250 + 10 + 1 + 10 + 58: one point less and it is the lines.
+        assert_eq!((place(341.), place(340.)), (Table(250.), Lines(300.)));
+        // It takes the room up to what it wants.
+        assert_eq!((place(360.), place(900.)), (Table(269.), Table(290.)));
+        assert_eq!(network_place(900., 58., 250., 420.), Table(420.));
+        // Longer stats leave it less.
+        assert_eq!(network_place(341., 59., 250., 290.), Lines(300.));
+        assert_eq!((place(186.), place(185.)), (Lines(170.), Below));
+        // What a check brings changes the width it wants, never the place.
+        for room in (0..900).map(|room| room as f32) {
+            let kind = |wanted| std::mem::discriminant(&network_place(room, 58., 250., wanted));
+            assert_eq!(kind(290.), kind(500.));
+        }
+    }
 }

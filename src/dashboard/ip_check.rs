@@ -487,6 +487,10 @@ fn ghost_card(title: &'static str, rows: &[&'static str]) -> Div {
 
 // ------------------------------------------------------------- the overview
 
+/// Between a mark and its value, and an unknown value's width.
+const MARK_GAP: f32 = 5.;
+const GHOST: f32 = 110.;
+
 /// What stands before a value.
 enum Mark {
     None,
@@ -495,8 +499,8 @@ enum Mark {
     Flag(&'static str),
 }
 
-/// One of the overview's network facts. They show no labels: the tooltip and
-/// the accessible name say what each is.
+/// One of the overview's network facts. The tooltip and the accessible name
+/// say what it is, with or without a label beside it.
 struct Fact {
     label: SharedString,
     /// `None` until it is known.
@@ -536,6 +540,19 @@ impl Fact {
         std::iter::once(format!("{}: {shown}", self.label)).chain(help).collect()
     }
 
+    /// The value's own width in the table.
+    fn width(&self, window: &Window) -> f32 {
+        let mark = match self.mark {
+            Mark::None => 0.,
+            Mark::Dot(_) => 6. + MARK_GAP,
+            Mark::Stale => 11. + MARK_GAP,
+            Mark::Flag(code) => {
+                regions::flag(code).map_or(0., |flag| table_text(window, &flag, FontWeight::NORMAL) + MARK_GAP)
+            }
+        };
+        mark + self.text.as_ref().map_or(GHOST, |text| table_text(window, text, FontWeight::SEMIBOLD))
+    }
+
     /// The value, cut to the room left.
     fn value(&self) -> Div {
         let mark = match self.mark {
@@ -544,10 +561,10 @@ impl Fact {
             Mark::Stale => Some(div().flex_none().child(icon("actions", "attention", ink(Tone::Alert)))),
             Mark::Flag(code) => flag(code, 11.),
         };
-        let el = div().min_w_0().flex().items_center().gap(px(5.)).children(mark);
+        let el = div().min_w_0().flex().items_center().gap(px(MARK_GAP)).children(mark);
         match &self.text {
             Some(text) => el.child(div().min_w_0().truncate().text_color(self.color).child(text.clone())),
-            None => el.child(ui::ghost_bar(110., 7.)),
+            None => el.child(ui::ghost_bar(GHOST, 7.)),
         }
     }
 }
@@ -556,38 +573,44 @@ fn icon(group: &str, name: &str, color: Rgba) -> Svg {
     svg().path(ui_icon(group, name)).size(px(11.)).flex_none().text_color(color)
 }
 
-/// The address and where it is.
-fn address_facts(state: &ip_check::IpCheck) -> (Fact, Fact) {
-    const IP: &str = "ipCheck.ip";
+const PROXY_ADDRESS: &str = "ipCheck.row.proxyAddress";
+
+/// The address and where it is; `labelled` if their names stand beside them.
+fn address_facts(state: &ip_check::IpCheck, labelled: bool) -> (Fact, Fact) {
+    let ip_label = if labelled { "ipCheck.row.ip" } else { "ipCheck.ip" };
+    let place_color = if labelled { theme::text() } else { theme::readable_muted() };
     const PLACE: &str = "ipCheck.location";
     let place = || {
         let address = state.geo.as_ref().map(|(geo, _)| geo.address.clone()).filter(|address| !address.is_empty());
         let Some(address) = address else { return Fact::new(PLACE, "-", theme::readable_muted()) };
         let mark = regions::code_of_address(&address).map_or(Mark::None, Mark::Flag);
-        Fact { mark, ..Fact::new(PLACE, address, theme::readable_muted()) }
+        Fact { mark, ..Fact::new(PLACE, address, place_color) }
     };
     match state.address_line() {
-        AddressLine::Waiting => (Fact::waiting(IP), Fact::waiting(PLACE)),
-        AddressLine::Known(ip) => (Fact::new(IP, ip.to_string(), theme::text()), place()),
+        AddressLine::Waiting => (Fact::waiting(ip_label), Fact::waiting(PLACE)),
+        AddressLine::Known(ip) => (Fact::new(ip_label, ip.to_string(), theme::text()), place()),
         AddressLine::Stale(ip, at, error) => {
             let since = t_with("ipCheck.error.stale", &[("time", &clock_label(at))]);
             let help = format!("{}\n{}\n{since}", t("ipCheck.error.geo"), error.text().show());
-            let fact = Fact::new(IP, ip.to_string(), theme::readable_muted());
+            let fact = Fact::new(ip_label, ip.to_string(), theme::readable_muted());
             (Fact { mark: Mark::Stale, spoken: format!("{ip}, {since}"), help: Some(help), ..fact }, place())
         }
         AddressLine::Failed(error) => {
             let (short, why) = (t("ipCheck.failed"), error.text().show().to_string());
             let spoken = format!("{short}, {why}");
-            // The reason stands where the place would be.
-            let reason = Fact { text: Some(why.clone().into()), ..place() };
-            (Fact { spoken, help: Some(why), ..Fact::new(IP, short, ink(Tone::Bad)) }, reason)
+            let mut place = place();
+            if !labelled {
+                // The reason stands where the place would be.
+                place.text = Some(why.clone().into());
+            }
+            (Fact { spoken, help: Some(why), ..Fact::new(ip_label, short, ink(Tone::Bad)) }, place)
         }
     }
 }
 
-/// The proxy's address, if there is one, and its state in words that stand
-/// without a label.
-fn proxy_facts(state: &ip_check::IpCheck) -> (Option<Fact>, Fact) {
+/// The proxy's address, if there is one, and its state; unless it is
+/// `labelled`, in words that stand alone.
+fn proxy_facts(state: &ip_check::IpCheck, labelled: bool) -> (Option<Fact>, Fact) {
     const STATE: &str = "ipCheck.row.proxyState";
     let Some(proxy) = &state.proxy else { return (None, Fact::waiting(STATE)) };
     let (chip, address) = ip_check::proxy_rows(proxy);
@@ -601,9 +624,10 @@ fn proxy_facts(state: &ip_check::IpCheck) -> (Option<Fact>, Fact) {
     let status = Fact {
         mark: Mark::Dot(ink(chip.tone)),
         help: chip.tip.map(|text| text.show().to_string()),
-        ..Fact::new(STATE, t(words), ink(chip.tone))
+        ..Fact::new(STATE, if labelled { chip.text.show() } else { t(words) }, ink(chip.tone))
     };
-    (address.map(|at| Fact::new("ipCheck.row.proxyAddress", at, theme::readable_muted())), status)
+    let color = if labelled { theme::text() } else { theme::readable_muted() };
+    (address.map(|at| Fact::new(PROXY_ADDRESS, at, color)), status)
 }
 
 fn network_line(id: &'static str, aria: String, tooltip: String, height: f32, content: Div) -> Stateful<Div> {
@@ -621,10 +645,11 @@ fn network_line(id: &'static str, aria: String, tooltip: String, height: f32, co
     with_tooltip(row, tip(tooltip), None, false)
 }
 
-/// The address, its place, then the proxy; `end` aligns them right.
+/// The compact block, without labels: the address, its place, then the proxy;
+/// `end` aligns them right.
 pub(super) fn network_lines(state: &ip_check::IpCheck, end: bool) -> Div {
-    let (ip, place) = address_facts(state);
-    let (address, status) = proxy_facts(state);
+    let (ip, place) = address_facts(state, false);
+    let (address, status) = proxy_facts(state, false);
     let line = |id, aria, tooltip, height, content: Div| {
         network_line(id, aria, tooltip, height, content.when(end, |el| el.justify_end()))
     };
@@ -653,6 +678,92 @@ pub(super) fn network_lines(state: &ip_check::IpCheck, end: bool) -> Div {
         .child(line("dash-hero-ip", ip.aria(), ip.tooltip(), 18., div().gap(px(5.)).children(globe).child(first)))
         .child(line("dash-hero-place", place.aria(), place.tooltip(), 15., div().child(place.value())))
         .child(line("dash-hero-proxy", proxy_aria, proxy_tip, 15., div().child(proxy)))
+}
+
+/// The rows of the table: id, icon and fact.
+pub(super) struct NetworkTable {
+    rows: [(&'static str, (&'static str, &'static str), Fact); 4],
+    /// Narrower than this it would cut usual values. It does not depend on
+    /// the values shown, so that a check never changes the layout.
+    pub least: f32,
+    /// What the table wants: room for all its values, and some air.
+    pub wanted: f32,
+}
+
+/// A usual address, for the room kept for it.
+const USUAL_PLACE: &str = "美国 加利福尼亚州 洛杉矶 — DMIT";
+/// The table's width while its values are short.
+const TABLE_WIDTH: f32 = 290.;
+/// Between a label's icon and its text, and the least between label and value.
+const LABEL_GAP: f32 = 4.;
+const COLUMN_GAP: f32 = 10.;
+
+fn table_text(window: &Window, text: &str, weight: FontWeight) -> f32 {
+    let font = Font { family: theme::ui_font(), weight, features: tabular_nums(), ..Font::default() };
+    f32::from(crate::app::text_width(window, text, font, ts(11.)))
+}
+
+impl NetworkTable {
+    pub fn new(state: &ip_check::IpCheck, window: &Window) -> Self {
+        let (ip, place) = address_facts(state, true);
+        let (address, status) = proxy_facts(state, true);
+        let address = address.unwrap_or_else(|| match state.proxy {
+            Some(_) => Fact::new(PROXY_ADDRESS, "-", theme::readable_muted()),
+            None => Fact::waiting(PROXY_ADDRESS),
+        });
+        let row = |label: &str, value: f32| {
+            11. + LABEL_GAP + table_text(window, label, FontWeight::NORMAL) + COLUMN_GAP + value
+        };
+        let usual = |fact: &Fact, text: &str, mark| {
+            row(&fact.label, Fact { mark, ..Fact::new(PROXY_ADDRESS, text.to_string(), fact.color) }.width(window))
+        };
+        let states = ["ipCheck.proxy.on", "ipCheck.proxy.off", "ipCheck.proxy.unused", "ipCheck.proxy.unusable"];
+        let least = states
+            .map(|key| usual(&status, &t(key), Mark::Dot(status.color)))
+            .into_iter()
+            .chain([
+                usual(&ip, "255.255.255.255", Mark::Stale),
+                usual(&place, USUAL_PLACE, Mark::Flag("US")),
+                usual(&address, "127.0.0.1:10808", Mark::None),
+            ])
+            .fold(0., f32::max)
+            .ceil();
+        let rows = [
+            ("dash-hero-ip", ("sources", "globe"), ip),
+            ("dash-hero-place", ("actions", "map-pin"), place),
+            ("dash-hero-proxy-address", ("actions", "arrow-left-right"), address),
+            ("dash-hero-proxy-state", ("actions", "shield-check"), status),
+        ];
+        let wanted = rows.iter().map(|(.., fact)| row(&fact.label, fact.width(window))).fold(0., f32::max).ceil();
+        NetworkTable { rows, least, wanted: wanted.max(least).max(f32::from(ts(TABLE_WIDTH))) }
+    }
+
+    /// Four rows: the names in one column, the values at the right edge.
+    pub fn render(self) -> Div {
+        div()
+            .flex()
+            .flex_col()
+            .justify_between()
+            // The rows are lower than the card's title: this levels the first
+            // with it, and the last with the cost.
+            .pt(px(1.5))
+            .min_w_0()
+            .text_size(ts(11.))
+            .text_color(theme::readable_muted())
+            .children(self.rows.into_iter().enumerate().map(|(i, (id, (group, name), fact))| {
+                let label = div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(LABEL_GAP))
+                    .child(icon(group, name, theme::readable_muted()))
+                    .child(fact.label.clone());
+                let weight = if i == 0 { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM };
+                let content =
+                    div().justify_between().gap(px(COLUMN_GAP)).child(label).child(fact.value().font_weight(weight));
+                network_line(id, fact.aria(), fact.tooltip(), 15., content)
+            }))
+    }
 }
 
 // -------------------------------------------------------------------- page
@@ -1255,8 +1366,8 @@ mod tests {
     fn the_overview_names_what_it_shows() {
         let mut state = ip_check::IpCheck::default();
         let tips = |state: &ip_check::IpCheck| {
-            let (ip, place) = address_facts(state);
-            let (address, status) = proxy_facts(state);
+            let (ip, place) = address_facts(state, false);
+            let (address, status) = proxy_facts(state, false);
             [Some(ip), Some(place), address, Some(status)].map(|fact| fact.map(|fact| fact.tooltip()))
         };
         let wait = |label| Some(format!("{}: {}", t(label), t("ipCheck.checking")));
@@ -1269,9 +1380,14 @@ mod tests {
         let [ip, place, address, status] = tips(&state).map(Option::unwrap);
         assert_eq!(ip, format!("{}: 203.0.113.56", t(labels[0])));
         assert_eq!(place, format!("{}: 美国 加利福尼亚州 洛杉矶 — EXAMPLE", t(labels[1])));
-        assert!(matches!(address_facts(&state).1.mark, Mark::Flag("US")));
+        assert!(matches!(address_facts(&state, false).1.mark, Mark::Flag("US")));
         assert_eq!(address, format!("{}: 127.0.0.1:7890", t("ipCheck.row.proxyAddress")));
         assert!(status.starts_with(&format!("{}: {}\n", t(labels[2]), t("ipCheck.proxyLine.on"))));
+
+        // Beside its labels the table needs no words that stand alone.
+        let ((ip, _), (_, status)) = (address_facts(&state, true), proxy_facts(&state, true));
+        assert_eq!(ip.aria(), format!("{}: 203.0.113.56", t("ipCheck.row.ip")));
+        assert_eq!(status.aria(), format!("{}: {}", t(labels[2]), t("ipCheck.proxy.on")));
 
         // Later the address could not be checked, and the proxy is off.
         state.geo_error = Some(CheckError::new("ping0.cc", ip_check::Problem::Http(503)));
@@ -1282,5 +1398,7 @@ mod tests {
         state.geo = None;
         let [ip, place, ..] = tips(&state).map(Option::unwrap_or_default);
         assert!(ip.starts_with(&format!("{}: {}\n", t(labels[0]), t("ipCheck.failed"))) && place.contains("HTTP 503"));
+        let (ip, place) = address_facts(&state, true);
+        assert_eq!((ip.text, place.text), (Some(t("ipCheck.failed")), Some("-".into())));
     }
 }

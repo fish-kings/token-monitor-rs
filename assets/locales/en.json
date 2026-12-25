@@ -367,6 +367,7 @@
   "ipCheck.row.crawler": "Crawler / Bot",
   "ipCheck.row.honeypot": "HTTP honeypot list",
   "ipCheck.row.honeypot.tip": "The HTTP honeypot blacklist is threat intelligence gathered with decoy sites. It tracks comment bots, content scraping, form spam, brute forcing, scanning, SQL injection, probing for sensitive files, spam mail and the like. The threat value runs from 0 to 10; higher is more dangerous.",
+  "ipCheck.row.ip": "IP address",
   "ipCheck.row.ipv4Count": "ASN IPv4 total",
   "ipCheck.row.marks": "Marks",
   "ipCheck.row.native": "IP origin",

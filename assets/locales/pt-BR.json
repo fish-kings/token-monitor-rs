@@ -367,6 +367,7 @@
   "ipCheck.row.crawler": "Rastreador / Bot",
   "ipCheck.row.honeypot": "Lista honeypot HTTP",
   "ipCheck.row.honeypot.tip": "A lista negra honeypot HTTP é inteligência de ameaças obtida com sites isca. Ela registra bots de comentários, raspagem de conteúdo, spam em formulários, força bruta, varreduras, injeção de SQL, busca de arquivos sensíveis, envio de spam etc. O valor vai de 0 a 10; quanto maior, mais perigoso.",
+  "ipCheck.row.ip": "Endereço IP",
   "ipCheck.row.ipv4Count": "IPv4 do ASN",
   "ipCheck.row.marks": "Marcas",
   "ipCheck.row.native": "Origem do IP",

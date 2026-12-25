@@ -367,6 +367,7 @@
   "ipCheck.row.crawler": "クローラー/ボット",
   "ipCheck.row.honeypot": "HTTP ハニーポット",
   "ipCheck.row.honeypot.tip": "HTTP ハニーポットのブラックリストは、おとりサイトで集めた脅威情報です。コメントボット、コンテンツ収集、フォームスパム、総当たり攻撃、スキャン、SQL インジェクション、機密ファイルの探索、迷惑メール送信などを追跡します。脅威値は 0〜10 で、高いほど危険です。",
+  "ipCheck.row.ip": "IP アドレス",
   "ipCheck.row.ipv4Count": "ASN の IPv4 総数",
   "ipCheck.row.marks": "マーク",
   "ipCheck.row.native": "IP の由来",

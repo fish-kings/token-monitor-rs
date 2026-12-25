@@ -367,6 +367,7 @@
   "ipCheck.row.crawler": "爬虫/机器人",
   "ipCheck.row.honeypot": "HTTP 蜜罐黑名单",
   "ipCheck.row.honeypot.tip": "HTTP 蜜罐（Honeypot）黑名单是一种基于网络安全诱骗技术产生的威胁情报。包含但不限于追踪评论机器人、内容采集、表单垃圾、暴力破解、扫描、SQL 注入、敏感文件枚举、垃圾邮件发送等恶意行为。威胁值 0-10，越高越危险。",
+  "ipCheck.row.ip": "IP 地址",
   "ipCheck.row.ipv4Count": "ASN IPv4 总量",
   "ipCheck.row.marks": "标记",
   "ipCheck.row.native": "IP 原生性",
