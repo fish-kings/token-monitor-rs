@@ -110,7 +110,7 @@ token-monitor-rs/
   - **刘海面板**：几何检测、悬停/展开弹簧、摘要（含自定义组合、窄体文字）、主页/额度/会话/明细页、渐变模糊、手势、数字滚动、波纹、历史。
   - **悬浮球**：主窗口缩成药丸（与上游一致）。**macOS 小组件**：Rust 写 schema v10 快照，Swift 扩展改用 rs Bundle ID/App Group（构建需 Xcode，见 M7.5）。
   - **材质**：`src/native/glass.rs`（Liquid Glass/形状裁切/vibrancy 回退/Windows Mica·Acrylic），修复 GPUI Kit 根视图的不透明底色。
-  - **补漏（GAP_AUDIT.md，M1–M7 共 68 项 A 类）**：Limits 视图各 provider 布局/余额/额度点数/单行刷新等；会话元数据（14 个 provider）、子 agent 分组、等待/结束、上下文与缓存、明细；采集器客户端健康、每日归档、模型别名、Qoder 分组、汇率、Codex Dots；provider 运行时（Claude 网页/CLI、Codex app-server、OpenCode 网页、Antigravity LS 等；CLI 兜底默认关闭——用户决定）；Hub 固定区间、按天会话区间、clientHealth 校验、Hub 额度策略。
+  - **补漏（M1–M7 共 68 项 A 类）**：Limits 视图各 provider 布局/余额/额度点数/单行刷新等；会话元数据（14 个 provider）、子 agent 分组、等待/结束、上下文与缓存、明细；采集器客户端健康、每日归档、模型别名、Qoder 分组、汇率、Codex Dots；provider 运行时（Claude 网页/CLI、Codex app-server、OpenCode 网页、Antigravity LS 等；CLI 兜底默认关闭——用户决定）；Hub 固定区间、按天会话区间、clientHealth 校验、Hub 额度策略。
   - 验证：`cargo fmt` / clippy 0 警告 / 1085 个测试通过；驱动截图与只读 CGWindowList 核对。
   - 未验证 / 顺延：Liquid Glass 需 macOS 26；Windows/Linux 代码只做类型检查（A7.2）；托盘点击在本机被刘海遮挡只有单测；邮箱遮罩等设置项 → M11；TPM 与实时速率 → M8；打包与小组件构建 → M7.5。
 - **M8：已完成。**
@@ -121,7 +121,7 @@ token-monitor-rs/
 - **M9：已完成。** `crates/tm-cli` 二进制 `tm`：Agent / Hub / Agent + Hub 角色（`rs-cli-config.json`）、setup/settings 交互、采集运行（扫描超时、只读预览回放、找不到 tokscale 时按上游清单下载并校验 SHA-256）、`tm hub`、标题同步、`tm doctor`、更新检查（本项目 Release）、ratatui 仪表盘；应用与 CLI 共用 `rs-collector-lock.sqlite`（与上游一致：CLI 运行时桌面版拒绝采集）。顺延：`tm update` 安装 → M7.5；不读取上游保存的密钥（隐私规则）。
 - 验证（M8/M9 收尾）：fmt / clippy 0 警告 / 1210 个测试通过。
 - 用户决定（2026-12-24）：M11 不做应用内登录（OAuth/网页/设备码/Cursor 导入），只保留手动粘贴与只读读取本机工具登录。
-- **M11：已完成。** 设置面板逐项对齐上游（`docs/agents/M11_SETTINGS_AUDIT.md`）：常规（高级、关于+诊断、更新说明、星标动画）、主画面（两栏布局，Home/Limits/Sessions/Status 检查器、Home 额度提供者、时段标签编辑、键盘排序）、窗口（显示方式页签与各表面卡片、edge/notch/bubble/tray 选项、重置按钮）、外观（背景图、缩放、紧凑单位、实时速率范围、动效、厂商色、字体说明）、采集与同步（工具健康明细、Qoder/Codex Dots、WSL、模型别名、自定义定价写入 rs tokscale 配置、单工具重扫）、AI 工具额度（显示来源、邮箱遮罩、用量项、账号槽面板、MiniMax/OpenCode/第三方/MiMo 面板、状态提示与保存校验、18 个自动检测 provider 的已连接账号行）。
+- **M11：已完成。** 设置面板逐项对齐上游：常规（高级、关于+诊断、更新说明、星标动画）、主画面（两栏布局，Home/Limits/Sessions/Status 检查器、Home 额度提供者、时段标签编辑、键盘排序）、窗口（显示方式页签与各表面卡片、edge/notch/bubble/tray 选项、重置按钮）、外观（背景图、缩放、紧凑单位、实时速率范围、动效、厂商色、字体说明）、采集与同步（工具健康明细、Qoder/Codex Dots、WSL、模型别名、自定义定价写入 rs tokscale 配置、单工具重扫）、AI 工具额度（显示来源、邮箱遮罩、用量项、账号槽面板、MiniMax/OpenCode/第三方/MiMo 面板、状态提示与保存校验、18 个自动检测 provider 的已连接账号行）。
   - 覆盖率（复查后）：设置 i18n 键 77.8%（其余为上游未用、仅无障碍、插件、Cursor、应用内登录、M7.5 等），settings.json 键 97.9%；剩余项在 §11 中逐条列明阻碍。
   - 用户决定：Cursor 并入 Grok（去掉 Cursor 客户端与额度，旧 Cursor CLI 会话只读显示在 Grok 下）；不做应用内登录；Factory/Copilot 保持上游行为。
   - 已知限制：界面缩放只缩放文字（GPUI 无运行时整体缩放）；按下缩小等元素缩放效果；无障碍标签。
