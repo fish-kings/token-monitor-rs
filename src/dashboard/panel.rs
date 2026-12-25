@@ -560,7 +560,7 @@ impl TokenMonitor {
             let mut ids: Vec<String> = ordered.iter().map(|(id, _)| id.to_string()).collect();
             let custom: Vec<&str> = order.split(',').filter(|s| !s.is_empty()).collect();
             if !custom.is_empty() {
-                ids.sort_by_key(|id| custom.iter().position(|c| c == id).unwrap_or(usize::MAX));
+                ids.sort_by_key(|id| tm_core::limits::catalog::custom_rank(&custom, id));
             }
             ids
         };

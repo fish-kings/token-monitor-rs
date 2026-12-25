@@ -1066,6 +1066,14 @@ impl TokenMonitor {
         }
     }
 
+    /// Model lists (OpenCode Free) are never uploaded, so the Hub's limits
+    /// lack them: show this device's own beside the synced accounts.
+    fn keep_model_lists(&mut self) {
+        let Some(synced) = &mut self.sync.limits else { return };
+        let local = self.limits.local_display.as_ref().unwrap_or(&self.limits.summary);
+        crate::views::limits::free_models::keep_local_lists(synced, local);
+    }
+
     /// Recompose the display stats (live local device over the Hub's) and
     /// the derived periods/ranges.
     pub(crate) fn recompose_sync_stats(&mut self) {
@@ -1099,6 +1107,7 @@ impl TokenMonitor {
         self.sync.summary = Some(period::summary_from_stats(&projected));
         self.usage_revision += 1;
         self.sync.limits = stats.get("limits").filter(|l| l.is_object()).map(LimitsSummary::from_value);
+        self.keep_model_lists();
         let ranges = self.synced_history_ranges(&stats, now);
         self.sync.ranges = ranges.iter().map(|(k, rows)| (*k, coordinator::merged_fallback_period(rows))).collect();
         self.sync.range_devices = ranges.clone();

@@ -20,6 +20,7 @@ use crate::i18n::{t, t_with};
 use crate::theme::{self, alpha};
 use crate::ui::tabular_nums;
 use crate::views::View;
+use crate::views::limits::render::with_tooltip;
 use crate::views::limits::{
     account_title, fill_percent, format_percent, ordered_limit_providers, provider_plan, remaining_percent,
     reset_remaining_ms,
@@ -93,6 +94,9 @@ struct AccountRow {
     plan: String,
     lowest: f64,
     windows: Vec<WindowLine>,
+    /// A provider without a quota (OpenCode Free): the head alone, its
+    /// models in the tooltip.
+    models: Vec<crate::views::limits::nodes::Entry>,
 }
 
 /// `homeLimitWindowLabel`.
@@ -240,7 +244,8 @@ impl TokenMonitor {
                 if compact {
                     lines.truncate(2);
                 }
-                if lines.is_empty() {
+                let listed = provider.free_models.is_some();
+                if lines.is_empty() && !listed {
                     continue;
                 }
                 let title = provider_label(id).to_string();
@@ -250,7 +255,12 @@ impl TokenMonitor {
                 } else {
                     title
                 };
-                let lowest = lines.iter().map(|l| l.remaining.unwrap_or(100.0)).fold(100.0, f64::min);
+                let lowest = if listed {
+                    // No quota: behind every account that has one.
+                    f64::INFINITY
+                } else {
+                    lines.iter().map(|l| l.remaining.unwrap_or(100.0)).fold(100.0, f64::min)
+                };
                 let index = rows.len();
                 rows.push((
                     index,
@@ -261,6 +271,7 @@ impl TokenMonitor {
                         plan: provider_plan(provider),
                         lowest,
                         windows: lines,
+                        models: crate::views::limits::free_models::list_entries(provider),
                     },
                 ));
             }
@@ -269,8 +280,7 @@ impl TokenMonitor {
         if custom.is_empty() {
             rows.sort_by(|(ia, a), (ib, b)| a.lowest.total_cmp(&b.lowest).then(ia.cmp(ib)));
         } else {
-            let rank = |p: &str| custom.iter().position(|c| *c == p).unwrap_or(usize::MAX);
-            rows.sort_by(|(ia, a), (ib, b)| rank(a.provider).cmp(&rank(b.provider)).then(ia.cmp(ib)));
+            rows.sort_by_key(|(i, row)| (tm_core::limits::catalog::custom_rank(&custom, row.provider), *i));
         }
         rows.into_iter().take(limit).map(|(_, row)| row).collect()
     }
@@ -323,6 +333,7 @@ impl TokenMonitor {
             let head = account_head(&row, icons);
             let group = SharedString::from(format!("home-limit-hover-{}", row.key));
             let vendor = crate::ui::vendor_fill(row.provider);
+            let models = row.models;
             div()
                 .id(SharedString::from(format!("home-limit-{}", row.key)))
                 .group(group.clone())
@@ -330,9 +341,10 @@ impl TokenMonitor {
                 .flex()
                 .flex_col()
                 .min_w_0()
-                .gap(px(6.))
+                .gap(px(if row.windows.is_empty() { 0. } else { 6. }))
                 .when(i > 0, |el| el.pt(px(9.)).child(home_feathered_rule()))
                 .when(i + 1 < count, |el| el.pb(px(10.)))
+                .map(|el| with_tooltip(el, models, None, false))
                 .child(head)
                 .child(div().flex().flex_col().gap(px(3.)).children(row.windows.into_iter().map(|line| {
                     let frame = if line.remaining.is_some() {
@@ -553,8 +565,11 @@ fn classic_limits_body(rows: Vec<AccountRow>, icons: bool, bars: bool, used: boo
             .gap(px(8.))
             .when(i > 0, |el| el.pt(px(9.)).child(home_feathered_rule()))
             .when(i + 1 < count, |el| el.pb(px(10.)))
+            .map(|el| with_tooltip(el, row.models, None, false))
             .child(head)
-            .child(div().flex().flex_col().gap(px(8.)).when(!bars, |el| el.ml(px(18.))).children(grid))
+            .when(!grid.is_empty(), |el| {
+                el.child(div().flex().flex_col().gap(px(8.)).when(!bars, |el| el.ml(px(18.))).children(grid))
+            })
     }))
 }
 

@@ -277,6 +277,9 @@ pub(crate) fn provider_plan(provider: &LimitProvider) -> String {
     if provider.status != LimitStatus::Ok && !provider.stale {
         return failure_label(provider);
     }
+    if let Some(count) = super::free_models::count_text(provider) {
+        return count.to_string();
+    }
     if let Some(owned) = plan_value(provider) {
         return if owned.is_empty() { String::new() } else { plan_display_label(provider, &owned) };
     }

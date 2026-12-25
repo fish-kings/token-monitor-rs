@@ -33,7 +33,7 @@ use crate::app::TokenMonitor;
 use crate::assets::{brand_icon, ui_icon};
 use crate::i18n::{t, t_with};
 use crate::theme::{self, alpha};
-use crate::views::limits::{credential_fields, credential_path, credential_store, provider_icon};
+use crate::views::limits::{credential_fields, credential_path, credential_store, free_models, provider_icon};
 
 #[path = "limits_custom.rs"]
 mod custom;
@@ -190,11 +190,11 @@ impl TokenMonitor {
     }
 
     /// The enabled providers in display order (`limitProviders`; unset
-    /// means every provider).
+    /// means every provider with a quota).
     fn enabled_limit_ids(&self) -> Vec<&'static str> {
         let all = self.limit_settings_ids();
         match &self.settings.limit_providers {
-            None => all,
+            None => all.into_iter().filter(|id| !tm_core::limits::catalog::is_model_list(id)).collect(),
             Some(_) => tm_core::limits::catalog::parse_limit_providers(self.settings.limit_providers.as_deref())
                 .into_iter()
                 .filter(|id| all.contains(id))
@@ -312,10 +312,10 @@ impl TokenMonitor {
         let query = self.settings_panel.limits.query.clone();
         let filtering = !query.trim().is_empty();
         let matches = |id: &str| {
-            list_text_matches(
-                &format!("{} {} {id}", provider_settings_label(id), tm_core::limits::catalog::provider_label(id)),
-                &query,
-            )
+            let label = tm_core::limits::catalog::provider_label(id);
+            // "Free" in the interface language finds the model list.
+            let free = tm_core::limits::catalog::is_model_list(id).then(free_models::tag_text).unwrap_or_default();
+            list_text_matches(&format!("{} {label} {id} {free}", provider_settings_label(id)), &query)
         };
         let enabled = self.enabled_limit_ids();
         let disabled: Vec<&'static str> =
@@ -447,7 +447,12 @@ impl TokenMonitor {
         let no_synced = picked.is_none() && (self.sync.active() || !self.settings.sync.hub_url.trim().is_empty());
         let record: LimitProvider =
             picked.unwrap_or_else(|| LimitProvider::status_row(id, LimitStatus::NotConfigured, None));
+        let waiting = free_models::is_waiting(&record);
         let status: Option<(AnyElement, bool)> = enabled.then_some(&record).and_then(|provider| {
+            // The pill says "Checking…" until the first list.
+            if waiting {
+                return None;
+            }
             if provider.status == LimitStatus::Ok && !provider.stale {
                 // `.limit-provider-status-dot`
                 return Some((
@@ -483,7 +488,12 @@ impl TokenMonitor {
         // the row; plain text; with a status phrase the summary pill hides
         // (`.has-status-tag`).
         let has_status_tag = status.as_ref().is_some_and(|(_, tag)| *tag);
-        let pill = (enabled && !has_status_tag).then(|| self.limit_row_summary_text(id)).flatten();
+        let pill = if waiting {
+            Some(t("settings.common.checking"))
+        } else {
+            free_models::short_count_text(&record).or_else(|| self.limit_row_summary_text(id))
+        };
+        let pill = pill.filter(|_| enabled && !has_status_tag);
         let actions = div()
             .flex()
             .flex_shrink(1.)
@@ -629,7 +639,8 @@ impl TokenMonitor {
     fn limit_provider_has_options(&self, id: &'static str, enabled: bool) -> bool {
         let registry = limits_registry();
         let Some(provider) = registry.get(id) else { return false };
-        !provider.declaration().sources.is_empty()
+        tm_core::limits::catalog::is_model_list(id)
+            || !provider.declaration().sources.is_empty()
             || !credential_fields(provider).is_empty()
             || self.limit_account_panel_kind(id).is_some()
             || options::has_provider_settings(id)
@@ -686,11 +697,38 @@ impl TokenMonitor {
             .border_color(alpha(theme::line_rgb(), 0.13))
             .rounded(px(8.))
             .bg(alpha(theme::overlay_rgb(), 0.035))
+            .children(tm_core::limits::catalog::is_model_list(id).then(|| self.render_free_models_about(id)))
             .children(self.render_limit_connection_card(id, cx))
             .children(account_panel)
             .children(automatic)
             .children(usage)
             .children(self.render_limit_provider_settings_list(id, cx))
+            .into_any_element()
+    }
+
+    /// OpenCode Free (not upstream's): what the list is, where it comes from
+    /// and how old it is. There is nothing to sign in to.
+    fn render_free_models_about(&self, id: &str) -> AnyElement {
+        let text = |leaf: &str| t(&format!("settings.limits.rsFreeModels.{leaf}"));
+        let line = |label: SharedString, value: SharedString| {
+            div()
+                .flex()
+                .justify_between()
+                .gap(px(8.))
+                .text_size(theme::ts(10.))
+                .child(div().flex_none().text_color(theme::muted()).child(label))
+                .child(div().min_w_0().truncate().text_color(theme::readable_muted()).child(value))
+        };
+        let source = tm_limits::providers::opencode_free::MODELS_URL.trim_start_matches("https://");
+        let now = tm_core::limits::util::now_ms();
+        let at = self.limits.summary.providers.iter().find(|p| p.provider == id).and_then(|p| p.updated_at_ms());
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(note(text("note")))
+            .child(line(text("source"), source.into()))
+            .children(at.map(|at| line(text("updated"), slots::relative_time(at, now).into())))
             .into_any_element()
     }
 
@@ -1062,11 +1100,13 @@ impl TokenMonitor {
     /// `onLimitProviderToggle`: enabling appends to the order, disabling
     /// drops the provider from it.
     fn set_limit_provider_enabled(&mut self, id: &'static str, on: bool, cx: &mut Context<Self>) {
-        let mut list: Vec<String> = self.enabled_limit_ids().into_iter().map(String::from).collect();
-        list.retain(|p| p != id);
+        let mut list = self.enabled_limit_ids();
+        list.retain(|p| *p != id);
         if on {
-            list.push(id.into());
+            // A model list joins the provider it belongs to.
+            list = tm_core::limits::catalog::complete_order(list, [id]);
         }
+        let list: Vec<String> = list.into_iter().map(String::from).collect();
         if self.settings_panel.limits.expanded == Some(id) && !on {
             self.settings_panel.limits.expanded = None;
         }

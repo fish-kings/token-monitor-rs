@@ -592,3 +592,41 @@ fn service_publishes_snapshots_from_worker_threads() {
     // The single product id is stamped on windows.
     assert_eq!(snapshot.providers[0].windows[0].product_id.as_deref(), Some("fake"));
 }
+
+/// OpenCode Free: a failure keeps the last list under the failed status, also
+/// across a restart, and the row turns stale by the usual rule.
+#[test]
+fn a_model_list_is_kept_through_failures_and_restarts() {
+    use tm_core::limits::catalog::OPENCODE_FREE;
+    use tm_core::limits::model::{DeviceLimits, aggregate_limits};
+    let list = || registry(vec![Arc::new(crate::providers::opencode_free::OpencodeFreeModels)]);
+    let mut h = Harness::new(list(), config(&[OPENCODE_FREE]));
+    h.rt.start();
+    h.drain();
+    let d = h.take();
+    let row = json!({ "provider": OPENCODE_FREE, "status": "ok", "updatedAt": iso_from_ms(T0),
+        "freeModels": [{ "id": "a-free", "name": "A", "type": "chat" }] });
+    h.complete(d[0].id, vec![row]);
+    let stale = |h: &Harness, minutes: i64| {
+        let device = DeviceLimits { device_id: "mac".into(), limits: h.last.clone(), ..Default::default() };
+        aggregate_limits(&[device], 0, T0 + minutes * 60_000).providers[0].stale
+    };
+    // Young for the 30 minutes it is reused plus twice the interval.
+    assert!(!stale(&h, 39) && stale(&h, 41));
+
+    h.advance(300_000);
+    let d = h.take();
+    assert_eq!(d[0].options.previous_limits[0].free_models.as_ref().unwrap().len(), 1);
+    h.rt.complete(d[0].id, ProbeOutcome::error(ProbeError::unavailable("down")));
+    h.drain();
+    let kept = h.rows(OPENCODE_FREE);
+    assert_eq!((kept.len(), kept[0].status), (1, LimitStatus::Unavailable));
+    assert_eq!((kept[0].free_models.as_ref().unwrap().len(), kept[0].updated_at_ms()), (1, Some(T0)));
+    assert!(!stale(&h, 9) && stale(&h, 11), "a failed list gets no extra time");
+
+    let mut next = config(&[OPENCODE_FREE]);
+    next.previous_limits = Some(LimitsSummary::from_value(&h.last.to_value()));
+    let restarted = Harness::new(list(), next);
+    let kept = restarted.rows(OPENCODE_FREE);
+    assert_eq!((kept[0].status, kept[0].free_models.as_ref().unwrap().len()), (LimitStatus::Unavailable, 1));
+}

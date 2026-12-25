@@ -7,7 +7,11 @@
 //! policy uses the defaults. **To add one**, add a match arm for the
 //! provider id to the function(s) it overrides — nothing else.
 
-use super::model::{LimitProvider, LimitWindow};
+use super::catalog::is_model_list;
+use super::model::{LimitProvider, LimitStatus, LimitWindow};
+
+/// Automatic refreshes reuse a model list this long (this app's own rule).
+pub const MODEL_LIST_KEPT_MS: u64 = 30 * 60_000;
 
 /// `windowRank`: sort key for a provider's windows. Default: the
 /// `session, daily, weekly, billing` order.
@@ -43,6 +47,13 @@ pub fn is_placeholder(row: &LimitProvider) -> bool {
 /// `freshnessKey`: the lane a row refreshes in (default: the provider).
 pub fn freshness_key(row: &LimitProvider) -> String {
     row.provider.clone()
+}
+
+/// How long a healthy reading is reused before the provider asks again, on
+/// top of the refresh interval (0: read on every refresh). A row this young
+/// is not stale.
+pub fn reading_kept_ms(row: &LimitProvider) -> u64 {
+    if row.status == LimitStatus::Ok && is_model_list(&row.provider) { MODEL_LIST_KEPT_MS } else { 0 }
 }
 
 #[cfg(test)]

@@ -17,17 +17,25 @@ pub struct CatalogEntry {
     pub settings_label: Option<&'static str>,
     /// Configured accounts stay separate across devices.
     pub portable_account_key: bool,
+    /// Lists models instead of reading a quota (this app's own, not
+    /// upstream's): off until switched on, never on a quota surface, never
+    /// uploaded.
+    pub model_list: bool,
 }
 
 const fn entry(id: &'static str, label: &'static str, portable: bool) -> CatalogEntry {
-    CatalogEntry { id, label, settings_label: None, portable_account_key: portable }
+    CatalogEntry { id, label, settings_label: None, portable_account_key: portable, model_list: false }
 }
+
+/// OpenCode's free models (`providers/opencode_free.rs`).
+pub const OPENCODE_FREE: &str = "opencodefree";
 
 /// `LIMIT_PROVIDER_CATALOG`, in fresh-install order.
 pub const LIMIT_PROVIDER_CATALOG: &[CatalogEntry] = &[
     entry("claude", "Claude", true),
     entry("codex", "Codex", true),
     entry("opencode", "OpenCode", true),
+    CatalogEntry { model_list: true, ..entry(OPENCODE_FREE, "OpenCode Free", false) },
     entry("hermes", "Hermes", true),
     // No Cursor entry: Cursor merged into Grok (user decision).
     entry("antigravity", "Antigravity", false),
@@ -40,7 +48,7 @@ pub const LIMIT_PROVIDER_CATALOG: &[CatalogEntry] = &[
     entry("commandcode", "Command Code", false),
     entry("mimo", "Xiaomi MiMo", true),
     entry("muse", "Muse", false),
-    CatalogEntry { id: "zai", label: "GLM", settings_label: Some("Z.ai / GLM"), portable_account_key: false },
+    CatalogEntry { settings_label: Some("Z.ai / GLM"), ..entry("zai", "GLM", false) },
     entry("zaiteam", "GLM Team", true),
     entry("kiro", "Kiro", false),
     entry("workbuddy", "WorkBuddy", false),
@@ -76,6 +84,47 @@ pub fn catalog_entry(id: &str) -> Option<&'static CatalogEntry> {
 /// Whether `id` is a known provider id (`VALID_PROVIDERS`).
 pub fn is_provider_id(id: &str) -> bool {
     catalog_entry(id).is_some()
+}
+
+/// Whether `id` lists models instead of reading a quota.
+pub fn is_model_list(id: &str) -> bool {
+    catalog_entry(id).is_some_and(|e| e.model_list)
+}
+
+/// The providers with a quota: what tray, dock, notch, widget and
+/// subscriptions choose from.
+pub fn quota_provider_ids() -> impl Iterator<Item = &'static str> {
+    LIMIT_PROVIDER_CATALOG.iter().filter(|e| !e.model_list).map(|e| e.id)
+}
+
+/// Where `id` goes in a custom order that may lack it: at the end, but a
+/// model list right behind the provider before it in the catalog.
+pub fn custom_rank(order: &[&str], id: &str) -> (usize, bool) {
+    let at = |id: &str| order.iter().position(|o| *o == id);
+    if let Some(rank) = at(id) {
+        return (rank, false);
+    }
+    let before = catalog_index(id).checked_sub(1).filter(|_| is_model_list(id));
+    let rank = before.and_then(|i| at(LIMIT_PROVIDER_CATALOG.get(i)?.id));
+    (rank.unwrap_or(usize::MAX), true)
+}
+
+/// `order` completed with `missing` ids. An id goes to the end, but a model
+/// list goes right behind the provider before it in the catalog, so an order
+/// saved before it existed keeps it beside OpenCode.
+pub fn complete_order(
+    mut order: Vec<&'static str>,
+    missing: impl IntoIterator<Item = &'static str>,
+) -> Vec<&'static str> {
+    let (lists, quota): (Vec<_>, Vec<_>) =
+        missing.into_iter().filter(|id| !order.contains(id)).partition(|id| is_model_list(id));
+    order.extend(quota);
+    for id in lists {
+        let before = catalog_index(id).checked_sub(1).map(|i| LIMIT_PROVIDER_CATALOG[i].id);
+        let at = order.iter().position(|o| Some(*o) == before).map_or(order.len(), |i| i + 1);
+        order.insert(at, id);
+    }
+    order
 }
 
 /// Catalog position (unknown ids sort last).
@@ -152,10 +201,10 @@ pub fn normalize_product_id(value: &str) -> String {
 }
 
 /// `parseLimitProviders`: an explicit list keeps known ids in order, once;
-/// `None` (omitted) means every provider.
+/// `None` (omitted) means every provider with a quota.
 pub fn parse_limit_providers(value: Option<&[String]>) -> Vec<&'static str> {
     match value {
-        None => provider_ids().collect(),
+        None => quota_provider_ids().collect(),
         Some(list) => {
             let mut out: Vec<&'static str> = Vec::new();
             for item in list {
@@ -177,11 +226,26 @@ mod tests {
     #[test]
     fn catalog_order_and_labels() {
         assert_eq!(provider_ids().take(3).collect::<Vec<_>>(), ["claude", "codex", "opencode"]);
-        assert_eq!(LIMIT_PROVIDER_CATALOG.len(), 36);
+        assert_eq!(quota_provider_ids().count(), 36);
         assert!(!is_provider_id("cursor"), "Cursor merged into Grok");
         assert_eq!(provider_label("zai"), "GLM");
         assert_eq!(provider_settings_label("zai"), "Z.ai / GLM");
         assert_eq!(provider_settings_label("claude"), "Claude");
+    }
+
+    #[test]
+    fn the_model_list_follows_opencode_and_stays_off() {
+        assert_eq!(catalog_index(OPENCODE_FREE), catalog_index("opencode") + 1);
+        assert!(is_model_list(OPENCODE_FREE) && !is_model_list("opencode"));
+        assert!(!parse_limit_providers(None).contains(&OPENCODE_FREE), "never part of the implicit default");
+        assert_eq!(parse_limit_providers(Some(&["OpenCodeFree".to_string()])), [OPENCODE_FREE]);
+        // A saved order from before it existed.
+        assert_eq!(
+            complete_order(vec!["opencode", "claude"], ["claude", "codex", OPENCODE_FREE]),
+            ["opencode", OPENCODE_FREE, "claude", "codex"]
+        );
+        assert_eq!(complete_order(vec!["claude"], [OPENCODE_FREE]), ["claude", OPENCODE_FREE]);
+        assert_eq!(complete_order(vec![OPENCODE_FREE, "opencode"], provider_ids())[..2], [OPENCODE_FREE, "opencode"]);
     }
 
     #[test]

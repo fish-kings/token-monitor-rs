@@ -525,7 +525,7 @@ impl LimitsRuntime {
             let identity_key = row_identity_key(&row);
             let at = row.updated_at.clone().unwrap_or_else(|| iso_from_ms(rt.now()));
             let lane = rt.lanes.entry(provider.clone()).or_insert_with(Lane::new);
-            if row.status.is_transient() && !row.windows.is_empty() {
+            if row.status.is_transient() && (!row.windows.is_empty() || row.free_models.is_some()) {
                 let mut good = row.clone();
                 good.status = LimitStatus::Ok;
                 lane.set_identity(IdentityState {

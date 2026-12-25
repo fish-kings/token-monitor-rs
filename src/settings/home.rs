@@ -16,7 +16,7 @@
 //! | `sessionContextMetric` | `used` | `remaining` else `used` |
 
 use serde_json::{Map, Value, json};
-use tm_core::limits::catalog::{is_plugin_limit_module_id, parse_limit_providers, provider_ids};
+use tm_core::limits::catalog::{complete_order, is_plugin_limit_module_id, parse_limit_providers, provider_ids};
 
 /// `HOME_LIMIT_ACCOUNT_COUNT_DEFAULT`
 pub const HOME_LIMIT_ACCOUNT_COUNT_DEFAULT: usize = 3;
@@ -118,13 +118,7 @@ fn raw_ids(value: &Value) -> Vec<String> {
 /// in saved order, then the rest in catalog order.
 pub fn normalize_limit_provider_order(value: &str) -> Vec<&'static str> {
     let saved: Vec<String> = value.split(',').map(str::to_string).collect();
-    let mut order = parse_limit_providers(Some(&saved));
-    for id in provider_ids() {
-        if !order.contains(&id) {
-            order.push(id);
-        }
-    }
-    order
+    complete_order(parse_limit_providers(Some(&saved)), provider_ids())
 }
 
 /// `homeLimitOrder`: a normalized order, or `''` when it is the default.
@@ -235,6 +229,19 @@ mod tests {
         assert_eq!(normalize_account_count(Some(&json!(0))), 1);
         assert_eq!(normalize_account_count(Some(&json!("x"))), 3);
         assert_eq!(normalize_account_count(None), 3);
+    }
+
+    /// An order saved before OpenCode Free existed keeps its own order; the
+    /// new provider joins OpenCode.
+    #[::core::prelude::v1::test]
+    fn an_older_home_order_takes_the_model_list_beside_opencode() {
+        let old: Vec<&str> = tm_core::limits::catalog::quota_provider_ids().collect();
+        assert_eq!(normalize_home_limit_order(&json!(old.join(","))), "", "the old default is the new default");
+        let mut moved = old.clone();
+        moved.rotate_left(2);
+        let order = normalize_limit_provider_order(&moved.join(","));
+        assert_eq!(order[..2], ["opencode", "opencodefree"]);
+        assert_eq!(order.iter().copied().filter(|id| *id != "opencodefree").collect::<Vec<_>>(), moved);
     }
 
     #[::core::prelude::v1::test]

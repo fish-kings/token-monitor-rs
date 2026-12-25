@@ -454,7 +454,7 @@ pub fn discover(
         t.all_time_tokens = all;
     }
     let mut accounts: BTreeMap<String, std::collections::BTreeSet<String>> = BTreeMap::new();
-    for row in providers {
+    for row in providers.iter().filter(|p| !tm_core::limits::catalog::is_model_list(&p.provider)) {
         use tm_core::limits::model::LimitStatus;
         let connected =
             row.status == LimitStatus::Ok || (!row.windows.is_empty() && row.status != LimitStatus::NotConfigured);

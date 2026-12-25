@@ -296,6 +296,7 @@ fn cell(item: &Item, index: usize, paint: &mut Paint) -> AnyElement {
         Body::Window(w) => window_cell(w, item.no_reset, &id, paint),
         Body::Note { label, summary, entries } => note_cell(label, summary, entries.clone(), &id, paint),
         Body::ResetCredits { value, timeline, entries } => reset_credits_cell(value, timeline, entries.clone(), &id),
+        Body::FreeModel(model) => super::free_models::model_cell(model, &id, paint.stale),
         Body::Group { title, items } => {
             let inner = Windows { items: items.clone(), single_column: false };
             let prev = std::mem::replace(&mut paint.id, format!("{id}-g"));

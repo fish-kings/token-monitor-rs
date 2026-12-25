@@ -14,7 +14,7 @@ use serde_json::{Map, Value, json};
 use tm_core::UsageSummary;
 use tm_core::device::LocalDevice;
 use tm_core::history::{Bucket, History};
-use tm_core::limits::model::LimitsSummary;
+use tm_core::limits::model::{LimitsSummary, shared_limits};
 use tm_core::usage::{Period, Session, Totals};
 
 /// `agentRuntime` the desktop app reports (upstream's widget runtime, so
@@ -356,7 +356,10 @@ pub fn device_record(summary: &UsageSummary, ctx: &RecordContext<'_>) -> Value {
     r.insert("today".into(), period_json(&summary.today, true));
     r.insert("month".into(), period_json(&summary.month, true));
     r.insert("allTime".into(), period_json(&summary.all_time, false));
-    r.insert("limits".into(), ctx.limits.map(LimitsSummary::to_value).unwrap_or_else(|| json!({ "providers": [] })));
+    r.insert(
+        "limits".into(),
+        ctx.limits.map(|l| shared_limits(l).to_value()).unwrap_or_else(|| json!({ "providers": [] })),
+    );
     Value::Object(r)
 }
 
@@ -432,6 +435,24 @@ mod tests {
         assert!(wire["today"]["sessions"]["codex:s1"].get("title").is_none());
         assert_eq!(wire["limits"]["providers"], json!([]));
         assert_eq!(js_number(5.0), json!(5));
+    }
+
+    /// OpenCode Free is this app's own provider: it never leaves the device.
+    #[test]
+    fn model_lists_are_not_uploaded() {
+        let limits = tm_core::limits::demo::demo_limits_summary(1_700_000_000_000);
+        let ids = |v: &Value| -> Vec<String> {
+            let rows = v["providers"].as_array().into_iter().flatten();
+            rows.map(|p| p["provider"].as_str().unwrap_or_default().to_string()).collect()
+        };
+        let mut expected = ids(&limits.to_value());
+        assert!(expected.iter().any(|id| id == "opencodefree"));
+        expected.retain(|id| id != "opencodefree");
+        let ctx = RecordContext { device_id: "a", limits: Some(&limits), ..Default::default() };
+        let record = device_record(&UsageSummary::default(), &ctx);
+        assert_eq!(ids(&record["limits"]), expected);
+        let wire = serialize_sync_payload(&record, &PayloadOptions::default()).payload.to_string();
+        assert!(!wire.contains("opencodefree") && !wire.contains("freeModels"));
     }
 
     /// `history_json(normalize_history(parse_graph(graph)))` equals

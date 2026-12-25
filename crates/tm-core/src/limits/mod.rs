@@ -14,6 +14,7 @@
 //! - [`schedule`]: reset boundaries, burn-rate urgency, retry backoff and
 //!   refresh settings (`resetBoundary.js`, `burnRate.js`, `retryPolicy.js`).
 //! - [`failure`]: redacted failure details (`failureDetail.js`).
+//! - [`free_models`]: a provider that reads free models, not a quota (own).
 //! - [`usage_items`]: card row identities and their settings (`usageItems.js`).
 //! - [`util`]: JS-compatible coercions, ISO timestamps, `hash_key`.
 
@@ -21,6 +22,7 @@ pub mod catalog;
 pub mod demo;
 pub mod display;
 pub mod failure;
+pub mod free_models;
 pub mod model;
 pub mod policy;
 pub mod schedule;

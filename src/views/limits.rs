@@ -32,6 +32,7 @@ use history::HistoryState;
 
 pub(crate) mod credential_store;
 pub(crate) mod forecast;
+pub(crate) mod free_models;
 pub(crate) mod motion;
 pub(crate) mod nodes;
 pub(crate) mod order;
@@ -147,6 +148,7 @@ pub(crate) fn provider_icon(id: &str) -> &'static str {
         "factory" => "droid",
         "mimo" => "xiaomi",
         "zaiteam" => "zai",
+        "opencodefree" => "opencode",
         "claude" | "codex" | "opencode" | "cursor" | "antigravity" | "cline" | "kimi" | "grok" | "copilot" | "zed"
         | "commandcode" | "zai" | "kiro" | "workbuddy" | "qoder" | "deepseek" | "devin" | "minimax" | "mistral"
         | "gemini" | "typesafe" | "openrouter" | "volcengine" | "ollama" | "trae" | "alibaba" | "stepfun"
@@ -167,6 +169,7 @@ fn provider_fill_id(id: &str) -> &str {
     match id {
         "factory" => "droid",
         "zaiteam" => "zai",
+        "opencodefree" => "opencode",
         other => other,
     }
 }
@@ -676,7 +679,8 @@ impl TokenMonitor {
             .iter()
             .filter_map(|id| {
                 let entries: Vec<&present::Account> = accounts.iter().filter(|a| a.provider == *id).collect();
-                let model = if entries.is_empty() || !self.limits.received {
+                let waiting = entries.iter().any(|e| free_models::is_waiting(e));
+                let model = if entries.is_empty() || waiting || !self.limits.received {
                     Some(build.pending(id, shapes.get(*id)))
                 } else if entries.len() > 1 {
                     build.group(id, &entries)

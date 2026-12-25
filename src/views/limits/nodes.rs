@@ -77,6 +77,8 @@ pub(crate) enum Body {
         title: String,
         items: Vec<Item>,
     },
+    /// One free model (OpenCode Free, not upstream's; `free_models.rs`).
+    FreeModel(tm_core::limits::free_models::FreeModel),
 }
 
 /// One `.limit-window` (or group) in the `.limit-windows` grid.
@@ -114,7 +116,7 @@ impl Item {
     fn is_note(&self) -> bool {
         match &self.body {
             Body::Window(w) => !w.show_meter,
-            Body::Note { .. } | Body::ResetCredits { .. } => true,
+            Body::Note { .. } | Body::ResetCredits { .. } | Body::FreeModel(_) => true,
             Body::Group { .. } => false,
         }
     }

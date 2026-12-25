@@ -394,7 +394,7 @@ pub(super) fn account_status_label(status: &str, kind: &str, reading: Option<&Li
 
 /// `new Intl.RelativeTimeFormat(lang, { numeric: 'auto' })` for the device
 /// rows' "Updated …" (SP:924–930).
-fn relative_time(updated_ms: i64, now_ms: i64) -> String {
+pub(super) fn relative_time(updated_ms: i64, now_ms: i64) -> String {
     let seconds = ((now_ms - updated_ms).max(0) as f64) / 1000.0;
     let (unit, divisor) = if seconds < 60.0 {
         ("second", 1.0)

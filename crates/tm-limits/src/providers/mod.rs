@@ -41,6 +41,7 @@ pub mod muse;
 pub mod notion;
 pub mod ollama;
 pub mod opencode;
+pub mod opencode_free;
 pub mod opendesign;
 pub mod openrouter;
 pub mod qoder;
@@ -72,6 +73,7 @@ pub fn builtin() -> Vec<Arc<dyn LimitsProvider>> {
         Arc::new(copilot::CopilotLimits::new()),
         // No Cursor registration: Cursor merged into Grok (user decision).
         Arc::new(opencode::OpencodeLimits::new()),
+        Arc::new(opencode_free::OpencodeFreeModels),
         Arc::new(opendesign::OpendesignLimits::new()),
         Arc::new(zai::ZaiLimits::new()),
         Arc::new(zaiteam::ZaiTeamLimits::new()),

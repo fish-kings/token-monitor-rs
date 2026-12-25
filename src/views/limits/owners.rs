@@ -46,6 +46,7 @@ pub(crate) fn render_windows(cx: &Ctx, p: &LimitProvider, show_all: bool) -> Win
         "cursor" => cursor(cx, p, &mut out),
         "antigravity" => antigravity(cx, p, &mut out),
         "opencode" => opencode(cx, p, &mut out),
+        "opencodefree" => super::free_models::model_rows(p, &mut out),
         "openrouter" => openrouter(cx, p, &mut out),
         "thirdparty" => thirdparty(cx, p, &mut out),
         "deepseek" | "typesafe" => deepseek(cx, p, &mut out),

@@ -1,0 +1,191 @@
+{
+ "object": "list",
+ "data": [
+  {
+   "id": "claude-haiku-5-5",
+   "name": "Claude Haiku 5.5",
+   "type": "chat",
+   "description": "Fast Claude model for responsive assistance, classification, and lightweight agents",
+   "release_date": "2026-10-07",
+   "limit": {
+    "context": 1000000,
+    "output": 128000
+   },
+   "cost": {
+    "text": {
+     "input": {
+      "price": 0.1,
+      "cache": {
+       "read": 0.01,
+       "write": 0.125
+      },
+      "overrides": [
+       {
+        "when": {
+         "context": {
+          "gt": 100000
+         }
+        },
+        "price": 0.5,
+        "cache": {
+         "read": 0.05,
+         "write": 0.625
+        }
+       }
+      ]
+     },
+     "output": {
+      "price": 0.5,
+      "overrides": [
+       {
+        "when": {
+         "context": {
+          "gt": 100000
+         }
+        },
+        "price": 2.5
+       }
+      ]
+     }
+    },
+    "multipliers": [
+     {
+      "when": {
+       "batch": {
+        "equals": true
+       }
+      },
+      "factor": {
+       "text": 0.5
+      }
+     }
+    ]
+   }
+  },
+  {
+   "id": "big-pickle",
+   "name": "Big Pickle",
+   "type": "chat",
+   "description": "Reasoning model for deliberate analysis, multi-step problem solving, and tool use",
+   "release_date": "2025-10-17",
+   "limit": {
+    "context": 200000,
+    "input": 160000,
+    "output": 32000
+   },
+   "cost": {
+    "text": {
+     "input": {
+      "price": 0,
+      "cache": {
+       "read": 0,
+       "write": 0
+      }
+     },
+     "output": {
+      "price": 0
+     }
+    }
+   }
+  },
+  {
+   "id": "jev-1.13",
+   "name": "Jev 1.13",
+   "type": "decision",
+   "description": "System One model for fast, typed probabilistic decisions over text or structured state",
+   "release_date": "2026-09-15",
+   "limit": {
+    "context": 64000
+   },
+   "cost": {
+    "text": {
+     "input": {
+      "price": 0.042
+     },
+     "output": {
+      "price": 0
+     }
+    }
+   }
+  },
+  {
+   "id": "jev-1.13-free",
+   "name": "Jev 1.13 Free",
+   "type": "decision",
+   "description": "System One model for fast, typed probabilistic decisions over text or structured state",
+   "release_date": "2026-09-15",
+   "limit": {
+    "context": 64000
+   },
+   "cost": {
+    "text": {
+     "input": {
+      "price": 0
+     },
+     "output": {
+      "price": 0
+     }
+    }
+   }
+  },
+  {
+   "id": "iceman-free",
+   "name": "Iceman Free",
+   "type": "chat",
+   "description": "Stealth model, free for a limited time",
+   "release_date": "2026-11-06",
+   "limit": {
+    "context": 262144,
+    "output": 131072
+   },
+   "cost": {
+    "text": {
+     "input": {
+      "price": 0,
+      "cache": {
+       "read": 0
+      }
+     },
+     "output": {
+      "price": 0
+     }
+    }
+   }
+  },
+  {
+   "id": "muse-ember-1.1-free",
+   "name": "Muse Ember 1.1 Free",
+   "type": "chat",
+   "description": "Muse Ember 1.1 is Meta's efficient reasoning model for agent work, free for a limited time",
+   "release_date": "2026-12-08",
+   "limit": {
+    "context": 1048576,
+    "output": 270000
+   },
+   "cost": {
+    "text": {
+     "input": {
+      "price": 0,
+      "cache": {
+       "read": 0
+      }
+     },
+     "output": {
+      "price": 0
+     }
+    }
+   }
+  },
+  {
+   "id": "no-price-free",
+   "name": "No Price Free",
+   "type": "chat",
+   "description": "Fast Claude model for responsive assistance, classification, and lightweight agents",
+   "release_date": "2026-10-07",
+   "limit": {
+    "context": 1000000,
+    "output": 128000
+   }
+  }
+ ]
+}

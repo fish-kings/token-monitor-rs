@@ -67,6 +67,24 @@ pub fn demo_limits_summary(now: i64) -> LimitsSummary {
                 monthly(79.0, 16 * DAY + 21 * HOUR, now),
             ],
         },
+        // Off until switched on, like the real one.
+        {
+            "provider": "opencodefree", "status": "ok", "source": "web", "updatedAt": updated,
+            "freeModels": [
+                { "id": "sparrow-3-free", "name": "Sparrow 3", "type": "chat", "released": "2026-12-14",
+                  "description": "Fast coding model for agentic edits", "context": 200_000, "output": 32_000 },
+                { "id": "kestrel-1.1-free", "name": "Kestrel 1.1", "type": "chat", "released": "2026-12-08",
+                  "description": "Reasoning model, free for a limited time", "context": 1_048_576, "output": 131_072 },
+                { "id": "heron-flash-free", "name": "Heron Flash", "type": "chat", "released": "2026-11-16",
+                  "description": "Lower-cost tier with image understanding", "context": 1_000_000, "output": 65_536 },
+                { "id": "nightjar", "name": "Nightjar", "type": "chat", "released": "2026-11-06",
+                  "description": "Stealth model, free for a limited time", "context": 262_144, "output": 131_072 },
+                { "id": "wren-nano-free", "name": "Wren Nano", "type": "chat", "released": "2026-08-11",
+                  "description": "Small open model for everyday tasks", "context": 131_072, "output": 16_384 },
+                { "id": "plover-1-free", "name": "Plover 1", "type": "decision", "released": "2026-09-15",
+                  "description": "Typed probabilistic decisions over text", "context": 64_000 },
+            ],
+        },
         {
             "provider": "copilot", "accountKey": "demo-copilot", "accountName": "octocat",
             "planLabel": "Pro", "status": "ok", "source": "oauth", "updatedAt": updated,
@@ -216,7 +234,7 @@ mod tests {
     fn demo_summary_is_well_formed() {
         let now = 1_765_000_000_000;
         let summary = demo_limits_summary(now);
-        assert_eq!(summary.providers.len(), 7);
+        assert_eq!(summary.providers.len(), 8);
         assert!(summary.providers.iter().any(|p| p.status == LimitStatus::Unauthorized));
         let claude = &summary.providers[0];
         assert_eq!(claude.provider, "claude");

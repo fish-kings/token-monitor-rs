@@ -1475,7 +1475,7 @@ impl TokenMonitor {
                 .into_any_element()
         };
         let mut services: Vec<(&'static str, String)> =
-            tm_core::limits::catalog::provider_ids().map(|id| (id, st::provider_label(id))).collect();
+            tm_core::limits::catalog::quota_provider_ids().map(|id| (id, st::provider_label(id))).collect();
         services.retain(|(_, label)| query.is_empty() || label.to_lowercase().contains(&query));
         services.sort_by_key(|(_, label)| label.to_lowercase());
         let none = services.is_empty();

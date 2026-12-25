@@ -519,7 +519,8 @@ fn build_quota(providers: &[LimitProvider], active_codex: Option<&(String, Strin
     let mut candidates: Vec<Candidate> = Vec::new();
     for (index, p) in providers.iter().enumerate() {
         let id = id_of(p);
-        if !tm_core::limits::catalog::is_provider_id(&id) {
+        // Quotas only: a model list has none.
+        if !tm_core::limits::catalog::quota_provider_ids().any(|known| known == id) {
             continue;
         }
         let balance = build_balance(p);
@@ -805,6 +806,13 @@ pub(crate) mod tests {
             active_codex_account: Some(("acct-1".into(), String::new())),
             now: DateTime::parse_from_rfc3339("2026-12-22T10:00:00Z").unwrap().with_timezone(&Utc),
         }
+    }
+
+    #[::core::prelude::v1::test]
+    fn the_widget_has_no_model_list() {
+        let limits = tm_core::limits::demo::demo_limits_summary(1_700_000_000_000);
+        assert!(limits.providers.iter().any(|p| p.provider == "opencodefree"));
+        assert!(!build_quota(&limits.providers, None).to_string().contains("opencodefree"));
     }
 
     #[::core::prelude::v1::test]

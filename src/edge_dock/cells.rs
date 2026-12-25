@@ -520,9 +520,11 @@ fn stat_cell(item: &Value, input: &CellInputs, sessions: &[(SessionLine, i64)]) 
 }
 
 /// `connectedLimitProviders`: providers with a reading, in the Limits order.
+/// A model list has no quota to show in a dock or notch cell.
 pub fn connected_providers(limits: &LimitsSummary, selection: Option<&[String]>) -> Vec<&'static str> {
     tm_core::limits::catalog::parse_limit_providers(selection)
         .into_iter()
+        .filter(|id| !tm_core::limits::catalog::is_model_list(id))
         .filter(|id| limits.providers.iter().any(|p| p.provider == *id))
         .collect()
 }

@@ -994,7 +994,7 @@ fn provider_id(p: &LimitProvider) -> String {
 }
 
 fn usable(p: &LimitProvider) -> bool {
-    p.status == LimitStatus::Ok && !p.stale
+    p.status == LimitStatus::Ok && !p.stale && !tm_core::limits::catalog::is_model_list(&p.provider)
 }
 
 fn clamp_percent(v: Option<f64>) -> Option<f64> {

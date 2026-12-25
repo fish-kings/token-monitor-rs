@@ -470,7 +470,7 @@ impl TokenMonitor {
         let addable: Vec<&'static str> =
             tm_core::limits::catalog::parse_limit_providers(self.settings.limit_providers.as_deref())
                 .into_iter()
-                .filter(|p| !present.contains(p))
+                .filter(|p| !tm_core::limits::catalog::is_model_list(p) && !present.contains(p))
                 .collect();
         let option = |id: String, child: AnyElement| {
             div()

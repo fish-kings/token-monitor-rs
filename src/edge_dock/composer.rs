@@ -416,7 +416,7 @@ impl TokenMonitor {
         };
         let limits: Vec<Value> = enabled
             .into_iter()
-            .filter(|p| !added.iter().any(|a| a == p))
+            .filter(|p| !tm_core::limits::catalog::is_model_list(p) && !added.iter().any(|a| a == p))
             .map(|provider| json!({ "type": "limit", "provider": provider, "hiddenAccounts": [], "showUsage": true, "windowKey": "" }))
             .collect();
         let usage: Vec<Value> = STAT_METRICS

@@ -719,6 +719,10 @@ impl TokenMonitor {
             tm_core::device::DeviceKind::normalize(kind).icon_path()
         };
         let mut out = Vec::new();
+        // A model list is no account a device reads.
+        if tm_core::limits::catalog::is_model_list(id) {
+            return out;
+        }
         if self.limits.summary.providers.iter().any(|p| p.provider == id && is_fresh(p)) {
             out.push(ReadingDevice {
                 local: true,

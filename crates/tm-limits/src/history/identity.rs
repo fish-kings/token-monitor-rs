@@ -224,7 +224,8 @@ fn reading_point(at: i64, reading: &Reading, reset: Option<i64>, interval: i64) 
 /// The record actions of a snapshot (the body of upstream `record`).
 pub fn record_actions(scope: &str, limits: &LimitsSummary) -> Vec<Action> {
     let mut actions = Vec::new();
-    for provider in &limits.providers {
+    // A model list has no quota to record.
+    for provider in limits.providers.iter().filter(|p| !tm_core::limits::catalog::is_model_list(&p.provider)) {
         let account = account_id(scope, provider);
         let legacy_source = digest(&json!([provider.source_device_id, provider.source, provider.source_detail]));
         let portable = portable_history_account(provider);
@@ -308,6 +309,15 @@ mod tests {
 
     fn provider(value: Value) -> LimitProvider {
         normalize_limit_provider(&value).unwrap()
+    }
+
+    #[test]
+    fn model_lists_leave_no_history() {
+        let limits = tm_core::limits::demo::demo_limits_summary(1_700_000_000_000);
+        let mut quota = limits.clone();
+        quota.providers.retain(|p| p.provider != tm_core::limits::catalog::OPENCODE_FREE);
+        assert_eq!(record_actions("local", &limits).len(), quota.providers.len());
+        assert_eq!(limits.providers.len(), quota.providers.len() + 1);
     }
 
     #[test]

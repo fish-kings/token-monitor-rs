@@ -275,6 +275,8 @@ pub fn resolve_config(
         providers_raw.map(|s| s.split(',').map(|p| p.trim().to_lowercase()).filter(|p| !p.is_empty()).collect());
     let limit_providers = tm_core::limits::catalog::parse_limit_providers(provider_list.as_deref())
         .into_iter()
+        // The agent only uploads, and model lists stay on their device.
+        .filter(|id| !tm_core::limits::catalog::is_model_list(id))
         .map(String::from)
         .collect();
     let limits_refresh_ms = tm_core::limits::schedule::normalize_limits_refresh_ms(

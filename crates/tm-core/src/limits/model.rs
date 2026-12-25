@@ -14,6 +14,7 @@ use serde_json::{Map, Value, json};
 use unicode_normalization::UnicodeNormalization;
 
 use super::catalog;
+use super::free_models::{FreeModel, normalize_free_models};
 use super::policy;
 use super::util::{as_number, clamp, normalize_iso, round_to, text, timestamp_ms};
 
@@ -419,6 +420,9 @@ pub struct LimitProvider {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage_summary: Option<ProviderUsageSummary>,
     pub reset_credits: Option<ResetCredits>,
+    /// The free models of a model-list provider (this app's own field).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub free_models: Option<Vec<FreeModel>>,
     #[serde(default)]
     pub region: String,
     /// Aggregation-only: which device reported this row.
@@ -460,6 +464,7 @@ impl LimitProvider {
             balance: None,
             usage_summary: None,
             reset_credits: None,
+            free_models: None,
             region: String::new(),
             source_device_id: String::new(),
             stale: false,
@@ -1066,6 +1071,9 @@ pub fn normalize_limit_provider(input: &Value) -> Option<LimitProvider> {
         usage_summary,
         reset_credits: get(input, &["resetCredits", "rateLimitResetCredits", "rate_limit_reset_credits"])
             .and_then(normalize_reset_credits),
+        free_models: catalog::is_model_list(&provider)
+            .then(|| normalize_free_models(input.get("freeModels")))
+            .flatten(),
         region: normalize_region(&text(input.get("region"))),
         source_device_id: text(input.get("sourceDeviceId")),
         stale: input.get("stale") == Some(&Value::Bool(true)),
@@ -1103,6 +1111,14 @@ pub fn normalize_limits_summary(input: &Value) -> LimitsSummary {
         refresh_ms: normalize_refresh_ms(source.get("refreshMs")),
         providers,
     }
+}
+
+/// A snapshot without the providers that stay on this device: model lists are
+/// public data, and upstream's Hubs and apps do not know their ids.
+pub fn shared_limits(limits: &LimitsSummary) -> LimitsSummary {
+    let mut shared = limits.clone();
+    shared.providers.retain(|p| !catalog::is_model_list(&p.provider));
+    shared
 }
 
 /// `publicLimits`: the PUBLIC surface drops every account identifier and
@@ -1179,8 +1195,9 @@ pub fn is_provider_stale(
     }
     let updated = provider.updated_at_ms().or_else(|| timestamp_ms(summary.updated_at.as_deref()));
     let Some(updated) = updated.filter(|v| *v != 0) else { return false };
-    let threshold =
-        (summary.refresh_ms * 2).max(stale_after_ms_for_sync_upload(device.sync_upload_interval_ms, stale_after_ms));
+    let threshold = (summary.refresh_ms * 2)
+        .max(stale_after_ms_for_sync_upload(device.sync_upload_interval_ms, stale_after_ms))
+        + policy::reading_kept_ms(provider);
     threshold > 0 && now_ms - updated > threshold as i64
 }
 

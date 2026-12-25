@@ -312,13 +312,13 @@ fn provider_choices(ctx: &PreviewContext, current: &[&str], include_all: bool) -
                 }
             }
         }
-        for id in tm_core::limits::catalog::provider_ids() {
+        for id in tm_core::limits::catalog::quota_provider_ids() {
             list.push((id.to_string(), tm_core::limits::catalog::provider_label(id).to_string()));
         }
         let mut seen = std::collections::HashSet::new();
         list.into_iter().filter(|(id, _)| tray_image::has_mark(id) && seen.insert(id.clone())).collect()
     } else {
-        tm_core::limits::catalog::provider_ids()
+        tm_core::limits::catalog::quota_provider_ids()
             .map(|id| (id.to_string(), tm_core::limits::catalog::provider_label(id).to_string()))
             .collect()
     };
@@ -349,7 +349,7 @@ fn provider_choices(ctx: &PreviewContext, current: &[&str], include_all: bool) -
 fn account_choices(ctx: &PreviewContext, provider: &str) -> Vec<Choice> {
     let stats = ctx.stats();
     let raw: Vec<layout_api::AccountOption> = if provider == "auto" {
-        tm_core::limits::catalog::provider_ids().flat_map(|id| layout_api::account_options(&stats, id)).collect()
+        tm_core::limits::catalog::quota_provider_ids().flat_map(|id| layout_api::account_options(&stats, id)).collect()
     } else {
         layout_api::account_options(&stats, provider)
     };

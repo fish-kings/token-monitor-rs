@@ -262,6 +262,7 @@ impl TokenMonitor {
         // This device's raw rows, then `state.stats.limits.providers` (the
         // aggregate, in local mode too) — app.js:3819-3827.
         let rows = self.limits.summary.providers.iter().chain(&self.displayed_limits().providers);
+        let rows = rows.filter(|p| !tm_core::limits::catalog::is_model_list(&p.provider));
         accounts::dedupe_accounts(rows.filter_map(|p| serde_json::to_value(p).ok()).collect())
     }
 
