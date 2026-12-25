@@ -68,7 +68,7 @@ fn main() {
             titlebar: Some(TitlebarOptions {
                 title: Some("Token Monitor".into()),
                 appears_transparent: true,
-                traffic_light_position: None,
+                traffic_light_position: native::traffic_lights::initial_position(),
             }),
             app_owns_titlebar_drag: true,
             window_background: WindowBackgroundAppearance::Transparent,
@@ -79,10 +79,20 @@ fn main() {
             ..Default::default()
         };
         gpui_kit::open_window(options, cx, move |window, cx| {
-            // The widget draws its own title row and window buttons.
+            // The widget draws its own title row; macOS keeps the native
+            // buttons in it (`native::traffic_lights`).
+            #[cfg(not(target_os = "macos"))]
             window.set_native_titlebar_visibility(false);
             settings.appearance.install(window, cx);
             let monitor = cx.new(|cx| app::TokenMonitor::new(settings, window, cx));
+            // The red button is the "×": hide or close, as the settings say.
+            #[cfg(target_os = "macos")]
+            {
+                let main = monitor.downgrade();
+                window.on_window_should_close(cx, move |window, cx| {
+                    main.update(cx, |this, cx| this.native_close_requested(window, cx)).unwrap_or(true)
+                });
+            }
             // `restoreMaximized` on the first reveal (main.js:6957–6960, 7038).
             if show {
                 monitor.read(cx).restore_window_maximized(window);

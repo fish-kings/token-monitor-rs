@@ -42,6 +42,10 @@ pub const OBJECT_KEYS: [&str; 5] = [
 /// `antigravityQuotaSource`: `cli` (default) | `auto` | `oauth`.
 pub const ANTIGRAVITY_QUOTA_SOURCE: &str = "antigravityQuotaSource";
 
+/// `{ accountEmail }`: the local Antigravity sign-in last accepted, kept for
+/// the subscription editor (`persistAntigravityLocalAccount`).
+pub const ANTIGRAVITY_LOCAL_ACCOUNT: &str = "antigravityLocalAccount";
+
 /// Keys never written to `rs-settings.json` from the provider map: account
 /// records and their identities live in the credential store
 /// (`providers.<id>.accountSlots` / `ambientAccounts` /

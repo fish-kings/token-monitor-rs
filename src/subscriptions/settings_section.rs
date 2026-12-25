@@ -10,6 +10,7 @@ use tm_core::subscription::{self as model, Status};
 use crate::app::TokenMonitor;
 use crate::i18n::{t, t_with};
 use crate::subscriptions::editor::SheetStart;
+use crate::subscriptions::sheet::control_focus;
 use crate::subscriptions::text as st;
 use crate::subscriptions::ui::{self as sui, TileSize};
 use crate::theme::{self, alpha, ts};
@@ -101,6 +102,8 @@ impl TokenMonitor {
             );
         }
         // Toolbar: add, and the ended toggle.
+        let add = self.subscriptions.frame.opener("settings:add", cx);
+        let ended_focus = control_focus("subscription-ended-toggle", cx);
         body = body.child(
             div()
                 .flex()
@@ -110,6 +113,10 @@ impl TokenMonitor {
                     div()
                         .id("subscription-add-toggle")
                         .test_support()
+                        .role(Role::Button)
+                        .relative()
+                        .track_focus(&add)
+                        .child(crate::ui::focus_outline(&add, 4.))
                         .flex()
                         .items_center()
                         .gap(px(6.))
@@ -134,13 +141,21 @@ impl TokenMonitor {
                             .test_support()
                             .flex()
                             .items_center()
-                            .gap(px(4.))
-                            .px(px(7.))
-                            .py(px(3.))
-                            .rounded(px(6.))
+                            .role(Role::Button)
+                            .relative()
+                            .track_focus(&ended_focus)
+                            .child(crate::ui::focus_outline(&ended_focus, 7.))
+                            .group("subscription-ended-toggle")
+                            .gap(px(5.))
+                            .px(px(9.))
+                            .py(px(5.))
+                            .border_1()
+                            .border_color(theme::line())
+                            .rounded(px(7.))
                             .text_size(ts(10.))
-                            .text_color(if show_ended { theme::text() } else { theme::muted() })
-                            .when(show_ended, |el| el.bg(alpha(theme::overlay_rgb(), 0.08)))
+                            .text_color(if show_ended { theme::text() } else { theme::readable_muted() })
+                            .when(show_ended, |el| el.bg(alpha(theme::overlay_rgb(), 0.07)))
+                            .hover(|s| s.text_color(theme::text()).border_color(theme::line_strong()))
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 this.subscriptions.view.settings_show_ended =
@@ -150,13 +165,16 @@ impl TokenMonitor {
                             .child(
                                 svg()
                                     .path(crate::assets::ui_icon("actions", "archive"))
-                                    .size(px(10.))
-                                    .text_color(theme::muted()),
+                                    .size(px(12.))
+                                    .text_color(if show_ended { theme::text() } else { theme::readable_muted() })
+                                    .group_hover("subscription-ended-toggle", |s| s.text_color(theme::text())),
                             )
                             .child(t_with("subscriptions.settings.endedCount", &[("count", &ended_count.to_string())])),
                     )
                 }),
         );
+        // `#subscriptionList`: the services in one box, a record per row.
+        let mut rows: Vec<AnyElement> = Vec::new();
         for g in &groups {
             let records: Vec<&model::GroupRecord> =
                 g.records.iter().filter(|r| r.status != Status::Ended || show_ended).collect();
@@ -174,12 +192,22 @@ impl TokenMonitor {
             }
             let provider = lead.provider.clone();
             let name = lead.custom_name.clone();
-            body = body.child(
+            let first = rows.is_empty();
+            let group_add = SharedString::from(format!("subscription-group-add-{}", g.key));
+            rows.push(
+                // `.subscription-group-label`
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(7.))
-                    .pt(px(6.))
+                    .min_w_0()
+                    .gap(px(8.))
+                    .pt(px(8.))
+                    .pr(px(8.))
+                    .pb(px(6.))
+                    .pl(px(10.))
+                    .bg(alpha(theme::overlay_rgb(), 0.025))
+                    .when(first, |el| el.rounded_t(px(10.)))
+                    .when(!first, |el| el.border_t_1().border_color(theme::line()))
                     .child(sui::brand_tile(lead, TileSize::Sm, icons))
                     .child(
                         div()
@@ -191,21 +219,20 @@ impl TokenMonitor {
                             .child(st::service_label(lead)),
                     )
                     .child(div().text_size(ts(9.)).text_color(theme::muted()).child(facts.join(" · ")))
-                    .child(
-                        sui::add_button(SharedString::from(format!("subscription-group-add-{}", g.key)))
-                            .size(px(18.))
-                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                // A custom service's add keeps its name and look.
-                                let start = SheetStart {
-                                    provider: provider.clone(),
-                                    custom_name: name.clone(),
-                                    ..Default::default()
-                                };
-                                this.start_subscription_sheet(start, window, cx);
-                            })),
-                    ),
+                    .child(sui::add_button(group_add.clone(), &control_focus(group_add, cx)).on_click(cx.listener(
+                        move |this, _: &ClickEvent, window, cx| {
+                            // A custom service's add keeps its name and look.
+                            let start = SheetStart {
+                                provider: provider.clone(),
+                                custom_name: name.clone(),
+                                ..Default::default()
+                            };
+                            this.start_subscription_sheet(start, window, cx);
+                        },
+                    )))
+                    .into_any_element(),
             );
-            for r in records {
+            for (at, r) in records.into_iter().enumerate() {
                 let s = r.subscription;
                 let account = if s.is_bound() { model::match_provider_account(s, &accounts) } else { None };
                 let title = self.subscription_record_title(s, account, &today);
@@ -238,85 +265,121 @@ impl TokenMonitor {
                     (st::price_minor_text(cur, amt), format!(" / {}", st::cadence_text(iv, n)))
                 };
                 let id = s.id.clone();
-                body =
-                    body.child(
-                        div()
-                            .id(SharedString::from(format!("subscription-row-{}", s.id)))
-                            .test_support()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .px(px(8.))
-                            .py(px(6.))
-                            .rounded(px(8.))
-                            .when(matches!(r.status, Status::Ended | Status::Scheduled), |el| el.opacity(0.6))
-                            .cursor_pointer()
-                            .hover(|st| st.bg(alpha(theme::overlay_rgb(), 0.05)))
-                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                this.open_subscription_sheet(Some(id.clone()), None, window, cx);
-                            }))
-                            .child(
+                let faded = matches!(r.status, Status::Ended | Status::Scheduled);
+                let editing = self.subscriptions.editor.as_ref().is_some_and(|e| e.editing.as_ref() == Some(&s.id));
+                let (focus, place) = self.subscriptions.frame.opener_row(format!("settings:{}", s.id), cx);
+                rows.push(
+                    div()
+                        .id(SharedString::from(format!("subscription-row-{}", s.id)))
+                        .test_support()
+                        .role(Role::Button)
+                        .aria_label(t_with("subscriptions.settings.editRecord", &[("record", &title)]))
+                        .aria_expanded(editing)
+                        .relative()
+                        .track_focus(&focus)
+                        .child(place)
+                        // A short rule parts siblings, held off both edges.
+                        .when(at > 0, |el| {
+                            el.child(
                                 div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(2.))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(5.))
-                                            .text_size(ts(11.))
-                                            .child(div().min_w_0().truncate().child(title))
-                                            .children(tags),
-                                    )
-                                    .child(div().truncate().text_size(ts(9.)).text_color(theme::muted()).child(
-                                        meta.into_iter().filter(|m| !m.is_empty()).collect::<Vec<_>>().join(" · "),
-                                    ))
-                                    .when(!s.note.is_empty(), |el| {
-                                        el.child(
-                                            div()
-                                                .truncate()
-                                                .text_size(ts(9.))
-                                                .text_color(theme::muted())
-                                                .child(s.note.clone()),
-                                        )
-                                    })
-                                    .when(rebind, |el| {
-                                        el.child(
-                                            div()
-                                                .text_size(ts(9.))
-                                                .text_color(theme::yellow())
-                                                .child(t("settings.subscriptions.needsRebind")),
-                                        )
-                                    }),
+                                    .absolute()
+                                    .top_0()
+                                    .left(px(10.))
+                                    .right(px(10.))
+                                    .h(px(1.))
+                                    .bg(theme::row_divider()),
                             )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_baseline()
-                                    .text_size(ts(11.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(amount)
-                                    .child(
+                        })
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .px(px(10.))
+                        .py(px(7.))
+                        .when(editing, |el| el.bg(alpha(theme::overlay_rgb(), 0.05)))
+                        .cursor_pointer()
+                        .hover(|st| st.bg(alpha(theme::overlay_rgb(), 0.03)))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            this.open_subscription_sheet(Some(id.clone()), None, window, cx);
+                        }))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .when(faded, |el| el.opacity(0.5))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .text_size(ts(11.))
+                                        .child(div().min_w_0().truncate().child(title))
+                                        .children(tags),
+                                )
+                                .child(
+                                    div().truncate().text_size(ts(9.)).text_color(theme::muted()).child(
+                                        meta.into_iter().filter(|m| !m.is_empty()).collect::<Vec<_>>().join(" · "),
+                                    ),
+                                )
+                                .when(!s.note.is_empty(), |el| {
+                                    el.child(
+                                        div()
+                                            .truncate()
+                                            .text_size(ts(9.))
+                                            .text_color(theme::muted())
+                                            .child(s.note.clone()),
+                                    )
+                                })
+                                .when(rebind, |el| {
+                                    el.child(
                                         div()
                                             .text_size(ts(9.))
-                                            .font_weight(FontWeight::NORMAL)
-                                            .text_color(theme::muted())
-                                            .child(per),
-                                    ),
-                            ),
-                    );
+                                            .text_color(theme::yellow())
+                                            .child(t("settings.subscriptions.needsRebind")),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_baseline()
+                                .text_size(ts(11.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(amount)
+                                .child(
+                                    div()
+                                        .text_size(ts(9.))
+                                        .font_weight(FontWeight::NORMAL)
+                                        .text_color(theme::muted())
+                                        .child(per),
+                                ),
+                        )
+                        .into_any_element(),
+                );
             }
+        }
+        if !rows.is_empty() {
+            body = body.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .rounded(px(10.))
+                    .bg(alpha(theme::sunken_rgb(), 0.3))
+                    .border_1()
+                    .border_color(theme::line())
+                    .children(rows),
+            );
         }
         if !list.is_empty() {
             let total = st::usd_text(fx, &st::display_currency(), model::monthly_total_usd(&list, fx, &today), false);
             body = body.child(
                 div()
-                    .pt(px(6.))
-                    .text_size(ts(10.))
-                    .text_color(theme::muted())
+                    .text_right()
+                    .text_size(ts(11.))
+                    .text_color(theme::text())
                     .child(t_with("settings.subscriptions.total", &[("total", &total)])),
             );
         }

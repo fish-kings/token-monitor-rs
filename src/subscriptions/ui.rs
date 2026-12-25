@@ -48,49 +48,126 @@ pub fn mix(a: Rgba, p: f32, b: Rgba) -> Rgba {
     }
 }
 
+type IconKey = (u64, Option<u32>);
+
 thread_local! {
-    static ICONS: std::cell::RefCell<std::collections::HashMap<u64, Arc<Image>>> = Default::default();
+    static ICONS: std::cell::RefCell<std::collections::HashMap<IconKey, Arc<Image>>> = Default::default();
+    static RAINBOW: std::cell::OnceCell<Arc<Image>> = const { std::cell::OnceCell::new() };
 }
 
-/// The custom icon's PNG as an image (decoded once per data URL).
-fn custom_icon_image(data_url: &str) -> Option<Arc<Image>> {
+/// `box-shadow: inset 0 0 0 {width}px {color}`
+pub fn inset_ring(color: Rgba, width: f32) -> BoxShadow {
+    BoxShadow {
+        color: color.into(),
+        offset: point(px(0.), px(0.)),
+        blur_radius: px(0.),
+        spread_radius: px(width),
+        inset: true,
+    }
+}
+
+/// The custom icon's PNG as an image (decoded once per data URL). `ink`
+/// (`customIconMonochrome`) fills its shape with that colour, as upstream's
+/// alpha mask does.
+fn custom_icon_image(data_url: &str, ink: Option<u32>) -> Option<Arc<Image>> {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     data_url.hash(&mut h);
-    let key = h.finish();
+    let key = (h.finish(), ink);
     if let Some(found) = ICONS.with(|c| c.borrow().get(&key).cloned()) {
         return Some(found);
     }
-    let bytes = tm_core::subscription::decode_base64(data_url.strip_prefix(tm_core::subscription::PNG_DATA_PREFIX)?)?;
+    let mut bytes =
+        tm_core::subscription::decode_base64(data_url.strip_prefix(tm_core::subscription::PNG_DATA_PREFIX)?)?;
+    if let Some(ink) = ink {
+        bytes = inked_png(&bytes, ink)?;
+    }
     let image = Arc::new(Image::from_bytes(ImageFormat::Png, bytes));
     ICONS.with(|c| c.borrow_mut().insert(key, image.clone()));
     Some(image)
 }
 
-/// `brandTile`: a service's glyph (tool icons on) or initial on a quiet
-/// tint of its colour; a custom service's uploaded icon when it has one.
-pub fn brand_tile(s: &Subscription, size: TileSize, icons: bool) -> AnyElement {
-    let side = size.px();
-    let brand = super::text::service_color(s);
-    let tint = mix(brand, 0.24, alpha(theme::sunken_rgb(), 0.42));
-    let ring = Rgba { a: 0.30, ..brand };
-    let base = div()
+/// The PNG with every pixel in `ink` (`0xRRGGBB`), as see-through as it was.
+fn inked_png(bytes: &[u8], ink: u32) -> Option<Vec<u8>> {
+    let mut icon = image::load_from_memory_with_format(bytes, image::ImageFormat::Png).ok()?.to_rgba8();
+    let [_, r, g, b] = ink.to_be_bytes();
+    for pixel in icon.pixels_mut() {
+        pixel.0 = [r, g, b, pixel.0[3]];
+    }
+    png(icon)
+}
+
+fn png(image: image::RgbaImage) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    image::DynamicImage::ImageRgba8(image)
+        .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+        .ok()?;
+    Some(out)
+}
+
+/// `conic-gradient(#f43f5e, #f59e0b, #10b981, #06b6d4, #8b5cf6, #f43f5e)`:
+/// the free colour's swatch. GPUI only has linear gradients.
+pub fn rainbow() -> Arc<Image> {
+    const STOPS: [u32; 6] = [0xf43f5e, 0xf59e0b, 0x10b981, 0x06b6d4, 0x8b5cf6, 0xf43f5e];
+    const SIDE: u32 = 72;
+    let draw = || {
+        let icon = image::RgbaImage::from_fn(SIDE, SIDE, |x, y| {
+            let at = |v: u32| v as f32 + 0.5 - SIDE as f32 / 2.;
+            // Clockwise from the top.
+            let turn = (at(x).atan2(-at(y)) / std::f32::consts::TAU).rem_euclid(1.) * 5.;
+            let i = (turn as usize).min(4);
+            let ([_, r0, g0, b0], [_, r1, g1, b1]) = (STOPS[i].to_be_bytes(), STOPS[i + 1].to_be_bytes());
+            let mix = |a: u8, b: u8| (f32::from(a) + (f32::from(b) - f32::from(a)) * (turn - i as f32)).round() as u8;
+            image::Rgba([mix(r0, r1), mix(g0, g1), mix(b0, b1), 255])
+        });
+        Arc::new(Image::from_bytes(ImageFormat::Png, png(icon).unwrap_or_default()))
+    };
+    RAINBOW.with(|c| c.get_or_init(draw).clone())
+}
+
+fn rgb_hex(color: Rgba) -> u32 {
+    let byte = |v: f32| (v.clamp(0., 1.) * 255.).round() as u32;
+    byte(color.r) << 16 | byte(color.g) << 8 | byte(color.b)
+}
+
+fn tile_base(brand: Rgba, side: f32) -> Div {
+    div()
         .flex_none()
         .size(px(side))
         .flex()
         .items_center()
         .justify_center()
         .rounded(px(side * 0.28))
-        .bg(tint)
+        .bg(mix(brand, 0.24, alpha(theme::sunken_rgb(), 0.42)))
         .border_1()
-        .border_color(ring)
-        .text_color(theme::text());
+        .border_color(Rgba { a: brand.a * 0.30, ..brand })
+        .text_color(theme::text())
+}
+
+fn tile_initial(base: Div, side: f32, initial: String) -> AnyElement {
+    base.text_size(px((side * 0.46).max(7.)))
+        .font_weight(FontWeight::SEMIBOLD)
+        .line_height(px(side))
+        .child(initial)
+        .into_any_element()
+}
+
+/// `.subs-tile.is-ink`: a tile with no brand of its own.
+pub fn ink_tile(initial: &str, size: TileSize) -> AnyElement {
+    tile_initial(tile_base(alpha(theme::overlay_rgb(), 0.62), size.px()), size.px(), initial.to_string())
+}
+
+/// `brandTile`: a service's glyph (tool icons on) or initial on a quiet
+/// tint of its colour; a custom service's uploaded icon when it has one.
+pub fn brand_tile(s: &Subscription, size: TileSize, icons: bool) -> AnyElement {
+    let side = size.px();
+    let base = tile_base(super::text::service_color(s), side);
+    let ink = s.custom_icon_monochrome.then(|| rgb_hex(theme::text()));
     if s.is_custom()
         && !s.custom_icon.is_empty()
-        && let Some(image) = custom_icon_image(&s.custom_icon)
+        && let Some(image) = custom_icon_image(&s.custom_icon, ink)
     {
-        let inner = side * 0.76;
-        return base.child(img(image).size(px(inner)).rounded(px(inner * 0.2))).into_any_element();
+        return base.child(img(image).size(px(side * 0.76))).into_any_element();
     }
     let icon = crate::views::limits::provider_icon(&s.provider);
     if icons && !s.is_custom() && icon != "token-monitor" {
@@ -100,11 +177,7 @@ pub fn brand_tile(s: &Subscription, size: TileSize, icons: bool) -> AnyElement {
     }
     let label = super::text::service_label(s);
     let initial: String = label.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_default();
-    base.text_size(px((side * 0.46).max(7.)))
-        .font_weight(FontWeight::SEMIBOLD)
-        .line_height(px(side))
-        .child(initial)
-        .into_any_element()
+    tile_initial(base, side, initial)
 }
 
 /// `.subs-tag`: a plan / kind chip.
@@ -433,23 +506,34 @@ pub fn section_head(title: impl Into<SharedString>, meta: String, action: Option
 }
 
 /// `.subscription-group-add`: the small round `+`.
-pub fn add_button(id: impl Into<ElementId>) -> Tappable {
+pub fn add_button(id: impl Into<SharedString>, focus: &FocusHandle) -> Tappable {
+    let id = id.into();
     div()
-        .id(id.into())
+        .id(id.clone())
         .test_support()
+        .role(Role::Button)
+        .aria_label(crate::i18n::t("settings.subscriptions.add"))
+        .group(id.clone())
+        .relative()
+        .track_focus(focus)
+        .child(crate::ui::focus_ring(focus, 6., 2., 1.))
         .flex_none()
-        .size(px(22.))
+        .size(px(20.))
         .flex()
         .items_center()
         .justify_center()
-        .rounded_full()
-        .bg(alpha(theme::overlay_rgb(), 0.06))
+        .rounded(px(6.))
         .border_1()
-        .border_color(alpha(theme::line_rgb(), 0.12))
-        .text_color(theme::muted())
-        .hover(|s| s.text_color(theme::text()).bg(alpha(theme::overlay_rgb(), 0.1)))
+        .border_color(theme::line())
+        .hover(|s| s.border_color(theme::line_strong()))
         .cursor_pointer()
-        .child(svg().path(crate::assets::ui_icon("actions", "plus")).size(px(11.)).text_color(theme::muted()))
+        .child(
+            svg()
+                .path(crate::assets::ui_icon("actions", "plus"))
+                .size(px(11.))
+                .text_color(theme::muted())
+                .group_hover(id, |s| s.text_color(theme::text())),
+        )
 }
 
 /// `monthTitle(locale, year, month)`: `December 2026`.
@@ -475,5 +559,20 @@ pub fn month_title(year: i32, month: u32) -> String {
         format!("{year}년 {month}월")
     } else {
         format!("{} {year}", EN[(month.clamp(1, 12) - 1) as usize])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn a_monochrome_icon_keeps_its_shape_in_the_ink() {
+        let icon = image::RgbaImage::from_fn(2, 1, |x, _| image::Rgba([200, 10, 30, if x == 0 { 255 } else { 90 }]));
+        let inked = inked_png(&png(icon).unwrap(), 0x112233).unwrap();
+        let inked = image::load_from_memory(&inked).unwrap().to_rgba8();
+        assert_eq!(inked.get_pixel(0, 0).0, [0x11, 0x22, 0x33, 255]);
+        assert_eq!(inked.get_pixel(1, 0).0, [0x11, 0x22, 0x33, 90]);
+        assert!(inked_png(b"no png", 0).is_none());
     }
 }

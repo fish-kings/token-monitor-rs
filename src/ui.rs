@@ -90,7 +90,13 @@ pub fn accordion() -> Div {
 /// The bare text input of a field drawn by its container, `height` tall.
 /// (`Input`'s own `h` only sizes a multi-line one; a single line keeps 32px.)
 pub fn field_input(input: &Entity<InputState>, height: impl Into<Length> + Clone) -> Input {
-    let input = Input::new(input).appearance(false).bordered(false).text_size(theme::ts(11.)).px_0().py_0();
+    let input = Input::new(input)
+        .appearance(false)
+        .bordered(false)
+        .text_size(theme::ts(11.))
+        .text_color(theme::text())
+        .px_0()
+        .py_0();
     Styled::h(input, height)
 }
 
@@ -129,16 +135,23 @@ pub fn popover_outside<E: InteractiveElement>(
 /// `:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px }`
 /// around its `relative` parent of the given corner radius.
 pub fn focus_outline(focus: &FocusHandle, radius: f32) -> impl IntoElement + use<> {
+    focus_ring(focus, radius, 2., 2.)
+}
+
+/// `outline: {width}px solid var(--accent); outline-offset: {offset}px` while
+/// `focus` is focused by the keyboard.
+pub fn focus_ring(focus: &FocusHandle, radius: f32, width: f32, offset: f32) -> impl IntoElement + use<> {
     let focus = focus.clone();
+    let out = width + offset;
     canvas(
         |_, _, _| {},
         move |bounds, (), window, _| {
             if focus.is_focused(window) && window.last_input_was_keyboard() {
                 window.paint_quad(quad(
-                    bounds.dilate(px(4.)),
-                    px(radius + 4.),
+                    bounds.dilate(px(out)),
+                    px(radius + out),
                     transparent_black(),
-                    px(2.),
+                    px(width),
                     theme::accent(),
                     BorderStyle::Solid,
                 ));

@@ -84,7 +84,7 @@ impl TokenMonitor {
 
     /// `#tokenRateReveal` (`renderTitleTokenRate`); `None` outside the
     /// compact title states, where the element takes no room.
-    pub(crate) fn render_token_rate_reveal(&self, compact: bool, window: &Window) -> Option<AnyElement> {
+    pub(crate) fn render_token_rate_reveal(&self, compact: bool, room: f32, window: &Window) -> Option<AnyElement> {
         if !compact {
             return None;
         }
@@ -140,14 +140,19 @@ impl TokenMonitor {
         let eased = ease(progress);
         let shown = if open.is_some() { eased } else { 1.0 - eased };
         let (color, opacity) = open.unwrap_or((theme::text(), 0.82));
+        // Beside the macOS window buttons the row can be shorter than the
+        // reading: it shrinks to fit, then ends in an ellipsis.
+        let size = theme::ts(10.);
+        let face = Font { weight: FontWeight::MEDIUM, ..font(theme::ui_font()) };
+        let natural = f32::from(crate::app::text_width(window, &text, face, size));
+        let size = if natural > room { (size * (room / natural)).max(px(7.)) } else { size };
         let el = div()
             .id("token-rate-reveal")
             .test_support()
             .min_w_0()
             .ml(px(6.))
-            .overflow_hidden()
-            .whitespace_nowrap()
-            .text_size(theme::ts(10.))
+            .truncate()
+            .text_size(size)
             .font_weight(FontWeight::MEDIUM)
             .line_height(relative(1.))
             // `max-width: 18ch` (10px text).

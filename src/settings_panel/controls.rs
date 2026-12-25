@@ -1,6 +1,10 @@
 //! Building blocks of the settings panel, styled after upstream's
 //! `.settings-panel` form rules in `renderer/styles.css`.
 
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::rc::Rc;
+
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
@@ -215,6 +219,25 @@ pub(crate) fn inline_options(
     }))
 }
 
+/// A trigger's bounds and the window's height.
+type SelectPlace = Rc<Cell<(Bounds<Pixels>, Pixels)>>;
+
+thread_local! {
+    /// Where each select's trigger was last laid out, and the window's height.
+    static SELECT_BOUNDS: RefCell<HashMap<&'static str, SelectPlace>> = RefCell::default();
+}
+
+/// `popupPosition`: whether a select's popup opens above its trigger, which
+/// it does only when it does not fit below and there is more room above, and
+/// how tall it may be.
+fn popup_side(top: f32, bottom: f32, window_height: f32, height: f32) -> (bool, f32) {
+    let (gap, gutter) = (4., 8.);
+    let below = (window_height - bottom - gap - gutter).max(0.);
+    let above = (top - gap - gutter).max(0.);
+    let opens_above = height > below && above > below;
+    (opens_above, if opens_above { above } else { below }.min(320.))
+}
+
 impl TokenMonitor {
     /// `.select-control-trigger` with its `.select-control-popup`.
     pub(crate) fn render_select(
@@ -225,6 +248,33 @@ impl TokenMonitor {
         on_pick: OnPick,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
+        self.render_select_look(id, value, options, on_pick, false, cx)
+    }
+
+    /// The select in a row of the subscription sheet (`.subs-sheet-row >
+    /// .select-control-trigger`): no frame until hovered, and a Tab stop with
+    /// the arrow keys.
+    pub(crate) fn render_row_select(
+        &self,
+        id: &'static str,
+        value: &str,
+        options: Vec<SelectOption>,
+        on_pick: OnPick,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        self.render_select_look(id, value, options, on_pick, true, cx).max_w_full()
+    }
+
+    fn render_select_look(
+        &self,
+        id: &'static str,
+        value: &str,
+        options: Vec<SelectOption>,
+        on_pick: OnPick,
+        row: bool,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        use crate::subscriptions::sheet::{control_focus, either};
         let open = self.settings_panel.open_select == Some(id);
         let label = options
             .iter()
@@ -232,6 +282,13 @@ impl TokenMonitor {
             .map(|o| o.label.clone())
             .unwrap_or_else(|| SharedString::from(value.to_string()));
         let has_descriptions = options.iter().any(|o| o.description.is_some());
+        let at = options.iter().position(|o| o.value.as_ref() == value).unwrap_or(0);
+        let count = options.len();
+        let cursor = self.settings_panel.select_cursor.min(count.saturating_sub(1));
+        let under_cursor = options.get(cursor).map(|o| o.value.clone()).filter(|_| open && row);
+        let focus = row.then(|| control_focus(id, cx));
+        let place = SELECT_BOUNDS.with_borrow_mut(|all| all.entry(id).or_default().clone());
+        let seen = place.clone();
         let trigger = div()
             .id(id)
             .test_support()
@@ -240,42 +297,105 @@ impl TokenMonitor {
             .items_center()
             .gap(px(7.))
             .min_w_0()
-            .px(px(9.))
-            .py(px(5.))
             .border_1()
-            .rounded(px(8.))
-            .text_size(theme::ts(11.))
             .text_color(theme::text())
             .cursor_pointer()
             .map(|el| {
-                if open {
+                if row {
+                    el.px(px(5.)).h(px(either(28., 30.))).rounded(px(6.)).text_size(theme::ts(either(12., 12.5)))
+                } else {
+                    el.px(px(9.)).py(px(5.)).rounded(px(8.)).text_size(theme::ts(11.))
+                }
+            })
+            .when_some(focus, |el, focus| {
+                el.role(Role::ComboBox)
+                    .aria_expanded(open)
+                    .track_focus(&focus)
+                    .focus_visible(|s| s.border_color(theme::line_strong()).bg(alpha(theme::overlay_rgb(), 0.05)))
+                    .on_key_down(cx.listener(move |this, key: &KeyDownEvent, _, cx| {
+                        let next = match key.keystroke.key.as_str() {
+                            "down" if open => cursor + 1,
+                            "up" if open => cursor.saturating_sub(1),
+                            "home" if open => 0,
+                            "end" if open => count - 1,
+                            "down" | "up" => {
+                                this.settings_panel.open_select = Some(id);
+                                at
+                            }
+                            _ => return,
+                        };
+                        cx.stop_propagation();
+                        this.settings_panel.select_cursor = next.min(count - 1);
+                        this.settings_panel.select_scroll.scroll_to_item(next.min(count - 1));
+                        cx.notify();
+                    }))
+            })
+            .map(|el| {
+                if row {
+                    if open {
+                        el.border_color(theme::line_strong()).bg(alpha(theme::overlay_rgb(), 0.05))
+                    } else {
+                        el.border_color(transparent_black())
+                    }
+                } else if open {
                     el.border_color(theme::line_strong()).bg(alpha(theme::overlay_rgb(), 0.08))
                 } else {
                     el.border_color(theme::line()).bg(alpha(theme::overlay_rgb(), 0.05))
                 }
             })
-            .hover(|s| s.border_color(theme::line_strong()).bg(alpha(theme::overlay_rgb(), 0.08)))
-            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                this.settings_panel.open_select =
-                    if this.settings_panel.open_select == Some(id) { None } else { Some(id) };
+            .hover(move |s| {
+                if row {
+                    s.bg(alpha(theme::overlay_rgb(), 0.05))
+                } else {
+                    s.border_color(theme::line_strong()).bg(alpha(theme::overlay_rgb(), 0.08))
+                }
+            })
+            .on_click(cx.listener(move |this, click: &ClickEvent, window, cx| {
+                let was_open = this.settings_panel.open_select == Some(id);
+                this.settings_panel.open_select = if was_open { None } else { Some(id) };
+                this.settings_panel.select_cursor = at;
+                // Enter in the open list picks the option the arrows are on.
+                if let Some(picked) = under_cursor.as_ref().filter(|_| was_open && click.is_keyboard()) {
+                    on_pick(this, picked, window, cx);
+                }
                 cx.notify();
             }))
+            .relative()
+            .child(
+                canvas(move |bounds, window, _| seen.set((bounds, window.viewport_size().height)), |_, _, _, _| {})
+                    .absolute()
+                    .inset(px(-1.)),
+            )
             .child(div().flex_1().min_w_0().truncate().child(label))
             .child(svg().path(ui_icon("actions", "chevron-down")).size(px(12.)).flex_none().text_color(theme::muted()));
 
         let menu = open.then(|| {
             let current = value.to_string();
+            let (trigger, window_height) = place.get();
+            let natural = options.iter().map(|o| if o.description.is_some() { 60. } else { 26. }).sum::<f32>() + 10.;
+            let (above, max_height) =
+                popup_side(f32::from(trigger.top()), f32::from(trigger.bottom()), f32::from(window_height), natural);
+            // `appSelects.js`: these two are left-aligned inside their cards.
+            let start = matches!(id, "hub-profile-select" | "antigravity-quota-source");
+            let anchor = match (above, start) {
+                (true, true) => Anchor::BottomLeft,
+                (true, false) => Anchor::BottomRight,
+                (false, true) => Anchor::TopLeft,
+                (false, false) => Anchor::TopRight,
+            };
+            let x = if start { trigger.left() } else { trigger.right() };
+            let y = if above { trigger.top() - px(4.) } else { trigger.bottom() + px(4.) };
             deferred(
-                anchored().snap_to_window_with_margin(px(8.)).child(
+                anchored().anchor(anchor).position(point(x, y)).snap_to_window_with_margin(px(8.)).child(
                     div()
                         .id(SharedString::from(format!("{id}-menu")))
                         .occlude()
-                        .mt(px(32.))
                         .p(px(4.))
                         .when(has_descriptions, |el| el.w(px(220.)))
-                        .when(!has_descriptions, |el| el.min_w(px(120.)))
-                        .max_h(px(320.))
+                        .when(!has_descriptions, |el| el.min_w(trigger.size.width))
+                        .max_h(px(max_height))
                         .overflow_y_scroll()
+                        .when(row, |el| el.track_scroll(&self.settings_panel.select_scroll))
                         .flex()
                         .flex_col()
                         .border_1()
@@ -298,7 +418,7 @@ impl TokenMonitor {
                                 }),
                             )
                         })
-                        .children(options.into_iter().map(|option| {
+                        .children(options.into_iter().enumerate().map(|(i, option)| {
                             let selected = option.value.as_ref() == current;
                             let picked = option.value.clone();
                             div()
@@ -318,7 +438,8 @@ impl TokenMonitor {
                                     if selected {
                                         el.bg(alpha(theme::accent_rgb(), 0.12)).text_color(theme::accent())
                                     } else {
-                                        el.hover(|s| s.bg(alpha(theme::overlay_rgb(), 0.07)))
+                                        el.when(row && i == cursor, |el| el.bg(alpha(theme::overlay_rgb(), 0.07)))
+                                            .hover(|s| s.bg(alpha(theme::overlay_rgb(), 0.07)))
                                     }
                                 })
                                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
@@ -349,5 +470,18 @@ impl TokenMonitor {
             .max_w(relative(0.58))
             .child(trigger)
             .children(menu)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::popup_side;
+
+    #[test]
+    fn a_popup_opens_where_it_fits() {
+        assert_eq!(popup_side(100., 128., 900., 600.), (false, 320.));
+        assert_eq!(popup_side(546., 574., 900., 600.), (true, 320.));
+        assert_eq!(popup_side(546., 574., 900., 62.), (false, 314.));
+        assert_eq!(popup_side(100., 128., 300., 600.), (false, 160.));
     }
 }

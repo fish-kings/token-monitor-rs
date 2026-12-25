@@ -10,6 +10,7 @@ pub mod native_sessions;
 pub mod scanner;
 pub mod shortcuts;
 pub mod single_instance;
+pub mod traffic_lights;
 pub mod tray;
 pub mod tray_compose;
 pub mod tray_image;
@@ -49,8 +50,11 @@ pub struct NativeState {
     /// `recentPopoverBlur`: when the popover hid on blur.
     hidden_by_blur_at: Option<Instant>,
     pub(crate) persist_bounds: Option<Task<()>>,
-    /// The pointer is over `.utility-actions`.
+    /// `.footer-update-actions.is-disclosed`: the pointer entered
+    /// `.utility-actions` and has not left the group since.
     utility_hovered: bool,
+    /// Whether the secondary footer action is (being) revealed, and since when.
+    utility_reveal: (bool, Option<Instant>),
     /// The settings the window was last configured from.
     applied: Option<crate::settings::window::WindowSettings>,
     /// The renderer's display live-rate trackers
@@ -359,11 +363,26 @@ impl TokenMonitor {
         self.apply_activation_policy(false, cx);
     }
 
-    /// The titlebar close button (`mainWindowCloseAction`).
+    /// The titlebar close button (`mainWindowCloseAction`): the drawn "×".
+    /// On macOS the native red button asks [`Self::native_close_requested`].
+    #[cfg(not(target_os = "macos"))]
     pub(crate) fn close_main_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match window_behavior::close_action(&self.settings.window) {
             CloseAction::HidePopover | CloseAction::HideWindow => self.hide_main_window(window, cx),
             CloseAction::CloseWindow => window.remove_window(),
+        }
+    }
+
+    /// `windowShouldClose:`: hide as [`Self::close_main_window`] does and keep
+    /// the window, or let AppKit close it.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn native_close_requested(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        match window_behavior::close_action(&self.settings.window) {
+            CloseAction::HidePopover | CloseAction::HideWindow => {
+                self.hide_main_window(window, cx);
+                false
+            }
+            CloseAction::CloseWindow => true,
         }
     }
 

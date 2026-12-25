@@ -150,6 +150,11 @@ pub fn configured_accounts(settings: &Map<String, Value>) -> Vec<Value> {
             out.push(row);
         }
     }
+    let email = settings.get(crate::settings::limits::ANTIGRAVITY_LOCAL_ACCOUNT).map(email_of).unwrap_or_default();
+    let remembered = json!({"provider": "antigravity", "accountEmail": email});
+    if !email.is_empty() && !out.iter().any(|row| same_account(row, &remembered)) {
+        out.push(remembered);
+    }
     out.retain(|row| !s(row, "accountKey").is_empty() || !s(row, "accountEmail").is_empty());
     for row in &mut out {
         row["status"] = json!("notConfigured");
@@ -208,6 +213,19 @@ mod tests {
 
     fn row(key: &str, email: &str) -> Value {
         json!({"provider": "codex", "accountKey": key, "accountEmail": email})
+    }
+
+    #[test]
+    fn the_last_local_antigravity_sign_in_stays_bindable() {
+        let settings = json!({"antigravityLocalAccount": {"accountEmail": "me@example.com"}});
+        let rows = configured_accounts(settings.as_object().unwrap());
+        assert_eq!(rows.len(), 1);
+        assert_eq!((provider_of(&rows[0]), email_of(&rows[0])), ("antigravity".into(), "me@example.com".into()));
+        assert_eq!(rows[0]["status"], "notConfigured");
+        // A managed account with that address already names it.
+        let settings = json!({"antigravityLocalAccount": {"accountEmail": "me@example.com"},
+            "antigravityManagedAccounts": [{"accountKey": "k", "accountEmail": "Me@example.com"}]});
+        assert_eq!(configured_accounts(settings.as_object().unwrap()).len(), 1);
     }
 
     #[test]

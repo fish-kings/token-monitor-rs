@@ -17,7 +17,7 @@
 //! Not ported: the managed Google OAuth accounts (`oauth.js`: browser login,
 //! remote quota) — logging in is an account-form flow (M11); with no managed
 //! accounts the `oauth` source yields no rows. `onAntigravityLocalAccountObserved`
-//! (records the RPC email into settings for that form) waits for it too.
+//! is the app's (`views/limits.rs`), off the accepted snapshot.
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;

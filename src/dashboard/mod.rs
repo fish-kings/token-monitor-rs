@@ -632,7 +632,9 @@ impl TokenMonitor {
             .child(
                 ui::icon_button("dash-settings-trigger")
                     .map(|el| crate::ui::popover_trigger(el, "dash-settings"))
-                    .child(svg().path(ui_icon("actions", "settings")).size(px(13.)).text_color(theme::text()))
+                    // Sliders, not upstream's gear: the footer's gear opens the
+                    // app's Settings (user decision).
+                    .child(svg().path(ui_icon("settings", "general")).size(px(13.)).text_color(theme::text()))
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.dashboard.settings_open = !this.dashboard.settings_open;
                         this.dashboard.quota_order_open = false;

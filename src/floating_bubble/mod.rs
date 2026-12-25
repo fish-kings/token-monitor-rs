@@ -354,6 +354,8 @@ impl FloatingBubble {
         self.save(cx);
         eprintln!("[floating-bubble] collapse {:?} at {:?}", plan.side, plan.collapsed);
         COLLAPSED.store(true, Ordering::Relaxed);
+        // The pill is not minimizable, maximizable or fullscreenable.
+        crate::native::traffic_lights::set_shown(window, false);
         // `applyCollapsedFloatingBubbleLimits(collapsedBounds)` +
         // `mainWindow.setBounds(collapsedBounds)`, outside GPUI's borrow.
         if let Some(native) = self.main_native.clone() {
@@ -432,7 +434,17 @@ impl FloatingBubble {
             let profile = crate::native::window_behavior::profile(&self.behavior);
             let bounds = target.unwrap_or_else(|| native.frame());
             let layer = self.expanded_layer;
-            native::on_main_later(Box::new(move || native.restore_widget(bounds, WINDOW_LIMITS, profile, layer)));
+            let (main, async_cx) = (self.main, cx.to_async());
+            native::on_main_later(Box::new(move || {
+                native.restore_widget(bounds, WINDOW_LIMITS, profile, layer);
+                // The window buttons return with the widget's size.
+                let mut async_cx = async_cx;
+                let _ = main.update(&mut async_cx, |_, window, _| {
+                    if !is_collapsed() {
+                        crate::native::traffic_lights::set_shown(window, true);
+                    }
+                });
+            }));
         }
         if focus {
             crate::native::window_behavior::show(window);

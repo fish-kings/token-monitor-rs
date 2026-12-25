@@ -298,6 +298,7 @@ impl Settings {
         let dashboard_bounds = crate::dashboard::settings::DashboardSettings::from_json(&overlay).window_bounds;
         let bubble_bounds = crate::floating_bubble::settings::bounds_from(&overlay);
         let app_update = crate::updater::settings::AppUpdateSettings::from_overlay(&overlay);
+        let antigravity = overlay.get(limits::ANTIGRAVITY_LOCAL_ACCOUNT).filter(|v| v.is_object()).cloned();
         for (key, value) in overlay {
             merged.insert(key, value);
         }
@@ -308,6 +309,10 @@ impl Settings {
         settings.dashboard.window_bounds = dashboard_bounds;
         settings.floating_bubble.bounds = bubble_bounds;
         settings.app_update = app_update;
+        // What this app saw signed in itself, not what upstream's did.
+        if let Some(account) = antigravity {
+            settings.limits_provider_settings.insert(limits::ANTIGRAVITY_LOCAL_ACCOUNT.into(), account);
+        }
         settings.source = upstream.map(|_| upstream_path);
         settings.rs_path = Some(dir.join(RS_FILE));
         // `seedSplitClients`: every launch is evaluated; the marker records

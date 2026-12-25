@@ -15,11 +15,13 @@ use crate::i18n::{t, t_with};
 pub(crate) struct Account {
     pub row: LimitProvider,
     pub display_name: String,
+    /// The user cleared the name this account would get (`displayNameCleared`).
+    pub name_cleared: bool,
 }
 
 impl Account {
     pub(crate) fn new(row: LimitProvider) -> Self {
-        Account { row, display_name: String::new() }
+        Account { row, display_name: String::new(), name_cleared: false }
     }
 }
 

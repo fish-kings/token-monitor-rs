@@ -16,6 +16,7 @@ use tm_core::{PeriodKind, UsageSummary, demo, format, ranges};
 
 use crate::assets::ui_icon;
 use crate::i18n::t;
+use crate::native::traffic_lights;
 use crate::settings::Settings;
 use crate::settings_panel::{FullScan, SettingsPanelState};
 use crate::theme::{self, alpha, ts};
@@ -29,6 +30,8 @@ use crate::views::sessions::SessionsState;
 use crate::views::tools::ToolsState;
 use crate::views::trends::TrendsState;
 
+/// `.titlebar { gap: 12px }`
+const TITLE_GAP: f32 = 12.;
 /// `VIEW_SWITCHER_LONG_PRESS_MS` / `VIEW_SWITCHER_HOVER_CLOSE_MS`.
 const VIEW_SWITCHER_LONG_PRESS_MS: u64 = 420;
 const VIEW_SWITCHER_HOVER_CLOSE_MS: u64 = 160;
@@ -59,6 +62,9 @@ pub struct TokenMonitor {
     pub(crate) view_menu_open: bool,
     pub(crate) settings_open: bool,
     pub(crate) window_actions_visible: bool,
+    /// The pointer left the window buttons: they go after a moment.
+    window_actions_hide: Option<Task<()>>,
+    title_controls_hovered: bool,
     // Per-view state, owned by the modules under `views/`.
     pub(crate) tools: ToolsState,
     pub(crate) models: ModelsState,
@@ -202,6 +208,8 @@ impl TokenMonitor {
             view_menu_open: false,
             settings_open: false,
             window_actions_visible: false,
+            window_actions_hide: None,
+            title_controls_hovered: false,
             tools: ToolsState::default(),
             models: ModelsState::default(),
             sessions: SessionsState::default(),
@@ -716,6 +724,25 @@ impl TokenMonitor {
         cx.notify();
     }
 
+    /// The Dashboard's Trends and Subscriptions tabs have a range or scope of
+    /// their own, so the period tabs go while they show. Upstream switches its
+    /// `#periodSelect` off (`is-off`, `inert`) on Subscriptions only
+    /// (dashboard.js:4719); Trends too is a user decision.
+    fn dashboard_hides_periods(&self) -> bool {
+        self.dashboard.open && self.dashboard.tab != crate::dashboard::Tab::Activity
+    }
+
+    /// Hidden period tabs hold neither an open menu nor the focus.
+    fn release_hidden_periods(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings_open || !self.dashboard_hides_periods() {
+            return;
+        }
+        self.period_menu_open = false;
+        if self.period_tab_focus.iter().chain(&self.period_item_focus).any(|f| f.is_focused(window)) {
+            window.blur(cx);
+        }
+    }
+
     /// Tab in the range menu closes it and goes on from the MONTH tab.
     pub(crate) fn period_menu_tab(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.period_menu_open {
@@ -771,12 +798,13 @@ impl TokenMonitor {
 
     /// `updateTitleFit`: whether "Token Monitor" would truncate beside the
     /// period tabs, so the title collapses to Σ (`title-collapsed`).
-    fn title_collapsed(window: &Window, controls_width: f32) -> bool {
+    /// `inset` is the room the macOS window buttons take on its left.
+    fn title_collapsed(window: &Window, controls_width: f32, inset: f32) -> bool {
         const TITLE: &str = "Token Monitor";
         let text = text_width(window, TITLE, font(theme::ui_font()).bold(), Self::title_font_size(window));
         // The title's share of `.titlebar`: the shell's 14px padding on each
         // side, the 12px gap and the 148px `.title-controls`.
-        let container = window.viewport_size().width - px(14. * 2. + 12. + controls_width);
+        let container = window.viewport_size().width - px(14. * 2. + inset + TITLE_GAP + controls_width);
         // `dotSpace` (live dot + margin) and the 4px buffer before clipping.
         let dot_space = px(4. + 5.);
         text + px(4.) > container - dot_space
@@ -787,8 +815,26 @@ impl TokenMonitor {
         let live = matches!(self.data, DataState::Live) && self.error.is_none();
         let appearance = &self.settings.appearance;
         // `title-icon-only` (the setting) or `title-collapsed` (no room).
-        let icon_only = appearance.title_icon_only || Self::title_collapsed(window, self.title_controls_width(window));
+        let inset = traffic_lights::title_inset(window);
+        let controls_width = self.title_controls_width(window, inset);
+        let icon_only = appearance.title_icon_only || Self::title_collapsed(window, controls_width, inset);
         let size = Self::title_font_size(window);
+        // What the rate reveal can use beside `Σ ●` and its 6px margin.
+        let mark = f32::from(text_width(window, "Σ", font(theme::ui_font()).bold(), size));
+        let dot = if appearance.show_live_dot { 9. } else { 0. };
+        let reveal_room =
+            f32::from(window.viewport_size().width) - 28. - inset - TITLE_GAP - controls_width - mark - dot - 6.;
+        // The pin button gets its own room: the period tabs move left into
+        // what the title leaves free and narrow by the rest.
+        let pin_room =
+            if cfg!(target_os = "macos") && self.window_actions_visible && !self.settings_open { 34. + 6. } else { 0. };
+        let spare = if icon_only {
+            reveal_room + 6.
+        } else {
+            let text = f32::from(text_width(window, "Token Monitor", font(theme::ui_font()).bold(), size));
+            reveal_room + 6. + mark - text - 4.
+        };
+        let controls_width = controls_width + spare.clamp(0., pin_room);
         let title = div()
             .flex()
             .flex_col()
@@ -832,7 +878,7 @@ impl TokenMonitor {
                         ),
                     )
                     // `#tokenRateReveal`
-                    .children(self.render_token_rate_reveal(icon_only, window)),
+                    .children(self.render_token_rate_reveal(icon_only, reveal_room.max(0.), window)),
             )
             .when_some(self.error.clone(), |el, error| {
                 // `.status.error`
@@ -841,40 +887,60 @@ impl TokenMonitor {
 
         // Desktop-pinned windows do not move (`WINDOW_BEHAVIOR_PROFILES`).
         let draggable = crate::native::window_behavior::profile(&self.settings.window.window_behavior).draggable;
+        let enabled = traffic_lights::Enabled::for_settings(&self.settings.window);
+        traffic_lights::sync(
+            window,
+            gpui_kit::component::Theme::global(cx).mode == gpui_kit::component::ThemeMode::Dark,
+            enabled,
+        );
         div()
             .id("titlebar")
             .relative()
             .flex()
             .items_center()
             .justify_between()
-            .gap(px(12.))
+            .gap(px(TITLE_GAP))
             .min_h(px(30.))
+            .pl(px(inset))
             .on_mouse_down(MouseButton::Left, move |event, window, _| {
                 if event.click_count == 2 {
-                    window.titlebar_double_click();
+                    traffic_lights::titlebar_double_click(window, enabled);
                 } else if draggable {
                     window.start_window_move();
                 }
             })
             .child(title.min_w_0().flex_1())
-            .child(self.render_title_controls(window, cx))
+            .child(self.render_title_controls(controls_width, pin_room, window, cx))
     }
 
     /// `--period-width`: `max(148px, count * 44px)` for a custom order,
-    /// capped at `calc(100% - 44px)`.
-    fn title_controls_width(&self, window: &Window) -> f32 {
+    /// capped at `calc(100% - 44px)` of the row beside the window buttons.
+    /// The legacy tabs shrink from 148px like their `flex: 0 1 148px;
+    /// min-width: 100px`, leaving room for `Σ ●`.
+    fn title_controls_width(&self, window: &Window, inset: f32) -> f32 {
         let count = self.custom_period_tabs().len();
-        if count == 0 {
-            return 148.;
-        }
-        let shell = f32::from(window.viewport_size().width) - 28.;
-        (count as f32 * 44.).max(148.).min(shell - 44.)
+        let row = f32::from(window.viewport_size().width) - 28. - inset;
+        let width = if count == 0 {
+            148_f32.min(row - TITLE_GAP - 20.)
+        } else {
+            // Beside the window buttons only `Σ ●` and the gap are reserved.
+            let reserved = if inset > 0. { TITLE_GAP + 20. } else { 44. };
+            (count as f32 * 44.).max(148.).min(row - reserved)
+        };
+        width.max(100.)
     }
 
     /// `.title-controls`: the period tabs (the legacy DAY / MONTH / TOTAL
     /// with the range menu, or the `periodTabOrder` tabs), with the window
-    /// buttons revealed over them from the corner hotspot.
-    fn render_title_controls(&mut self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+    /// buttons revealed from the corner hotspot: over the tabs, or in the
+    /// last `pin_room` pixels when the tabs make way (macOS).
+    fn render_title_controls(
+        &mut self,
+        full: f32,
+        pin_room: f32,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let custom = self.custom_period_tabs();
         let middle = self.middle_period();
         // (selection, label) per tab, and the lit index (`syncPeriodTabs`).
@@ -889,7 +955,7 @@ impl TokenMonitor {
             custom.iter().position(|p| *p == self.period).unwrap_or(0)
         };
         let count = tabs.len().max(1);
-        let width = self.title_controls_width(window);
+        let width = full - pin_room;
         // `.tab-indicator`: slides between tabs (220ms
         // `cubic-bezier(0.32, 1.18, 0.48, 1)`), still under Reduce Motion.
         if index != self.tab_indicator_index {
@@ -900,8 +966,12 @@ impl TokenMonitor {
         let position = self.indicator_position();
         let cell = (width - 6. - (count as f32 - 1.) * 2.) / count as f32;
         let custom_mode = !custom.is_empty();
-        // `.custom-period-tabs > .tab` font: fits five monospace characters.
-        let tab_font = if custom_mode { ts(9.).min(px(cell / 3.1)) } else { ts(9.) };
+        // Many tabs in a very narrow window have no room to give: they go
+        // while the pin button shows, as upstream's do at any width.
+        let squeezed_out = pin_room > 0. && cell < 20.;
+        // `.custom-period-tabs > .tab` font: fits five monospace characters
+        // (the legacy tabs too, once they are narrower than upstream's).
+        let tab_font = if custom_mode || width < 148. { ts(9.).min(px(cell / 3.1)) } else { ts(9.) };
         let tabs_el = div()
             .id("period-tabs")
             .relative()
@@ -991,21 +1061,31 @@ impl TokenMonitor {
                     .child(period.tab_label())
             }));
 
+        // The Dashboard covers the view under it, scope tabs included.
+        let scope_tabs = self.view == View::Subscriptions && !self.dashboard.open;
         div()
+            .id("title-controls")
             .relative()
             .flex_shrink(1.)
             .min_w(px(100.))
-            .w(px(width))
+            .w(px(full))
+            .pr(px(pin_room))
+            // Once revealed, the buttons stay until the pointer leaves the
+            // whole group, so the tabs do not move under it.
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                this.title_controls_hovered = *hovered;
+                this.window_actions_hovered(*hovered, cx);
+            }))
             .h(px(30.))
             .flex()
             .items_center()
             // M8c: the Subscriptions view's MONTH / YEAR / TOTAL scope tabs.
-            .when(!self.settings_open && self.view == View::Subscriptions, |el| {
-                el.child(self.render_subscription_scope_tabs(cx))
+            .when(!self.settings_open && scope_tabs, |el| el.child(self.render_subscription_scope_tabs(width, cx)))
+            .when(!self.settings_open && !scope_tabs && !squeezed_out && !self.dashboard_hides_periods(), |el| {
+                el.child(tabs_el)
             })
-            .when(!self.settings_open && self.view != View::Subscriptions, |el| el.child(tabs_el))
             .when(self.period_menu_open && !self.settings_open && !custom_mode, |el| {
-                el.child(self.render_period_menu(window, cx))
+                el.child(self.render_period_menu(width, pin_room, window, cx))
             })
             .when(self.window_actions_visible || self.settings_open, |el| el.child(self.render_window_actions(cx)))
     }
@@ -1025,15 +1105,21 @@ impl TokenMonitor {
 
     /// `#monthPeriodMenu.period-menu`: 132px wide, 6px under the MONTH tab,
     /// right-aligned with it.
-    fn render_period_menu(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_period_menu(
+        &self,
+        width: f32,
+        pin_room: f32,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let current = self.middle_period();
         let focused = self.period_item_focus.iter().position(|f| f.is_focused(window));
         let ring = window.last_input_was_keyboard();
-        // The MONTH tab's right edge: one tab (of three in the 148px row,
+        // The MONTH tab's right edge: one tab (of three in the row, 148px at most,
         // 3px padding, 2px gaps) plus the gap and padding to its right.
-        let tab_width = (148. - 2. - 3. * 2. - 2. * 2.) / 3.;
+        let tab_width = (width - 2. - 3. * 2. - 2. * 2.) / 3.;
         deferred(
-            div().absolute().top(px(36.)).right(px(3. + tab_width + 2. + 1.)).child(
+            div().absolute().top(px(36.)).right(px(pin_room + 3. + tab_width + 2. + 1.)).child(
                 div()
                     .id("period-menu")
                     .occlude()
@@ -1121,9 +1207,28 @@ impl TokenMonitor {
         )
     }
 
-    /// `.window-actions`: minimize and close. The pin button cycles window
-    /// behaviours, which arrive with M7.
+    /// `.window-actions` goes a moment after the pointer left it and the
+    /// hotspot (upstream's 140ms transition delay), long enough to cross the
+    /// padding between the two.
+    fn window_actions_hovered(&mut self, hovered: bool, cx: &mut Context<Self>) {
+        self.window_actions_hide = (!hovered && self.window_actions_visible).then(|| {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(std::time::Duration::from_millis(300)).await;
+                let _ = this.update(cx, |this, cx| {
+                    if !this.title_controls_hovered {
+                        this.window_actions_visible = false;
+                        cx.notify();
+                    }
+                });
+            })
+        });
+    }
+
+    /// `.window-actions`: the pin button, then minimize and close. macOS has
+    /// the native buttons at the left instead of the last two (user decision,
+    /// `native::traffic_lights`).
     fn render_window_actions(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(not(target_os = "macos"))]
         let button = |id: &'static str, glyph: &'static str| {
             div()
                 .id(id)
@@ -1142,7 +1247,7 @@ impl TokenMonitor {
                 .hover(|s| s.border_color(theme::line_strong()).bg(alpha(theme::overlay_rgb(), 0.072)))
                 .child(glyph)
         };
-        div()
+        let actions = div()
             .id("window-actions")
             .absolute()
             .top_0()
@@ -1152,16 +1257,13 @@ impl TokenMonitor {
             .items_center()
             .justify_end()
             .gap(px(6.))
-            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                this.window_actions_visible = *hovered;
-                cx.notify();
-            }))
-            .child(self.render_pin_button(cx))
-            .child(button("min-button", "−").on_click(|_, window, _| window.minimize_window()))
-            .child(
-                button("close-button", "×")
-                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.close_main_window(window, cx))),
-            )
+            .child(self.render_pin_button(cx));
+        #[cfg(not(target_os = "macos"))]
+        let actions = actions.child(button("min-button", "−").on_click(|_, window, _| window.minimize_window())).child(
+            button("close-button", "×")
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.close_main_window(window, cx))),
+        );
+        actions
     }
 
     // ---------------------------------------------------------------- total
@@ -1288,6 +1390,7 @@ impl TokenMonitor {
             || self.native_utility_hovered()
             || self.limits.probing > 0;
         let live_rate = self.render_live_token_rate(obscured, cx);
+        let beside = view_footer.is_some() || update_pill.is_some();
         div()
             .relative()
             .flex()
@@ -1298,14 +1401,22 @@ impl TokenMonitor {
             .child(self.render_view_switcher(cx))
             .children(view_footer)
             .child(
-                // `.footer-update-actions`
+                // `.footer-update-actions`: once disclosed, the secondary
+                // action stays until the pointer leaves the whole group.
                 div()
+                    .id("footer-update-actions")
+                    .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                        if !*hovered && this.native_utility_hovered() {
+                            this.set_native_utility_hovered(false);
+                            cx.notify();
+                        }
+                    }))
                     .flex()
                     .flex_none()
                     .items_center()
                     .gap(px(6.))
                     .children(update_pill)
-                    .child(self.render_utility_actions(cx)),
+                    .child(self.render_utility_actions(beside, cx)),
             )
             .children(live_rate)
     }
@@ -1591,7 +1702,7 @@ impl TokenMonitor {
 }
 
 /// The rendered width of one line of `text`.
-fn text_width(window: &Window, text: &str, font: Font, size: Pixels) -> Pixels {
+pub(crate) fn text_width(window: &Window, text: &str, font: Font, size: Pixels) -> Pixels {
     let run = TextRun {
         len: text.len(),
         font,
@@ -1635,6 +1746,7 @@ impl Render for TokenMonitor {
         let subscription_sheet = self.render_subscription_sheet(window, cx);
         let back_row = (!self.settings_open && !dashboard && self.view != View::Home && self.home_return_visible)
             .then(|| self.render_back_row(cx).into_any_element());
+        self.release_hidden_periods(window, cx);
         let titlebar = self.render_titlebar(window, cx).into_any_element();
         let footer = self.render_footer(cx).into_any_element();
         crate::shell::end_rows_frame(window);
@@ -1678,6 +1790,7 @@ impl Render for TokenMonitor {
                             this.window_actions_visible = true;
                             cx.notify();
                         }
+                        this.window_actions_hovered(*hovered, cx);
                     },
                 )),
             )

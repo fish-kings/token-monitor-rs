@@ -230,7 +230,9 @@ impl TokenMonitor {
         };
         div()
             .flex()
-            .flex_none()
+            // It yields to the revealed footer action (`flex-shrink: 1`).
+            .when(!self.native_utility_hovered(), |el| el.flex_none())
+            .min_w_0()
             .w(px(104.))
             .h(px(30.))
             .overflow_hidden()

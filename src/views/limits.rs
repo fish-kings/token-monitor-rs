@@ -20,9 +20,8 @@ use tm_limits::service::{LimitsUpdate, SNAPSHOT_FILE};
 use tm_limits::{LimitsService, Registry, ServiceOptions};
 
 use crate::app::TokenMonitor;
-use crate::assets::ui_icon;
 use crate::i18n::{t, t_with};
-use crate::theme::{self, alpha};
+use crate::theme;
 use crate::ui::{empty_message, vendor_fill};
 use crate::views::View;
 
@@ -489,6 +488,21 @@ impl TokenMonitor {
         }
     }
 
+    /// `persistAntigravityLocalAccount`: the address of the last accepted
+    /// local sign-in, so the subscription editor can bind to it later.
+    fn remember_antigravity_account(&mut self) {
+        use crate::settings::limits::ANTIGRAVITY_LOCAL_ACCOUNT;
+        let Some(email) = accepted_antigravity_email(&self.limits.summary) else { return };
+        let value = serde_json::json!({ "accountEmail": email });
+        let map = &mut self.settings.limits_provider_settings;
+        if map.get(ANTIGRAVITY_LOCAL_ACCOUNT) == Some(&value) {
+            return;
+        }
+        map.insert(ANTIGRAVITY_LOCAL_ACCOUNT.into(), value.clone());
+        self.limits.prefs = self.limits.prefs.with(ANTIGRAVITY_LOCAL_ACCOUNT, Some(value));
+        self.save_settings();
+    }
+
     /// Start the limits runtime on its background thread (not in demo
     /// mode). Snapshots arrive on `self.limits.summary`; probing only runs
     /// while a limits surface is visible (see [`Self::sync_limits_demand`]).
@@ -530,6 +544,7 @@ impl TokenMonitor {
                         match update {
                             LimitsUpdate::Snapshot(summary) => {
                                 this.limits.summary = summary;
+                                this.remember_antigravity_account();
                                 this.limits.received = true;
                                 this.refresh_local_display_limits();
                                 this.publish_local_device(true);
@@ -760,40 +775,6 @@ impl TokenMonitor {
         }
         cx.notify();
     }
-
-    /// Footer control on the Limits view: refresh every provider now.
-    pub(crate) fn limits_footer(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let busy = self.limits.probing > 0;
-        Some(
-            // `.refresh-button`
-            div()
-                .id("limits-refresh-button")
-                .test_support()
-                .w(px(34.))
-                .h(px(30.))
-                .flex()
-                .flex_none()
-                .items_center()
-                .justify_center()
-                .border_1()
-                .rounded(px(7.))
-                .cursor_pointer()
-                .border_color(theme::line())
-                .bg(alpha(theme::overlay_rgb(), theme::control_alpha()))
-                .hover(|s| s.border_color(theme::line_strong()).bg(alpha(theme::overlay_rgb(), 0.072)))
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.refresh_limits();
-                    cx.notify();
-                }))
-                .child(
-                    svg()
-                        .path(ui_icon("actions", if busy { "spinner" } else { "refresh" }))
-                        .size(px(14.))
-                        .text_color(theme::muted()),
-                )
-                .into_any_element(),
-        )
-    }
 }
 
 /// The feathered account divider (fades out at both ends).
@@ -821,6 +802,18 @@ fn feathered_rule() -> AnyElement {
         .into_any_element()
 }
 
+/// The address of an Antigravity reading taken from the local app.
+fn accepted_antigravity_email(summary: &LimitsSummary) -> Option<String> {
+    let accepted = |row: &&LimitProvider| {
+        row.provider == "antigravity"
+            && row.source == "rpc"
+            && !row.account_key.is_empty()
+            && row.status == LimitStatus::Ok
+            && row.account_email.contains('@')
+    };
+    summary.providers.iter().find(accepted).map(|row| row.account_email.clone())
+}
+
 #[cfg(test)]
 mod tests {
     // Not `super::*`: GPUI's glob exports its own `test` attribute.
@@ -829,6 +822,19 @@ mod tests {
         LimitStatus, LimitWindow, boundary_text, duration_text, ordered_limit_providers, parse_iso_ms,
         remaining_percent,
     };
+
+    #[test]
+    fn only_a_reading_of_the_local_app_names_the_antigravity_account() {
+        let email = |source: &str, status: &str, email: &str| {
+            super::accepted_antigravity_email(&tm_core::limits::normalize_limits_summary(&serde_json::json!({
+                "providers": [{ "provider": "antigravity", "status": status, "source": source,
+                    "accountKey": "k", "accountEmail": email }]
+            })))
+        };
+        assert_eq!(email("rpc", "ok", "me@example.com").as_deref(), Some("me@example.com"));
+        assert_eq!(email("oauth", "ok", "me@example.com"), None);
+        assert_eq!(email("rpc", "ok", "someone"), None);
+    }
 
     #[test]
     fn durations_and_boundaries_follow_upstream() {

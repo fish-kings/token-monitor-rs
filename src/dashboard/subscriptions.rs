@@ -164,6 +164,7 @@ fn add_button(id: &'static str, label: SharedString, quiet: bool, icon: &'static
     div()
         .id(id)
         .test_support()
+        .role(Role::Button)
         .flex_none()
         .h(px(28.))
         .px(px(12.))
@@ -323,19 +324,24 @@ impl TokenMonitor {
                 if i == 0 { div().flex_1().min_w_0().ml(px(-16.)).border_l_0().child(k).into_any_element() } else { k }
             })),
         );
-        let overview =
-            ui::glass_card()
-                .flex()
-                .flex_col()
-                .gap(px(18.))
-                .min_w_0()
-                .flex_1()
-                .child(div().flex().items_start().justify_between().gap(px(16.)).child(strip).child(
-                    add_button("dash-subs-add", t("settings.subscriptions.add"), false, "plus").on_click(cx.listener(
-                        |this, _: &ClickEvent, window, cx| this.open_subscription_sheet(None, None, window, cx),
-                    )),
-                ))
-                .child(self.render_dash_subs_chart(&list, &groups, &today, &since, cx));
+        let add = self.subscriptions.frame.opener("dash:add", cx);
+        let overview = ui::glass_card()
+            .flex()
+            .flex_col()
+            .gap(px(18.))
+            .min_w_0()
+            .flex_1()
+            .child(
+                div().flex().items_start().justify_between().gap(px(16.)).child(strip).child(
+                    add_button("dash-subs-add", t("settings.subscriptions.add"), false, "plus")
+                        .track_focus(&add)
+                        .child(crate::ui::focus_outline(&add, 7.))
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.open_subscription_sheet(None, None, window, cx)
+                        })),
+                ),
+            )
+            .child(self.render_dash_subs_chart(&list, &groups, &today, &since, cx));
         let calendar = self.render_dash_subs_calendar(&list, &upcoming, &today, &accounts, &multi, cx);
         let stacked = width < 900.;
         column = column.child(
@@ -377,11 +383,14 @@ impl TokenMonitor {
                         .text_center()
                         .child(t("subscriptions.empty.body")),
                 )
-                .child(add_button("dash-subs-empty-add", t("settings.subscriptions.add"), false, "plus").on_click(
-                    cx.listener(|this, _: &ClickEvent, window, cx| {
-                        this.open_subscription_sheet(None, None, window, cx)
-                    }),
-                ));
+                .child(
+                    add_button("dash-subs-empty-add", t("settings.subscriptions.add"), false, "plus")
+                        .track_focus(&add)
+                        .child(crate::ui::focus_outline(&add, 7.))
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.open_subscription_sheet(None, None, window, cx)
+                        })),
+                );
             column = column.child(
                 div().flex().flex_col().gap(px(12.)).child(catalog_head).child(
                     div()
@@ -969,8 +978,15 @@ impl TokenMonitor {
                                 st::price_minor_text(&e.currency, e.amount_minor)
                             };
                             let id = s.id.clone();
+                            let key = format!("dash:{}@{}", s.id, e.date);
+                            let (focus, place) = self.subscriptions.frame.opener_row(key, cx);
                             div()
                                 .id(SharedString::from(format!("dash-subs-day-{}-{}", s.id, e.date)))
+                                .group(crate::views::subscriptions::ROW)
+                                .role(Role::Button)
+                                .relative()
+                                .track_focus(&focus)
+                                .child(place)
                                 .flex()
                                 .items_center()
                                 .gap(px(9.))

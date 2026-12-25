@@ -121,11 +121,13 @@ pub(crate) fn apply_account_order(
                 owner.map(|o| o.account_key.as_str()).filter(|k| !k.is_empty()).unwrap_or(&row.account_key);
             let key = selection_key(&row.provider, owner, &row, key_source);
             let group = presentation.get(&row.provider);
-            let label = match group.and_then(|g| g.labels.get(&key)) {
+            let chosen = group.and_then(|g| g.labels.get(&key));
+            let label = match chosen {
                 Some(label) => label.clone(),
                 None => owner.map(|o| o.label.clone()).unwrap_or_default(),
             };
             let mut account = Account::new(row);
+            account.name_cleared = chosen.is_some_and(String::is_empty);
             if !label.is_empty() {
                 account.display_name = mask_email_name(&label, mask);
             }
@@ -201,5 +203,9 @@ mod tests {
         assert_eq!(out[0].account_key, "b");
         assert_eq!(out[0].display_name, "m***e@example.com");
         assert_eq!(out[1].display_name, "");
+        assert!(!out[1].name_cleared);
+        presentation.get_mut("codex").unwrap().labels.insert("a".into(), String::new());
+        let out = apply_account_order(vec![row("a"), row("b")], &BTreeMap::new(), "", &presentation, true);
+        assert!(out[1].name_cleared && !out[0].name_cleared);
     }
 }

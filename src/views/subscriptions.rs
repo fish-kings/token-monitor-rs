@@ -53,6 +53,7 @@ pub struct ViewState {
     pub show_ended: bool,
     /// `state.subscriptionSettingsShowEnded`
     pub settings_show_ended: bool,
+    pub scroll: ScrollHandle,
 }
 
 /// `widgetModel.overview`
@@ -309,6 +310,9 @@ pub(crate) fn cycle_ring(
     }
 }
 
+/// `button.subs-row`: hovering a row that opens underlines its name.
+pub(crate) const ROW: &str = "subs-row";
+
 /// `.subs-row-main`
 pub(crate) fn row_text(name: String, sub: String, tags: Vec<Div>, urgent: bool, name_size: f32, bold: bool) -> Div {
     div()
@@ -326,7 +330,14 @@ pub(crate) fn row_text(name: String, sub: String, tags: Vec<Div>, urgent: bool, 
                 .text_size(ts(name_size))
                 .text_color(theme::text())
                 .when(bold, |el| el.font_weight(FontWeight::SEMIBOLD))
-                .child(div().min_w_0().truncate().child(name))
+                .child(
+                    div()
+                        .id("subs-row-name")
+                        .min_w_0()
+                        .truncate()
+                        .child(name)
+                        .group_hover(ROW, |s| s.underline().text_decoration_color(alpha(theme::overlay_rgb(), 0.3))),
+                )
                 .children(tags),
         )
         .when(!sub.is_empty(), |el| {
@@ -392,9 +403,9 @@ impl TokenMonitor {
 
     /// The title bar's MONTH / YEAR / TOTAL tabs on this view
     /// (`syncSubscriptionScopeTabs`).
-    pub(crate) fn render_subscription_scope_tabs(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn render_subscription_scope_tabs(&mut self, width: f32, cx: &mut Context<Self>) -> AnyElement {
         let index = Scope::ALL.iter().position(|s| *s == self.subscriptions.view.scope).unwrap_or(0);
-        let cell = (148. - 6. - 2. * 2.) / 3.;
+        let cell = (width - 6. - 2. * 2.) / 3.;
         div()
             .id("subscription-scope-tabs")
             .relative()
@@ -431,7 +442,7 @@ impl TokenMonitor {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_size(ts(9.))
+                    .text_size(if width < 148. { ts(9.).min(px(cell / 3.1)) } else { ts(9.) })
                     .text_color(if active { theme::accent() } else { theme::muted() })
                     .when(!active, |el| el.hover(|s| s.text_color(theme::text())))
                     .cursor_pointer()
@@ -635,6 +646,10 @@ impl TokenMonitor {
         };
         let id = s.id.clone();
         let _ = today;
+        let opener = interactive.then(|| {
+            let key = format!("{}:{}@{}", self.sheet_surface(), s.id, item.date);
+            self.subscriptions.frame.opener_row(key, cx)
+        });
         div()
             .id(SharedString::from(format!("subs-upcoming-{}-{}", s.id, item.date)))
             .test_support()
@@ -646,10 +661,12 @@ impl TokenMonitor {
             .child(sui::brand_tile(s, TileSize::Sm, icons))
             .child(row_text(title, sub, tags, false, 11., false))
             .child(reading(value, st::days_text(item.days), item.days <= 3, 12., false))
-            .when(interactive, |el| {
-                el.cursor_pointer().on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                    this.open_subscription_sheet(Some(id.clone()), None, window, cx);
-                }))
+            .when_some(opener, |el, (focus, place)| {
+                el.role(Role::Button).group(ROW).relative().track_focus(&focus).child(place).cursor_pointer().on_click(
+                    cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.open_subscription_sheet(Some(id.clone()), None, window, cx);
+                    }),
+                )
             })
             .into_any_element()
     }
@@ -790,9 +807,16 @@ impl TokenMonitor {
         let ring = cycle_ring(s, status, today, balance.as_ref());
         let id = s.id.clone();
         let faded = matches!(status, Status::Ended | Status::Scheduled);
+        let surface = if dash { "dash" } else { "page" };
+        let (focus, place) = self.subscriptions.frame.opener_row(format!("{surface}:{}", s.id), cx);
         div()
             .id(SharedString::from(format!("subs-acc-{}", s.id)))
             .test_support()
+            .group(ROW)
+            .role(Role::Button)
+            .relative()
+            .track_focus(&focus)
+            .child(place)
             .flex()
             .items_center()
             .gap(px(9.))
@@ -976,9 +1000,17 @@ impl TokenMonitor {
         let list = self.subscriptions.list.clone();
         let o = overview(&list, &today, scope, &usage, fx);
         // The scroller holds one column so its sections keep their height.
-        let scroller = div().id("subscriptions-panel").test_support().flex_1().min_h_0().overflow_y_scroll().pr(px(2.));
+        let scroller = div()
+            .id("subscriptions-panel")
+            .test_support()
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .track_scroll(&self.subscriptions.view.scroll)
+            .pr(px(2.));
         let panel = div().flex().flex_col().gap(px(8.)).pb(px(8.));
         let mut panel = panel.children(self.render_orphan_notice(cx));
+        let add = self.subscriptions.frame.opener("page:add", cx);
         if list.is_empty() {
             return panel
                 .child(
@@ -1004,6 +1036,10 @@ impl TokenMonitor {
                             div()
                                 .id("subscriptions-empty-add")
                                 .test_support()
+                                .role(Role::Button)
+                                .relative()
+                                .track_focus(&add)
+                                .child(crate::ui::focus_outline(&add, 7.))
                                 .mt(px(6.))
                                 .flex()
                                 .items_center()
@@ -1102,7 +1138,7 @@ impl TokenMonitor {
         }
         let live: Vec<&ServiceGroup> = o.groups.iter().filter(|g| !g.ended).collect();
         let ended: Vec<&ServiceGroup> = o.groups.iter().filter(|g| g.ended).collect();
-        let add = sui::add_button("subscriptions-add")
+        let add = sui::add_button("subscriptions-add", &add)
             .on_click(
                 cx.listener(|this, _: &ClickEvent, window, cx| this.open_subscription_sheet(None, None, window, cx)),
             )

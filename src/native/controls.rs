@@ -54,9 +54,13 @@ impl TokenMonitor {
 
     /// `#utilityActions`: the primary button in flow, the secondary one
     /// revealed 6px to its left on hover (always while Settings is open).
-    pub(crate) fn render_utility_actions(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// `--footer-disclosure-width` opens with it, so nothing in the footer is
+    /// ever under the translucent button; `beside` is whether something was
+    /// there and needs time to move (`--footer-secondary-reveal-delay`).
+    pub(crate) fn render_utility_actions(&mut self, beside: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let swapped = self.settings.window.settings_in_titlebar;
-        let reveal = self.native_utility_hovered() || self.settings_open;
+        let target = self.native_utility_hovered() || self.settings_open;
+        let (room, shown, slide) = self.native.utility_motion(target, beside);
         let settings = self.render_settings_button(cx);
         let refresh = self.render_refresh_button(cx);
         let (primary, secondary) = if swapped { (refresh, settings) } else { (settings, refresh) };
@@ -66,12 +70,20 @@ impl TokenMonitor {
             .flex()
             .flex_none()
             .items_center()
+            .pl(px((34. + 6.) * room))
+            // Entering reveals; leaving is the whole group's (`render_footer`).
             .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                this.set_native_utility_hovered(*hovered);
-                cx.notify();
+                if *hovered {
+                    this.set_native_utility_hovered(true);
+                    cx.notify();
+                }
             }))
             .child(primary)
-            .when(reveal, |el| el.child(div().absolute().top_0().right(px(34. + 6.)).child(secondary)))
+            .when(shown > 0., |el| {
+                // `opacity 0 → 1`, `translateX(8px) → none`
+                let right = 34. + 6. - 8. * (1. - slide);
+                el.child(div().absolute().top_0().right(px(right)).opacity(shown).child(secondary))
+            })
     }
 
     /// `.refresh-button`
@@ -143,5 +155,61 @@ impl TokenMonitor {
                 theme::text()
             }))
             .into_any_element()
+    }
+}
+
+impl super::NativeState {
+    /// The secondary footer action's reveal: how far its room is open, its
+    /// opacity and its slide, each 0–1 (styles.css 608-660, 8507-8568).
+    fn utility_motion(&mut self, target: bool, beside: bool) -> (f32, f32, f32) {
+        let (was, _) = self.utility_reveal;
+        if was != target {
+            self.utility_reveal = (target, (!theme::reduce_motion()).then(std::time::Instant::now));
+        }
+        let Some(at) = self.utility_reveal.1 else { return reveal_at(target, beside, f32::MAX) };
+        let ms = at.elapsed().as_secs_f32() * 1000.;
+        if ms >= REVEAL_DELAY_MS + REVEAL_SLIDE_MS {
+            self.utility_reveal.1 = None;
+        } else {
+            crate::shell::request_frame();
+        }
+        reveal_at(target, beside, ms)
+    }
+}
+
+const REVEAL_FADE_MS: f32 = 160.;
+const REVEAL_SLIDE_MS: f32 = 180.;
+const REVEAL_DELAY_MS: f32 = 180.;
+
+/// (room, opacity, slide) `ms` after the reveal turned to `target`. The room
+/// opens first when something has to move out of the way.
+fn reveal_at(target: bool, beside: bool, ms: f32) -> (f32, f32, f32) {
+    let slide = |ms: f32| crate::shell::cubic_bezier(0.22, 1., 0.36, 1., (ms / REVEAL_SLIDE_MS).clamp(0., 1.));
+    let fade = |ms: f32| crate::shell::cubic_bezier(0.25, 0.1, 0.25, 1., (ms / REVEAL_FADE_MS).clamp(0., 1.));
+    if !target {
+        return (1. - slide(ms), 1. - fade(ms), 1. - slide(ms));
+    }
+    let later = if beside { ms - REVEAL_DELAY_MS } else { ms };
+    (if beside { slide(ms) } else { 1. }, fade(later), slide(later))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn the_room_opens_before_the_button_shows() {
+        // Nothing beside it: the fade starts at once.
+        assert!(reveal_at(true, false, 80.).1 > 0.);
+        // A neighbour first moves its 40px, then the button fades in.
+        let (room, shown, _) = reveal_at(true, true, 180.);
+        assert!(room > 0.999 && shown < 0.001, "{room} {shown}");
+        assert!(reveal_at(true, true, 170.).1 < 0.001);
+        for beside in [false, true] {
+            let (room, shown, slide) = reveal_at(true, beside, 400.);
+            assert!(room > 0.999 && shown > 0.999 && slide > 0.999);
+            let (room, shown, _) = reveal_at(false, beside, 400.);
+            assert!(room < 0.001 && shown < 0.001);
+        }
     }
 }

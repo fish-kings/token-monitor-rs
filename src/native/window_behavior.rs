@@ -122,6 +122,10 @@ mod imp {
     const MOVE_TO_ACTIVE_SPACE: usize = 1 << 1;
     const TRANSIENT: usize = 1 << 3;
     const FULL_SCREEN_AUXILIARY: usize = 1 << 8;
+    /// The green button zooms instead of entering full screen: upstream's
+    /// frameless window offers no full-screen control, tracks and restores only
+    /// `maximize` (`windowState.js`), and caps the size at `WINDOW_LIMITS`.
+    const FULL_SCREEN_NONE: usize = 1 << 9;
 
     /// `applyMacSpaceBehavior(trayMode)`: the tray popover is on every Space
     /// (full-screen ones too) and hidden in Mission Control; a normal window
@@ -132,11 +136,11 @@ mod imp {
         unsafe {
             let mut behavior: usize = msg_send![&*ns, collectionBehavior];
             if tray_mode {
-                behavior &= !MOVE_TO_ACTIVE_SPACE;
+                behavior &= !(MOVE_TO_ACTIVE_SPACE | FULL_SCREEN_NONE);
                 behavior |= CAN_JOIN_ALL_SPACES | FULL_SCREEN_AUXILIARY | TRANSIENT;
             } else {
                 behavior &= !(CAN_JOIN_ALL_SPACES | FULL_SCREEN_AUXILIARY | TRANSIENT);
-                behavior |= MOVE_TO_ACTIVE_SPACE;
+                behavior |= MOVE_TO_ACTIVE_SPACE | FULL_SCREEN_NONE;
             }
             let _: () = msg_send![&*ns, setCollectionBehavior: behavior];
             let applied: usize = msg_send![&*ns, collectionBehavior];

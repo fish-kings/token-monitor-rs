@@ -10,6 +10,7 @@ pub mod demo;
 pub mod editor;
 pub mod limits_card;
 pub mod settings_section;
+pub(crate) mod sheet;
 pub mod store;
 pub mod text;
 pub mod ui;
@@ -38,6 +39,8 @@ pub struct SubscriptionsState {
     /// Effective USD → code rates (`currency.configureRates`).
     pub rates: BTreeMap<String, f64>,
     pub editor: Option<editor::EditorState>,
+    /// The sheet around it, and the controls that open it.
+    pub(crate) frame: sheet::SheetFrame,
     /// The Subscriptions view's per-viewer state.
     pub view: crate::views::subscriptions::ViewState,
     /// `lastIcloudStatusState`
@@ -63,6 +66,7 @@ impl Default for SubscriptionsState {
             busy: false,
             rates: tm_core::currency::CURRENCIES.iter().map(|c| (c.code.to_string(), c.rate)).collect(),
             editor: None,
+            frame: Default::default(),
             view: Default::default(),
             last_icloud_state: String::new(),
             dash: Default::default(),
@@ -274,26 +278,124 @@ impl TokenMonitor {
         if !s.is_bound() {
             return masked(s.custom_account_name.trim());
         }
-        let field = |key: &str, fallback: &str| {
-            account
-                .and_then(|a| a.get(key))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|v| !v.is_empty())
-                .map_or_else(|| fallback.to_string(), str::to_string)
+        use crate::views::limits::{order, present};
+        let slots = order::slot_lists(&self.limits.prefs);
+        let Some(identity) = subscription_identity(&self.limits.prefs, s, account, &slots) else {
+            return String::new();
         };
-        let name = field("accountName", &s.binding.profile_name);
-        let email = field("accountEmail", &s.binding.account_email);
-        if !email.is_empty() {
-            let visible = if mask { crate::views::limits::present::mask_email_address(&email) } else { email };
-            return visible;
+        // `groupSubscriptionAccountPeers`: the service's other bound accounts,
+        // told apart when two would read the same.
+        let others = |r: &&Subscription| r.id != s.id && r.provider == s.provider && r.is_bound();
+        let mut peers: Vec<present::Account> = Vec::new();
+        let mut index = 0;
+        if self.subscriptions.list.iter().any(|r| others(&r)) {
+            let accounts = self.subscription_accounts();
+            let mut found: Vec<(Option<&Value>, String)> = Vec::new();
+            for r in self.subscriptions.list.iter().filter(|r| r.id == s.id || others(r)) {
+                let matched = model::match_provider_account(r, &accounts);
+                let b = &r.binding;
+                let key = if b.account_key.is_empty() {
+                    format!("\0{}\0{}", b.account_email, b.profile_name)
+                } else {
+                    b.account_key.clone()
+                };
+                let at = found.iter().position(|(seen, seen_key)| match (seen, matched) {
+                    (Some(a), Some(b)) => accounts::same_account(a, b),
+                    _ => *seen_key == key,
+                });
+                if r.id == s.id {
+                    index = at.unwrap_or(found.len());
+                }
+                if at.is_none()
+                    && let Some(identity) = subscription_identity(&self.limits.prefs, r, matched, &slots)
+                {
+                    found.push((matched, key));
+                    peers.push(identity);
+                }
+            }
         }
-        name
+        let peers: Vec<&present::Account> =
+            peers.iter().enumerate().map(|(i, peer)| if i == index { &identity } else { peer }).collect();
+        present::account_title_label(&identity, &peers, mask, index)
     }
 
     /// `subscriptionRecordTitle`
     pub(crate) fn subscription_record_title(&self, s: &Subscription, account: Option<&Value>, today: &str) -> String {
         let plan = model::current_period(s, today).map_or(s.plan_name.clone(), |p| p.plan_name.clone());
         text::record_row_title(s, &self.subscription_account_label(s, account), &plan)
+    }
+}
+
+/// `subscriptionAccountIdentity`: the account a record is paid from, by
+/// the name the user gave it in Limits; a name cleared there does not
+/// come back from the binding.
+fn subscription_identity(
+    prefs: &crate::views::limits::prefs::LimitViewPrefs,
+    s: &Subscription,
+    account: Option<&Value>,
+    slots: &BTreeMap<String, Vec<crate::views::limits::order::SlotRef>>,
+) -> Option<crate::views::limits::present::Account> {
+    use crate::views::limits::order::apply_account_order;
+    let named = |row: &Value| {
+        let row = tm_core::limits::model::normalize_limit_provider(row)?;
+        apply_account_order(vec![row], slots, "", &prefs.account_presentation, prefs.mask_emails).into_iter().next()
+    };
+    let b = &s.binding;
+    let saved = serde_json::json!({"provider": s.provider, "status": "notConfigured", "windows": [],
+        "accountKey": b.account_key, "accountEmail": b.account_email, "accountName": b.profile_name});
+    let Some(account) = account else {
+        let mut identity = named(&saved)?;
+        if identity.name_cleared {
+            identity.row.account_name.clear();
+        }
+        return Some(identity);
+    };
+    let mut identity = named(account)?;
+    let rotated = identity.display_name.is_empty()
+        && !b.account_key.is_empty()
+        && b.account_key != identity.account_key
+        && named(&saved).is_some_and(|old| old.name_cleared);
+    if identity.account_name.is_empty() && !identity.name_cleared && !rotated {
+        identity.row.account_name = b.profile_name.clone();
+    }
+    if identity.account_email.is_empty() {
+        identity.row.account_email = b.account_email.clone();
+    }
+    Some(identity)
+}
+
+#[cfg(test)]
+mod tests {
+    // Not `super::*`: GPUI's glob exports its own `test` attribute.
+    use super::{BTreeMap, model, subscription_identity};
+    use crate::views::limits::prefs::LimitViewPrefs;
+    use serde_json::{Value, json};
+
+    /// The name shown for a record saved as "Old name" on key `old`, whose
+    /// account now goes by `live` (or is gone), with these names in Limits.
+    fn name(labels: Value, live: Option<Value>) -> (String, String) {
+        let settings = json!({"limitAccountPresentation": {"codex": {"labels": labels}}});
+        let prefs = LimitViewPrefs::from_json(settings.as_object().unwrap());
+        let records = json!([{"id": "a", "provider": "codex", "planName": "Pro", "amountMinor": 100, "currency": "USD",
+            "startDate": "2026-01-01", "autoRenew": true,
+            "binding": {"accountKey": "old", "accountEmail": "me@example.com", "profileName": "Old name"}}]);
+        let list = model::parse_subscriptions(Some(&records), model::Fx::Codes);
+        let identity = subscription_identity(&prefs, &list[0], live.as_ref(), &BTreeMap::default()).unwrap();
+        assert_eq!(identity.account_email, "me@example.com");
+        (identity.display_name.clone(), identity.account_name.clone())
+    }
+
+    #[test]
+    fn a_name_cleared_in_limits_does_not_come_back_from_the_binding() {
+        let row = |key: &str| Some(json!({"provider": "codex", "accountKey": key, "status": "ok"}));
+        let kept = (String::new(), "Old name".to_string());
+        let gone = (String::new(), String::new());
+        assert_eq!(name(json!({}), row("old")), kept);
+        assert_eq!(name(json!({}), None), kept);
+        assert_eq!(name(json!({"old": ""}), row("old")), gone);
+        assert_eq!(name(json!({"old": ""}), None), gone);
+        // The key rotated: cleared under the one it had.
+        assert_eq!(name(json!({"old": ""}), row("new")), gone);
+        assert_eq!(name(json!({"old": "", "new": "Work"}), row("new")).0, "Work");
     }
 }

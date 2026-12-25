@@ -157,7 +157,6 @@ impl TokenMonitor {
             View::Tools => self.tools_footer(cx),
             View::Sessions => self.sessions_footer(cx),
             View::Projects => self.projects_footer(cx),
-            View::Limits => self.limits_footer(cx),
             _ => None,
         }
     }

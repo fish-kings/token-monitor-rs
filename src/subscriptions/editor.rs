@@ -12,20 +12,15 @@
 //! in the app's own wording. It opens our calendar, GPUI having no native date
 //! picker (upstream anchors `input[type=date].showPicker()`).
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::Duration;
 
-use gpui_kit::base::FocusTrapElement as _;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
-#[cfg(feature = "driver")]
-type Tappable = gpui_kit::base::test_support::Observed<Stateful<Div>>;
-#[cfg(not(feature = "driver"))]
-type Tappable = Stateful<Div>;
 use serde_json::{Value, json};
 use tm_core::subscription::{self as model, Fx, Period, Subscription, TopUp};
 
@@ -33,6 +28,10 @@ use crate::app::TokenMonitor;
 use crate::i18n::{t, t_with};
 use crate::settings_panel::controls::SelectOption;
 use crate::subscriptions::accounts;
+use crate::subscriptions::sheet::{
+    self, ButtonLook, NumberSpec, Reveals, SheetParts, control_focus, divided, either, field_text, section_label,
+    sheet_box, sheet_button, sheet_control, sheet_group, sheet_link, sheet_row,
+};
 use crate::subscriptions::text as st;
 use crate::subscriptions::ui::{self as sui, TileSize};
 use crate::theme::{self, alpha, ts};
@@ -111,6 +110,11 @@ pub struct EditorState {
     pub custom_color: String,
     pub custom_icon: String,
     pub custom_icon_monochrome: bool,
+    /// The icon file being read (`importRevision`), and whether the last one
+    /// was no icon.
+    importing: Option<usize>,
+    imports: usize,
+    icon_invalid: bool,
     pub currency: String,
     pub credit_currency: String,
     pub interval: &'static str,
@@ -124,9 +128,12 @@ pub struct EditorState {
     pub schedule_before: HashMap<String, Period>,
     pub inputs: Inputs,
     pub error: Option<String>,
+    /// The error last shown: it goes with its text.
+    error_text: String,
+    /// The blocks easing open or shut in this step.
+    reveals: Reveals,
     /// What a second press would delete: a ledger entry, or `delete`.
     pub armed: HashMap<String, Task<()>>,
-    pub focus: RefCell<HashMap<String, FocusHandle>>,
     /// The sheet itself; Tab stays within it.
     pub sheet_focus: FocusHandle,
     pub scroll: ScrollHandle,
@@ -472,13 +479,8 @@ impl EditorState {
     fn go(&mut self, step: Step, direction: f32) {
         self.step = step;
         self.error = None;
+        self.reveals.settle();
         self.enter = Some((self.enter.map_or(0, |(n, _)| n) + 1, direction));
-    }
-
-    /// The focus of the control `key`: one Tab stop each.
-    fn focus(&self, key: &str, cx: &mut App) -> FocusHandle {
-        let mut focus = self.focus.borrow_mut();
-        focus.entry(key.to_string()).or_insert_with(|| cx.focus_handle().tab_stop(true).tab_index(0)).clone()
     }
 
     /// `serviceChoices`: the accounts of the sheet's service.
@@ -515,12 +517,20 @@ impl TokenMonitor {
         let prefs = &self.limits.prefs;
         let slots = order::slot_lists(prefs);
         let row_of = |p: &Value| tm_core::limits::model::normalize_limit_provider(p);
+        // An account by the name the user gave it in Limits, or cleared there.
+        let named = |p: &Value| {
+            let rows = vec![row_of(p)?];
+            order::apply_account_order(rows, &slots, "", &prefs.account_presentation, prefs.mask_emails)
+                .into_iter()
+                .next()
+        };
         let observed: Vec<Value> = self
             .subscription_accounts()
             .into_iter()
             .filter(|p| !row_of(p).is_some_and(|r| present::is_workbuddy_placeholder(&r)))
             .collect();
         let live = observed.len();
+        let mut saved_only = std::collections::HashSet::new();
         let mut known = accounts::with_configured_accounts(observed, accounts::configured_accounts(&prefs.raw));
         for s in &self.subscriptions.list {
             if !s.is_bound() || has_unspecified_account(s) {
@@ -536,8 +546,22 @@ impl TokenMonitor {
                 "accountName": s.binding.profile_name});
             let existing = healed.or_else(|| known.iter().position(|k| accounts::names_binding(k, &row)));
             match existing {
-                Some(i) => accounts::borrow_identity(&mut known[i], &s.binding.profile_name, &s.binding.account_email),
-                None => known.push(row),
+                Some(i) => {
+                    // A name the user cleared does not come back from the
+                    // binding, under the key it has now or the one it had.
+                    let cleared = named(&known[i]).is_some_and(|account| {
+                        let rotated = !s.binding.account_key.is_empty()
+                            && s.binding.account_key != account.account_key
+                            && account.display_name.is_empty();
+                        account.name_cleared || (rotated && named(&row).is_some_and(|old| old.name_cleared))
+                    });
+                    let name = if cleared { "" } else { s.binding.profile_name.as_str() };
+                    accounts::borrow_identity(&mut known[i], name, &s.binding.account_email);
+                }
+                None => {
+                    saved_only.insert(known.len());
+                    known.push(row);
+                }
             }
         }
         // A saved binding that names nothing still means the service's account.
@@ -558,15 +582,12 @@ impl TokenMonitor {
                         && (p.get("status").and_then(Value::as_str) == Some("ok") || anonymous(provider)))
             })
             .filter_map(|(i, p)| {
-                // The names the user gave accounts in Limits.
-                let named = order::apply_account_order(
-                    vec![row_of(&p)?],
-                    &slots,
-                    "",
-                    &prefs.account_presentation,
-                    prefs.mask_emails,
-                );
-                Some((p, i < live, named.into_iter().next()?))
+                let mut account = named(&p)?;
+                if account.name_cleared && saved_only.contains(&i) {
+                    // Only shown so: the binding keeps the name.
+                    account.row.account_name.clear();
+                }
+                Some((p, i < live, account))
             })
             .collect();
         let mut choices: Vec<Choice> = rows
@@ -639,19 +660,24 @@ impl TokenMonitor {
         let new_input = |placeholder: String, window: &mut Window, cx: &mut Context<Self>| {
             cx.new(|cx| InputState::new(window, cx).placeholder(placeholder))
         };
+        let new_number = |placeholder: String, window: &mut Window, cx: &mut Context<Self>| {
+            cx.new(|cx| {
+                InputState::new(window, cx).placeholder(placeholder).validate(|text, _| sheet::numeric_text(text))
+            })
+        };
         let inputs = Inputs {
             search: new_input(t("subscriptions.settings.searchServices").to_string(), window, cx),
             custom_name: new_input(t("settings.subscriptions.customNamePlaceholder").to_string(), window, cx),
             account_name: new_input(t("settings.subscriptions.customAccountNamePlaceholder").to_string(), window, cx),
             plan: new_input(t("settings.subscriptions.planNamePlaceholder").to_string(), window, cx),
-            amount: new_input("0.00".into(), window, cx),
-            every: new_input("1".into(), window, cx),
+            amount: new_number("0.00".into(), window, cx),
+            every: new_number("1".into(), window, cx),
             start: new_input("YYYY-MM-DD".into(), window, cx),
             date: new_input("YYYY-MM-DD".into(), window, cx),
             note: new_input(t("settings.subscriptions.notePlaceholder").to_string(), window, cx),
             top_date: new_input("YYYY-MM-DD".into(), window, cx),
-            top_paid: new_input("0.00".into(), window, cx),
-            top_credit: new_input(t("subscriptions.editor.optional").to_string(), window, cx),
+            top_paid: new_number("0.00".into(), window, cx),
+            top_credit: new_number(t("subscriptions.editor.optional").to_string(), window, cx),
         };
         // Enter in a field submits the form.
         let fields = [
@@ -718,6 +744,9 @@ impl TokenMonitor {
             custom_color: look.0.clone(),
             custom_icon: look.1.clone(),
             custom_icon_monochrome: look.2,
+            importing: None,
+            imports: 0,
+            icon_invalid: false,
             look,
             currency: editing
                 .as_ref()
@@ -734,8 +763,9 @@ impl TokenMonitor {
             editing: editing.as_ref().map(|e| e.id.clone()),
             inputs,
             error: None,
+            error_text: String::new(),
+            reveals: Default::default(),
             armed: HashMap::new(),
-            focus: Default::default(),
             sheet_focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
             reveal_plan: Default::default(),
@@ -764,6 +794,10 @@ impl TokenMonitor {
         set_input(&state.inputs.every, "1", window, cx);
         set_input(&state.inputs.top_date, &today, window, cx);
         Self::load_period_fields(&mut state, window, cx, &today);
+        let moved = self.subscriptions.editor.is_some();
+        let surface = self.sheet_surface();
+        let keep = state.editing.as_ref().filter(|_| !moved).map(|id| format!("{surface}:{id}"));
+        self.subscriptions.frame.open(moved, keep, surface == "dash", window, cx);
         // Focus moves into the sheet.
         match &self.subscriptions.editor {
             Some(open) => state.sheet_focus = open.sheet_focus.clone(),
@@ -813,7 +847,10 @@ impl TokenMonitor {
         if crate::settings_panel::appearance::subscription_picker_open() {
             self.appearance_close_color_picker(cx);
         }
-        self.subscriptions.editor = None;
+        if let Some(editor) = self.subscriptions.editor.take() {
+            let drawer = self.sheet_surface() == "dash";
+            self.subscriptions.frame.close(editor, drawer);
+        }
         cx.notify();
     }
 
@@ -825,7 +862,7 @@ impl TokenMonitor {
         };
         self.open_subscription_sheet(Some(id), None, window, cx);
         if let Some(state) = self.subscriptions.editor.as_mut() {
-            let focus = state.focus("subs-summary-edit", cx);
+            let focus = control_focus("subs-summary-edit", cx);
             state.enter = Some((0, -1.));
             window.focus(&focus, cx);
         }
@@ -1262,25 +1299,36 @@ impl TokenMonitor {
         cx.notify();
     }
 
-    fn pick_subscription_icon(&mut self, cx: &mut Context<Self>) {
+    /// The head tile's file dialog (`subscriptionAppearance.js`): the last file
+    /// chosen counts, and one that is no icon says so under the head.
+    fn pick_subscription_icon(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // `colorPicker.close(customSwatch)`
         self.appearance_close_color_picker(cx);
         let sheet = self.subscriptions.editor.as_ref().map(EditorState::sheet);
         let paths =
             cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: false, prompt: None });
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let Ok(Ok(Some(paths))) = paths.await else { return };
             let Some(path) = paths.into_iter().next() else { return };
-            let result = icon_from_file(&path);
-            let _ = this.update(cx, |this, cx| {
-                if let Some(state) = this.subscriptions.editor.as_mut().filter(|s| Some(s.sheet()) == sheet) {
-                    match result {
-                        Ok(icon) => {
-                            state.custom_icon = icon;
-                            state.error = None;
-                        }
-                        Err(_) => state.error = Some(t("subscriptions.appearance.invalidIcon").to_string()),
-                    }
+            let started = this.update(cx, |this, cx| {
+                let state = this.subscriptions.editor.as_mut().filter(|s| Some(s.sheet()) == sheet)?;
+                state.imports += 1;
+                state.importing = Some(state.imports);
+                state.icon_invalid = false;
+                cx.notify();
+                Some(state.imports)
+            });
+            let Ok(Some(revision)) = started else { return };
+            let result = cx.background_executor().spawn(async move { icon_from_file(&path) }).await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                let Some(state) = this.subscriptions.editor.as_mut() else { return };
+                if Some(state.sheet()) != sheet || state.importing != Some(revision) {
+                    return;
+                }
+                state.importing = None;
+                match result {
+                    Ok(icon) => this.choose_subscription_icon(icon, window, cx),
+                    Err(_) => state.icon_invalid = true,
                 }
                 cx.notify();
             });
@@ -1288,22 +1336,34 @@ impl TokenMonitor {
         .detach();
     }
 
-    /// `#subscriptionSheet`: the sheet over the window.
-    pub(crate) fn render_subscription_sheet(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
+    /// `chooseIcon`: an uploaded icon, or none; focus stays on the tile.
+    fn choose_subscription_icon(&mut self, icon: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(state) = self.subscriptions.editor.as_mut() else { return };
+        state.importing = None;
+        state.icon_invalid = false;
+        if icon.is_empty() {
+            state.custom_icon_monochrome = false;
+        }
+        state.custom_icon = icon;
+        let tile = control_focus("subs-icon-upload", cx);
+        if control_focus("subs-icon-reset", cx).is_focused(window) {
+            window.focus(&tile, cx);
+        }
+        cx.notify();
+    }
+
+    /// The step on screen, for the frame around it (`subscriptions/sheet.rs`).
+    pub(crate) fn sheet_parts(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<SheetParts> {
+        let drawer = self.sheet_surface() == "dash";
+        sheet::set_drawer(drawer);
         let step = self.subscriptions.editor.as_ref()?.step;
         let content = match step {
-            Step::Picker => self.render_subscription_picker(cx),
-            Step::Summary => self.render_subscription_summary(cx),
+            Step::Picker => self.render_subscription_picker(window, cx),
+            Step::Summary => self.render_subscription_summary(window, cx),
             Step::Form => self.render_subscription_form(window, cx),
         };
         let footer = (step != Step::Picker).then(|| self.render_subscription_footer(step, cx));
-        let state = self.subscriptions.editor.as_ref()?;
-        let error = state.error.clone().filter(|_| step != Step::Picker);
-        let (scroll, sheet_focus) = (state.scroll.clone(), state.sheet_focus.clone());
+        let state = self.subscriptions.editor.as_mut()?;
         // `enterStep`: a step comes in from the side it lies on; the actions
         // at the foot stay put.
         let content = div().relative().child(content);
@@ -1318,91 +1378,99 @@ impl TokenMonitor {
                 .into_any_element(),
             _ => content.into_any_element(),
         };
-        // `form.inert` while a write is on its way.
-        let inert = self.subscriptions.busy;
-        // In the Dashboard the editor is its drawer (`subscriptionsDrawer.js`).
-        let drawer = self.dashboard.open;
-        Some(
-            div()
-                .id("subscription-sheet-backdrop")
-                .absolute()
-                .inset_0()
-                .flex()
-                .flex_col()
-                .when(!drawer, |el| el.justify_end())
-                .when(drawer, |el| el.items_end())
-                .bg(rgba(0x0000_0040))
-                .occlude()
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.close_subscription_sheet(cx)))
-                .child(
-                    div()
-                        .id("subscription-sheet")
-                        .test_support()
-                        .relative()
-                        .m(px(8.))
-                        .when(!drawer, |el| el.max_h(relative(0.92)))
-                        .when(drawer, |el| el.w(px(420.)).max_w(relative(0.9)).flex_1().min_h_0())
-                        .flex()
-                        .flex_col()
-                        .rounded(px(14.))
-                        .border_1()
-                        .border_color(alpha(theme::line_rgb(), 0.16))
-                        .bg(alpha(theme::glass_rgb(), 0.97))
-                        .shadow_lg()
-                        .on_click(|_, _, cx| cx.stop_propagation())
-                        .child(
-                            div()
-                                .id("subscription-sheet-body")
-                                .test_support()
-                                .flex()
-                                .flex_col()
-                                .gap(px(12.))
-                                .p(px(12.))
-                                .overflow_y_scroll()
-                                .track_scroll(&scroll)
-                                .child(content)
-                                // `errorBanner`: right above the actions.
-                                .children(error.map(|e| {
-                                    div()
-                                        .id("subs-editor-error")
-                                        .test_support()
-                                        .role(Role::Alert)
-                                        .text_size(ts(10.))
-                                        .text_color(theme::red())
-                                        .child(e)
-                                }))
-                                .children(footer),
-                        )
-                        .when(inert, |el| el.child(div().id("subs-editor-inert").absolute().inset_0().occlude()))
-                        .focus_trap("subscription-sheet", &sheet_focus),
-                )
-                .into_any_element(),
-        )
+        // `errorBanner`: right above the actions.
+        if let Some(error) = &state.error {
+            state.error_text = error.clone();
+        }
+        let shown = state.error.is_some() && step != Step::Picker;
+        let error = state.reveals.block("error", shown, 12., window).map(|block| {
+            block.wrap(
+                div()
+                    .id("subs-editor-error")
+                    .test_support()
+                    .role(Role::Alert)
+                    .px(px(10.))
+                    .py(px(7.))
+                    .rounded(px(8.))
+                    .bg(Rgba { a: 0.14, ..theme::red() })
+                    .text_size(ts(either(11., 12.)))
+                    .text_color(theme::red())
+                    .child(state.error_text.clone()),
+            )
+        });
+        let title = match &state.record {
+            Some(record) => {
+                let plan = model::current_period(record, &model::today_string())
+                    .map_or(record.plan_name.clone(), |p| p.plan_name.clone());
+                let kind = if record.is_top_up() { "kindTopUp" } else { "kindSubscription" };
+                let plan = if plan.is_empty() { t(&format!("settings.subscriptions.{kind}")) } else { plan.into() };
+                (st::service_label(record).into(), plan)
+            }
+            None => (t("settings.subscriptions.add"), t("dashboard.tab.subscriptions")),
+        };
+        Some(SheetParts {
+            content: div().flex().flex_col().gap(px(12.)).child(content).children(error).into_any_element(),
+            footer,
+            close_top: match step {
+                Step::Picker => 20.,
+                Step::Form if state.picked_here => 14.,
+                _ => 26.,
+            },
+            picker: step == Step::Picker,
+            scroll: state.scroll.clone(),
+            focus: state.sheet_focus.clone(),
+            reveals: state.reveals.clone(),
+            title,
+        })
     }
 
-    fn render_subscription_picker(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    /// `pickerGrid`: the search, then a grid of tiles for the services with
+    /// accounts and one for all of them, the custom service last.
+    fn render_subscription_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let state = self.subscriptions.editor.as_ref().expect("editor");
-        let query = input_text(&state.inputs.search, cx).to_lowercase();
+        let typed = state.inputs.search.read(cx).value().to_string();
+        let query = typed.trim().to_lowercase();
         let icons = self.settings.show_tool_icons;
         let count = |id: &str| state.choices.iter().filter(|c| c.provider["provider"] == id).count();
+        let line = |a: f32| alpha(theme::line_rgb(), a);
         let item = |id: &'static str, label: String, cx: &mut Context<Self>| {
             let badge = count(id);
-            sheet_control(format!("subs-picker-{id}"))
+            let custom = model::is_custom_provider(id);
+            let tile = if custom {
+                Some(sui::ink_tile("+", TileSize::Md))
+            } else {
+                look_record(id, &label, "", "", false).map(|p| sui::brand_tile(&p, TileSize::Md, icons))
+            };
+            sheet_control(format!("subs-picker-{id}"), 9., cx)
                 .role(Role::Button)
+                .aria_label(label.clone())
+                .min_w_0()
                 .flex()
+                .flex_col()
                 .items_center()
-                .gap(px(9.))
-                .px(px(6.))
-                .py(px(6.))
-                .rounded(px(7.))
-                .hover(|s| s.bg(alpha(theme::overlay_rgb(), 0.06)))
+                .gap(px(6.))
+                .pt(px(10.))
+                .px(px(4.))
+                .pb(px(8.))
+                .when(!custom, |el| el.bg(alpha(theme::overlay_rgb(), 0.03)))
+                .shadow(vec![sui::inset_ring(line(if custom { 0.12 } else { 0.08 }), 1.)])
+                .text_color(theme::readable_muted())
+                .hover(|s| s.bg(alpha(theme::overlay_rgb(), 0.07)).text_color(theme::text()))
                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                     this.set_subscription_provider(id, window, cx);
                 }))
-                .children(look_record(id, &label, "", "", false).map(|p| sui::brand_tile(&p, TileSize::Sm, icons)))
-                .child(div().flex_1().text_size(ts(11.)).child(label))
+                .children(tile)
+                .child(div().max_w_full().truncate().text_size(ts(9.)).child(label))
                 .when(badge > 0, |el| {
-                    el.child(div().text_size(ts(9.)).text_color(theme::muted()).child(badge.to_string()))
+                    el.child(
+                        div()
+                            .absolute()
+                            .top(px(4.))
+                            .right(px(6.))
+                            .text_size(ts(8.))
+                            .text_color(theme::text())
+                            .child(badge.to_string()),
+                    )
                 })
                 .into_any_element()
         };
@@ -1414,20 +1482,72 @@ impl TokenMonitor {
         let (detected, rest): (Vec<_>, Vec<_>) = services.into_iter().partition(|(id, _)| count(id) > 0);
         let detected: Vec<AnyElement> = detected.into_iter().map(|(id, label)| item(id, label, cx)).collect();
         let rest_empty = rest.is_empty();
-        let rest: Vec<AnyElement> = rest.into_iter().map(|(id, label)| item(id, label, cx)).collect();
-        let custom = item("custom", t("subscriptions.settings.customService").to_string(), cx);
-        let group = |key: &str| div().pt(px(6.)).text_size(ts(9.)).text_color(theme::muted()).child(t(key));
+        let mut rest: Vec<AnyElement> = rest.into_iter().map(|(id, label)| item(id, label, cx)).collect();
+        // The custom service stays on offer whatever the search says.
+        rest.push(item("custom", t("subscriptions.settings.customService").to_string(), cx));
+        let heading = |key: &str| {
+            div()
+                .text_size(ts(9.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme::muted())
+                .child(t(key).to_uppercase())
+        };
+        // Both frames have fixed gutters, so the columns follow from the width.
+        let width = if sheet::in_drawer() { 376. } else { f32::from(window.viewport_size().width) - 30. };
+        let columns = picker_columns(width);
+        let grid = |tiles: Vec<AnyElement>| div().grid().grid_cols(columns).gap(px(6.)).children(tiles);
+        let search = &state.inputs.search;
+        let focused = search.read(cx).focus_handle(cx).is_focused(window);
+        // `.settings-list-search`: beside the sheet's ×.
+        let field = div()
+            .id("subs-picker-search")
+            .test_support()
+            .when(!sheet::in_drawer(), |el| el.mr(px(44.)))
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .pl(px(8.))
+            .pr(px(9.))
+            .py(px(5.))
+            .border_1()
+            .border_color(if focused { alpha(theme::blue_rgb(), 0.72) } else { theme::line() })
+            .rounded(px(6.))
+            .bg(alpha(theme::sunken_rgb(), 0.48))
+            .child(
+                svg()
+                    .path(crate::assets::ui_icon("actions", "search"))
+                    .size(px(10.))
+                    .flex_none()
+                    .text_color(theme::muted()),
+            )
+            .child(div().flex_1().min_w_0().child(crate::ui::field_input(search, px(16.))))
+            .when(!typed.is_empty(), |el| {
+                el.child(
+                    div()
+                        .id("subs-picker-clear")
+                        .test_support()
+                        .flex_none()
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                            if let Some(state) = this.subscriptions.editor.as_ref() {
+                                set_input(&state.inputs.search, "", window, cx);
+                                state.inputs.search.update(cx, |s, cx| s.focus(window, cx));
+                            }
+                            cx.notify();
+                        }))
+                        .child(
+                            svg().path(crate::assets::ui_icon("actions", "x")).size(px(9.)).text_color(theme::muted()),
+                        ),
+                )
+            });
         div()
             .flex()
             .flex_col()
-            .gap(px(2.))
-            .child(div().text_size(ts(12.)).font_weight(FontWeight::SEMIBOLD).child(t("settings.subscriptions.add")))
-            .child(field_box(crate::ui::field_input(&state.inputs.search, ts(14.)).into_any_element()))
-            .when(!detected.is_empty(), |el| el.child(group("subscriptions.settings.detected")).children(detected))
-            .when(!rest_empty, |el| el.child(group("subscriptions.settings.allServices")))
-            .children(rest)
-            // The custom service stays on offer whatever the search says.
-            .child(custom)
+            .gap(px(8.))
+            .child(field)
+            .when(!detected.is_empty(), |el| el.child(heading("subscriptions.settings.detected")).child(grid(detected)))
+            .when(!rest_empty, |el| el.child(heading("subscriptions.settings.allServices")))
+            .child(grid(rest))
             .when(none, |el| {
                 el.child(
                     div()
@@ -1441,9 +1561,94 @@ impl TokenMonitor {
             .into_any_element()
     }
 
+    /// The custom service's tile on the form (`iconActions`): a press uploads
+    /// an icon, and × on it takes the uploaded one away.
+    fn render_icon_actions(&self, tile: AnyElement, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let state = self.subscriptions.editor.as_ref().expect("editor");
+        let has_icon = !state.custom_icon.is_empty();
+        let label =
+            t(if has_icon { "subscriptions.appearance.changeIcon" } else { "subscriptions.appearance.uploadIcon" });
+        let within = ["subs-icon-upload", "subs-icon-reset"].iter().any(|id| control_focus(*id, cx).is_focused(window));
+        let panel = rgb(theme::panel_rgb());
+        div()
+            .id("subs-icon-actions")
+            .group("subs-icon-actions")
+            .relative()
+            .flex_none()
+            .child(
+                sheet::ringed_control("subs-icon-upload", 10., 2., cx)
+                    .role(Role::Button)
+                    .aria_label(label)
+                    .group("subs-icon-upload")
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.pick_subscription_icon(window, cx)))
+                    .child(tile)
+                    // `:hover { box-shadow: 0 0 0 1px var(--line-strong) }`
+                    .child(
+                        div()
+                            .absolute()
+                            .inset(px(-1.))
+                            .rounded(px(11.))
+                            .border_1()
+                            .border_color(transparent_black())
+                            .group_hover("subs-icon-upload", |s| s.border_color(theme::line_strong())),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .right(px(-2.))
+                            .bottom(px(-2.))
+                            .size(px(14.))
+                            .rounded_full()
+                            .bg(theme::text())
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                svg()
+                                    .path(crate::assets::ui_icon("actions", "pencil-line"))
+                                    .size(px(8.))
+                                    .text_color(panel),
+                            ),
+                    ),
+            )
+            .when(has_icon, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .top(px(-3.))
+                        .right(px(-3.))
+                        .when(!within, |el| el.opacity(0.).group_hover("subs-icon-actions", |s| s.opacity(1.)))
+                        .child(
+                            sheet::ringed_control("subs-icon-reset", 10., 2., cx)
+                                .role(Role::Button)
+                                .aria_label(t("subscriptions.appearance.resetIcon"))
+                                .group("subs-icon-reset")
+                                .size(px(20.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .border_1()
+                                .border_color(theme::line_strong())
+                                .bg(panel)
+                                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                    this.choose_subscription_icon(String::new(), window, cx)
+                                }))
+                                .child(
+                                    svg()
+                                        .path(crate::assets::ui_icon("actions", "x"))
+                                        .size(px(12.))
+                                        .text_color(theme::text())
+                                        .group_hover("subs-icon-reset", |s| s.text_color(theme::red())),
+                                ),
+                        ),
+                )
+            })
+            .into_any_element()
+    }
+
     /// `head`: the service and its plan, and for a saved record how long it
     /// has run and what it has cost so far.
-    fn render_sheet_head(&self, cx: &App) -> Div {
+    fn render_sheet_head(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let state = self.subscriptions.editor.as_ref().expect("editor");
         let name = input_text(&state.inputs.custom_name, cx);
         let custom = model::is_custom_provider(&state.provider);
@@ -1478,34 +1683,36 @@ impl TokenMonitor {
                 });
             }
         }
-        div()
-            .flex()
-            .items_center()
-            .gap(px(10.))
-            .children(look.map(|p| sui::brand_tile(&p, TileSize::Lg, self.settings.show_tool_icons)))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.))
-                    .child(
-                        div()
-                            .id("subs-editor-title")
-                            .test_support()
-                            .truncate()
-                            .text_size(ts(12.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(title),
-                    )
-                    .child(div().truncate().text_size(ts(9.)).text_color(theme::muted()).child(facts.join(" · "))),
-            )
+        let tile = look.map(|p| {
+            let tile = sui::brand_tile(&p, TileSize::Lg, self.settings.show_tool_icons);
+            if custom && state.step == Step::Form { self.render_icon_actions(tile, window, cx) } else { tile }
+        });
+        // The first line leaves room for the sheet's ×.
+        div().flex().items_center().gap(px(10.)).when(!sheet::in_drawer(), |el| el.mr(px(44.))).children(tile).child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(
+                    div()
+                        .id("subs-editor-title")
+                        .test_support()
+                        .truncate()
+                        .text_size(ts(either(12., 14.)))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(title),
+                )
+                .child(
+                    div().truncate().text_size(ts(either(9., 11.))).text_color(theme::muted()).child(facts.join(" · ")),
+                ),
+        )
     }
 
-    fn render_subscription_summary(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_subscription_summary(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let today = model::today_string();
-        let head = self.render_sheet_head(cx);
+        let head = self.render_sheet_head(window, cx);
         let state = self.subscriptions.editor.as_ref().expect("editor");
         let Some(record) = state.record.clone() else { return head.into_any_element() };
         let selected = record.is_bound().then(|| matched_choice(&record, &state.choices).cloned()).flatten();
@@ -1555,7 +1762,7 @@ impl TokenMonitor {
                     } else {
                         "subscriptions.summary.addSubscription"
                     });
-                    sheet_link("subs-summary-add-other", label, "plus")
+                    sheet_link("subs-summary-add-other", label, "plus", cx)
                         .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                             let start = SheetStart {
                                 provider: provider.clone(),
@@ -1575,11 +1782,11 @@ impl TokenMonitor {
                         .gap(px(8.))
                         .child(
                             div()
-                                .text_size(ts(11.))
+                                .text_size(ts(either(11., 12.)))
                                 .text_color(if r.urgent {
                                     theme::yellow()
                                 } else if r.muted {
-                                    theme::muted()
+                                    theme::readable_muted()
                                 } else {
                                     theme::text()
                                 })
@@ -1596,6 +1803,7 @@ impl TokenMonitor {
                                 },
                                 t(key),
                                 icon,
+                                cx,
                             )
                             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| match what {
                                 1 | 4 => this.add_subscription_period(false, window, cx),
@@ -1649,41 +1857,37 @@ impl TokenMonitor {
     fn render_subscription_footer(&mut self, step: Step, cx: &mut Context<Self>) -> AnyElement {
         let state = self.subscriptions.editor.as_ref().expect("editor");
         let armed = state.armed.contains_key("delete");
-        let edit = state.focus("subs-summary-edit", cx);
         let delete = state.editing.is_some().then(|| {
             // A bare trash icon until its first press spells it out.
-            let confirm = t("settings.subscriptions.deleteConfirm");
-            let button = sheet_button("subs-editor-delete", SharedString::default(), "", false)
-                .aria_label(if armed { confirm.clone() } else { t("settings.subscriptions.delete") })
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.delete_subscription_record(cx)));
-            if armed {
-                return button.text_color(theme::red()).child(confirm);
-            }
-            button.child(
-                svg()
-                    .path(crate::assets::ui_icon("actions", "trash"))
-                    .size(px(12.))
-                    .text_color(theme::readable_muted()),
-            )
+            let look = if armed { ButtonLook::Armed } else { ButtonLook::DangerIcon };
+            let label = t(if armed { "settings.subscriptions.deleteConfirm" } else { "settings.subscriptions.delete" });
+            sheet_button("subs-editor-delete", label.clone(), "trash", look, cx)
+                .aria_label(label)
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.delete_subscription_record(cx)))
         });
         let row = div().flex().items_center().gap(px(6.)).children(delete).child(div().flex_1());
         if step == Step::Summary {
-            let close = sheet_button("subs-summary-close", t("subscriptions.summary.close"), "", false)
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.close_subscription_sheet(cx)));
-            let edit = sheet_button("subs-summary-edit", t("subscriptions.summary.edit"), "pencil-line", true)
-                .track_focus(&edit)
-                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.show_form(1., window, cx)));
-            return row.child(close).child(edit).into_any_element();
+            // The summary closes from the sheet's ×.
+            let edit = sheet_button(
+                "subs-summary-edit",
+                t("subscriptions.summary.edit"),
+                "pencil-line",
+                ButtonLook::Primary,
+                cx,
+            )
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.show_form(1., window, cx)));
+            return row.child(edit).into_any_element();
         }
         let save =
             t(if state.editing.is_some() { "settings.subscriptions.update" } else { "settings.subscriptions.save" });
+        let busy = self.subscriptions.busy;
         row.child(
-            sheet_button("subs-editor-cancel", t("settings.subscriptions.cancelEdit"), "", false)
+            sheet_button("subs-editor-cancel", t("settings.subscriptions.cancelEdit"), "", ButtonLook::Quiet, cx)
                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.cancel_subscription_edit(window, cx))),
         )
         .child(
-            sheet_button("subs-editor-save", save, "check", true)
-                .when(self.subscriptions.busy, |el| el.opacity(0.5))
+            sheet_button("subs-editor-save", save, "check", ButtonLook::Primary, cx)
+                .when(busy, |el| el.opacity(0.5))
                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.save_subscription_sheet(window, cx))),
         )
         .into_any_element()
@@ -1692,7 +1896,7 @@ impl TokenMonitor {
     /// The account: one row naming the bound account, and Change opens the
     /// list of this service's, each saying whether it already holds a record
     /// of this kind (which then leads to it) or which plan it reports.
-    fn render_sheet_account(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    fn render_sheet_account(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let state = self.subscriptions.editor.as_ref().expect("editor");
         let choices: Vec<&Choice> = state.service_choices().collect();
         let current = choices.iter().find(|c| Some(&c.value) == state.account.as_ref());
@@ -1713,33 +1917,41 @@ impl TokenMonitor {
                     div()
                         .min_w_0()
                         .truncate()
-                        .text_size(ts(11.))
+                        .text_size(ts(either(11., 12.)))
                         .when(muted, |el| el.text_color(theme::readable_muted()))
                         .child(text),
                 )
                 // With nothing to choose between there is nothing to change.
                 .when(!choices.is_empty() || keep, |el| {
                     el.child(
-                        sheet_link("subs-account-change", t("subscriptions.editor.changeAccount"), "arrow-left-right")
-                            .aria_expanded(state.account_list_open)
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                if let Some(s) = this.subscriptions.editor.as_mut() {
-                                    s.account_list_open = !s.account_list_open;
-                                }
-                                cx.notify();
-                            })),
+                        sheet_link(
+                            "subs-account-change",
+                            t("subscriptions.editor.changeAccount"),
+                            "arrow-left-right",
+                            cx,
+                        )
+                        .aria_expanded(state.account_list_open)
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            if let Some(s) = this.subscriptions.editor.as_mut() {
+                                s.account_list_open = !s.account_list_open;
+                            }
+                            cx.notify();
+                        })),
                     )
                 })
                 .into_any_element(),
         );
         let name = (muted && !keep).then(|| {
-            sheet_row(t("settings.subscriptions.customAccountName").to_string(), field_text(&state.inputs.account_name))
+            sheet_row(
+                t("settings.subscriptions.customAccountName").to_string(),
+                field_text(&state.inputs.account_name, window, cx),
+            )
         });
         let sheet = sheet_group(std::iter::once(row).chain(name));
         let section = div().flex().flex_col().gap(px(6.)).child(sheet);
-        if !state.account_list_open {
+        let Some(list) = state.reveals.block("accounts", state.account_list_open, 6., window) else {
             return section.into_any_element();
-        }
+        };
         // Free accounts first, then the ones that already hold a record, then
         // "don't bind".
         let mut options: Vec<(Option<&Choice>, Option<String>)> = choices
@@ -1756,7 +1968,7 @@ impl TokenMonitor {
             .enumerate()
             .filter(|(_, (_, record))| record.is_none())
             .map(|(i, (choice, _))| {
-                (state.focus(&format!("account-{i}"), cx), state.account.as_ref() == Some(&value_of(*choice)))
+                (control_focus(format!("subs-account-{i}"), cx), state.account.as_ref() == Some(&value_of(*choice)))
             })
             .collect();
         let stop = radios
@@ -1840,7 +2052,8 @@ impl TokenMonitor {
                     return option
                         .role(Role::Button)
                         .aria_label(t_with("subscriptions.settings.editRecord", &[("record", &label)]))
-                        .tab_index(0)
+                        .track_focus(&control_focus(format!("subs-account-{i}"), cx).tab_stop(true))
+                        .child(crate::ui::focus_ring(&control_focus(format!("subs-account-{i}"), cx), 8., 1., 2.))
                         .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                             this.open_subscription_sheet(Some(id.clone()), None, window, cx);
                         }))
@@ -1855,7 +2068,7 @@ impl TokenMonitor {
                     .aria_label(label)
                     .aria_selected(checked)
                     .track_focus(&focus)
-                    .child(crate::ui::focus_outline(&focus, 8.))
+                    .child(crate::ui::focus_ring(&focus, 8., 1., 2.))
                     .on_key_down(cx.listener(move |_, ev: &KeyDownEvent, window, cx| {
                         let count = handles.len();
                         let next = match ev.keystroke.key.as_str() {
@@ -1881,55 +2094,45 @@ impl TokenMonitor {
                     .into_any_element()
             })
             .collect();
-        section.child(div().flex().flex_col().gap(px(4.)).children(rows)).into_any_element()
+        section.child(list.wrap(div().flex().flex_col().gap(px(4.)).children(rows))).into_any_element()
     }
 
-    fn render_subscription_form(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let today = model::today_string();
+    /// The custom service's sheet: its name, colour and, with an uploaded
+    /// icon, how that is drawn.
+    fn render_custom_service(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        use crate::settings_panel::appearance::{SUBSCRIPTION_PICKER, picker_popover, swatch_focus};
         let picker_open = crate::settings_panel::appearance::subscription_picker_open();
         let picker = picker_open.then(|| self.render_appearance_color_picker(cx));
-        let mut calendar = self.render_date_popover(cx);
-        let mut calendar_for = |field: DateField| match &calendar {
-            Some((f, _)) if *f == field => calendar.take().map(|(_, el)| el),
-            _ => None,
-        };
         let state = self.subscriptions.editor.as_ref().expect("editor");
-        let custom = model::is_custom_provider(&state.provider);
-        let input = field_text;
-        let mut form = div().flex().flex_col().gap(px(12.));
-        if state.picked_here {
-            form = form.child(div().flex().child(
-                sheet_link("subs-editor-back", t("subscriptions.editor.services"), "arrow-left").on_click(cx.listener(
-                    |this, _: &ClickEvent, window, cx| {
-                        if let Some(s) = this.subscriptions.editor.as_mut() {
-                            s.go(Step::Picker, -1.);
-                            let search = s.inputs.search.clone();
-                            search.update(cx, |s, cx| s.focus(window, cx));
-                        }
-                        cx.notify();
-                    },
-                )),
-            ));
-        }
-        form = form.child(self.render_sheet_head(cx));
-        if custom {
-            let swatches = div().flex().gap(px(5.)).children(model::CUSTOM_SERVICE_COLORS.iter().map(|c| {
+        let side = px(either(16., 18.));
+        // `.subs-editor-swatch`, `.is-selected`
+        let swatch = |el: sheet::Tappable, selected: bool| {
+            let ring = |color: Rgba, spread: f32| sui::inset_ring(color, spread);
+            el.size(side).when(!selected, |el| el.shadow(vec![ring(alpha(theme::line_rgb(), 0.2), 1.)])).when(
+                selected,
+                |el| {
+                    let around = BoxShadow { inset: false, ..ring(theme::text(), 1.5) };
+                    el.shadow(vec![around, ring(rgba(0x0000_0059), 2.)])
+                },
+            )
+        };
+        let presets = div()
+            .id("subs-color")
+            .role(Role::RadioGroup)
+            .aria_label(t("settings.subscriptions.customColor"))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_end()
+            .gap(px(6.))
+            .children(model::CUSTOM_SERVICE_COLORS.iter().map(|c| {
                 let color = c.to_string();
                 let on = state.custom_color == color;
-                div()
-                    .id(SharedString::from(format!("subs-color-{c}")))
-                    .test_support()
+                swatch(sheet::ringed_control(format!("subs-color-{c}"), 9., 2., cx), on)
                     .role(Role::RadioButton)
                     .aria_label(color.clone())
                     .aria_selected(on)
-                    .tab_index(0)
-                    .size(px(16.))
-                    .rounded_full()
-                    .focus_visible(|s| s.border_color(theme::accent()))
                     .bg(st::hex_color(c))
-                    .border_2()
-                    .border_color(if on { theme::text() } else { transparent_black().into() })
-                    .cursor_pointer()
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         // A preset closes the custom picker (`colorPicker.close`).
                         this.appearance_close_color_picker(cx);
@@ -1939,418 +2142,467 @@ impl TokenMonitor {
                         cx.notify();
                     }))
             }));
-            // `.subs-editor-custom-color`: the free colour, through the
-            // Appearance colour picker (`appearanceColorPicker.js`).
-            let custom_selected = !model::CUSTOM_SERVICE_COLORS.contains(&state.custom_color.as_str());
-            let current = u32::from_str_radix(state.custom_color.trim_start_matches('#'), 16).unwrap_or(0x6366f1);
-            let swatch_focus = crate::settings_panel::appearance::swatch_focus(
-                crate::settings_panel::appearance::SUBSCRIPTION_PICKER,
-                cx,
-            );
-            let swatches = swatches.child(
-                div()
-                    .relative()
-                    .flex_none()
-                    .child(
-                        div()
-                            .id("subs-color-custom")
-                            .test_support()
-                            .map(|el| {
-                                use crate::settings_panel::appearance::{SUBSCRIPTION_PICKER, picker_popover};
-                                crate::ui::popover_trigger(el, picker_popover(SUBSCRIPTION_PICKER))
-                            })
-                            .role(Role::Button)
-                            .aria_label(t("subscriptions.appearance.customColor"))
-                            .aria_expanded(picker_open)
-                            .relative()
-                            .track_focus(&swatch_focus)
-                            .child(crate::ui::focus_outline(&swatch_focus, 8.))
-                            .size(px(16.))
-                            .rounded_full()
-                            .border_2()
-                            .border_color(if custom_selected || picker_open { theme::text() } else { theme::line() })
-                            .bg(if custom_selected {
-                                st::hex_color(&state.custom_color)
-                            } else {
-                                alpha(theme::overlay_rgb(), 0.08)
-                            })
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .when(!custom_selected, |el| {
-                                el.child(
-                                    svg()
-                                        .path(crate::assets::ui_icon("actions", "plus"))
-                                        .size(px(8.))
-                                        .text_color(theme::muted()),
-                                )
-                            })
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, click: &ClickEvent, window, cx| {
-                                this.appearance_toggle_color_picker(
-                                    tm_core::theme_presets::PaletteSlot::Manual,
-                                    crate::settings_panel::appearance::SUBSCRIPTION_PICKER,
-                                    current,
-                                    click,
-                                    window,
-                                    cx,
-                                );
-                            })),
-                    )
-                    .children(picker),
-            );
-            let has_icon = !state.custom_icon.is_empty();
-            let mono = state.custom_icon_monochrome;
-            form = form.child(sheet_group(
-                [
-                    sheet_row(t("settings.subscriptions.customName").to_string(), input(&state.inputs.custom_name)),
-                    sheet_row(
-                        t("settings.subscriptions.customAccountName").to_string(),
-                        input(&state.inputs.account_name),
-                    ),
-                    sheet_row(t("settings.subscriptions.customColor").to_string(), swatches.into_any_element()),
-                    sheet_row(
-                        t("subscriptions.appearance.iconStyle").to_string(),
-                        div()
-                            .flex()
-                            .gap(px(8.))
-                            .child(
-                                sheet_link(
-                                    "subs-icon-upload",
-                                    t(if has_icon {
-                                        "subscriptions.appearance.changeIcon"
-                                    } else {
-                                        "subscriptions.appearance.uploadIcon"
-                                    }),
-                                    "download",
-                                )
-                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.pick_subscription_icon(cx))),
-                            )
-                            .when(has_icon, |el| {
-                                el.child(
-                                    sheet_link(
-                                        "subs-icon-style",
-                                        t(if mono {
-                                            "subscriptions.appearance.original"
-                                        } else {
-                                            "subscriptions.appearance.monochrome"
-                                        }),
-                                        "",
-                                    )
-                                    .on_click(cx.listener(
-                                        |this, _: &ClickEvent, _, cx| {
-                                            if let Some(s) = this.subscriptions.editor.as_mut() {
-                                                s.custom_icon_monochrome = !s.custom_icon_monochrome;
-                                            }
-                                            cx.notify();
-                                        },
-                                    )),
-                                )
-                                .child(
-                                    sheet_link("subs-icon-reset", t("subscriptions.appearance.resetIcon"), "")
-                                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                            if let Some(s) = this.subscriptions.editor.as_mut() {
-                                                s.custom_icon.clear();
-                                                s.custom_icon_monochrome = false;
-                                            }
-                                            cx.notify();
-                                        })),
-                                )
-                            })
-                            .into_any_element(),
-                    ),
-                ]
-                .into_iter(),
+        // `.subs-editor-custom-color`: the free colour, through the
+        // Appearance colour picker (`appearanceColorPicker.js`).
+        let custom_selected = !model::CUSTOM_SERVICE_COLORS.contains(&state.custom_color.as_str());
+        let current = u32::from_str_radix(state.custom_color.trim_start_matches('#'), 16).unwrap_or(0x6366f1);
+        let focus = swatch_focus(SUBSCRIPTION_PICKER, cx);
+        let free = div()
+            .id("subs-color-custom")
+            .test_support()
+            .relative()
+            .rounded(px(9.))
+            .cursor_pointer()
+            .map(|el| swatch(el, custom_selected))
+            .map(|el| crate::ui::popover_trigger(el, picker_popover(SUBSCRIPTION_PICKER)))
+            .role(Role::Button)
+            .aria_label(t("subscriptions.appearance.customColor"))
+            .aria_expanded(picker_open)
+            .track_focus(&focus)
+            .child(crate::ui::focus_ring(&focus, 9., 2., 2.))
+            .map(|el| {
+                if custom_selected || picker_open {
+                    return el.bg(st::hex_color(&state.custom_color));
+                }
+                el.child(img(sui::rainbow()).absolute().inset_0().size(side).rounded_full())
+            })
+            .on_click(cx.listener(move |this, click: &ClickEvent, window, cx| {
+                this.appearance_toggle_color_picker(
+                    tm_core::theme_presets::PaletteSlot::Manual,
+                    SUBSCRIPTION_PICKER,
+                    current,
+                    click,
+                    window,
+                    cx,
+                );
+            }));
+        let swatches = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_end()
+            .gap(px(6.))
+            .child(presets)
+            .child(div().relative().flex_none().child(free).children(picker));
+        let mut rows = vec![
+            sheet_row(t("settings.subscriptions.customName"), field_text(&state.inputs.custom_name, window, cx)),
+            sheet_row(
+                t("settings.subscriptions.customAccountName"),
+                field_text(&state.inputs.account_name, window, cx),
+            ),
+            sheet_row(t("settings.subscriptions.customColor"), swatches),
+        ];
+        if state.custom_icon.starts_with(model::PNG_DATA_PREFIX) {
+            rows.push(sheet_row(
+                t("subscriptions.appearance.iconStyle"),
+                self.segmented(
+                    "subs-icon-style",
+                    t("subscriptions.appearance.iconStyle"),
+                    &[
+                        ("original", t("subscriptions.appearance.original")),
+                        ("monochrome", t("subscriptions.appearance.monochrome")),
+                    ],
+                    if state.custom_icon_monochrome { "monochrome" } else { "original" },
+                    |this, v, _, cx| {
+                        if let Some(s) = this.subscriptions.editor.as_mut() {
+                            s.custom_icon_monochrome = v == "monochrome";
+                        }
+                        cx.notify();
+                    },
+                    cx,
+                ),
             ));
         }
-        // What is being recorded, chosen when adding; an edit does not turn a
-        // plan into a ledger.
+        sheet_group(rows.into_iter()).into_any_element()
+    }
+
+    /// `.subs-editor-links`: a section's own actions, under it.
+    fn editor_links() -> Div {
+        div().flex().flex_wrap().gap(px(2.)).mt(px(-4.)).ml(px(4.))
+    }
+
+    /// A money field's arrows go by the currency's smallest unit.
+    fn money(currency: &str) -> NumberSpec {
+        let decimals = if tm_core::currency::currency(currency).fraction_digits == 0 { 0 } else { 2 };
+        NumberSpec { min: 0., max: f64::MAX, decimals }
+    }
+
+    fn currency_options() -> Vec<SelectOption> {
+        tm_core::currency::CURRENCIES.iter().map(|c| SelectOption::new(c.code, c.code)).collect()
+    }
+
+    fn render_subscription_form(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let custom = self.subscriptions.editor.as_ref().is_some_and(|s| model::is_custom_provider(&s.provider));
+        let service =
+            if custom { self.render_custom_service(window, cx) } else { self.render_sheet_account(window, cx) };
+        let mut calendar = self.render_date_popover(cx);
+        let mut calendar_for = move |field: DateField| match &calendar {
+            Some((f, _)) if *f == field => calendar.take().map(|(_, el)| el),
+            _ => None,
+        };
+        let head = self.render_sheet_head(window, cx);
+        let kind_choice = self.render_kind_choice(cx);
+        let state = self.subscriptions.editor.as_ref().expect("editor");
         let kind = state.kind;
-        if state.editing.is_none() {
-            form = form.child(self.segmented(
-                "subs-kind",
-                t("settings.subscriptions.kind"),
-                &[
-                    ("subscription", t("settings.subscriptions.kindSubscription")),
-                    ("topup", t("settings.subscriptions.kindTopUp")),
-                ],
-                kind,
+        let mut form = div().flex().flex_col().gap(px(12.));
+        if state.picked_here {
+            // `.subs-editor-back`
+            form = form.child(
+                div().flex().my(px(-4.)).ml(px(-4.)).child(
+                    sheet_control("subs-editor-back", 6., cx)
+                        .role(Role::Button)
+                        .group("subs-editor-back")
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .py(px(3.))
+                        .pl(px(3.))
+                        .pr(px(7.))
+                        .text_size(ts(either(11., 12.)))
+                        .text_color(theme::readable_muted())
+                        .hover(|s| s.bg(alpha(theme::overlay_rgb(), 0.06)).text_color(theme::text()))
+                        .child(
+                            svg()
+                                .path(crate::assets::ui_icon("actions", "chevron-down"))
+                                .size(px(12.))
+                                .text_color(theme::readable_muted())
+                                .group_hover("subs-editor-back", |s| s.text_color(theme::text()))
+                                .with_transformation(Transformation::rotate(gpui_kit::radians(
+                                    std::f32::consts::FRAC_PI_2,
+                                ))),
+                        )
+                        .child(t("subscriptions.editor.services"))
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.appearance_close_color_picker(cx);
+                            if let Some(s) = this.subscriptions.editor.as_mut() {
+                                s.go(Step::Picker, -1.);
+                                let search = s.inputs.search.clone();
+                                search.update(cx, |s, cx| s.focus(window, cx));
+                            }
+                            cx.notify();
+                        })),
+                ),
+            );
+        }
+        form = form.child(head).when(custom && state.icon_invalid, |el| {
+            // `.subs-editor-icon-error`
+            el.child(
+                div()
+                    .id("subs-icon-error")
+                    .test_support()
+                    .role(Role::Status)
+                    .mt(px(4.))
+                    .text_size(ts(10.))
+                    .text_color(theme::red())
+                    .child(t("subscriptions.appearance.invalidIcon")),
+            )
+        });
+        form =
+            if custom { form.child(service).children(kind_choice) } else { form.children(kind_choice).child(service) };
+        // Another kind swaps whole groups of fields.
+        if let Some(block) = state.reveals.block("plans", kind != "topup", 12., window) {
+            form = form.child(block.wrap(self.render_plan_fields(&mut calendar_for, window, cx)));
+        }
+        if let Some(block) = state.reveals.block("topups", kind == "topup", 12., window) {
+            form = form.child(block.wrap(self.render_top_up_fields(&mut calendar_for, window, cx)));
+        }
+        let note = field_text(&state.inputs.note, window, cx);
+        form.child(sheet_box().child(sheet_row(t("settings.subscriptions.noteField"), note))).into_any_element()
+    }
+
+    /// What is being recorded, chosen when adding; an edit does not turn a
+    /// plan into a ledger.
+    fn render_kind_choice(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let state = self.subscriptions.editor.as_ref().filter(|s| s.editing.is_none())?;
+        Some(self.segmented(
+            "subs-kind",
+            t("settings.subscriptions.kind"),
+            &[
+                ("subscription", t("settings.subscriptions.kindSubscription")),
+                ("topup", t("settings.subscriptions.kindTopUp")),
+            ],
+            state.kind,
+            |this, v, _, cx| {
+                if let Some(s) = this.subscriptions.editor.as_mut() {
+                    s.kind = if v == "topup" { "topup" } else { "subscription" };
+                    s.kind_chosen = true;
+                }
+                this.settle_account_choice();
+                cx.notify();
+            },
+            cx,
+        ))
+    }
+
+    fn currency_select(&self, cx: &mut Context<Self>) -> AnyElement {
+        let state = self.subscriptions.editor.as_ref().expect("editor");
+        self.render_row_select(
+            "subs-currency",
+            &state.currency,
+            Self::currency_options(),
+            |this, v, window, cx| {
+                if let Some(s) = this.subscriptions.editor.as_mut() {
+                    s.currency = v.to_string();
+                    Self::sync_precision(s, window, cx);
+                }
+                cx.notify();
+            },
+            cx,
+        )
+        .into_any_element()
+    }
+
+    /// The top-up ledger and the row that adds to it.
+    fn render_top_up_fields(
+        &self,
+        calendar_for: &mut dyn FnMut(DateField) -> Option<AnyElement>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let state = self.subscriptions.editor.as_ref().expect("editor");
+        let probe_record = model::parse_subscription(
+            &json!({"id": "p", "provider": "x", "kind": "topup", "currency": state.currency,
+                "topUps": state.top_ups.iter().map(TopUp::to_value).collect::<Vec<_>>()}),
+            Fx::Codes,
+        );
+        let entry = |e: &TopUp| {
+            let id = e.id.clone();
+            // Removing an entry takes a second press, like the record.
+            let armed = state.armed.contains_key(&id);
+            let detail = probe_record.as_ref().map(|r| st::top_up_entry_detail_text(r, e)).unwrap_or_default();
+            let remove = SharedString::from(format!("subs-topup-remove-{id}"));
+            // `.subs-editor-topup`
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .px(px(either(8., 9.)))
+                .py(px(either(5., 6.)))
+                .rounded(px(6.))
+                .border_1()
+                .border_color(theme::line())
+                .bg(alpha(theme::sunken_rgb(), 0.36))
+                .text_size(ts(either(11., 12.)))
+                .child(div().flex_1().min_w_0().truncate().child(st::date_text(&e.date)))
+                .child(div().flex_none().text_color(theme::muted()).child(detail))
+                .child(
+                    sheet_control(remove.clone(), 4., cx)
+                        .role(Role::Button)
+                        .aria_label(t(if armed {
+                            "settings.subscriptions.topUpRemoveConfirm"
+                        } else {
+                            "settings.subscriptions.topUpRemove"
+                        }))
+                        .group(remove.clone())
+                        .flex_none()
+                        .size(px(20.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .map(|el| {
+                            if armed {
+                                el.bg(rgba(0xff5b_5b1f))
+                            } else {
+                                el.hover(|s| s.bg(alpha(theme::overlay_rgb(), 0.06)))
+                            }
+                        })
+                        .child(
+                            svg()
+                                .path(crate::assets::ui_icon("actions", if armed { "check" } else { "x" }))
+                                .size(px(12.))
+                                .text_color(if armed { theme::red() } else { theme::muted() })
+                                .when(!armed, |el| el.group_hover(remove, |s| s.text_color(theme::text()))),
+                        )
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            if this.confirm_press(&id, cx)
+                                && let Some(s) = this.subscriptions.editor.as_mut()
+                            {
+                                s.top_ups.retain(|e| e.id != id);
+                                s.error = None;
+                                cx.notify();
+                            }
+                        })),
+                )
+                .into_any_element()
+        };
+        let entries: Vec<AnyElement> = if state.top_ups.is_empty() {
+            vec![
+                div()
+                    .p(px(10.))
+                    .text_center()
+                    .text_size(ts(either(11., 12.)))
+                    .text_color(theme::readable_muted())
+                    .child(t("settings.subscriptions.topUpEmpty"))
+                    .into_any_element(),
+            ]
+        } else {
+            state.top_ups.iter().map(entry).collect()
+        };
+        let credit_select = self
+            .render_row_select(
+                "subs-credit-currency",
+                &state.credit_currency,
+                Self::currency_options(),
                 |this, v, _, cx| {
                     if let Some(s) = this.subscriptions.editor.as_mut() {
-                        s.kind = if v == "topup" { "topup" } else { "subscription" };
-                        s.kind_chosen = true;
+                        s.credit_currency = v.to_string();
                     }
-                    this.settle_account_choice();
-                    cx.notify();
-                },
-                cx,
-            ));
-        }
-        if !custom {
-            form = form.child(self.render_sheet_account(window, cx));
-        }
-        let currency_select = self
-            .render_select(
-                "subs-currency",
-                &state.currency,
-                tm_core::currency::CURRENCIES.iter().map(|c| SelectOption::new(c.code, c.code)).collect(),
-                |this, v, window, cx| {
-                    if let Some(s) = this.subscriptions.editor.as_mut() {
-                        s.currency = v.to_string();
-                        Self::sync_precision(s, window, cx);
-                    }
-                    this.settings_panel.open_select = None;
                     cx.notify();
                 },
                 cx,
             )
-            .flex_none()
-            .w(px(84.))
-            .min_w(px(84.))
             .into_any_element();
-        let plan_name = sheet_row(t("settings.subscriptions.planName").to_string(), input(&state.inputs.plan));
-        if kind == "topup" {
-            let credit_select = self
-                .render_select(
-                    "subs-credit-currency",
-                    &state.credit_currency,
-                    tm_core::currency::CURRENCIES.iter().map(|c| SelectOption::new(c.code, c.code)).collect(),
+        let credit_spec = NumberSpec { min: 0., max: f64::MAX, decimals: 2 };
+        let paid =
+            self.number_field("subs-topup-paid", &state.inputs.top_paid, Self::money(&state.currency), window, cx);
+        let credit = self.number_field("subs-topup-credit", &state.inputs.top_credit, credit_spec, window, cx);
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(sheet_group(
+                [
+                    sheet_row(t("settings.subscriptions.planName"), field_text(&state.inputs.plan, window, cx)),
+                    sheet_row(t("settings.subscriptions.currency"), self.currency_select(cx)),
+                ]
+                .into_iter(),
+            ))
+            .child(section_label(t("settings.subscriptions.topUpEntries")))
+            .child(div().flex().flex_col().gap(px(4.)).children(entries))
+            .child(sheet_group(
+                [
+                    sheet_row(
+                        t("settings.subscriptions.topUpDate"),
+                        self.date_input(DateField::TopUp, &state.inputs.top_date, cx),
+                    ),
+                    sheet_row(t("subscriptions.editor.paidLabel"), paid),
+                    sheet_row(t("subscriptions.editor.credited"), field_and_select(credit, credit_select)),
+                ]
+                .into_iter(),
+            ))
+            .children(calendar_for(DateField::TopUp))
+            .child(
+                Self::editor_links().child(
+                    sheet_link("subs-topup-add", t("subscriptions.editor.addEntry"), "plus", cx)
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.add_top_up_entry(window, cx))),
+                ),
+            )
+            .into_any_element()
+    }
+
+    /// The plans: the open one's fields, in its card of the timeline when
+    /// there are more.
+    fn render_plan_fields(
+        &self,
+        calendar_for: &mut dyn FnMut(DateField) -> Option<AnyElement>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let today = model::today_string();
+        let state = self.subscriptions.editor.as_ref().expect("editor");
+        let interval_value = if state.custom_cycle { "custom" } else { state.interval };
+        // Only the latest plan renews; an earlier one just has an end.
+        let earlier = state.earlier_open();
+        let renews = !earlier && state.renewing;
+        let date_set = !input_text(&state.inputs.date, cx).is_empty();
+        // Worked out until the user sets one (`dateAutoText`).
+        let automatic = (earlier || renews) && !date_set;
+        let auto_text = automatic.then(|| {
+            if earlier {
+                return t("subscriptions.plans.runsToNext").to_string();
+            }
+            let next = Self::scheduled_charge(state, &today, cx);
+            if next.is_empty() {
+                return "—".to_string();
+            }
+            t_with("subscriptions.editor.autoDate", &[("date", &st::date_text(&next))]).to_string()
+        });
+        // A passed renewal date leaves the field empty while the schedule
+        // still runs from it, so Auto stays to clear it.
+        let start = input_text(&state.inputs.start, cx);
+        let carried = renews && effective_override("", &state.carried, &start).is_some();
+        let resets = (earlier || renews) && (date_set || carried);
+        let date_label = if earlier {
+            t("subscriptions.plans.endDate")
+        } else if renews {
+            t("settings.subscriptions.nextRenewal")
+        } else {
+            t("settings.subscriptions.coverageEnd")
+        };
+        let amount = self.number_field("subs-amount", &state.inputs.amount, Self::money(&state.currency), window, cx);
+        let cadence = self.segmented(
+            "subs-interval",
+            t("settings.subscriptions.interval"),
+            &[
+                ("month", t("subscriptions.editor.monthly")),
+                ("year", t("subscriptions.editor.yearly")),
+                ("custom", t("subscriptions.editor.customCycle")),
+            ],
+            interval_value,
+            |this, v, window, cx| {
+                let Some(s) = this.subscriptions.editor.as_mut() else { return };
+                s.custom_cycle = v == "custom";
+                if s.custom_cycle {
+                    let every = s.inputs.every.clone();
+                    every.update(cx, |s, cx| s.focus(window, cx));
+                } else {
+                    set_input(&s.inputs.every, "1", window, cx);
+                    s.interval = if v == "year" { "year" } else { "month" };
+                }
+                cx.notify();
+            },
+            cx,
+        );
+        let mut rows = sheet_box()
+            .child(sheet_row(t("settings.subscriptions.planName"), field_text(&state.inputs.plan, window, cx)))
+            .child(divided(sheet_row(
+                t("settings.subscriptions.amount"),
+                field_and_select(amount, self.currency_select(cx)),
+            )))
+            .child(divided(sheet_row(t("settings.subscriptions.interval"), cadence)));
+        if let Some(block) = state.reveals.block("cycle", state.custom_cycle, 0., window) {
+            let months = NumberSpec { min: 1., max: 24., decimals: 0 };
+            let every = self.number_field("subs-every", &state.inputs.every, months, window, cx);
+            let unit = self
+                .render_row_select(
+                    "subs-every-unit",
+                    state.interval,
+                    vec![
+                        SelectOption::new("month", t("settings.subscriptions.intervalMonth")),
+                        SelectOption::new("year", t("settings.subscriptions.intervalYear")),
+                    ],
                     |this, v, _, cx| {
                         if let Some(s) = this.subscriptions.editor.as_mut() {
-                            s.credit_currency = v.to_string();
+                            s.interval = if v == "year" { "year" } else { "month" };
                         }
-                        this.settings_panel.open_select = None;
                         cx.notify();
                     },
                     cx,
                 )
-                .flex_none()
-                .w(px(84.))
-                .min_w(px(84.))
                 .into_any_element();
-            let probe_record = model::parse_subscription(
-                &json!({"id": "p", "provider": "x", "kind": "topup", "currency": state.currency,
-                    "topUps": state.top_ups.iter().map(TopUp::to_value).collect::<Vec<_>>()}),
-                Fx::Codes,
+            rows = rows.child(
+                block.wrap(divided(sheet_row(t("settings.subscriptions.every"), field_and_select(every, unit)))),
             );
-            let entry = |e: &TopUp| {
-                let id = e.id.clone();
-                // Removing an entry takes a second press, like the record.
-                let armed = state.armed.contains_key(&id);
-                let detail = probe_record.as_ref().map(|r| st::top_up_entry_detail_text(r, e)).unwrap_or_default();
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .px(px(10.))
-                    .py(px(6.))
-                    .text_size(ts(11.))
-                    .child(st::date_text(&e.date))
-                    .child(
-                        div().flex().items_center().gap(px(8.)).child(detail).child(
-                            sheet_control(format!("subs-topup-remove-{id}"))
-                                .role(Role::Button)
-                                .aria_label(t(if armed {
-                                    "settings.subscriptions.topUpRemoveConfirm"
-                                } else {
-                                    "settings.subscriptions.topUpRemove"
-                                }))
-                                .size(px(20.))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .rounded(px(5.))
-                                .child(
-                                    svg()
-                                        .path(crate::assets::ui_icon("actions", if armed { "check" } else { "x" }))
-                                        .size(px(11.))
-                                        .text_color(if armed { theme::red() } else { theme::muted() }),
-                                )
-                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                    if this.confirm_press(&id, cx)
-                                        && let Some(s) = this.subscriptions.editor.as_mut()
-                                    {
-                                        s.top_ups.retain(|e| e.id != id);
-                                        s.error = None;
-                                        cx.notify();
-                                    }
-                                })),
-                        ),
-                    )
-                    .into_any_element()
-            };
-            let entries: Vec<AnyElement> = if state.top_ups.is_empty() {
-                vec![
-                    div()
-                        .px(px(10.))
-                        .py(px(7.))
-                        .text_size(ts(10.))
-                        .text_color(theme::muted())
-                        .child(t("settings.subscriptions.topUpEmpty"))
-                        .into_any_element(),
-                ]
-            } else {
-                state.top_ups.iter().map(entry).collect()
-            };
-            form = form
-                .child(sheet_group(
-                    [plan_name, sheet_row(t("settings.subscriptions.currency").to_string(), currency_select)]
-                        .into_iter(),
-                ))
-                .child(
-                    div().text_size(ts(9.)).text_color(theme::muted()).child(t("settings.subscriptions.topUpEntries")),
-                )
-                .child(sheet_group(entries.into_iter()))
-                .child(sheet_group(
-                    [
-                        sheet_row(
-                            t("settings.subscriptions.topUpDate").to_string(),
-                            self.date_input(DateField::TopUp, &state.inputs.top_date, cx),
-                        ),
-                        sheet_row(t("subscriptions.editor.paidLabel").to_string(), input(&state.inputs.top_paid)),
-                        sheet_row(
-                            t("subscriptions.editor.credited").to_string(),
-                            div()
-                                .w_full()
-                                .flex()
-                                .items_center()
-                                .gap(px(6.))
-                                .child(
-                                    div().flex_1().flex_basis(px(0.)).min_w_0().child(input(&state.inputs.top_credit)),
-                                )
-                                .child(div().flex_none().w(px(84.)).min_w(px(84.)).child(credit_select))
-                                .into_any_element(),
-                        ),
-                    ]
-                    .into_iter(),
-                ))
-                .children(calendar_for(DateField::TopUp))
-                .child(
-                    div().flex().child(
-                        sheet_link("subs-topup-add", t("subscriptions.editor.addEntry"), "plus").on_click(
-                            cx.listener(|this, _: &ClickEvent, window, cx| this.add_top_up_entry(window, cx)),
-                        ),
-                    ),
-                );
-        } else {
-            let interval_value = if state.custom_cycle { "custom" } else { state.interval };
-            // Only the latest plan renews; an earlier one just has an end.
-            let earlier = state.earlier_open();
-            let renews = !earlier && state.renewing;
-            let date_set = !input_text(&state.inputs.date, cx).is_empty();
-            // Worked out until the user sets one (`dateAutoText`).
-            let automatic = (earlier || renews) && !date_set;
-            let auto_text = automatic.then(|| {
-                if earlier {
-                    return t("subscriptions.plans.runsToNext").to_string();
-                }
-                let next = Self::scheduled_charge(state, &today, cx);
-                if next.is_empty() {
-                    return "—".to_string();
-                }
-                t_with("subscriptions.editor.autoDate", &[("date", &st::date_text(&next))]).to_string()
-            });
-            // A passed renewal date leaves the field empty while the schedule
-            // still runs from it, so Auto stays to clear it.
-            let start = input_text(&state.inputs.start, cx);
-            let carried = renews && effective_override("", &state.carried, &start).is_some();
-            let resets = (earlier || renews) && (date_set || carried);
-            let date_label = if earlier {
-                t("subscriptions.plans.endDate")
-            } else if renews {
-                t("settings.subscriptions.nextRenewal")
-            } else {
-                t("settings.subscriptions.coverageEnd")
-            };
-            let mut rows = vec![
-                plan_name,
-                sheet_row(
-                    t("settings.subscriptions.amount").to_string(),
-                    div()
-                        .w_full()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .child(div().flex_1().flex_basis(px(0.)).min_w_0().child(input(&state.inputs.amount)))
-                        .child(div().flex_none().w(px(84.)).min_w(px(84.)).child(currency_select))
-                        .into_any_element(),
-                ),
-                sheet_row(
-                    t("settings.subscriptions.interval").to_string(),
-                    self.segmented(
-                        "subs-interval",
-                        t("settings.subscriptions.interval"),
-                        &[
-                            ("month", t("subscriptions.editor.monthly")),
-                            ("year", t("subscriptions.editor.yearly")),
-                            ("custom", t("subscriptions.editor.customCycle")),
-                        ],
-                        interval_value,
-                        |this, v, window, cx| {
-                            let Some(s) = this.subscriptions.editor.as_mut() else { return };
-                            s.custom_cycle = v == "custom";
-                            if s.custom_cycle {
-                                let every = s.inputs.every.clone();
-                                every.update(cx, |s, cx| s.focus(window, cx));
-                            } else {
-                                set_input(&s.inputs.every, "1", window, cx);
-                                s.interval = if v == "year" { "year" } else { "month" };
-                            }
-                            cx.notify();
-                        },
-                        cx,
-                    ),
-                ),
-            ];
-            if state.custom_cycle {
-                rows.push(sheet_row(
-                    t("settings.subscriptions.every").to_string(),
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .child(div().w(px(40.)).child(input(&state.inputs.every)))
-                        .child(self.segmented(
-                            "subs-every-unit",
-                            t("settings.subscriptions.interval"),
-                            &[
-                                ("month", t("settings.subscriptions.intervalMonth")),
-                                ("year", t("settings.subscriptions.intervalYear")),
-                            ],
-                            state.interval,
-                            |this, v, _, cx| {
-                                if let Some(s) = this.subscriptions.editor.as_mut() {
-                                    s.interval = if v == "year" { "year" } else { "month" };
-                                }
-                                cx.notify();
-                            },
-                            cx,
-                        ))
-                        .into_any_element(),
-                ));
-            }
-            rows.push(sheet_row(
-                t("settings.subscriptions.startDate").to_string(),
-                self.date_input(DateField::Start, &state.inputs.start, cx),
-            ));
-            if !earlier {
-                rows.push(sheet_row(
-                    t("subscriptions.editor.status").to_string(),
-                    self.segmented(
-                        "subs-status",
-                        t("subscriptions.editor.status"),
-                        &[
-                            ("renewing", t("subscriptions.editor.renewing")),
-                            ("cancelled", t("subscriptions.editor.cancelled")),
-                        ],
-                        if state.renewing { "renewing" } else { "cancelled" },
-                        |this, v, window, cx| this.set_renewing(v == "renewing", window, cx),
-                        cx,
-                    ),
-                ));
-            }
-            rows.push(sheet_row(
-                date_label.to_string(),
+        }
+        rows = rows.child(divided(sheet_row(
+            t("settings.subscriptions.startDate"),
+            self.date_input(DateField::Start, &state.inputs.start, cx),
+        )));
+        if let Some(block) = state.reveals.block("status", !earlier, 0., window) {
+            let status = self.segmented(
+                "subs-status",
+                t("subscriptions.editor.status"),
+                &[("renewing", t("subscriptions.editor.renewing")), ("cancelled", t("subscriptions.editor.cancelled"))],
+                if state.renewing { "renewing" } else { "cancelled" },
+                |this, v, window, cx| this.set_renewing(v == "renewing", window, cx),
+                cx,
+            );
+            rows = rows.child(block.wrap(divided(sheet_row(t("subscriptions.editor.status"), status))));
+        }
+        rows =
+            rows.child(divided(sheet_row(
+                date_label,
+                // `.subs-editor-date-group`
                 div()
                     .flex()
                     .items_center()
@@ -2362,27 +2614,35 @@ impl TokenMonitor {
                         div()
                             .id("subs-date-auto")
                             .test_support()
-                            .text_size(ts(11.))
+                            .text_size(ts(either(11., 12.)))
                             .text_color(theme::readable_muted())
                             .child(text)
                     }))
-                    .child(self.date_input(DateField::Date, &state.inputs.date, cx))
-                    .when(resets, |el| {
-                        el.child(
-                            sheet_link("subs-date-reset", t("subscriptions.editor.autoReset"), "undo-2").on_click(
-                                cx.listener(|this, _: &ClickEvent, window, cx| this.reset_plan_date(window, cx)),
-                            ),
-                        )
-                    })
-                    .into_any_element(),
-            ));
-            let many = state.periods.len() > 1;
-            let (scroll, reveal) = (state.scroll.clone(), state.reveal_plan.clone());
-            let plan_form = div()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(self.date_input(DateField::Date, &state.inputs.date, cx))
+                            .when(resets, |el| {
+                                el.child(
+                                    sheet_link("subs-date-reset", t("subscriptions.editor.autoReset"), "undo-2", cx)
+                                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                            this.reset_plan_date(window, cx)
+                                        })),
+                                )
+                            }),
+                    ),
+            )));
+        let many = state.periods.len() > 1;
+        let (scroll, reveal) = (state.scroll.clone(), state.reveal_plan.clone());
+        let plan_form =
+            div()
                 .relative()
                 .flex()
                 .flex_col()
-                .gap(px(6.))
+                .gap(px(4.))
                 // `planForm.scrollIntoView({ block: 'nearest' })`
                 .child(
                     canvas(
@@ -2407,49 +2667,42 @@ impl TokenMonitor {
                     .absolute()
                     .inset_0(),
                 )
-                .child(
-                    sheet_group(rows.into_iter())
-                        .when(many, |el| el.border_0().border_t_1().rounded(px(0.)).bg(transparent_black())),
-                )
+                .child(rows.when(many, |el| el.border_0().border_t_1().rounded(px(0.)).bg(transparent_black())))
                 .children(calendar_for(DateField::Start))
                 .children(calendar_for(DateField::Date))
                 .when(many, |el| {
                     el.pb(px(6.)).child(div().flex().ml(px(6.)).child(
-                        sheet_link("subs-plan-remove", t("subscriptions.plans.remove"), "trash").on_click(
+                        sheet_link("subs-plan-remove", t("subscriptions.plans.remove"), "trash", cx).on_click(
                             cx.listener(|this, _: &ClickEvent, window, cx| this.remove_open_period(window, cx)),
                         ),
                     ))
                 });
-            if many {
-                // The plans over time; the open one's card holds the fields.
-                form = form
-                    .child(div().text_size(ts(9.)).text_color(theme::muted()).child(t("subscriptions.summary.history")))
-                    .child(self.render_plan_timeline(plan_form, &today, cx));
-            } else {
-                form = form.child(plan_form);
-            }
-            form = form.child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap(px(10.))
+        let label = state.reveals.block("plans-head", many, 8., window);
+        let section = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .children(label.map(|block| block.wrap(section_label(t("subscriptions.summary.history")))));
+        // The plans over time; the open one's card holds the fields.
+        let section = section.child(if many { self.render_plan_timeline(plan_form, &today, cx) } else { plan_form });
+        section
+            .child(
+                Self::editor_links()
                     .child(
-                        sheet_link("subs-plan-switch", t("subscriptions.plans.switch"), "arrow-left-right").on_click(
-                            cx.listener(|this, _: &ClickEvent, window, cx| {
+                        sheet_link("subs-plan-switch", t("subscriptions.plans.switch"), "arrow-left-right", cx)
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                 this.add_subscription_period(false, window, cx)
+                            })),
+                    )
+                    .child(
+                        sheet_link("subs-plan-earlier", t("subscriptions.plans.addEarlier"), "history", cx).on_click(
+                            cx.listener(|this, _: &ClickEvent, window, cx| {
+                                this.add_subscription_period(true, window, cx)
                             }),
                         ),
-                    )
-                    .child(sheet_link("subs-plan-earlier", t("subscriptions.plans.addEarlier"), "history").on_click(
-                        cx.listener(|this, _: &ClickEvent, window, cx| this.add_subscription_period(true, window, cx)),
-                    )),
-            );
-        }
-        form.child(sheet_group(std::iter::once(sheet_row(
-            t("settings.subscriptions.noteField").to_string(),
-            input(&state.inputs.note),
-        ))))
-        .into_any_element()
+                    ),
+            )
+            .into_any_element()
     }
 
     /// `periodTimeline`: a card per plan, newest first, `detail` in the open
@@ -2459,18 +2712,17 @@ impl TokenMonitor {
         let color = look_record(&state.provider, "", &state.custom_color, "", false).map(|s| st::service_color(&s));
         let mut detail = Some(detail);
         let plans = st::period_summaries(&Self::live_periods(state, cx), today);
-        div().flex().flex_col().gap(px(6.)).children(plans.into_iter().map(|p| {
+        div().flex().flex_col().gap(px(6.)).children(plans.into_iter().enumerate().map(|(i, p)| {
             let open = p.id == state.open_id;
-            let head = sheet_control(format!("subs-plan-{}", p.id))
+            let head = sheet_control(format!("subs-plan-{}", p.id), 10., cx)
                 .flex()
                 .items_center()
                 .gap(px(10.))
                 .px(px(11.))
                 .py(px(9.))
-                .rounded(px(10.))
                 .child(div().flex_none().size(px(8.)).rounded_full().map(|el| match color {
                     Some(color) if p.live => el.bg(color),
-                    _ => el.border_1().border_color(theme::muted()),
+                    _ => el.border(px(1.5)).border_color(theme::muted()),
                 }))
                 .child(
                     div()
@@ -2483,7 +2735,9 @@ impl TokenMonitor {
                             div()
                                 .text_size(ts(11.))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .when(!open && !p.live, |el| el.text_color(theme::readable_muted()))
+                                .when(!open && !p.live, |el| {
+                                    el.text_color(theme::readable_muted()).font_weight(FontWeight::MEDIUM)
+                                })
                                 .truncate()
                                 .child(p.title),
                         )
@@ -2492,21 +2746,33 @@ impl TokenMonitor {
                 .child(
                     div()
                         .flex_none()
-                        .text_size(ts(10.))
-                        .when(!open, |el| el.text_color(theme::readable_muted()))
+                        .text_size(ts(11.))
+                        .map(|el| {
+                            if open {
+                                el.font_weight(FontWeight::SEMIBOLD)
+                            } else {
+                                el.text_color(theme::readable_muted())
+                            }
+                        })
                         .child(p.price),
                 );
             let id = p.id;
             let head = if open {
-                head.tab_stop(false).cursor_default()
+                head.track_focus(&control_focus(format!("subs-plan-{}", state.open_id), cx).tab_stop(false))
+                    .cursor_default()
             } else {
-                head.role(Role::Button).hover(|s| s.bg(alpha(theme::overlay_rgb(), 0.05))).on_click(
+                head.role(Role::Button).hover(|s| s.bg(alpha(theme::overlay_rgb(), 0.04))).on_click(
                     cx.listener(move |this, _: &ClickEvent, window, cx| this.open_period(id.clone(), window, cx)),
                 )
             };
             div()
+                .relative()
                 .rounded(px(10.))
                 .border_1()
+                // `.subs-plan + .subs-plan::before`: the rail between cards.
+                .when(i > 0, |el| {
+                    el.child(div().absolute().top(px(-7.)).left(px(15.)).w(px(1.)).h(px(6.)).bg(theme::line_strong()))
+                })
                 .border_color(if open { theme::line_strong() } else { theme::line() })
                 .when(open, |el| el.bg(alpha(theme::overlay_rgb(), 0.035)))
                 .child(head)
@@ -2531,7 +2797,7 @@ impl TokenMonitor {
             DateField::Date => "subs-date-next",
             DateField::TopUp => "subs-date-topup",
         };
-        sheet_link(id, text.into(), "calendar")
+        sheet_link(id, text, "calendar", cx)
             .when(open, |el| el.opacity(0.7))
             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.toggle_date_popover(field, window, cx)))
             .into_any_element()
@@ -2811,7 +3077,7 @@ impl TokenMonitor {
             .child(grid)
             .child(
                 div().flex().justify_end().child(
-                    sheet_link("subs-cal-today", t("subscriptions.editor.today"), "")
+                    sheet_link("subs-cal-today", t("subscriptions.editor.today"), "", cx)
                         .when(!bounds.allows(&today), |el| el.opacity(0.35))
                         .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                             this.pick_date(model::today_string(), window, cx)
@@ -2833,9 +3099,8 @@ impl TokenMonitor {
         pick: fn(&mut TokenMonitor, &str, &mut Window, &mut Context<TokenMonitor>),
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let state = self.subscriptions.editor.as_ref().expect("editor");
         // It stays on the option chosen: that one is the Tab stop.
-        let focus = state.focus(id, cx);
+        let focus = control_focus(id, cx);
         let at = options.iter().position(|(v, _)| *v == value).unwrap_or(0);
         let count = options.len();
         let beside = [options[(at + count - 1) % count].0, options[(at + 1) % count].0];
@@ -2847,7 +3112,8 @@ impl TokenMonitor {
             .p(px(2.))
             .gap(px(2.))
             .rounded(px(8.))
-            .bg(alpha(theme::overlay_rgb(), 0.05))
+            .bg(alpha(theme::sunken_rgb(), 0.42))
+            .shadow(vec![sui::inset_ring(alpha(theme::line_rgb(), 0.08), 1.)])
             .children(options.iter().map(|(v, label)| {
                 let v = *v;
                 let on = v == value;
@@ -2860,16 +3126,22 @@ impl TokenMonitor {
                     .aria_selected(on)
                     .relative()
                     // `.subs-editor-kind .subs-seg-btn`
-                    .when(id == "subs-kind", |el| el.flex_1().text_center())
-                    .px(px(8.))
-                    .py(px(3.))
+                    .map(|el| {
+                        if id == "subs-kind" {
+                            el.flex_1().text_center().px(px(4.)).py(px(5.))
+                        } else {
+                            el.px(px(9.)).py(px(3.))
+                        }
+                    })
+                    .whitespace_nowrap()
                     .rounded(px(6.))
-                    .text_size(ts(10.))
+                    .text_size(ts(either(10., 11.)))
                     .text_color(if on { theme::text() } else { theme::muted() })
+                    .hover(|s| s.text_color(theme::text()))
                     .when(on, |el| {
-                        el.bg(alpha(theme::overlay_rgb(), 0.12))
+                        el.bg(alpha(theme::overlay_rgb(), 0.1))
                             .track_focus(&focus)
-                            .child(crate::ui::focus_outline(&focus, 6.))
+                            .child(crate::ui::focus_ring(&focus, 6., 1., 2.))
                             .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
                                 let next = match ev.keystroke.key.as_str() {
                                     "left" => beside[0],
@@ -2891,137 +3163,34 @@ impl TokenMonitor {
     }
 }
 
-/// `.subs-sheet`: a grouped list of label | value rows.
-fn sheet_group(rows: impl Iterator<Item = AnyElement>) -> Div {
-    let mut el = div()
-        .flex()
-        .flex_col()
-        .rounded(px(10.))
-        .bg(alpha(theme::overlay_rgb(), 0.04))
-        .border_1()
-        .border_color(alpha(theme::line_rgb(), 0.08));
-    for (i, row) in rows.enumerate() {
-        el = el.child(div().when(i > 0, |d| d.border_t_1().border_color(alpha(theme::line_rgb(), 0.07))).child(row));
-    }
-    el
-}
-
-/// `.subs-sheet-row`
-fn sheet_row(label: String, control: AnyElement) -> AnyElement {
+/// A field with the select that goes with it, in one row.
+fn field_and_select(field: AnyElement, select: AnyElement) -> AnyElement {
     div()
+        .w_full()
         .flex()
         .items_center()
         .gap(px(8.))
-        .px(px(10.))
-        .py(px(3.))
-        .min_h(px(36.))
-        // `.subs-sheet-label`
-        .child(
-            div()
-                .min_w(ts(57.2))
-                .flex_none()
-                .whitespace_nowrap()
-                .text_size(ts(11.))
-                .text_color(theme::readable_muted())
-                .child(label),
-        )
-        .child(div().flex_1().min_w_0().flex().justify_end().child(control))
+        .child(div().flex_1().flex_basis(px(0.)).min_w_0().child(field))
+        .child(div().flex_none().child(select))
         .into_any_element()
 }
 
-fn field_box(input: AnyElement) -> AnyElement {
-    div()
-        .px(px(8.))
-        .py(px(7.))
-        .border_1()
-        .border_color(theme::line())
-        .rounded(px(6.))
-        .bg(alpha(theme::overlay_rgb(), theme::control_alpha()))
-        .child(input)
-        .into_any_element()
-}
-
-/// `.subs-editor-input` at the value end of a row.
-fn field_text(input: &Entity<InputState>) -> AnyElement {
-    crate::ui::field_input(input, px(28.)).px(px(6.)).text_align(TextAlign::Right).into_any_element()
-}
-
-/// Something to press in the sheet: a Tab stop of its own, Enter and Space
-/// press it.
-fn sheet_control(id: impl Into<SharedString>) -> Tappable {
-    div().id(id.into()).test_support().tab_index(0).cursor_pointer().focus_visible(|s| s.shadow(focus_ring(true)))
-}
-
-/// The keyboard focus ring: inside a see-through control, around a filled one.
-fn focus_ring(inset: bool) -> Vec<BoxShadow> {
-    vec![BoxShadow {
-        color: theme::accent().into(),
-        offset: point(px(0.), px(0.)),
-        blur_radius: px(0.),
-        spread_radius: px(2.),
-        inset,
-    }]
-}
-
-/// `.subs-sheet-link`
-fn sheet_link(id: &'static str, label: SharedString, icon: &str) -> Tappable {
-    sheet_control(id)
-        .role(Role::Button)
-        .flex()
-        .items_center()
-        .gap(px(4.))
-        .px(px(6.))
-        .py(px(3.))
-        .rounded(px(6.))
-        .text_size(ts(10.))
-        .text_color(theme::readable_muted())
-        .hover(|s| s.bg(alpha(theme::overlay_rgb(), 0.06)).text_color(theme::text()))
-        .when(!icon.is_empty(), |el| {
-            el.child(
-                svg().path(crate::assets::ui_icon("actions", icon)).size(px(10.)).text_color(theme::readable_muted()),
-            )
-        })
-        .child(label)
-}
-
-/// `.subs-editor-button` / `.subs-editor-primary`
-fn sheet_button(id: &'static str, label: SharedString, icon: &str, primary: bool) -> Tappable {
-    sheet_control(id)
-        .role(Role::Button)
-        .flex()
-        .items_center()
-        .gap(px(5.))
-        .px(px(12.))
-        .py(px(6.))
-        .rounded(px(8.))
-        .text_size(ts(11.))
-        .map(|el| {
-            if primary {
-                el.bg(theme::text())
-                    .text_color(rgb(theme::glass_rgb()))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .focus_visible(|s| {
-                        // A gap, or a ring in the button's own colour is lost.
-                        let mut rings = focus_ring(false);
-                        rings[0].spread_radius = px(4.);
-                        let gap = BoxShadow { color: rgb(theme::glass_rgb()).into(), ..focus_ring(false)[0].clone() };
-                        s.shadow(vec![rings.remove(0), gap])
-                    })
-            } else {
-                el.border_1().border_color(theme::line()).hover(|s| s.bg(alpha(theme::overlay_rgb(), 0.06)))
-            }
-        })
-        .when(!icon.is_empty(), |el| {
-            el.child(
-                svg().path(crate::assets::ui_icon("actions", icon)).size(px(11.)).text_color(rgb(theme::glass_rgb())),
-            )
-        })
-        .children((!label.is_empty()).then_some(label))
+/// `repeat(auto-fill, minmax(68px, 1fr))` with a 6 px gap.
+fn picker_columns(width: f32) -> u16 {
+    ((width + 6.) / 74.).floor().max(1.) as u16
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn the_picker_fills_the_row_with_tiles() {
+        assert_eq!(picker_columns(410.), 5);
+        assert_eq!(picker_columns(364.), 5);
+        assert_eq!(picker_columns(363.), 4);
+        assert_eq!(picker_columns(20.), 1);
+    }
 
     #[::core::prelude::v1::test]
     fn date_bounds_refuse_and_clamp() {

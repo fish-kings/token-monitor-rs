@@ -112,6 +112,9 @@ pub struct SettingsPanelState {
     pub expanded: Option<Section>,
     /// The select whose popup is open.
     pub open_select: Option<&'static str>,
+    /// The option the arrow keys are on in an open row select.
+    pub select_cursor: usize,
+    pub select_scroll: ScrollHandle,
     /// `state.mainSettingsView`: the view in the Main inspector.
     pub main_view: Option<View>,
     /// `#clientDisplaySearchInput`

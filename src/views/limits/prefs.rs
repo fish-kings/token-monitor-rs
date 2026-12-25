@@ -128,6 +128,7 @@ impl LimitViewPrefs {
     /// merge `Settings::load_from` does), read only.
     pub(crate) fn load() -> Self {
         let Some(dir) = crate::settings::shared_data_dir() else { return Self::default() };
+
         let read = |name: &str| -> Map<String, Value> {
             std::fs::read(dir.join(name))
                 .ok()
@@ -139,6 +140,8 @@ impl LimitViewPrefs {
                 .unwrap_or_default()
         };
         let mut merged = read(crate::settings::UPSTREAM_FILE);
+        // The sign-in upstream saw is its own to remember.
+        merged.remove(crate::settings::limits::ANTIGRAVITY_LOCAL_ACCOUNT);
         for (key, value) in read(crate::settings::RS_FILE) {
             merged.insert(key, value);
         }
