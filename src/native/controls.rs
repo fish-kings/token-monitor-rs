@@ -86,6 +86,20 @@ impl TokenMonitor {
             })
     }
 
+    /// Whether the footer has room for `.tool-detail-footer` (Tokens / Models,
+    /// Tools / Models).
+    ///
+    /// As upstream, it keeps its 104px and the view switcher shrinks, down to
+    /// its icon here; only then, or beside the update button (`flex-shrink:
+    /// 1`, styles.css:7884), does the switch shrink, its labels ending in an
+    /// ellipsis. The room of the revealed action counts too: upstream lays
+    /// that button over the switch instead.
+    pub(crate) fn footer_switch_fits(&self) -> bool {
+        let (revealed, moving) = self.native.utility_reveal;
+        let open = self.native.utility_hovered || revealed || moving.is_some();
+        footer_switch_fits(self.viewport_width, self.update_notice().is_some(), open)
+    }
+
     /// `.refresh-button`
     fn render_refresh_button(&self, cx: &mut Context<Self>) -> AnyElement {
         let busy = self.limits.probing > 0 || (self.view == crate::views::View::Status && self.service_status_busy());
@@ -177,6 +191,18 @@ impl super::NativeState {
     }
 }
 
+/// `.view-switcher` reduced to its icon and its chevron.
+pub(crate) fn view_switcher_min() -> f32 {
+    if crate::native::glass_chrome::active() { 11. + 15. + 8. + 28. + 3. } else { 8. + 15. + 8. + 24. + 3. }
+}
+
+/// The switch gets what the switcher's icon, the gaps and the buttons leave;
+/// below 56px not even "模…" fits.
+fn footer_switch_fits(viewport: f32, pill: bool, open: bool) -> bool {
+    let buttons = 34. + if pill { 34. + 6. } else { 0. } + if open { 34. + 6. } else { 0. };
+    viewport - 28. - 2. * 8. - buttons - view_switcher_min() >= 56.
+}
+
 const REVEAL_FADE_MS: f32 = 160.;
 const REVEAL_SLIDE_MS: f32 = 180.;
 const REVEAL_DELAY_MS: f32 = 180.;
@@ -196,6 +222,14 @@ fn reveal_at(target: bool, beside: bool, ms: f32) -> (f32, f32, f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn the_footer_switch_goes_only_beside_both_buttons() {
+        assert!(footer_switch_fits(240., false, true));
+        assert!(footer_switch_fits(240., true, false));
+        assert!(!footer_switch_fits(240., true, true));
+        assert!(footer_switch_fits(280., true, true));
+    }
 
     #[::core::prelude::v1::test]
     fn the_room_opens_before_the_button_shows() {

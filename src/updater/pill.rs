@@ -33,7 +33,7 @@ pub struct CardState {
 
 impl TokenMonitor {
     /// The latest release when the notice shows (`showUpdateNotice`).
-    fn update_notice(&self) -> Option<Latest> {
+    pub(crate) fn update_notice(&self) -> Option<Latest> {
         let s = &self.settings.app_update;
         let latest = s.last_known_latest.as_ref()?;
         release::availability(CURRENT_VERSION, Some(latest), s.dismissed_version.as_deref())

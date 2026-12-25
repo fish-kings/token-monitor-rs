@@ -1557,7 +1557,10 @@ impl TokenMonitor {
             .relative()
             .flex()
             .items_center()
-            .min_w_0()
+            // The first to give way in the footer, but never past its icon;
+            // beside the update button it shares the squeeze with the switch.
+            .min_w(px(crate::native::view_switcher_min()))
+            .flex_shrink(if self.update_notice().is_some() { 1. } else { 1000. })
             // `--view-switcher-max-width`; `.live-token-rate-enabled` leaves
             // the centre to the live-rate reading.
             .max_w(px(if self.settings.appearance.show_live_token_rate {

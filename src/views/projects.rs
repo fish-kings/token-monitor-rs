@@ -187,7 +187,7 @@ impl TokenMonitor {
         if !self.projects_rows().iter().any(|r| r.key == open && !r.shares.is_empty()) {
             return None;
         }
-        Some(self.render_project_breakdown_footer(cx).into_any_element())
+        self.footer_switch_fits().then(|| self.render_project_breakdown_footer(cx).into_any_element())
     }
 
     /// `#projectBreakdownFooter` (`.tool-detail-footer`): Tools / Models.
@@ -200,12 +200,12 @@ impl TokenMonitor {
                 .flex_1()
                 .min_w_0()
                 .h_full()
-                .px(px(7.))
+                // Upstream's 7px, given up to the label before it is shortened.
+                .px(px(3.))
                 .flex()
                 .items_center()
                 .justify_center()
                 .text_size(theme::ts(10.))
-                .truncate()
                 // GPUI clips rectangularly: the pressed fill follows the capsule.
                 .when(crate::native::glass_chrome::active(), |el| {
                     if mode == ShareBy::Tool { el.rounded_l(px(999.)) } else { el.rounded_r(px(999.)) }
@@ -226,12 +226,12 @@ impl TokenMonitor {
                     this.save_settings();
                     cx.notify();
                 }))
-                .child(label)
+                .child(div().min_w_0().truncate().child(label))
         };
         div()
             .flex()
-            // It yields to the revealed footer action (`flex-shrink: 1`).
-            .when(!self.native_utility_hovered(), |el| el.flex_none())
+            // It yields after the view switcher (`footer_switch_fits`).
+            .flex_shrink(1.)
             .min_w_0()
             .w(px(104.))
             .h(px(30.))

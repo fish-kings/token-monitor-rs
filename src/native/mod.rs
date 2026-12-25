@@ -4,6 +4,7 @@
 
 pub mod autostart;
 mod controls;
+pub(crate) use controls::view_switcher_min;
 pub mod glass;
 pub mod glass_chrome;
 pub mod native_sessions;
