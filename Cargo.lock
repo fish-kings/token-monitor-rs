@@ -7836,6 +7836,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "tm-core",
+ "tokio",
  "zeroize",
 ]
 

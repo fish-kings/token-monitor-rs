@@ -328,13 +328,12 @@ pub fn set_app_proxy(proxy_url: &str, no_proxy: &str) -> bool {
 
 /// The route the app proxy setting imposes, if any.
 fn app_route() -> Option<Route> {
-    let proxy = APP_PROXY.read().unwrap_or_else(|e| e.into_inner()).clone()?;
+    APP_PROXY.read().unwrap_or_else(|e| e.into_inner()).clone().map(route_of_setting)
+}
+
+fn route_of_setting(proxy: AppProxy) -> Route {
     // `outboundRouteForSettings`: an env carrying only the setting.
-    Some(Route::App(ProxyConfig {
-        http_proxy: proxy.url.clone(),
-        https_proxy: proxy.url,
-        no_proxy: proxy.bypass.join(","),
-    }))
+    Route::App(ProxyConfig { http_proxy: proxy.url.clone(), https_proxy: proxy.url, no_proxy: proxy.bypass.join(",") })
 }
 
 // ---------------------------------------------------------------------------
@@ -483,6 +482,11 @@ fn env_route(env: &Env) -> Route {
     if cfg.is_configured() { Route::Env(cfg) } else { Route::System }
 }
 
+/// The route of a request made now: app setting, else env, else OS.
+fn current_route(env: &Env) -> Route {
+    app_route().unwrap_or_else(|| env_route(env))
+}
+
 /// Chromium's implicit bypass plus the setting's own entries.
 fn app_bypass(no_proxy: &str) -> String {
     if no_proxy.is_empty() { IMPLICIT_BYPASS.to_string() } else { format!("{IMPLICIT_BYPASS},{no_proxy}") }
@@ -518,25 +522,44 @@ fn build_from(builder: reqwest::blocking::ClientBuilder, route: &Route, follow: 
         .redirect(policy)
         .connect_timeout(Duration::from_millis(DEFAULT_FETCH_TIMEOUT_MS))
         .timeout(None::<Duration>);
-    match route {
-        Route::Direct => builder = builder.no_proxy(),
-        Route::System => {}
-        Route::Env(cfg) | Route::App(cfg) => {
-            builder = builder.no_proxy();
-            let rules = match route {
-                Route::App(_) => app_bypass(&cfg.no_proxy),
-                _ => cfg.no_proxy.clone(),
-            };
-            let no_proxy = reqwest::NoProxy::from_string(&rules);
-            if !cfg.http_proxy.is_empty() {
-                let proxy = reqwest::Proxy::http(&cfg.http_proxy).map_err(|_| "invalid HTTP proxy".to_string())?;
-                builder = builder.proxy(proxy.no_proxy(no_proxy.clone()));
-            }
-            if !cfg.https_proxy.is_empty() {
-                let proxy = reqwest::Proxy::https(&cfg.https_proxy).map_err(|_| "invalid HTTPS proxy".to_string())?;
-                builder = builder.proxy(proxy.no_proxy(no_proxy));
-            }
-        }
+    if let Some(proxies) = route_proxies(route)? {
+        builder = proxies.into_iter().fold(builder.no_proxy(), |b, proxy| b.proxy(proxy));
+    }
+    builder.build().map_err(|e| e.to_string())
+}
+
+/// The proxies `route` names, in place of any other; `None` leaves the client
+/// on the OS proxy.
+fn route_proxies(route: &Route) -> Result<Option<Vec<reqwest::Proxy>>, String> {
+    let (cfg, rules) = match route {
+        Route::System => return Ok(None),
+        Route::Direct => return Ok(Some(Vec::new())),
+        Route::Env(cfg) => (cfg, cfg.no_proxy.clone()),
+        Route::App(cfg) => (cfg, app_bypass(&cfg.no_proxy)),
+    };
+    let no_proxy = reqwest::NoProxy::from_string(&rules);
+    let mut proxies = Vec::new();
+    if !cfg.http_proxy.is_empty() {
+        let proxy = reqwest::Proxy::http(&cfg.http_proxy).map_err(|_| "invalid HTTP proxy".to_string())?;
+        proxies.push(proxy.no_proxy(no_proxy.clone()));
+    }
+    if !cfg.https_proxy.is_empty() {
+        let proxy = reqwest::Proxy::https(&cfg.https_proxy).map_err(|_| "invalid HTTPS proxy".to_string())?;
+        proxies.push(proxy.no_proxy(no_proxy));
+    }
+    Ok(Some(proxies))
+}
+
+/// An async client on the route every [`HttpClient::for_env`] request takes
+/// right now: the app proxy setting, else the env, else the OS. For streams,
+/// which build one client per connection.
+pub fn async_client(env: &Env, builder: reqwest::ClientBuilder) -> Result<reqwest::Client, String> {
+    build_async(&current_route(env), builder)
+}
+
+fn build_async(route: &Route, mut builder: reqwest::ClientBuilder) -> Result<reqwest::Client, String> {
+    if let Some(proxies) = route_proxies(route)? {
+        builder = proxies.into_iter().fold(builder.no_proxy(), |b, proxy| b.proxy(proxy));
     }
     builder.build().map_err(|e| e.to_string())
 }
@@ -573,7 +596,7 @@ impl HttpClient {
     /// pools nothing. It never follows a redirect and names only
     /// `user_agent`, to the proxy too.
     pub fn one_shot(env: &Env, user_agent: &str, url: &str) -> (Self, ProxyInUse) {
-        let route = app_route().unwrap_or_else(|| env_route(env));
+        let route = current_route(env);
         let proxy = proxy_in_use(&route, url, &crate::cli_env::read_system_proxy);
         let builder = reqwest::blocking::Client::builder().user_agent(user_agent).pool_max_idle_per_host(0);
         let client = build_from(builder, &route, false);
@@ -1045,6 +1068,39 @@ mod tests {
         let client = HttpClient::for_env(&env(&[("HTTPS_PROXY", "::not a url::")]));
         let err = client.execute(&Request::get("https://example.invalid/"), Duration::from_secs(1)).unwrap_err();
         assert_eq!(err.code, "ERR_INVALID_PROXY");
+    }
+
+    /// Loopback only: `hub.example` resolves to a local listener, the blocking
+    /// proxy's name to a closed local port.
+    #[test]
+    fn an_async_client_follows_the_setting_and_fails_closed() {
+        const OK: &str = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let get = |setting: (&str, &str), url: &str, port: u16| {
+            let route = route_of_setting(effective_app_proxy(setting.0, setting.1).unwrap());
+            let builder = reqwest::Client::builder()
+                .resolve("hub.example", ([127, 0, 0, 1], port).into())
+                .resolve("proxy.invalid", ([127, 0, 0, 1], 1).into());
+            let client = build_async(&route, builder).unwrap();
+            runtime.block_on(client.get(url).send()).map(|r| r.status().as_u16())
+        };
+        let port_of = |base: &str| base.rsplit(':').next().unwrap().parse::<u16>().unwrap();
+        // Remote through the proxy; the bypass list and local hosts direct.
+        let (proxy, seen) = redirect_server(vec![("http://hub.example:9/a", OK)], 1);
+        assert_eq!(get((&proxy, ""), "http://hub.example:9/a", 9).unwrap(), 200);
+        assert_eq!(seen.join().unwrap(), ["GET http://hub.example:9/a HTTP/1.1"]);
+        let (hub, seen) = redirect_server(vec![("/b", OK)], 2);
+        let port = port_of(&hub);
+        let dead = "http://127.0.0.1:1";
+        assert_eq!(get((dead, "hub.example"), &format!("http://hub.example:{port}/b"), port).unwrap(), 200);
+        assert_eq!(get((dead, ""), &format!("{hub}/b"), port).unwrap(), 200);
+        assert_eq!(seen.join().unwrap().len(), 2);
+        // An invalid setting blocks: the listener is up, and never asked.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        assert!(get(("ftp://x", ""), &format!("http://hub.example:{port}/c"), port).is_err());
+        assert!(listener.accept().is_err(), "an invalid proxy setting went direct");
     }
 
     #[test]

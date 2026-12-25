@@ -157,9 +157,50 @@ pub struct SyncPanelState {
     pub content_open: bool,
     /// The session-title privacy confirmation (`showDecision`) is open.
     pub content_confirm: bool,
-    /// The device whose Remove button is armed (`data-confirm`).
-    pub remove_armed: Option<String>,
+    pub remove_confirm: RemoveConfirm,
+    /// The window losing focus blurs the armed button.
+    blur: Option<Subscription>,
     pub(crate) _subscriptions: Vec<Subscription>,
+}
+
+/// The Remove button waiting for its second click (`data-confirm`).
+#[derive(Default)]
+pub struct RemoveConfirm {
+    armed: Option<(String, u64)>,
+    /// Tells one arming from the next, so each keeps its own deadline.
+    serial: u64,
+}
+
+impl RemoveConfirm {
+    fn is_armed(&self, id: &str) -> bool {
+        self.armed.as_ref().is_some_and(|(armed, _)| armed == id)
+    }
+
+    /// A click on `id`'s button: `None` confirms, `Some` arms it and is what
+    /// [`Self::expire`] takes three seconds later. A confirmed button stays
+    /// armed until the removal ends.
+    fn click(&mut self, id: &str) -> Option<u64> {
+        if self.is_armed(id) {
+            return None;
+        }
+        self.serial += 1;
+        self.armed = Some((id.to_string(), self.serial));
+        Some(self.serial)
+    }
+
+    fn expire(&mut self, serial: u64) -> bool {
+        self.armed.take_if(|(_, armed)| *armed == serial).is_some()
+    }
+
+    pub fn reset(&mut self) -> bool {
+        self.armed.take().is_some()
+    }
+
+    pub fn keep_if(&mut self, keep: impl FnOnce(&str) -> bool) {
+        if self.armed.as_ref().is_some_and(|(id, _)| !keep(id)) {
+            self.armed = None;
+        }
+    }
 }
 
 /// One row of the synced device list (`syncDevicePanel.deviceRows`).
@@ -408,6 +449,13 @@ impl TokenMonitor {
     pub(crate) fn open_sync_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let sync = self.settings.sync.clone();
         let device_id = self.settings.device_id.clone().unwrap_or_default();
+        if self.settings_panel.sync.blur.is_none() {
+            self.settings_panel.sync.blur = Some(cx.observe_window_activation(window, |this, window, cx| {
+                if !window.is_window_active() {
+                    this.reset_device_remove(cx);
+                }
+            }));
+        }
         let state = &mut self.settings_panel.sync;
         state.editing = false;
         state.error = None;
@@ -1589,26 +1637,30 @@ impl TokenMonitor {
         form
     }
 
+    /// `resetDeviceDeleteConfirmation`
+    fn reset_device_remove(&mut self, cx: &mut Context<Self>) {
+        if self.settings_panel.sync.remove_confirm.reset() {
+            cx.notify();
+        }
+    }
+
     /// `createDeviceRemoveButton`: the first click arms, the second removes;
     /// the confirmation lapses after three seconds.
     fn click_device_remove(&mut self, id: String, cx: &mut Context<Self>) {
         if self.sync.removing.contains(&id) {
             return;
         }
-        if self.settings_panel.sync.remove_armed.as_deref() != Some(id.as_str()) {
-            self.settings_panel.sync.remove_armed = Some(id.clone());
+        if let Some(serial) = self.settings_panel.sync.remove_confirm.click(&id) {
             cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(std::time::Duration::from_millis(DEVICE_DELETE_CONFIRMATION_MS)).await;
                 let _ = this.update(cx, |this, cx| {
-                    if this.settings_panel.sync.remove_armed.as_deref() == Some(id.as_str()) {
-                        this.settings_panel.sync.remove_armed = None;
+                    if this.settings_panel.sync.remove_confirm.expire(serial) {
                         cx.notify();
                     }
                 });
             })
             .detach();
         } else {
-            self.settings_panel.sync.remove_armed = None;
             self.remove_sync_device(id, cx);
         }
         cx.notify();
@@ -1736,20 +1788,21 @@ impl TokenMonitor {
     /// `.device-delete-button` of a stale remote row.
     fn render_device_remove(&self, row: &PanelRow, cx: &mut Context<Self>) -> AnyElement {
         let key = row.key.clone();
-        let armed = self.settings_panel.sync.remove_armed.as_deref() == Some(key.as_str());
+        let armed = self.settings_panel.sync.remove_confirm.is_armed(&key);
         let busy = self.sync.removing.contains(&key);
         div()
             .id(SharedString::from(format!("sync-device-remove-{key}")))
             .test_support()
             .flex()
             .flex_none()
+            .relative()
             .items_center()
-            .gap(px(5.))
             .min_h(px(24.))
             .px(px(6.))
             .py(px(3.))
             .rounded(px(4.))
-            .text_size(theme::ts(9.5))
+            .text_size(theme::ts(10.))
+            .line_height(relative(1.4))
             .map(|el| {
                 if armed {
                     el.text_color(theme::red()).bg(alpha(theme::overlay_rgb(), 0.06))
@@ -1757,18 +1810,33 @@ impl TokenMonitor {
                     el.text_color(theme::muted())
                 }
             })
-            .when(busy, |el| el.opacity(0.5))
+            .when(busy, |el| el.opacity(0.55))
             .when(!busy, |el| {
                 el.cursor_pointer()
                     .hover(|s| s.text_color(theme::red()).bg(alpha(theme::overlay_rgb(), 0.06)))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.click_device_remove(key.clone(), cx)))
             })
-            .child(svg().path(ui_icon("actions", "trash")).size(px(12.)).flex_none().text_color(if armed {
-                theme::red()
-            } else {
-                theme::muted()
-            }))
-            .child(t(if armed { "devices.removeConfirm" } else { "devices.remove" }))
+            .when(armed && !busy, |el| {
+                el.on_mouse_down_out(cx.listener(|this, _: &MouseDownEvent, _, cx| this.reset_device_remove(cx)))
+            })
+            // `::after`: the confirmation's width is held from the start.
+            .child(div().invisible().pl(px(17.)).child(t("devices.removeConfirm")))
+            .child(
+                div()
+                    .absolute()
+                    .right(px(6.))
+                    .top_0()
+                    .bottom_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .child(svg().path(ui_icon("actions", "trash")).size(px(12.)).flex_none().text_color(if armed {
+                        theme::red()
+                    } else {
+                        theme::muted()
+                    }))
+                    .child(t(if armed { "devices.removeConfirm" } else { "devices.remove" })),
+            )
             .into_any_element()
     }
 
@@ -1946,6 +2014,29 @@ mod tests {
         let keys: Vec<&str> = rows.iter().map(|r| r.key.as_str()).collect();
         assert_eq!(keys, ["me", "a", "b", "old"]);
         assert!(rows[0].synced_at.is_empty(), "a local device the Hub has not seen is not uploaded");
+    }
+
+    /// Upstream `deviceDelete.test.js`: two clicks, one deadline per arming,
+    /// and a confirmation that ends with its button.
+    #[::core::prelude::v1::test]
+    fn removal_needs_a_second_click_in_time() {
+        let mut c = RemoveConfirm::default();
+        let first = c.click("a").expect("arms");
+        assert!(c.is_armed("a") && !c.is_armed("b"));
+        assert_eq!(c.click("a"), None, "the second click confirms");
+        assert!(c.is_armed("a"), "until the removal ends");
+        assert!(c.reset() && !c.reset());
+        // Armed again: the first deadline is not this one's.
+        let second = c.click("a").expect("arms");
+        assert!(!c.expire(first) && c.is_armed("a"));
+        assert!(c.expire(second) && !c.is_armed("a"));
+        // Another row's button takes over.
+        c.click("a");
+        assert!(c.click("b").is_some() && !c.is_armed("a"));
+        c.keep_if(|id| id == "b");
+        assert!(c.is_armed("b"));
+        c.keep_if(|_| false);
+        assert!(!c.is_armed("b"));
     }
 
     #[::core::prelude::v1::test]

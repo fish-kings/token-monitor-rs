@@ -33,6 +33,7 @@ pub mod host;
 pub mod icloud;
 pub mod period;
 pub mod profiles;
+mod removal;
 pub mod secrets;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -76,8 +77,10 @@ pub struct HostStatus {
 enum Runtime {
     Client {
         scheduler: SyncUploadScheduler,
-        _stream: StatsStream,
+        stream: StatsStream,
         endpoint: HubEndpoint,
+        /// The stream reconnects: the next upload reconciles History.
+        reset_history: Arc<AtomicBool>,
     },
     Host {
         handle: Arc<tm_hub::HubHandle>,
@@ -93,9 +96,9 @@ impl Runtime {
     /// Hub, which must not block the UI.
     fn shutdown(self) {
         std::thread::spawn(move || match self {
-            Runtime::Client { mut scheduler, _stream, .. } => {
+            Runtime::Client { mut scheduler, stream, .. } => {
                 scheduler.stop();
-                drop(_stream);
+                drop(stream);
             }
             Runtime::Host { handle, listener, demo_path } => {
                 handle.off_stats(listener);
@@ -151,10 +154,6 @@ enum SyncEvent {
         key: String,
         resolved: Box<fixed_ranges::Resolved>,
     },
-    /// A device removal finished (`deleteDeviceFromCurrentSync`).
-    DeviceRemoved {
-        id: String,
-    },
     SecretSaved {
         which: HubSecret,
         ok: bool,
@@ -172,6 +171,8 @@ pub struct SyncState {
     _task: Option<Task<()>>,
     /// The latest Hub aggregate (`/api/stats` shape).
     pub hub_stats: Option<Value>,
+    /// `statsPushRevision`: counts the aggregates pushed.
+    stats_revision: u64,
     /// What the views show: the Hub aggregate with the live local device.
     pub stats: Option<Value>,
     /// `stats.periods` as the app's usage model.
@@ -395,6 +396,7 @@ impl TokenMonitor {
         self.sync.upload_failed = false;
         self.sync.icloud = None;
         self.sync.removing.clear();
+        self.settings_panel.sync.remove_confirm.reset();
         self.sync.limits = None;
         self.sync.content_status = None;
         self.sync.content_message.clear();
@@ -503,6 +505,7 @@ impl TokenMonitor {
                 // M8c `maybeAdoptSharedSubscriptionRevision`.
                 self.subscriptions_on_stats(&stats, cx);
                 self.sync.hub_stats = Some(stats);
+                self.sync.stats_revision += 1;
                 crate::diagnostics::note_hub_stats();
                 self.recompose_sync_stats();
                 // A Hub stats push records history too (main.js:3912-3914).
@@ -602,9 +605,6 @@ impl TokenMonitor {
                     self.save_settings();
                 }
             }
-            SyncEvent::DeviceRemoved { id } => {
-                self.sync.removing.remove(&id);
-            }
             SyncEvent::SecretSaved { which, ok } => match which {
                 HubSecret::Client => self.sync.client_secret_set = Some(ok),
                 HubSecret::Host => {
@@ -628,10 +628,15 @@ impl TokenMonitor {
         let upload_transport = transport.clone();
         // `prepareUpload()`: titles only with this device's consent for this Hub.
         let content = self.sync_content().clone();
+        let reset_history = Arc::new(AtomicBool::new(false));
+        let upload_reset = reset_history.clone();
         let scheduler = SyncUploadScheduler::new(
             self.settings.sync.sync_upload_interval_ms,
             Box::new(move |summary: &Value| {
                 let mut uploader = uploader.lock().unwrap_or_else(|e| e.into_inner());
+                if upload_reset.swap(false, Ordering::SeqCst) {
+                    uploader.reset_history(true);
+                }
                 let (titles, generation_id) = content.upload_permission();
                 let options = UploadOptions {
                     sync_session_titles: titles,
@@ -651,16 +656,22 @@ impl TokenMonitor {
             None,
         );
         let stream_sender = sender.clone();
+        let stream_reset = reset_history.clone();
         let stream = StatsStream::start(endpoint.clone(), move |update| {
             let event = match update {
                 StreamUpdate::Connected => SyncEvent::Connected,
                 StreamUpdate::Stats { stats, .. } => SyncEvent::Stats(stats),
-                StreamUpdate::Offline(failure) => SyncEvent::Offline(failure),
+                StreamUpdate::Offline(failure) => {
+                    // `startStatsStream`: a reconnect follows, and History
+                    // may be gone on the other side.
+                    stream_reset.store(true, Ordering::SeqCst);
+                    SyncEvent::Offline(failure)
+                }
                 StreamUpdate::Event(_) => return,
             };
             let _ = stream_sender.send_blocking((generation, event));
         });
-        self.sync.runtime = Some(Runtime::Client { scheduler, _stream: stream, endpoint: endpoint.clone() });
+        self.sync.runtime = Some(Runtime::Client { scheduler, stream, endpoint: endpoint.clone(), reset_history });
         // `getHubBuildStatus`: the unauthenticated health probe.
         let url = endpoint.url.clone();
         cx.background_executor()
@@ -670,6 +681,15 @@ impl TokenMonitor {
             })
             .detach();
         self.publish_local_device(false);
+    }
+
+    /// The proxy setting changed: the running stream reconnects over the new
+    /// route (`settings:update`'s `startStatsStream()`).
+    pub(crate) fn restart_stats_stream(&self) {
+        if let Some(Runtime::Client { stream, reset_history, .. }) = &self.sync.runtime {
+            reset_history.store(true, Ordering::SeqCst);
+            stream.restart();
+        }
     }
 
     /// Host mode: start the embedded Hub (secret from the credential store,
@@ -849,67 +869,6 @@ impl TokenMonitor {
         }
     }
 
-    /// `deleteDeviceFromCurrentSync(deviceId)`: remove a stale remote device
-    /// (Hub `DELETE /api/devices/:id`, an iCloud tombstone, or the hosted
-    /// Hub's store). The local device and fresh devices are never removed.
-    pub(crate) fn remove_sync_device(&mut self, device_id: String, cx: &mut Context<Self>) {
-        let id = device_id.trim().to_string();
-        let local = self.local_device_id().unwrap_or_default();
-        let target = self.sync.device_rows().iter().find(|d| d["deviceId"].as_str() == Some(id.as_str()));
-        if id.is_empty() || id == local || !target.is_some_and(|d| d["stale"] == Value::Bool(true)) {
-            return;
-        }
-        if !self.sync.removing.insert(id.clone()) {
-            return;
-        }
-        let generation = self.sync.generation;
-        let Some(sender) = self.sync.sender.clone() else { return };
-        enum Target {
-            Hub(HubEndpoint),
-            Host(Arc<tm_hub::HubHandle>),
-            Icloud(tm_sync::icloud::IcloudSyncRuntime),
-        }
-        let target = match &self.sync.runtime {
-            Some(Runtime::Client { endpoint, .. }) => Target::Hub(endpoint.clone()),
-            Some(Runtime::Host { handle, .. }) => Target::Host(handle.clone()),
-            Some(Runtime::Icloud(started)) => Target::Icloud(started.runtime.clone()),
-            None => {
-                // Demo `local` fleet: drop it from the in-process aggregate.
-                if crate::app::demo_mode_requested()
-                    && let Some(stats) = self.sync.hub_stats.as_mut()
-                    && let Some(devices) = stats["devices"].as_array()
-                {
-                    let records: Vec<Value> =
-                        devices.iter().filter(|d| d["deviceId"].as_str() != Some(id.as_str())).cloned().collect();
-                    let mut next = tm_sync::aggregate::aggregate_devices(&records, DEFAULT_STALE_AFTER_MS, now_ms());
-                    next["staleAfterMs"] = json!(DEFAULT_STALE_AFTER_MS);
-                    *stats = next;
-                    self.recompose_sync_stats();
-                }
-                self.sync.removing.remove(&id);
-                cx.notify();
-                return;
-            }
-        };
-        cx.notify();
-        cx.background_executor()
-            .spawn(async move {
-                match target {
-                    Target::Hub(endpoint) => {
-                        let _ = tm_sync::client::delete_device(default_transport().as_ref(), &endpoint, &id);
-                    }
-                    Target::Host(handle) => {
-                        let _ = handle.delete_device(&id);
-                    }
-                    Target::Icloud(runtime) => {
-                        let _ = runtime.delete_device(&id);
-                    }
-                }
-                let _ = sender.send((generation, SyncEvent::DeviceRemoved { id })).await;
-            })
-            .detach();
-    }
-
     /// Demo `local` mode: the fleet aggregated in-process, like the Hub would.
     fn apply_demo_fleet(&mut self) {
         let s = &self.summary;
@@ -1046,6 +1005,10 @@ impl TokenMonitor {
         self.sync.ranges = ranges.iter().map(|(k, rows)| (*k, coordinator::merged_fallback_period(rows))).collect();
         self.sync.range_devices = ranges.clone();
         self.sync.stats = Some(stats);
+        // A confirmation ends with the row's Remove button.
+        let local = self.local_device_id().unwrap_or_default();
+        let rows = self.sync.device_rows();
+        self.settings_panel.sync.remove_confirm.keep_if(|id| removal::check_eligible(rows, id, &local).is_ok());
         self.resolve_fixed_ranges(ranges, now);
     }
 

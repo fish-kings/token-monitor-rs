@@ -672,6 +672,9 @@ impl TokenMonitor {
             // CLI-based limit probes get the same proxy (`resolveLimitsCliEnv`).
             tm_limits::cli_env::set_app_proxy_settings(&proxy.0, &proxy.1);
             self.applied_proxy = Some(proxy);
+            if !first {
+                self.restart_stats_stream();
+            }
             if changed && !first {
                 self.refresh_limits();
             }

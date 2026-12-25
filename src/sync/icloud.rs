@@ -160,14 +160,16 @@ mod tests {
         let ids: Vec<&str> =
             stats["devices"].as_array().unwrap().iter().filter_map(|d| d["deviceId"].as_str()).collect();
         assert!(ids.contains(&"me") && ids.contains(&"peer") && ids.contains(&"old"), "{ids:?}");
-        let deleted = runtime.delete_device("old");
-        assert!(deleted.is_ok(), "{:?}", deleted.err());
-        let stats = runtime.reconcile().expect("stats");
+        let target = crate::sync::removal::Target::Icloud(runtime.clone());
+        assert_eq!(target.delete("peer").unwrap_err(), "device_not_stale");
+        assert_eq!(target.delete("old"), Ok(()));
+        let stats = target.read_stats().expect("stats");
         let ids: Vec<&str> =
             stats["devices"].as_array().unwrap().iter().filter_map(|d| d["deviceId"].as_str()).collect();
         assert!(!ids.contains(&"old"), "{ids:?}");
         assert_eq!(runtime.status().state, "available");
         runtime.stop();
+        assert_eq!(target.delete("peer").unwrap_err(), "icloud_stopped");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

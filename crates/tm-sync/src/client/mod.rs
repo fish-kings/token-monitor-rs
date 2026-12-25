@@ -118,6 +118,22 @@ pub fn delete_device(transport: &dyn Transport, endpoint: &HubEndpoint, device_i
     Ok(())
 }
 
+/// Request timeout for a full stats read.
+pub const FETCH_STATS_TIMEOUT_MS: u64 = 15_000;
+
+/// `fetchStats()` in client mode: a full `GET /api/stats`.
+pub fn fetch_stats(transport: &dyn Transport, endpoint: &HubEndpoint) -> anyhow::Result<Value> {
+    let mut request = Request::get(endpoint.endpoint("/api/stats"));
+    for (name, value) in endpoint.auth_headers() {
+        request = request.header(name, value);
+    }
+    let response = send(transport, request, FETCH_STATS_TIMEOUT_MS).map_err(|e| anyhow::anyhow!("{e}"))?;
+    if !response.ok() {
+        anyhow::bail!("Hub {}", response.status);
+    }
+    json_body(&response).ok_or_else(|| anyhow::anyhow!("Hub answered without JSON"))
+}
+
 /// `response.json()` or `None`.
 pub fn json_body(response: &Response) -> Option<Value> {
     serde_json::from_slice(&response.body).ok()

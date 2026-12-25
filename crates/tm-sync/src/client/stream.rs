@@ -7,11 +7,11 @@
 //! activity timeout (hubs send a heartbeat every 30 s), a private
 //! [`StatsStreamReceiver`] baseline per connection, and a reconnect 3 s after
 //! any failure, EOF or revision mismatch (which then starts from a full
-//! snapshot).
+//! snapshot). Every connection takes the route in force when it opens.
 
 use std::pin::pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -132,26 +132,51 @@ impl StreamDecoder {
     }
 }
 
+/// What the owner asks of the worker.
+#[derive(Default)]
+struct Control {
+    stop: AtomicBool,
+    restarts: AtomicU64,
+}
+
+impl Control {
+    fn stopped(&self) -> bool {
+        self.stop.load(Ordering::SeqCst)
+    }
+
+    /// Whether the connection opened at restart count `seen` must end.
+    fn interrupted(&self, seen: u64) -> bool {
+        self.stopped() || self.restarts.load(Ordering::SeqCst) != seen
+    }
+}
+
 /// A running stream; stops (and joins) on drop.
 pub struct StatsStream {
-    stop: Arc<AtomicBool>,
+    control: Arc<Control>,
     worker: Option<JoinHandle<()>>,
 }
 
 impl StatsStream {
     /// Connect to `endpoint`'s stream and keep reconnecting until stopped.
     pub fn start(endpoint: HubEndpoint, on_update: impl FnMut(StreamUpdate) + Send + 'static) -> Self {
-        let stop = Arc::new(AtomicBool::new(false));
-        let flag = stop.clone();
+        let control = Arc::new(Control::default());
+        let shared = control.clone();
         let worker = std::thread::Builder::new()
             .name("tm-sync-stream".into())
-            .spawn(move || run_stream(endpoint, flag, on_update))
+            .spawn(move || run_stream(endpoint, &shared, on_update))
             .ok();
-        StatsStream { stop, worker }
+        StatsStream { control, worker }
+    }
+
+    /// `startStatsStream()` on a running stream (the proxy setting changed):
+    /// drop the connection, or the wait for the next one, and connect again
+    /// at once over the current route. Reports no `Offline`.
+    pub fn restart(&self) {
+        self.control.restarts.fetch_add(1, Ordering::SeqCst);
     }
 
     pub fn stop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
+        self.control.stop.store(true, Ordering::SeqCst);
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
@@ -166,26 +191,14 @@ impl Drop for StatsStream {
 
 /// The client for `endpoint`'s stream, routed like [`super::route::HubTransport`].
 fn async_client(endpoint: &HubEndpoint, env: &tm_limits::Env) -> Result<reqwest::Client, String> {
-    let cfg = tm_limits::http::resolve_proxy_config(env);
-    let mut builder = reqwest::Client::builder()
+    let builder = reqwest::Client::builder()
         .user_agent(tm_limits::http::token_monitor_user_agent())
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(STREAM_OPEN_TIMEOUT);
     if super::route::is_private_network_hub(&endpoint.url) {
-        builder = builder.no_proxy();
-    } else if cfg.is_configured() {
-        builder = builder.no_proxy();
-        let no_proxy = reqwest::NoProxy::from_string(&cfg.no_proxy);
-        if !cfg.http_proxy.is_empty() {
-            let proxy = reqwest::Proxy::http(&cfg.http_proxy).map_err(|_| "invalid HTTP proxy".to_string())?;
-            builder = builder.proxy(proxy.no_proxy(no_proxy.clone()));
-        }
-        if !cfg.https_proxy.is_empty() {
-            let proxy = reqwest::Proxy::https(&cfg.https_proxy).map_err(|_| "invalid HTTPS proxy".to_string())?;
-            builder = builder.proxy(proxy.no_proxy(no_proxy));
-        }
+        return builder.no_proxy().build().map_err(|e| e.to_string());
     }
-    builder.build().map_err(|e| e.to_string())
+    tm_limits::http::async_client(env, builder)
 }
 
 fn error_code(error: &reqwest::Error) -> Option<&'static str> {
@@ -213,29 +226,31 @@ fn error_code(error: &reqwest::Error) -> Option<&'static str> {
     error.is_connect().then_some("ECONNREFUSED")
 }
 
-fn sleep_unless_stopped(stop: &AtomicBool, total: Duration) {
+fn sleep_unless(interrupted: &dyn Fn() -> bool, total: Duration) {
     let until = Instant::now() + total;
-    while !stop.load(Ordering::SeqCst) && Instant::now() < until {
+    while !interrupted() && Instant::now() < until {
         std::thread::sleep(POLL_SLICE.min(until.saturating_duration_since(Instant::now())));
     }
 }
 
-fn run_stream(endpoint: HubEndpoint, stop: Arc<AtomicBool>, mut on_update: impl FnMut(StreamUpdate)) {
+fn run_stream(endpoint: HubEndpoint, control: &Control, mut on_update: impl FnMut(StreamUpdate)) {
     let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
-    while !stop.load(Ordering::SeqCst) {
-        let failure = runtime.block_on(connect_once(&endpoint, &stop, &mut on_update));
-        if stop.load(Ordering::SeqCst) {
-            return;
+    while !control.stopped() {
+        let seen = control.restarts.load(Ordering::SeqCst);
+        let interrupted = || control.interrupted(seen);
+        let failure = runtime.block_on(connect_once(&endpoint, &interrupted, &mut on_update));
+        if interrupted() {
+            continue;
         }
         on_update(StreamUpdate::Offline(failure));
-        sleep_unless_stopped(&stop, STREAM_RETRY_DELAY);
+        sleep_unless(&interrupted, STREAM_RETRY_DELAY);
     }
 }
 
 /// One connection; returns why it ended.
 async fn connect_once(
     endpoint: &HubEndpoint,
-    stop: &AtomicBool,
+    interrupted: &dyn Fn() -> bool,
     on_update: &mut impl FnMut(StreamUpdate),
 ) -> StreamFailure {
     let network = |code: Option<&str>, message: Option<&str>| {
@@ -255,7 +270,7 @@ async fn connect_once(
     let opened = Instant::now();
     let mut send = pin!(request.send());
     let mut response = loop {
-        if stop.load(Ordering::SeqCst) {
+        if interrupted() {
             return network(None, Some("stopped"));
         }
         match tokio::time::timeout(POLL_SLICE, &mut send).await {
@@ -275,7 +290,7 @@ async fn connect_once(
     let mut decoder = StreamDecoder::new();
     let mut last_activity = Instant::now();
     loop {
-        if stop.load(Ordering::SeqCst) {
+        if interrupted() {
             return network(None, Some("stopped"));
         }
         match tokio::time::timeout(POLL_SLICE, response.chunk()).await {
