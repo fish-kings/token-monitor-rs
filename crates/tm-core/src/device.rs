@@ -741,7 +741,7 @@ mod tests {
         assert_eq!(relative_age_label(50 * 3_600_000), "2d ago");
         assert_eq!(runtime_label("electron-widget"), "Widget");
         assert_eq!(runtime_label("headless-agent"), "Agent");
-        assert_eq!(default_device_id("flowerdeMacBook-Pro.local"), "flowerdemacbook-pro-local");
+        assert_eq!(default_device_id("AlicedeMacBook-Pro.local"), "alicedemacbook-pro-local");
         assert_eq!(default_device_id("..."), "device");
     }
 

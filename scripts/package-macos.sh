@@ -4,6 +4,9 @@
 #   scripts/package-macos.sh               build, bundle, sign, make the DMG
 #   scripts/package-macos.sh --skip-build  reuse target/release/token-monitor
 #   scripts/package-macos.sh --no-widget   leave the desktop widget out
+#   scripts/package-macos.sh --public      a DMG to share, in target/public-package:
+#                                          ad hoc (a personal certificate names its
+#                                          owner), no widget, no local paths inside
 #
 # The pinned tokscale scanner is shipped inside the app (downloaded once).
 # Signed with the first valid Apple Development identity in the keychain (a
@@ -24,11 +27,13 @@ RELOAD_LIBRARY="libTokenMonitorWidgetReload.dylib"
 
 skip_build=0
 widget=1
+public=0
 for arg in "$@"; do
   case "$arg" in
     --skip-build) skip_build=1 ;;
     --no-widget) widget=0 ;;
-    -h | --help) sed -n '2,16s/^#$//p;2,16s/^# //p' "$0"; exit 0 ;;
+    --public) public=1; widget=0; SIGN_IDENTITY="-" ;;
+    -h | --help) sed -n '2,19s/^#$//p;2,19s/^# //p' "$0"; exit 0 ;;
     *) echo "unknown option: $arg" >&2; exit 2 ;;
   esac
 done
@@ -63,19 +68,34 @@ if [[ $widget == 1 ]]; then
 fi
 app_group="$team.token-monitor-rs"
 
+target="target"
+out="target/package"
+if [[ $public == 1 ]]; then
+  target="target/public"
+  out="target/public-package"
+  # Panic messages and C sources carry their build paths: name neutral ones.
+  export CARGO_TARGET_DIR="$target"
+  export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$HOME=/build"$'\x1f'"--remap-path-prefix=$PWD=/build/token-monitor-rs"
+  export CFLAGS="${CFLAGS:-} -ffile-prefix-map=$HOME=/build"
+  export CXXFLAGS="${CXXFLAGS:-} -ffile-prefix-map=$HOME=/build"
+fi
+
 if [[ $skip_build == 0 ]]; then
   echo "==> cargo build --release"
   cargo build --release --locked --bin token-monitor
 fi
-binary="target/release/token-monitor"
+binary="$target/release/token-monitor"
 [[ -x "$binary" ]] || { echo "missing $binary; run without --skip-build" >&2; exit 1; }
+if [[ $public == 1 ]] && LC_ALL=C grep -qaF "$HOME" "$binary"; then
+  echo "$binary still contains $HOME" >&2
+  exit 1
+fi
 
 version="$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)"
 [[ -n "$version" ]] || { echo "no version in Cargo.toml" >&2; exit 1; }
 build="$(git rev-list --count HEAD 2>/dev/null || echo 1)"
 arch="$(lipo -archs "$binary" | tr ' ' '-')"
 
-out="target/package"
 app="$out/$APP_NAME.app"
 dmg="$out/Token-Monitor-RS-$version-$arch.dmg"
 mkdir -p "$out"
