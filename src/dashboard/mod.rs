@@ -15,6 +15,7 @@
 
 mod drawer;
 mod flow_tip;
+mod ip_check;
 pub mod model;
 mod motion;
 mod overview;
@@ -49,16 +50,19 @@ pub enum Tab {
     Activity,
     Trends,
     Subscriptions,
+    /// Rewrite only: `ip_check.rs`.
+    IpCheck,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 3] = [Tab::Activity, Tab::Trends, Tab::Subscriptions];
+    pub const ALL: [Tab; 4] = [Tab::Activity, Tab::Trends, Tab::Subscriptions, Tab::IpCheck];
 
     fn id(self) -> &'static str {
         match self {
             Tab::Activity => "activity",
             Tab::Trends => "trends",
             Tab::Subscriptions => "subscriptions",
+            Tab::IpCheck => "ip-check",
         }
     }
 
@@ -67,6 +71,7 @@ impl Tab {
             Tab::Activity => "dashboard.tab.activity",
             Tab::Trends => "dashboard.tab.trends",
             Tab::Subscriptions => "dashboard.tab.subscriptions",
+            Tab::IpCheck => "dashboard.tab.ipCheck",
         }
     }
 }
@@ -204,6 +209,8 @@ pub struct DashboardState {
     pub drawer_group_scroll: Point<Pixels>,
     /// `renderedFixedCalendar`: the range period and local day last drawn.
     pub rendered_calendar: Option<(PeriodKind, String)>,
+    /// The IP check tab's results and its timer.
+    pub ip_check: crate::ip_check::IpCheck,
 }
 
 impl Default for DashboardState {
@@ -261,6 +268,7 @@ impl Default for DashboardState {
             drawer_scroll: ScrollHandle::new(),
             drawer_group_scroll: Point::default(),
             rendered_calendar: None,
+            ip_check: Default::default(),
         }
     }
 }
@@ -516,6 +524,7 @@ impl TokenMonitor {
             Tab::Subscriptions => {
                 self.render_dashboard_subscriptions(window, cx).unwrap_or_else(|| div().flex_1().into_any_element())
             }
+            Tab::IpCheck => self.render_dashboard_ip_check(window, cx),
         };
         let body = div()
             .id("dash-view")
@@ -593,6 +602,7 @@ impl TokenMonitor {
                             motion::reset("reveal:");
                             this.dashboard.hover = None;
                             this.dashboard.drawer = None;
+                            this.settings_panel.open_select = None;
                             this.dashboard.motion_started = Some(std::time::Instant::now());
                             cx.notify();
                         }
@@ -601,8 +611,14 @@ impl TokenMonitor {
                 .collect(),
             ui::SegSize::Sm,
         )
+        // In the narrowest windows the tabs take a second line.
+        .max_w_full()
         .flex_wrap();
-        let refreshing = self.dashboard.refreshing_until.is_some_and(|u| u > std::time::Instant::now());
+        let refreshing = if self.dashboard.tab == Tab::IpCheck {
+            self.dashboard.ip_check.checking_manually()
+        } else {
+            self.dashboard.refreshing_until.is_some_and(|u| u > std::time::Instant::now())
+        };
         let actions = div()
             .flex()
             .flex_none()
@@ -617,6 +633,10 @@ impl TokenMonitor {
                             .text_color(theme::text()),
                     )
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        if this.dashboard.tab == Tab::IpCheck {
+                            this.check_ip(true, cx);
+                            return;
+                        }
                         this.refresh_now(cx);
                         this.refresh_limits();
                         this.dashboard.refreshing_until =
@@ -641,6 +661,7 @@ impl TokenMonitor {
                         cx.notify();
                     })),
             );
+        let device = self.render_dashboard_device_trigger(window, cx);
         div()
             .id("dash-header")
             .flex_none()
@@ -651,13 +672,24 @@ impl TokenMonitor {
             .child(
                 div()
                     .flex_1()
-                    .min_w_0()
+                    // Room for "All Fleet"; with less, the tabs and buttons
+                    // move to a line of their own.
+                    .min_w(px(if device.is_some() { 110. } else { 0. }))
                     .flex()
                     .items_center()
-                    .children(self.render_dashboard_device_trigger(window, cx)),
+                    .children(device),
             )
-            .child(tab_bar)
-            .child(actions)
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(6.))
+                    .max_w_full()
+                    .child(tab_bar)
+                    .child(actions),
+            )
             .into_any_element()
     }
 }

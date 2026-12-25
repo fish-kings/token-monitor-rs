@@ -17,6 +17,9 @@ zeroize = "1"
 libc = "0.2"
 # limits runtime + HTTP transport (runtime agent)
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls-native-roots", "http2", "charset", "system-proxy"] }
+# reqwest's own proxy matcher, to tell which proxy a request takes
+hyper-util = { version = "0.1", features = ["client-proxy", "client-proxy-system"] }
+http = "1"
 async-channel = "2"
 # provider response/CLI text parsing (already in the tree via tm-core)
 regex = "1"

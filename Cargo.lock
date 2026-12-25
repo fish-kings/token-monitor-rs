@@ -7825,6 +7825,8 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "hmac",
+ "http",
+ "hyper-util",
  "keyring",
  "libc",
  "regex",

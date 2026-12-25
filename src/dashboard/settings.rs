@@ -44,6 +44,9 @@ pub struct DashboardSettings {
     pub highlight_low_limits: bool,
     /// `dashboardQuotaProviderOrder`: comma-separated provider ids.
     pub quota_provider_order: String,
+    /// `rsDashboardIpCheckIntervalMs` (rewrite only): how often the IP check
+    /// tab checks while it shows; 0 = off.
+    pub ip_check_interval_ms: u64,
 }
 
 impl Default for DashboardSettings {
@@ -63,6 +66,7 @@ impl Default for DashboardSettings {
             show_quotas: true,
             highlight_low_limits: true,
             quota_provider_order: String::new(),
+            ip_check_interval_ms: crate::ip_check::DEFAULT_INTERVAL_MS,
         }
     }
 }
@@ -187,6 +191,9 @@ impl DashboardSettings {
             show_quotas: parse_boolean(saved.get("dashboardShowQuotas"), d.show_quotas),
             highlight_low_limits: parse_boolean(saved.get("dashboardHighlightLowLimits"), d.highlight_low_limits),
             quota_provider_order: normalize_provider_order(str_of("dashboardQuotaProviderOrder").unwrap_or("")),
+            ip_check_interval_ms: crate::ip_check::normalize_interval(
+                saved.get("rsDashboardIpCheckIntervalMs").and_then(Value::as_u64),
+            ),
         }
     }
 
@@ -222,6 +229,7 @@ impl DashboardSettings {
         out.insert("dashboardShowQuotas".into(), json!(self.show_quotas));
         out.insert("dashboardHighlightLowLimits".into(), json!(self.highlight_low_limits));
         out.insert("dashboardQuotaProviderOrder".into(), json!(self.quota_provider_order));
+        out.insert("rsDashboardIpCheckIntervalMs".into(), json!(self.ip_check_interval_ms));
     }
 }
 
@@ -254,6 +262,20 @@ mod tests {
         let mut out = Map::new();
         s.write_json(&mut out);
         assert_eq!(DashboardSettings::from_json(&out), s);
+    }
+
+    #[::core::prelude::v1::test]
+    fn ip_check_interval() {
+        let read = |value: Value| {
+            let saved = Map::from_iter([("rsDashboardIpCheckIntervalMs".to_string(), value)]);
+            let settings = DashboardSettings::from_json(&saved);
+            let mut out = Map::new();
+            settings.write_json(&mut out);
+            assert_eq!(DashboardSettings::from_json(&out), settings);
+            settings.ip_check_interval_ms
+        };
+        assert_eq!([json!(10_000), json!(0), json!(600_000)].map(read), [10_000, 0, 600_000]);
+        assert_eq!([json!(1), json!("60000"), json!(null), json!(-5)].map(read), [30_000; 4]);
     }
 
     #[::core::prelude::v1::test]

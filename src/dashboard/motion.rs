@@ -305,9 +305,13 @@ pub fn reset_all() {
     APPLIED.with(|a| a.borrow_mut().clear());
 }
 
-/// Drops tweens not drawn for a while (rows that left).
+/// Drops tweens not drawn for a while (rows that left). A page's reveal
+/// stays until the tab changes ([`reset`]): a page that redraws after a quiet
+/// spell must not fade in again.
 pub fn prune() {
-    TWEENS.with(|t| t.borrow_mut().retain(|_, tw| tw.touched.elapsed().as_secs_f32() < 2.));
+    TWEENS.with(|t| {
+        t.borrow_mut().retain(|key, tw| key.starts_with("reveal:") || tw.touched.elapsed().as_secs_f32() < 2.)
+    });
     TRANSITIONS.with(|t| t.borrow_mut().retain(|_, tr| tr.touched.elapsed().as_secs_f32() < 2.));
 }
 
@@ -396,7 +400,7 @@ pub fn seg_indicator(key: &str, active: usize) -> Option<(f32, f32)> {
     let first = bounds.first()?;
     let target = bounds.get(active)?;
     // Only a single-row track slides; wrapped buttons jump.
-    if (f32::from(target.origin.y) - f32::from(first.origin.y)).abs() > 1. {
+    if bounds.iter().any(|b| (f32::from(b.origin.y) - f32::from(first.origin.y)).abs() > 1.) {
         return None;
     }
     let left = f32::from(target.origin.x) - f32::from(first.origin.x);
@@ -426,6 +430,24 @@ mod tests {
         assert!(off > 0. && off <= 30.);
         reset("row");
         assert_eq!(slide("row", 10.), 0.);
+    }
+
+    #[::core::prelude::v1::test]
+    fn a_quiet_page_does_not_fade_in_again() {
+        reset_all();
+        reveal("page");
+        bar("row", 0.5);
+        let long_ago = Instant::now() - std::time::Duration::from_secs(9);
+        TWEENS.with(|t| {
+            for tween in t.borrow_mut().values_mut() {
+                (tween.start, tween.touched) = (long_ago, long_ago);
+            }
+        });
+        prune();
+        assert_eq!(reveal("page"), 1.);
+        assert!(!TWEENS.with(|t| t.borrow().contains_key("bar:row")));
+        reset("reveal:");
+        assert!(reveal("page") < 1.);
     }
 
     #[::core::prelude::v1::test]

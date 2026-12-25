@@ -338,6 +338,127 @@ fn app_route() -> Option<Route> {
 }
 
 // ---------------------------------------------------------------------------
+// The proxy requests really use
+// ---------------------------------------------------------------------------
+
+/// Where the proxy (or its absence) comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProxySource {
+    /// The app's own `proxyUrl` setting.
+    Setting,
+    /// `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY`.
+    Environment,
+    /// The OS proxy settings.
+    System,
+}
+
+/// A proxy that is switched on but that a request does not go through.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UnusedProxy {
+    /// The bypass list covers the host.
+    Bypassed(String),
+    /// The OS has only a SOCKS proxy on, which reqwest's system proxy ignores.
+    Socks(String),
+    /// The OS proxies plain HTTP only; this request is HTTPS.
+    HttpOnly(String),
+    /// Automatic configuration (PAC or auto-discovery), which is not evaluated.
+    Automatic,
+}
+
+/// The proxy one request takes. Addresses are `host:port` only, never the
+/// user or password of a proxy URL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProxyInUse {
+    pub source: ProxySource,
+    /// The proxy the request goes through.
+    pub address: Option<String>,
+    /// The configured proxy cannot work: a bad URL, or a scheme this client
+    /// has no support for (SOCKS). Requests fail rather than go direct.
+    pub unusable: bool,
+    pub unused: Option<UnusedProxy>,
+}
+
+/// `host:port` of a proxy URL, without its credentials.
+pub fn proxy_address(url: &str) -> Option<String> {
+    let raw = clean_proxy_url(url);
+    let with_scheme = if raw.contains("://") { raw } else { format!("http://{raw}") };
+    let url = reqwest::Url::parse(&with_scheme).ok()?;
+    let host = url.host_str().filter(|h| !h.is_empty())?;
+    let port = url.port_or_known_default().or_else(|| url.scheme().starts_with("socks").then_some(1080));
+    Some(match port {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_string(),
+    })
+}
+
+/// What the OS has switched on, from `scutil --proxy`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SystemProxy {
+    pub http: Option<String>,
+    pub https: Option<String>,
+    pub socks: Option<String>,
+    /// PAC or auto-discovery.
+    pub automatic: bool,
+}
+
+/// The proxy `route` sends a request for `url` through, decided by the same
+/// matcher reqwest uses.
+fn proxy_in_use(route: &Route, url: &str, system: &dyn Fn() -> SystemProxy) -> ProxyInUse {
+    use hyper_util::client::proxy::matcher::Matcher;
+    let direct = |source| ProxyInUse { source, address: None, unusable: false, unused: None };
+    let Ok(uri) = url.parse::<http::Uri>() else { return direct(ProxySource::System) };
+    let https = uri.scheme_str() == Some("https");
+    match route {
+        Route::Direct => direct(ProxySource::System),
+        Route::App(cfg) | Route::Env(cfg) => {
+            let app = matches!(route, Route::App(_));
+            let mut out = direct(if app { ProxySource::Setting } else { ProxySource::Environment });
+            let proxy = if https { &cfg.https_proxy } else { &cfg.http_proxy };
+            if proxy.is_empty() {
+                return out;
+            }
+            let rules = if app { app_bypass(&cfg.no_proxy) } else { cfg.no_proxy.clone() };
+            // Any valid proxy: only the bypass rules decide here.
+            let bypassed = Matcher::builder().all("http://proxy.invalid:1").no(rules).build().intercept(&uri).is_none();
+            let address = proxy_address(proxy);
+            let http = reqwest::Url::parse(proxy).map(|u| matches!(u.scheme(), "http" | "https"));
+            // `127.0.0.1:7890` without a scheme is an HTTP proxy.
+            let supported = http.unwrap_or(false) || !proxy.contains("://");
+            if address.is_none() || proxy == BLOCKING_PROXY_URL {
+                // An invalid URL fails every request, bypassed or not.
+                out.unusable = true;
+            } else if bypassed {
+                out.unused = address.map(UnusedProxy::Bypassed);
+            } else {
+                out.unusable = !supported;
+                out.address = address;
+            }
+            out
+        }
+        Route::System => {
+            let mut out = direct(ProxySource::System);
+            if let Some(proxy) = Matcher::from_system().intercept(&uri) {
+                out.address = proxy_address(&proxy.uri().to_string());
+                return out;
+            }
+            out.unused = system_unused(&system(), https);
+            out
+        }
+    }
+}
+
+/// Why an OS proxy that is on is not the one a direct request took.
+fn system_unused(system: &SystemProxy, https: bool) -> Option<UnusedProxy> {
+    let own = if https { &system.https } else { &system.http };
+    own.clone().map(UnusedProxy::Bypassed).or_else(|| system.socks.clone().map(UnusedProxy::Socks)).or_else(|| {
+        if system.automatic {
+            return Some(UnusedProxy::Automatic);
+        }
+        system.http.clone().filter(|_| https).map(UnusedProxy::HttpOnly)
+    })
+}
+
+// ---------------------------------------------------------------------------
 // Client
 // ---------------------------------------------------------------------------
 
@@ -353,6 +474,18 @@ enum Route {
     /// The `proxyUrl` setting (`AppProxyAgent`): env proxy variables ignored,
     /// local hosts direct.
     App(ProxyConfig),
+}
+
+/// The route without an app proxy setting: env proxy if configured, else the
+/// OS proxy.
+fn env_route(env: &Env) -> Route {
+    let cfg = resolve_proxy_config(env);
+    if cfg.is_configured() { Route::Env(cfg) } else { Route::System }
+}
+
+/// Chromium's implicit bypass plus the setting's own entries.
+fn app_bypass(no_proxy: &str) -> String {
+    if no_proxy.is_empty() { IMPLICIT_BYPASS.to_string() } else { format!("{IMPLICIT_BYPASS},{no_proxy}") }
 }
 
 type BuiltClient = Result<reqwest::blocking::Client, String>;
@@ -376,10 +509,13 @@ impl std::fmt::Debug for HttpClient {
 }
 
 fn build(route: &Route, follow: bool) -> BuiltClient {
+    build_from(reqwest::blocking::Client::builder().user_agent(token_monitor_user_agent()), route, follow)
+}
+
+fn build_from(builder: reqwest::blocking::ClientBuilder, route: &Route, follow: bool) -> BuiltClient {
     let policy = if follow { reqwest::redirect::Policy::default() } else { reqwest::redirect::Policy::none() };
-    let mut builder = reqwest::blocking::Client::builder()
+    let mut builder = builder
         .redirect(policy)
-        .user_agent(token_monitor_user_agent())
         .connect_timeout(Duration::from_millis(DEFAULT_FETCH_TIMEOUT_MS))
         .timeout(None::<Duration>);
     match route {
@@ -388,8 +524,7 @@ fn build(route: &Route, follow: bool) -> BuiltClient {
         Route::Env(cfg) | Route::App(cfg) => {
             builder = builder.no_proxy();
             let rules = match route {
-                Route::App(_) if cfg.no_proxy.is_empty() => IMPLICIT_BYPASS.to_string(),
-                Route::App(_) => format!("{IMPLICIT_BYPASS},{}", cfg.no_proxy),
+                Route::App(_) => app_bypass(&cfg.no_proxy),
                 _ => cfg.no_proxy.clone(),
             };
             let no_proxy = reqwest::NoProxy::from_string(&rules);
@@ -425,8 +560,25 @@ impl HttpClient {
     /// The client for `env`: env proxy if configured, else the OS proxy.
     /// An invalid configured proxy fails closed (every request errors).
     pub fn for_env(env: &Env) -> Self {
-        let cfg = resolve_proxy_config(env);
-        cached(if cfg.is_configured() { Route::Env(cfg) } else { Route::System })
+        cached(env_route(env))
+    }
+
+    /// A client for one round of requests that has to see the route as it is
+    /// now, and the [`ProxyInUse`] those requests take to `url`: same
+    /// precedence as every other client (app setting, else env, else OS).
+    ///
+    /// A cached client reads the OS proxy once, when it is built, and keeps
+    /// its tunnels open, so after the user switches the proxy (or its exit
+    /// node) it goes on using the old way out. This one is built fresh and
+    /// pools nothing. It never follows a redirect and names only
+    /// `user_agent`, to the proxy too.
+    pub fn one_shot(env: &Env, user_agent: &str, url: &str) -> (Self, ProxyInUse) {
+        let route = app_route().unwrap_or_else(|| env_route(env));
+        let proxy = proxy_in_use(&route, url, &crate::cli_env::read_system_proxy);
+        let builder = reqwest::blocking::Client::builder().user_agent(user_agent).pool_max_idle_per_host(0);
+        let client = build_from(builder, &route, false);
+        let no_redirect = Arc::new(OnceLock::from(client.clone()));
+        (HttpClient { route, client, no_redirect }, proxy)
     }
 
     /// No proxy (unit tests against a loopback server).
@@ -475,6 +627,8 @@ pub struct Request {
     pub body: Option<Vec<u8>>,
     pub timeout_ms: u64,
     pub redirect: Redirect,
+    /// Fail instead of buffering a body longer than this many bytes.
+    pub max_body: Option<usize>,
 }
 
 impl Request {
@@ -486,6 +640,7 @@ impl Request {
             body: None,
             timeout_ms: DEFAULT_FETCH_TIMEOUT_MS,
             redirect: Redirect::Follow,
+            max_body: None,
         }
     }
 
@@ -520,6 +675,11 @@ impl Request {
 
     pub fn timeout_ms(mut self, ms: u64) -> Self {
         self.timeout_ms = ms;
+        self
+    }
+
+    pub fn max_body(mut self, bytes: usize) -> Self {
+        self.max_body = Some(bytes);
         self
     }
 
@@ -615,10 +775,33 @@ impl Transport for HttpClient {
             .iter()
             .map(|(k, v)| (k.as_str().to_string(), String::from_utf8_lossy(v.as_bytes()).into_owned()))
             .collect();
-        let body = response.bytes().map_err(|e| transport_error(&e))?.to_vec();
+        let body = match request.max_body {
+            None => response.bytes().map_err(|e| transport_error(&e))?.to_vec(),
+            Some(cap) => read_capped(response, cap)?,
+        };
         Ok(Response { status, headers, body })
     }
 }
+
+fn read_capped(response: reqwest::blocking::Response, cap: usize) -> Result<Vec<u8>, ProbeError> {
+    use std::io::Read;
+    let mut body = Vec::new();
+    response.take(cap as u64 + 1).read_to_end(&mut body).map_err(|e| {
+        // reqwest wraps its own error in the io::Error.
+        match e.get_ref().and_then(|inner| inner.downcast_ref::<reqwest::Error>()) {
+            Some(inner) => transport_error(inner),
+            None if e.kind() == std::io::ErrorKind::TimedOut => ProbeError::request_timeout("request timed out"),
+            None => ProbeError::unavailable("reading the response failed"),
+        }
+    })?;
+    if body.len() > cap {
+        return Err(ProbeError::unavailable("response too large").with_code(RESPONSE_TOO_LARGE));
+    }
+    Ok(body)
+}
+
+/// The code of a body over [`Request::max_body`].
+pub const RESPONSE_TOO_LARGE: &str = "ERR_RESPONSE_TOO_LARGE";
 
 /// Canned responses keyed by URL (provider unit tests: no network).
 #[derive(Default)]
@@ -862,6 +1045,70 @@ mod tests {
         let client = HttpClient::for_env(&env(&[("HTTPS_PROXY", "::not a url::")]));
         let err = client.execute(&Request::get("https://example.invalid/"), Duration::from_secs(1)).unwrap_err();
         assert_eq!(err.code, "ERR_INVALID_PROXY");
+    }
+
+    #[test]
+    fn proxy_in_use_follows_the_route() {
+        let off = || SystemProxy::default();
+        let url = "https://ping0.cc/geo";
+        let cfg = |https: &str, no: &str| ProxyConfig {
+            http_proxy: String::new(),
+            https_proxy: https.into(),
+            no_proxy: no.into(),
+        };
+        // Credentials never leave the URL.
+        let p = proxy_in_use(&Route::Env(cfg("http://user:p%40ss@proxy.test:8080", "")), url, &off);
+        assert_eq!((p.source, p.address.as_deref()), (ProxySource::Environment, Some("proxy.test:8080")));
+        assert!(!p.unusable && p.unused.is_none() && !format!("{p:?}").contains("user"));
+        let p = proxy_in_use(&Route::App(cfg("http://127.0.0.1:10808", "")), url, &off);
+        assert_eq!((p.source, p.address.as_deref()), (ProxySource::Setting, Some("127.0.0.1:10808")));
+        assert_eq!(proxy_in_use(&Route::Env(cfg("127.0.0.1:7890", "")), url, &off).address.unwrap(), "127.0.0.1:7890");
+        // A bypassed host goes direct.
+        let p = proxy_in_use(&Route::App(cfg("http://127.0.0.1:1080", "ping0.cc")), url, &off);
+        assert_eq!((p.address, p.unused), (None, Some(UnusedProxy::Bypassed("127.0.0.1:1080".into()))));
+        // SOCKS from the environment is taken, and fails: no `socks` feature.
+        let p = proxy_in_use(&Route::Env(cfg("socks5h://u:p@127.0.0.1", "")), url, &off);
+        assert_eq!((p.address.as_deref(), p.unusable), (Some("127.0.0.1:1080"), true));
+        // An invalid setting blocks.
+        let p = proxy_in_use(&Route::App(cfg(BLOCKING_PROXY_URL, "")), url, &off);
+        assert_eq!((p.address, p.unusable), (None, true));
+        // HTTPS requests skip a proxy for plain HTTP only.
+        let only_http = ProxyConfig { http_proxy: "http://h:1".into(), ..Default::default() };
+        assert_eq!(proxy_in_use(&Route::Env(only_http), url, &off).address, None);
+    }
+
+    #[test]
+    fn an_unused_system_proxy_is_named() {
+        let on = |s: &str| Some(s.to_string());
+        assert_eq!(system_unused(&SystemProxy::default(), true), None);
+        let socks = SystemProxy { socks: on("127.0.0.1:1080"), automatic: true, ..Default::default() };
+        assert_eq!(system_unused(&socks, true), Some(UnusedProxy::Socks("127.0.0.1:1080".into())));
+        let pac = SystemProxy { automatic: true, ..Default::default() };
+        assert_eq!(system_unused(&pac, true), Some(UnusedProxy::Automatic));
+        let http = SystemProxy { http: on("127.0.0.1:80"), ..Default::default() };
+        assert_eq!(system_unused(&http, true), Some(UnusedProxy::HttpOnly("127.0.0.1:80".into())));
+        let https = SystemProxy { https: on("127.0.0.1:81"), ..Default::default() };
+        assert_eq!(system_unused(&https, true), Some(UnusedProxy::Bypassed("127.0.0.1:81".into())));
+    }
+
+    #[test]
+    fn proxy_addresses_drop_everything_else() {
+        assert_eq!(proxy_address("http://u:p@[::1]:7890/path?token=x").as_deref(), Some("[::1]:7890"));
+        assert_eq!(proxy_address("https://proxy.test").as_deref(), Some("proxy.test:443"));
+        assert_eq!(proxy_address("'socks5://127.0.0.1:1080'").as_deref(), Some("127.0.0.1:1080"));
+        assert_eq!(proxy_address("u:p@proxy.test:3128").as_deref(), Some("proxy.test:3128"));
+        assert_eq!(proxy_address("::not a url::"), None);
+    }
+
+    #[test]
+    fn a_long_body_is_refused() {
+        const BODY: &str = "HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nabcdef";
+        let (base, server) = redirect_server(vec![("/b", BODY)], 2);
+        let client = HttpClient::direct();
+        let get = |cap| client.execute(&Request::get(format!("{base}/b")).max_body(cap), Duration::from_secs(5));
+        assert_eq!(get(6).unwrap().text(), "abcdef");
+        assert_eq!(get(5).unwrap_err().code, RESPONSE_TOO_LARGE);
+        server.join().unwrap();
     }
 
     #[test]

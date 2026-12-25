@@ -19,7 +19,7 @@ use serde_json::{Map, Value};
 
 use crate::Env;
 use crate::error::ProbeError;
-use crate::http::{clean_proxy_url, resolve_proxy_config};
+use crate::http::{SystemProxy, clean_proxy_url, resolve_proxy_config};
 use crate::probe::CancelToken;
 use crate::providers::helpers::{ProcessSpec, platform, run_process};
 
@@ -157,12 +157,16 @@ fn unique(values: impl IntoIterator<Item = String>) -> Vec<String> {
     out
 }
 
+/// The top-level `key : value` lines of `scutil --proxy`.
+fn mac_proxy_values(output: &str) -> std::collections::HashMap<String, String> {
+    let line = Regex::new(r"(?m)^ {2}(\w+) : ([^\r\n]+)$").expect("regex");
+    line.captures_iter(output).map(|c| (c[1].to_string(), c[2].trim().to_string())).collect()
+}
+
 /// `parseMacSystemProxy`: the top-level `scutil --proxy` settings, or
 /// `None` when PAC / auto-discovery is on or no HTTP(S) proxy is enabled.
 pub fn parse_mac_system_proxy(output: &str) -> Option<ProxyRoute> {
-    let line = Regex::new(r"(?m)^ {2}(\w+) : ([^\r\n]+)$").expect("regex");
-    let values: std::collections::HashMap<String, String> =
-        line.captures_iter(output).map(|c| (c[1].to_string(), c[2].trim().to_string())).collect();
+    let values = mac_proxy_values(output);
     let get = |k: &str| values.get(k).map(String::as_str);
     if get("ProxyAutoConfigEnable") == Some("1") || get("ProxyAutoDiscoveryEnable") == Some("1") {
         return None;
@@ -198,6 +202,36 @@ pub fn parse_mac_system_proxy(output: &str) -> Option<ProxyRoute> {
     });
     let no_proxy = unique(exceptions.chain(LOCAL_BYPASS.iter().map(|s| s.to_string()))).join(",");
     Some(ProxyRoute { http_proxy, https_proxy, no_proxy })
+}
+
+/// Every proxy `scutil --proxy` reports as on, also the kinds
+/// [`parse_mac_system_proxy`] cannot export (SOCKS, automatic configuration).
+pub fn parse_system_proxy(output: &str) -> SystemProxy {
+    let values = mac_proxy_values(output);
+    let on = |key: &str| values.get(&format!("{key}Enable")).is_some_and(|v| v == "1");
+    let address = |kind: &str| -> Option<String> {
+        let host = values.get(&format!("{kind}Proxy")).filter(|h| on(kind) && !h.is_empty())?;
+        let host = if host.parse::<Ipv6Addr>().is_ok() { format!("[{host}]") } else { host.clone() };
+        let port = values.get(&format!("{kind}Port")).filter(|p| p.parse::<u16>().is_ok_and(|p| p > 0));
+        crate::http::proxy_address(&match port {
+            Some(port) => format!("http://{host}:{port}"),
+            None => format!("http://{host}"),
+        })
+    };
+    SystemProxy {
+        http: address("HTTP"),
+        https: address("HTTPS"),
+        socks: address("SOCKS"),
+        automatic: on("ProxyAutoConfig") || on("ProxyAutoDiscovery"),
+    }
+}
+
+/// The macOS proxy settings now; nothing on other systems.
+pub fn read_system_proxy() -> SystemProxy {
+    if platform() != "darwin" {
+        return SystemProxy::default();
+    }
+    read_mac_proxy(&CancelToken::new()).as_deref().map(parse_system_proxy).unwrap_or_default()
 }
 
 /// `withProxyEnvironment`: replace every proxy variable with `route`.
@@ -382,6 +416,23 @@ mod tests {
         let pac = SCUTIL.replace("  HTTPEnable : 1\n", "  HTTPEnable : 1\n  ProxyAutoConfigEnable : 1\n");
         assert!(parse_mac_system_proxy(&pac).is_none());
         assert!(parse_mac_system_proxy("<dictionary> {\n  HTTPEnable : 0\n}\n").is_none());
+    }
+
+    #[test]
+    fn reads_every_kind_of_system_proxy() {
+        let some = |s: &str| Some(s.to_string());
+        let all = parse_system_proxy(SCUTIL);
+        assert_eq!((all.http, all.https, all.socks), (some("127.0.0.1:7890"), some("127.0.0.1:7890"), None));
+        let socks = parse_system_proxy(
+            "<dictionary> {\n  HTTPEnable : 0\n  HTTPPort : 7890\n  HTTPProxy : 127.0.0.1\n  SOCKSEnable : 1\n  SOCKSPort : 1080\n  SOCKSProxy : ::1\n}\n",
+        );
+        assert_eq!(socks, SystemProxy { socks: some("[::1]:1080"), ..Default::default() });
+        // The PAC URL may hold a token: only the fact is kept.
+        let pac = parse_system_proxy(
+            "<dictionary> {\n  ProxyAutoConfigEnable : 1\n  ProxyAutoConfigURLString : http://h/x.pac?token=1\n}\n",
+        );
+        assert_eq!(pac, SystemProxy { automatic: true, ..Default::default() });
+        assert_eq!(parse_system_proxy(""), SystemProxy::default());
     }
 
     #[test]

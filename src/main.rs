@@ -7,6 +7,7 @@ mod edge_dock;
 mod export;
 mod floating_bubble;
 mod i18n;
+mod ip_check;
 mod live_rate;
 mod mac_widget;
 mod native;

@@ -158,6 +158,15 @@ token-monitor-rs/
 - Dashboard 的“趋势”“订阅”页不显示标题行的时段标签（上游只在“订阅”页隐藏）。
 - Dashboard 右上角的设置按钮用滑杆图标，与底栏的齿轮区分（上游都是齿轮）。
 
+### 新增：Dashboard 的“IP 检测”页（用户决定，2026-12-25）
+
+上游没有这个页面。它是 Dashboard 的第四个标签，规则在 `src/ip_check/`（解析、评分、检测流程，不含界面），界面在 `src/dashboard/ip_check.rs`。
+
+- **数据**：`ping0.cc/geo` 给出出口 IP 与中文地址；`ip.net.coffee` 的 lookup 与 radar 给出详情。分级、场景评估和提示文字移植自该站点的脚本。详情只在 IP 或 ASN 变化、超过 10 分钟、上次失败或手动刷新时重新获取。
+- **时机**：只有该页可见时才检测；间隔存于 `rs-settings.json` 的 `rsDashboardIpCheckIntervalMs`（默认 30 秒，0 为关闭：仅首次打开时检测一次，之后手动）。演示模式用 `fixture.json`，不联网。
+- **代理状态 / 代理地址**：显示检测请求实际使用的代理，顺序与其他请求相同：应用的 `proxyUrl` → 环境变量 → 系统代理。只显示 `host:port`。只开了 SOCKS 或 PAC 时，本应用的请求不经过它，显示“开启 · 未使用”。每次检测新建连接，切换代理或节点后立即反映。
+- **隐私**：请求只带通用 User-Agent，不跟随重定向，响应大小有上限。
+
 ## 6. 每个里程碑的验收方式
 
 1. 与上游截图（`.github/assets/showcase/*.png`）并排对比。
