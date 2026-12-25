@@ -360,13 +360,18 @@ pub(crate) fn month_label(ym: &str) -> String {
     chrono::NaiveDate::from_ymd_opt(2000, month, 1).map(|d| d.format("%b").to_string()).unwrap_or_default()
 }
 
-/// The Dashboard's window-level Escape (main window only).
+/// The window-level Escape and Tab (main window only).
 pub fn install_escape(monitor: &Entity<TokenMonitor>, window: &mut Window, cx: &mut App) {
     let main_id = window.window_handle().window_id();
     monitor.update(cx, |_, cx| {
         cx.observe_keystrokes(move |this: &mut TokenMonitor, event, window, cx| {
-            if window.window_handle().window_id() == main_id && event.keystroke.key == "escape" {
-                this.dashboard_escape(window, cx);
+            if window.window_handle().window_id() != main_id {
+                return;
+            }
+            match event.keystroke.key.as_str() {
+                "escape" => this.window_escape(window, cx),
+                "tab" => this.period_menu_tab(event.keystroke.modifiers.shift, window, cx),
+                _ => {}
             }
         })
         .detach();
@@ -412,18 +417,14 @@ impl TokenMonitor {
 
     /// The Dashboard window's Escape (dashboard.js:6251), then the light
     /// dismissal of its `popover="auto"` panels, which closing a drawer
-    /// prevents. A select menu or the colour picker keeps the key to itself
-    /// (`selectControl.js`, `appearanceColorPicker.js`), as the calendar does.
+    /// prevents. A select menu keeps the key to itself (`selectControl.js`), as
+    /// the calendar and the colour picker (`window_escape`) do.
     pub(crate) fn dashboard_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.dashboard.open || self.settings_open {
             return;
         }
         cx.notify();
         if self.settings_panel.open_select.take().is_some() {
-            return;
-        }
-        if crate::settings_panel::appearance::subscription_picker_open() {
-            self.appearance_close_color_picker(cx);
             return;
         }
         // `rowDragController.js`: it aborts a quota row's drag, not the panel.

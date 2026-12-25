@@ -12,6 +12,7 @@ use tm_collector::pricing::{self, CustomPricingEntry};
 use tm_core::model_alias;
 
 use super::super::controls::{group_header, note, page_card};
+use super::super::help::{CUSTOM_PRICING_HELP, MODEL_ALIAS_HELP};
 use crate::app::TokenMonitor;
 use crate::assets::ui_icon;
 use crate::i18n::{t, t_with};
@@ -70,8 +71,6 @@ struct PricingForm {
 pub struct ModelsState {
     aliases_open: bool,
     pricing_open: bool,
-    grouping_help: bool,
-    pricing_help: bool,
     alias_form: Option<AliasForm>,
     alias_busy: bool,
     alias_error: Option<&'static str>,
@@ -504,9 +503,15 @@ impl TokenMonitor {
             return group;
         }
         let busy = m.alias_busy;
-        let help = m.grouping_help;
         let error = m.alias_error;
         let editing = m.alias_form.as_ref().map(|f| f.editing.clone());
+        let help = self.render_help(
+            MODEL_ALIAS_HELP.into(),
+            t("settings.modelAliases.groupingHelp"),
+            true,
+            || vec![t("settings.modelAliases.groupingDesc").into_any_element()],
+            cx,
+        );
         let options = ["off", "duplicates", "prefix"].map(|value| {
             let key = match value {
                 "off" => "settings.modelAliases.groupingOff",
@@ -549,17 +554,10 @@ impl TokenMonitor {
                             .items_center()
                             .gap(px(4.))
                             .child(t("settings.modelAliases.grouping"))
-                            .child(help_trigger("model-alias-grouping-help").on_click(cx.listener(
-                                |this, _: &ClickEvent, _, cx| {
-                                    let m = &mut this.settings_panel.collection.models;
-                                    m.grouping_help = !m.grouping_help;
-                                    cx.notify();
-                                },
-                            ))),
+                            .child(help),
                     )
                     .child(div().flex().flex_none().children(options)),
             )
-            .when(help, |el| el.child(help_box(vec![t("settings.modelAliases.groupingDesc")])))
             .child(note(t("settings.modelAliases.note")).mb(px(6.)));
         let mut list = div().flex().flex_col().gap(px(4.));
         let snapshot_base = self.sync_content_base();
@@ -710,33 +708,40 @@ impl TokenMonitor {
         if !open {
             return group;
         }
-        let help = m.pricing_help;
         let busy = m.pricing_busy;
         let sync_error = m.pricing_sync_error.clone();
         let editing = m.pricing_form.as_ref().map(|f| f.editing.clone());
-        group = group
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(4.))
-                    .pb(px(4.))
-                    .child(note(t("settings.customPricing.rateUnits")))
-                    .child(help_trigger("custom-pricing-help").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        let m = &mut this.settings_panel.collection.models;
-                        m.pricing_help = !m.pricing_help;
-                        cx.notify();
-                    }))),
-            )
-            .when(help, |el| {
-                el.child(help_box(vec![
-                    t("settings.customPricing.help"),
-                    t("settings.customPricing.note"),
-                    t("settings.customPricing.partialNote"),
-                    t("settings.customPricing.freeNote"),
-                    t("settings.customPricing.cacheNote"),
-                ]))
-            });
+        let help = self.render_help(
+            CUSTOM_PRICING_HELP.into(),
+            t("settings.customPricing.help"),
+            true,
+            || {
+                let notes = ["note", "partialNote", "freeNote", "cacheNote"];
+                let title =
+                    div().text_size(theme::ts(12.)).font_weight(FontWeight::SEMIBOLD).line_height(relative(1.4));
+                vec![
+                    title.child(t("settings.customPricing.help")).into_any_element(),
+                    // `.custom-pricing-help-content`
+                    div()
+                        .mt(px(6.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .children(notes.map(|key| note(t(&format!("settings.customPricing.{key}")))))
+                        .into_any_element(),
+                ]
+            },
+            cx,
+        );
+        group = group.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .pb(px(4.))
+                .child(note(t("settings.customPricing.rateUnits")))
+                .child(help),
+        );
         let mut list = div().flex().flex_col().gap(px(4.));
         let base = self.sync_content_base();
         for entry in &overrides {
@@ -1233,41 +1238,6 @@ fn chevron(open: bool) -> Svg {
         .flex_none()
         .text_color(theme::muted())
         .when(open, |s| s.with_transformation(Transformation::rotate(percentage(0.5))))
-}
-
-/// `.settings-help-trigger` (an "i" in a circle).
-fn help_trigger(id: &'static str) -> gpui_kit::base::ObservedElement<Stateful<Div>> {
-    div()
-        .id(id)
-        .test_support()
-        .size(px(14.))
-        .flex()
-        .flex_none()
-        .items_center()
-        .justify_center()
-        .rounded_full()
-        .border_1()
-        .border_color(theme::line())
-        .text_size(px(8.))
-        .text_color(theme::muted())
-        .cursor_pointer()
-        .hover(|s| s.text_color(theme::text()).border_color(theme::line_strong()))
-        .child("i")
-}
-
-/// `.settings-help-popover`, shown inline.
-fn help_box(lines: Vec<SharedString>) -> Div {
-    div()
-        .mb(px(6.))
-        .p(px(8.))
-        .flex()
-        .flex_col()
-        .gap(px(4.))
-        .border_1()
-        .border_color(alpha(theme::line_rgb(), 0.22))
-        .rounded(px(7.))
-        .bg(alpha(theme::overlay_rgb(), 0.04))
-        .children(lines.into_iter().map(note))
 }
 
 /// `.slot-panel.model-settings-list-panel`

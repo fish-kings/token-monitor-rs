@@ -103,6 +103,50 @@ pub enum DateField {
     TopUp,
 }
 
+/// The days a date field accepts (`min` / `max`, both included).
+struct DateBounds {
+    min: Option<String>,
+    max: Option<String>,
+}
+
+impl DateBounds {
+    fn allows(&self, day: &str) -> bool {
+        self.min.as_deref().is_none_or(|m| day >= m) && self.max.as_deref().is_none_or(|m| day <= m)
+    }
+
+    /// The nearest accepted day.
+    fn clamp(&self, day: String) -> String {
+        match (&self.min, &self.max) {
+            (Some(min), _) if day < *min => min.clone(),
+            (_, Some(max)) if day > *max => max.clone(),
+            _ => day,
+        }
+    }
+}
+
+/// The plans after the open one's start date moved, when that changes which
+/// plan is the latest. The new latest renews unless it was ended on a date of
+/// its own; an end it had only because the next plan began goes with that plan.
+fn periods_after_move(before: &[Period], after: &[Period]) -> Option<Vec<Period>> {
+    let sorted = |periods: &[Period]| {
+        let mut periods = periods.to_vec();
+        periods.sort_by(|a, b| a.start_date.cmp(&b.start_date));
+        periods
+    };
+    let (before, mut after) = (sorted(before), sorted(after));
+    let latest = after.last_mut()?;
+    if before.last()?.id == latest.id {
+        return None;
+    }
+    let at = before.iter().position(|p| p.id == latest.id)?;
+    let boundary = before.get(at + 1).map(|p| p.start_date.clone());
+    if latest.end_date.is_none() || latest.end_date == boundary {
+        latest.auto_renew = true;
+        latest.end_date = None;
+    }
+    Some(after)
+}
+
 /// `matchedChoice`: the choice a record's binding resolves to among all
 /// of them.
 fn matched_choice<'a>(record: &Subscription, choices: &'a [Choice]) -> Option<&'a Choice> {
@@ -1028,8 +1072,8 @@ impl TokenMonitor {
         let icons = self.settings.show_tool_icons;
         let choices = self.subscription_account_choices();
         let busy = self.subscriptions.busy;
-        let picker = crate::settings_panel::appearance::subscription_picker_open()
-            .then(|| self.render_appearance_color_picker(cx));
+        let picker_open = crate::settings_panel::appearance::subscription_picker_open();
+        let picker = picker_open.then(|| self.render_appearance_color_picker(cx));
         let mut calendar = self.render_date_popover(cx);
         let mut calendar_for = |field: DateField| match &calendar {
             Some((f, _)) if *f == field => calendar.take().map(|(_, el)| el),
@@ -1088,9 +1132,7 @@ impl TokenMonitor {
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         // A preset closes the custom picker (`colorPicker.close`).
-                        if crate::settings_panel::appearance::subscription_picker_open() {
-                            this.appearance_close_color_picker(cx);
-                        }
+                        this.appearance_close_color_picker(cx);
                         if let Some(s) = this.subscriptions.editor.as_mut() {
                             s.custom_color = color.clone();
                         }
@@ -1101,41 +1143,50 @@ impl TokenMonitor {
             // Appearance colour picker (`appearanceColorPicker.js`).
             let custom_selected = !model::CUSTOM_SERVICE_COLORS.contains(&state.custom_color.as_str());
             let current = u32::from_str_radix(state.custom_color.trim_start_matches('#'), 16).unwrap_or(0x6366f1);
-            let picker_open = crate::settings_panel::appearance::subscription_picker_open();
             let swatches = swatches.child(
                 div()
-                    .id("subs-color-custom")
-                    .test_support()
-                    .size(px(16.))
-                    .rounded_full()
-                    .border_2()
-                    .border_color(if custom_selected || picker_open { theme::text() } else { theme::line() })
-                    .bg(if custom_selected {
-                        st::hex_color(&state.custom_color)
-                    } else {
-                        alpha(theme::overlay_rgb(), 0.08)
-                    })
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .when(!custom_selected, |el| {
-                        el.child(
-                            svg()
-                                .path(crate::assets::ui_icon("actions", "plus"))
-                                .size(px(8.))
-                                .text_color(theme::muted()),
-                        )
-                    })
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        this.appearance_toggle_color_picker(
-                            tm_core::theme_presets::PaletteSlot::Manual,
-                            crate::settings_panel::appearance::SUBSCRIPTION_PICKER,
-                            current,
-                            window,
-                            cx,
-                        );
-                    })),
+                    .relative()
+                    .flex_none()
+                    .child(
+                        div()
+                            .id("subs-color-custom")
+                            .test_support()
+                            .map(|el| {
+                                use crate::settings_panel::appearance::{SUBSCRIPTION_PICKER, picker_popover};
+                                crate::ui::popover_trigger(el, picker_popover(SUBSCRIPTION_PICKER))
+                            })
+                            .size(px(16.))
+                            .rounded_full()
+                            .border_2()
+                            .border_color(if custom_selected || picker_open { theme::text() } else { theme::line() })
+                            .bg(if custom_selected {
+                                st::hex_color(&state.custom_color)
+                            } else {
+                                alpha(theme::overlay_rgb(), 0.08)
+                            })
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .when(!custom_selected, |el| {
+                                el.child(
+                                    svg()
+                                        .path(crate::assets::ui_icon("actions", "plus"))
+                                        .size(px(8.))
+                                        .text_color(theme::muted()),
+                                )
+                            })
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                this.appearance_toggle_color_picker(
+                                    tm_core::theme_presets::PaletteSlot::Manual,
+                                    crate::settings_panel::appearance::SUBSCRIPTION_PICKER,
+                                    current,
+                                    window,
+                                    cx,
+                                );
+                            })),
+                    )
+                    .children(picker),
             );
             let has_icon = !state.custom_icon.is_empty();
             let mono = state.custom_icon_monochrome;
@@ -1200,7 +1251,6 @@ impl TokenMonitor {
                 ]
                 .into_iter(),
             ));
-            form = form.children(picker);
         } else {
             // Account: the bound one, or "Not bound", with the list below.
             let current = match &state.account {
@@ -1756,6 +1806,20 @@ impl TokenMonitor {
         }
     }
 
+    /// `syncDateBounds` and the top-up date's `max`: the days a field accepts.
+    /// A date already set stays when its bound moves past it, and saving then
+    /// says why it cannot be.
+    fn date_bounds(state: &EditorState, field: DateField, cx: &App) -> DateBounds {
+        let today = model::today_string();
+        match field {
+            DateField::Start | DateField::TopUp => DateBounds { min: None, max: Some(today) },
+            DateField::Date => {
+                let start = input_text(&state.inputs.start, cx);
+                DateBounds { min: Some(if model::parse_date(&start).is_some() { start } else { today }), max: None }
+            }
+        }
+    }
+
     /// `input.showPicker()`: open (or close) the field's calendar on its
     /// month, focused on its day (or today).
     fn toggle_date_popover(&mut self, field: DateField, window: &mut Window, cx: &mut Context<Self>) {
@@ -1768,6 +1832,7 @@ impl TokenMonitor {
         }
         let value = Self::date_field_input(state, field).read(cx).value().trim().to_string();
         let day = if model::parse_date(&value).is_some() { value } else { model::today_string() };
+        let day = Self::date_bounds(state, field, cx).clamp(day);
         state.date_month = day[..7].to_string();
         state.date_focus = day;
         state.date_open = Some(field);
@@ -1776,25 +1841,49 @@ impl TokenMonitor {
         cx.notify();
     }
 
-    /// A picked day writes the field and closes the calendar.
+    /// A picked day the field accepts is written and closes the calendar.
     fn pick_date(&mut self, date: String, window: &mut Window, cx: &mut Context<Self>) {
         let Some(state) = self.subscriptions.editor.as_mut() else { return };
-        let Some(field) = state.date_open.take() else { return };
+        let Some(field) = state.date_open else { return };
+        if !Self::date_bounds(state, field, cx).allows(&date) {
+            return;
+        }
+        state.date_open = None;
         let input = Self::date_field_input(state, field);
         set_input(&input, &date, window, cx);
+        if field == DateField::Start {
+            self.start_date_moved(window, cx);
+        }
         cx.notify();
     }
 
+    /// A start date moved past another plan's changes which plan is the
+    /// latest, and with it which fields the open plan shows.
+    fn start_date_moved(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(state) = self.subscriptions.editor.as_ref() else { return };
+        let before = state.periods.clone();
+        self.fold_open_period(cx);
+        let Some(state) = self.subscriptions.editor.as_mut() else { return };
+        if let Some(periods) = periods_after_move(&before, &state.periods) {
+            state.periods = periods;
+            Self::load_period_fields(state, window, cx, &model::today_string());
+        }
+    }
+
+    /// Move the calendar's day: by days it stops at the field's bounds, by
+    /// months it goes to the nearest day they allow.
     fn move_date_focus(&mut self, days: i64, months: i64, cx: &mut Context<Self>) {
         let Some(state) = self.subscriptions.editor.as_mut() else { return };
+        let Some(field) = state.date_open else { return };
+        let bounds = Self::date_bounds(state, field, cx);
         let mut next = state.date_focus.clone();
         if months != 0 {
-            next = model::add_months_str(&next, months);
+            next = bounds.clamp(model::add_months_str(&next, months));
         }
         if days != 0 {
             next = model::shift_days_str(&next, days);
         }
-        if model::parse_date(&next).is_some() {
+        if model::parse_date(&next).is_some() && bounds.allows(&next) {
             state.date_month = next[..7].to_string();
             state.date_focus = next;
         }
@@ -1810,6 +1899,7 @@ impl TokenMonitor {
         let handle = state.date_focus_handle.clone()?;
         let today = model::today_string();
         let selected = Self::date_field_input(state, field).read(cx).value().trim().to_string();
+        let bounds = Self::date_bounds(state, field, cx);
         let focus = state.date_focus.clone();
         let month = state.date_month.clone();
         let year: i32 = month[..4].parse().unwrap_or(2026);
@@ -1829,6 +1919,9 @@ impl TokenMonitor {
             ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"]
         };
         let nav = |id: &'static str, months: i64, rot: f32| {
+            // Whether the field accepts any day of that month.
+            let edge = if months < 0 { bounds.min.as_deref() } else { bounds.max.as_deref() };
+            let ends = edge.is_some_and(|d| if months < 0 { d[..7] >= month[..] } else { d[..7] <= month[..] });
             div()
                 .id(id)
                 .test_support()
@@ -1837,9 +1930,14 @@ impl TokenMonitor {
                 .items_center()
                 .justify_center()
                 .rounded(px(6.))
-                .cursor_pointer()
-                .hover(|s| s.bg(alpha(theme::overlay_rgb(), 0.06)))
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.move_date_focus(0, months, cx)))
+                .map(|el| {
+                    if ends {
+                        return el.opacity(0.35);
+                    }
+                    el.cursor_pointer()
+                        .hover(|s| s.bg(alpha(theme::overlay_rgb(), 0.06)))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.move_date_focus(0, months, cx)))
+                })
                 .child(
                     svg()
                         .path(crate::assets::ui_icon("actions", "chevron-down"))
@@ -1866,6 +1964,7 @@ impl TokenMonitor {
                 let is_selected = date == selected;
                 let is_focus = date == focus;
                 let is_today = date == today;
+                let allowed = bounds.allows(&date);
                 let d = date.clone();
                 row = row.child(
                     div()
@@ -1878,14 +1977,15 @@ impl TokenMonitor {
                         .justify_center()
                         .rounded(px(6.))
                         .text_size(ts(10.))
-                        .cursor_pointer()
+                        .map(|el| if allowed { el.cursor_pointer() } else { el.opacity(0.35) })
                         .map(|el| {
                             if is_selected {
                                 el.bg(theme::text())
                                     .text_color(rgb(theme::glass_rgb()))
                                     .font_weight(FontWeight::SEMIBOLD)
                             } else {
-                                el.text_color(theme::text()).hover(|s| s.bg(alpha(theme::overlay_rgb(), 0.08)))
+                                el.text_color(theme::text())
+                                    .when(allowed, |el| el.hover(|s| s.bg(alpha(theme::overlay_rgb(), 0.08))))
                             }
                         })
                         .when(is_focus && !is_selected, |el| el.bg(alpha(theme::overlay_rgb(), 0.08)))
@@ -1912,11 +2012,14 @@ impl TokenMonitor {
                     if let Some(s) = this.subscriptions.editor.as_mut() {
                         let m = s.date_month.clone();
                         let (y, mo) = (m[..4].parse().unwrap_or(2026), m[5..7].parse().unwrap_or(1));
-                        s.date_focus = if ev.keystroke.key == "home" {
+                        let day = if ev.keystroke.key == "home" {
                             format!("{m}-01")
                         } else {
                             format!("{m}-{:02}", model::days_in_month(y, mo))
                         };
+                        if let Some(field) = s.date_open {
+                            s.date_focus = Self::date_bounds(s, field, cx).clamp(day);
+                        }
                     }
                     cx.notify();
                 }
@@ -1961,11 +2064,15 @@ impl TokenMonitor {
                     ),
             )
             .child(grid)
-            .child(div().flex().justify_end().child(
-                sheet_link("subs-cal-today", t("subscriptions.editor.today"), "").on_click(
-                    cx.listener(|this, _: &ClickEvent, window, cx| this.pick_date(model::today_string(), window, cx)),
+            .child(
+                div().flex().justify_end().child(
+                    sheet_link("subs-cal-today", t("subscriptions.editor.today"), "")
+                        .when(!bounds.allows(&today), |el| el.opacity(0.35))
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.pick_date(model::today_string(), window, cx)
+                        })),
                 ),
-            ))
+            )
             .into_any_element();
         Some((field, element))
     }
@@ -2099,6 +2206,40 @@ fn sheet_button(id: &'static str, label: SharedString, primary: bool) -> Tappabl
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn date_bounds_refuse_and_clamp() {
+        let b = DateBounds { min: Some("2026-03-05".into()), max: Some("2026-04-02".into()) };
+        assert!(b.allows("2026-03-05") && b.allows("2026-04-02"));
+        assert!(!b.allows("2026-03-04") && !b.allows("2026-04-03"));
+        assert_eq!(b.clamp("2026-01-31".into()), "2026-03-05");
+        assert_eq!(b.clamp("2026-05-01".into()), "2026-04-02");
+        assert_eq!(b.clamp("2026-03-20".into()), "2026-03-20");
+    }
+
+    #[::core::prelude::v1::test]
+    fn a_plan_moved_past_the_latest_becomes_it() {
+        let plan = |id: &str, start: &str, end: Option<&str>| Period {
+            id: id.into(),
+            end_date: end.map(Into::into),
+            auto_renew: false,
+            ..model::new_period_draft(None, false, start)
+        };
+        let b = plan("b", "2026-03-01", None);
+        let moved = |start: &str, end: Option<&str>| {
+            periods_after_move(&[plan("a", "2026-01-01", end), b.clone()], &[plan("a", start, end), b.clone()])
+        };
+        // Still the earlier one.
+        assert!(moved("2026-02-01", None).is_none());
+        // Past it: it renews, and an end where the next plan began goes too.
+        for end in [None, Some("2026-03-01")] {
+            let after = moved("2026-04-01", end).unwrap();
+            assert_eq!(after.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), ["b", "a"]);
+            assert!(after[1].auto_renew && after[1].end_date.is_none());
+        }
+        // An end of its own stays.
+        assert_eq!(moved("2026-04-01", Some("2026-06-01")).unwrap()[1].end_date.as_deref(), Some("2026-06-01"));
+    }
 
     #[::core::prelude::v1::test]
     fn base64_round_trips() {

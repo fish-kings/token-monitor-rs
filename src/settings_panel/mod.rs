@@ -11,6 +11,7 @@ mod collection;
 pub(crate) use collection::register_wsl_hook;
 pub(crate) mod controls;
 mod general;
+mod help;
 mod limits;
 pub(crate) mod main_screen;
 mod sync;
@@ -134,6 +135,8 @@ pub struct SettingsPanelState {
     pub limits: limits::LimitsPanelState,
     /// The Sync section's fields and per-visit state.
     pub sync: sync::SyncPanelState,
+    /// The "i" popovers (`help.rs`).
+    pub help: help::HelpState,
     /// The Window section's shortcut recorder.
     pub shortcut: window::ShortcutRecorder,
     /// The Main section's per-visit state (`main_screen.rs`).
@@ -203,6 +206,7 @@ impl TokenMonitor {
         self.open_main_settings(window, cx);
         self.open_collection_settings(window, cx);
         self.open_general_settings(window, cx);
+        self.open_help_settings(window, cx);
     }
 
     fn toggle_section(&mut self, section: Section, cx: &mut Context<Self>) {

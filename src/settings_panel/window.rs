@@ -42,7 +42,7 @@ const TRAY_CONTENT_OPTIONS: [(&str, &str); 17] = [
 
 /// The Window section's panel state: the shortcut recorder
 /// (`state.recordingWindowShortcut`, `state.windowShortcutInvalid`) and the
-/// display-settings controller's `active` page and open help popover.
+/// display-settings controller's `active` page.
 #[derive(Default)]
 pub struct ShortcutRecorder {
     pub recording: bool,
@@ -50,12 +50,6 @@ pub struct ShortcutRecorder {
     pub focus: Option<FocusHandle>,
     /// `displaySettings.active`
     pub surface: DisplaySurface,
-    /// The hero help popover that is open, if any.
-    pub help_open: Option<DisplaySurface>,
-    /// `helpPopover.js` `closeTimer`: the pointer left the "i" and the popover.
-    pub help_close: Option<Task<()>>,
-    /// Whether the pointer is on the "i" and on the popover.
-    pub help_over: [bool; 2],
     /// The tile dock's focus (`wireArrows`).
     pub dock_focus: Option<FocusHandle>,
 }
@@ -202,8 +196,8 @@ impl TokenMonitor {
         if !surface.available() {
             return;
         }
+        self.close_help(cx);
         let state = &mut self.settings_panel.shortcut;
-        state.help_open = None;
         if state.surface == DisplaySurface::Main && surface != DisplaySurface::Main {
             state.recording = false;
         }
@@ -437,7 +431,6 @@ impl TokenMonitor {
         let enabled = self.surface_enabled(surface);
         let summary = if enabled { self.surface_summary(surface) } else { String::new() };
         let sub: SharedString = if enabled && !summary.is_empty() { summary.into() } else { t(surface.intro_key()) };
-        let help_open = enabled && self.settings_panel.shortcut.help_open == Some(surface);
         let mut title_row = div().flex().items_center().gap(px(4.)).min_w_0().child(
             div()
                 .text_size(theme::ts(12.5))
@@ -447,7 +440,14 @@ impl TokenMonitor {
                 .child(t(surface.title_key())),
         );
         if enabled {
-            title_row = title_row.child(self.render_hero_help(surface, help_open, cx));
+            let intro = t(surface.intro_key());
+            title_row = title_row.child(self.render_help(
+                super::help::display_help(surface),
+                intro.clone(),
+                false,
+                move || vec![intro.into_any_element()],
+                cx,
+            ));
         }
         let hero = page_card()
             .bg(alpha(theme::panel_rgb(), 0.32))
@@ -461,7 +461,7 @@ impl TokenMonitor {
             .child(div().flex_none().mt(px(2.)).child(
                 switch(SharedString::from(format!("display-switch-{}", surface.id())), enabled, false).on_click(
                     cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        this.settings_panel.shortcut.help_open = None;
+                        this.close_help(cx);
                         this.toggle_surface(surface, window, cx);
                     }),
                 ),
@@ -480,100 +480,6 @@ impl TokenMonitor {
             .min_w_0()
             .child(hero)
             .child(div().flex().flex_col().gap(px(8.)).min_w_0().when(!enabled, |el| el.opacity(0.55)).children(cards))
-    }
-
-    /// `helpPopover.js` `open` / `leave`: it closes 150ms after the pointer
-    /// left both the trigger and the popover.
-    fn hover_hero_help(&mut self, surface: DisplaySurface, part: usize, hovered: bool, cx: &mut Context<Self>) {
-        let state = &mut self.settings_panel.shortcut;
-        if state.help_open.is_none() {
-            state.help_over = [false; 2];
-        }
-        state.help_over[part] = hovered;
-        state.help_close = None;
-        if hovered {
-            state.help_open = Some(surface);
-            cx.notify();
-        } else if state.help_open.is_some() && state.help_over == [false; 2] {
-            state.help_close = Some(cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(std::time::Duration::from_millis(150)).await;
-                let _ = this.update(cx, |this, cx| {
-                    this.settings_panel.shortcut.help_open = None;
-                    cx.notify();
-                });
-            }));
-        }
-    }
-
-    /// `.display-settings-hero-help`: an "i" that opens the intro as a
-    /// `.settings-help-popover`.
-    fn render_hero_help(&mut self, surface: DisplaySurface, open: bool, cx: &mut Context<Self>) -> Div {
-        let trigger = div()
-            .id(SharedString::from(format!("display-help-trigger-{}", surface.id())))
-            .test_support()
-            .relative()
-            .size(px(18.))
-            .flex()
-            .flex_none()
-            .items_center()
-            .justify_center()
-            .rounded(px(4.))
-            .text_size(px(8.))
-            .text_color(if open { theme::text() } else { theme::muted() })
-            .cursor_pointer()
-            .hover(|s| s.text_color(theme::text()))
-            .child(
-                div()
-                    .absolute()
-                    .top(px(3.5))
-                    .left(px(3.5))
-                    .size(px(11.))
-                    .rounded_full()
-                    .border_1()
-                    .border_color(alpha(theme::overlay_rgb(), if open { 0.9 } else { 0.5 })),
-            )
-            .child("i")
-            .map(|el| crate::ui::popover_trigger(el, "display-help"))
-            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| this.hover_hero_help(surface, 0, *hovered, cx)))
-            // A click opens it as the pointer does; it never closes it.
-            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.hover_hero_help(surface, 0, true, cx)));
-        let popover = open.then(|| {
-            deferred(
-                anchored().snap_to_window_with_margin(px(8.)).child(
-                    div()
-                        .id(SharedString::from(format!("display-help-popover-{}", surface.id())))
-                        .occlude()
-                        .mt(px(22.))
-                        .w(px(280.))
-                        .p(px(12.))
-                        .border_1()
-                        .border_color(alpha(theme::line_rgb(), 0.22))
-                        .rounded(px(7.))
-                        .bg(alpha(theme::glass_rgb(), 0.96))
-                        .shadow_lg()
-                        .map(crate::native::glass_chrome::popup)
-                        .text_size(theme::ts(10.))
-                        .line_height(relative(1.6))
-                        .text_color(theme::text())
-                        .map(|el| {
-                            crate::ui::popover_outside(
-                                el,
-                                "display-help",
-                                cx.listener(|this, _, _, cx| {
-                                    this.settings_panel.shortcut.help_open = None;
-                                    cx.notify();
-                                }),
-                            )
-                        })
-                        .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                            this.hover_hero_help(surface, 1, *hovered, cx)
-                        }))
-                        .child(t(surface.intro_key())),
-                ),
-            )
-            .with_priority(2)
-        });
-        div().relative().flex_none().child(trigger).children(popover)
     }
 
     /// `.settings-shortcut-item`: the value pill is the record button.

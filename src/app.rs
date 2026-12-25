@@ -71,6 +71,9 @@ pub struct TokenMonitor {
     pub(crate) settings_panel: SettingsPanelState,
     /// `state.periodMenuOpen`: the MONTH tab's range menu.
     pub(crate) period_menu_open: bool,
+    /// The period tabs' focus, and the range menu items'.
+    period_tab_focus: Vec<FocusHandle>,
+    period_item_focus: Vec<FocusHandle>,
     /// First day of the week for This week (`collectorWeekStartsOn`).
     pub(crate) week_starts_on: u32,
     /// History-derived ranges for a selection the collector did not compose
@@ -188,6 +191,9 @@ impl TokenMonitor {
             error: None,
             period: initial_period,
             period_menu_open: false,
+            // `normalize_period_tab_order` allows six tabs.
+            period_tab_focus: (0..6).map(|_| cx.focus_handle().tab_stop(true).tab_index(0)).collect(),
+            period_item_focus: PeriodKind::MONTH_MODES.iter().map(|_| cx.focus_handle()).collect(),
             week_starts_on,
             range_fallback: BTreeMap::new(),
             range_partial: BTreeMap::new(),
@@ -695,6 +701,43 @@ impl TokenMonitor {
         if self.period.slot() == PeriodKind::Month { self.period } else { self.settings.month_mode() }
     }
 
+    /// `setPeriodMenuOpen(true, { focus })`: the range menu with the focus on
+    /// one of its items.
+    fn open_period_menu(&mut self, focus: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.period_menu_open = true;
+        window.focus(&self.period_item_focus[focus], cx);
+        cx.notify();
+    }
+
+    /// `setPeriodMenuOpen(false, { restoreFocus: true })`: back to the MONTH tab.
+    fn close_period_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.period_menu_open = false;
+        window.focus(&self.period_tab_focus[1], cx);
+        cx.notify();
+    }
+
+    /// Tab in the range menu closes it and goes on from the MONTH tab.
+    pub(crate) fn period_menu_tab(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.period_menu_open {
+            self.close_period_menu(window, cx);
+            if back { window.focus_prev(cx) } else { window.focus_next(cx) }
+        }
+    }
+
+    /// Escape in the main window: the colour picker keeps it to itself
+    /// (`appearanceColorPicker.js`), then the range menu, then the Dashboard.
+    pub(crate) fn window_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.appearance_close_color_picker(cx) {
+            return;
+        }
+        self.close_help(cx);
+        if self.period_menu_open {
+            self.close_period_menu(window, cx);
+        } else {
+            self.dashboard_escape(window, cx);
+        }
+    }
+
     /// A `#monthPeriodMenu` item: select it and remember it as the default.
     fn choose_month_mode(&mut self, period: PeriodKind, cx: &mut Context<Self>) {
         self.settings.period_month_mode = period.id().to_string();
@@ -902,11 +945,39 @@ impl TokenMonitor {
                         crate::native::glass_chrome::capsule(el.border_1().border_color(transparent_black()), true)
                     })
                     .cursor_pointer()
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    .role(Role::Button)
+                    .aria_label(period.tab_label())
+                    .track_focus(&self.period_tab_focus[i])
+                    .on_mouse_down_out({
+                        // A press anywhere else takes the focus away.
+                        let focus = self.period_tab_focus[i].clone();
+                        move |_, window, cx| {
+                            if focus.is_focused(window) {
+                                window.blur(cx);
+                            }
+                        }
+                    })
+                    .when(!custom_mode && i == 1, |el| {
+                        el.on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                            let item = match event.keystroke.key.as_str() {
+                                "down" => 0,
+                                "up" => PeriodKind::MONTH_MODES.len() - 1,
+                                _ => return,
+                            };
+                            this.open_period_menu(item, window, cx);
+                            cx.stop_propagation();
+                        }))
+                    })
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         if !custom_mode && i == 1 && this.period.slot() == PeriodKind::Month {
                             // The selected MONTH tab opens its range menu.
-                            this.period_menu_open = !this.period_menu_open;
-                            cx.notify();
+                            if this.period_menu_open {
+                                this.period_menu_open = false;
+                                cx.notify();
+                            } else {
+                                let current = PeriodKind::MONTH_MODES.iter().position(|k| *k == middle).unwrap_or(0);
+                                this.open_period_menu(current, window, cx);
+                            }
                         } else {
                             this.set_period(period, cx);
                         }
@@ -928,7 +999,7 @@ impl TokenMonitor {
             })
             .when(!self.settings_open && self.view != View::Subscriptions, |el| el.child(tabs_el))
             .when(self.period_menu_open && !self.settings_open && !custom_mode, |el| {
-                el.child(self.render_period_menu(cx))
+                el.child(self.render_period_menu(window, cx))
             })
             .when(self.window_actions_visible || self.settings_open, |el| el.child(self.render_window_actions(cx)))
     }
@@ -948,8 +1019,10 @@ impl TokenMonitor {
 
     /// `#monthPeriodMenu.period-menu`: 132px wide, 6px under the MONTH tab,
     /// right-aligned with it.
-    fn render_period_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_period_menu(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let current = self.middle_period();
+        let focused = self.period_item_focus.iter().position(|f| f.is_focused(window));
+        let ring = window.last_input_was_keyboard();
         // The MONTH tab's right edge: one tab (of three in the 148px row,
         // 3px padding, 2px gaps) plus the gap and padding to its right.
         let tab_width = (148. - 2. - 3. * 2. - 2. * 2.) / 3.;
@@ -972,19 +1045,38 @@ impl TokenMonitor {
                         crate::ui::popover_outside(
                             el,
                             "period-menu",
-                            cx.listener(|this, _, _, cx| {
+                            cx.listener(move |this, _, window, cx| {
                                 this.period_menu_open = false;
+                                // The focus goes with its item.
+                                if focused.is_some() {
+                                    window.blur(cx);
+                                }
                                 cx.notify();
                             }),
                         )
                     })
-                    .children(PeriodKind::MONTH_MODES.iter().map(|kind| {
+                    .role(Role::Menu)
+                    .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                        let count = PeriodKind::MONTH_MODES.len();
+                        if let Some(to) = crate::ui::menu_target_index(&event.keystroke.key, focused, count) {
+                            this.open_period_menu(to, window, cx);
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .children(PeriodKind::MONTH_MODES.iter().enumerate().map(|(i, kind)| {
                         let kind = *kind;
+                        let ringed = ring && focused == Some(i);
+                        let label = t(&format!("periodRange.{}", kind.id()));
                         let is_current = kind == current;
                         // `.view-switcher-menu-item` / `.is-current`
                         div()
                             .id(SharedString::from(format!("period-menu-{}", kind.id())))
                             .test_support()
+                            .role(Role::MenuItemRadio)
+                            .aria_label(label.clone())
+                            .aria_toggled(is_current.into())
+                            .track_focus(&self.period_item_focus[i])
+                            .relative()
                             .h(px(28.))
                             .px(px(7.))
                             .flex()
@@ -999,8 +1091,25 @@ impl TokenMonitor {
                                 el.hover(|s| s.bg(alpha(theme::overlay_rgb(), 0.07)).text_color(theme::text()))
                             })
                             .cursor_pointer()
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.choose_month_mode(kind, cx)))
-                            .child(div().min_w_0().truncate().child(t(&format!("periodRange.{}", kind.id()))))
+                            // `.view-switcher-menu-item:focus-visible`
+                            .when(ringed && !is_current, |el| {
+                                el.bg(alpha(theme::overlay_rgb(), 0.07)).text_color(theme::text())
+                            })
+                            .when(ringed, |el| {
+                                el.child(
+                                    div()
+                                        .absolute()
+                                        .inset(px(-3.))
+                                        .rounded(px(8.))
+                                        .border_2()
+                                        .border_color(alpha(theme::accent_rgb(), 0.32)),
+                                )
+                            })
+                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                this.choose_month_mode(kind, cx);
+                                this.close_period_menu(window, cx);
+                            }))
+                            .child(div().min_w_0().truncate().child(label))
                     })),
             ),
         )

@@ -22,7 +22,7 @@ use crate::i18n::t;
 use crate::settings::appearance::{AppearanceSettings, applied_scheme};
 use crate::settings_panel::controls::SelectOption;
 use crate::theme::{self, alpha, ts};
-use crate::ui::tabular_nums;
+use crate::ui::{Floating, PopupAlign, tabular_nums};
 
 // ------------------------------------------------------------------ UI state
 
@@ -32,6 +32,11 @@ pub(crate) const SUBSCRIPTION_PICKER: &str = "subscription";
 /// Whether the picker is open for the subscription editor.
 pub(crate) fn subscription_picker_open() -> bool {
     ui(|u| u.picker.as_ref().is_some_and(|p| p.key == SUBSCRIPTION_PICKER))
+}
+
+/// The popover key of the picker for `key` (`crate::ui::popover_trigger`).
+pub(crate) fn picker_popover(key: &str) -> SharedString {
+    format!("color-picker-{key}").into()
 }
 
 struct Picker {
@@ -267,67 +272,45 @@ impl TokenMonitor {
             let value = colors.get(key).unwrap_or(0);
             let overridden = value != base.get(key).unwrap_or(0);
             let open = picker_key == Some(key);
-            div()
-                .flex()
-                .flex_col()
-                .when(i > 0, |el| el.border_t_1().border_color(theme::row_divider()))
-                .child(
-                    // `.color-picker-row`
-                    div()
-                        .min_h(px(32.))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.))
-                        .text_color(theme::text())
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(2.))
-                                .min_w_0()
-                                .child(div().min_w_0().truncate().child(t(&format!("settings.appearance.color.{key}"))))
-                                .when(overridden, |el| {
-                                    el.child(
-                                        reset_button(SharedString::from(format!("theme-color-reset-{key}"))).on_click(
-                                            cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                                ui(|u| u.picker = None);
-                                                let a = &mut this.settings.appearance;
-                                                a.reset_color(a.slot(applied_scheme()), key);
-                                                this.appearance_changed(window, cx);
-                                            }),
-                                        ),
-                                    )
-                                }),
-                        )
-                        .child(
-                            // `.color-picker-swatch`
-                            div()
-                                .id(SharedString::from(format!("theme-color-{key}")))
-                                .test_support()
-                                .w(px(32.))
-                                .h(px(24.))
-                                .p(px(3.))
-                                .border_1()
-                                .rounded(px(6.))
-                                .cursor_pointer()
-                                .border_color(if open { theme::line_strong() } else { theme::line() })
-                                .hover(|s| s.border_color(theme::line_strong()))
-                                .bg(alpha(theme::overlay_rgb(), theme::control_alpha()))
-                                .child(
-                                    div()
-                                        .size_full()
-                                        .border_1()
-                                        .border_color(alpha(theme::line_rgb(), 0.18))
-                                        .rounded(px(3.))
-                                        .bg(rgb(value)),
-                                )
-                                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+            div().flex().flex_col().when(i > 0, |el| el.border_t_1().border_color(theme::row_divider())).child(
+                // `.color-picker-row`
+                div()
+                    .min_h(px(32.))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .text_color(theme::text())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(2.))
+                            .min_w_0()
+                            .child(div().min_w_0().truncate().child(t(&format!("settings.appearance.color.{key}"))))
+                            .when(overridden, |el| {
+                                el.child(reset_button(SharedString::from(format!("theme-color-reset-{key}"))).on_click(
+                                    cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                        ui(|u| u.picker = None);
+                                        let a = &mut this.settings.appearance;
+                                        a.reset_color(a.slot(applied_scheme()), key);
+                                        this.appearance_changed(window, cx);
+                                    }),
+                                ))
+                            }),
+                    )
+                    .child(
+                        div()
+                            .relative()
+                            .flex_none()
+                            .child(swatch(SharedString::from(format!("theme-color-{key}")), key, value, open).on_click(
+                                cx.listener(move |this, _: &ClickEvent, window, cx| {
                                     this.appearance_toggle_color_picker(slot, key, value, window, cx);
-                                })),
-                        ),
-                )
-                .when(open, |el| el.child(self.render_appearance_color_picker(cx)))
+                                }),
+                            ))
+                            .when(open, |el| el.child(self.render_appearance_color_picker(cx))),
+                    ),
+            )
         }))
     }
 
@@ -390,15 +373,16 @@ impl TokenMonitor {
         cx.notify();
     }
 
-    pub(crate) fn appearance_close_color_picker(&mut self, cx: &mut Context<Self>) {
-        if let Some(p) = ui(|u| u.picker.take()) {
-            // The picker commits on close (`commit()`); the subscription
-            // editor's colour is written only by its Save.
-            if p.key != SUBSCRIPTION_PICKER {
-                self.save_settings();
-            }
-            cx.notify();
+    /// Whether a picker was open.
+    pub(crate) fn appearance_close_color_picker(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(p) = ui(|u| u.picker.take()) else { return false };
+        // The picker commits on close (`commit()`); the subscription
+        // editor's colour is written only by its Save.
+        if p.key != SUBSCRIPTION_PICKER {
+            self.save_settings();
         }
+        cx.notify();
+        true
     }
 
     /// Set the picked colour; `sync_hex` rewrites the HEX field.
@@ -435,7 +419,8 @@ impl TokenMonitor {
         self.appearance_preview(window, cx);
     }
 
-    /// `.appearance-color-picker`, shown under its swatch row.
+    /// `.appearance-color-picker`, over the page at its swatch (this
+    /// element's `relative` parent). A press outside closes it.
     pub(crate) fn render_appearance_color_picker(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let Some((key, hsv, input, invalid, vendor)) =
             ui(|u| u.picker.as_ref().map(|p| (p.key, p.hsv, p.hex_input.clone(), p.invalid, p.vendor)))
@@ -554,10 +539,23 @@ impl TokenMonitor {
                     .child(child),
             )
         };
+        let this = cx.entity().downgrade();
+        let close = move |_: &mut Window, cx: &mut App| {
+            let _ = this.update(cx, |this, cx| this.appearance_close_color_picker(cx));
+        };
         // `.select-control-popup`-style surface.
-        popup_surface()
+        let popup = popup_surface()
             .id("appearance-color-picker")
-            .mb(px(8.))
+            .occlude()
+            .map(|el| {
+                crate::ui::popover_outside(
+                    el,
+                    picker_popover(key),
+                    cx.listener(|this, _, _, cx| {
+                        this.appearance_close_color_picker(cx);
+                    }),
+                )
+            })
             .p(px(10.))
             .flex()
             .flex_col()
@@ -615,8 +613,8 @@ impl TokenMonitor {
             // `#appearanceColorError` (styles.css:4176: red, .625rem).
             .when(invalid, |el| {
                 el.child(div().text_size(ts(10.)).text_color(theme::red()).child(t("settings.appearance.invalidHex")))
-            })
-            .into_any_element()
+            });
+        Floating::new(popup, 292., PopupAlign::End, false, close).into_any_element()
     }
 
     /// `.theme-code-field`
@@ -1587,21 +1585,32 @@ impl TokenMonitor {
                                             }),
                                     )
                                     .child(
-                                        swatch(SharedString::from(format!("vendor-color-{id}")), value, open).on_click(
-                                            cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                                this.appearance_open_picker(
-                                                    PaletteSlot::Manual,
+                                        div()
+                                            .relative()
+                                            .flex_none()
+                                            .child(
+                                                swatch(
+                                                    SharedString::from(format!("vendor-color-{id}")),
                                                     id,
                                                     value,
-                                                    true,
-                                                    window,
-                                                    cx,
-                                                );
-                                            }),
-                                        ),
+                                                    open,
+                                                )
+                                                .on_click(cx.listener(
+                                                    move |this, _: &ClickEvent, window, cx| {
+                                                        this.appearance_open_picker(
+                                                            PaletteSlot::Manual,
+                                                            id,
+                                                            value,
+                                                            true,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    },
+                                                )),
+                                            )
+                                            .when(open, |el| el.child(self.render_appearance_color_picker(cx))),
                                     ),
                             )
-                            .when(open, |el| el.child(self.render_appearance_color_picker(cx)))
                     })
                     .collect::<Vec<_>>();
                 el.child(
@@ -1977,11 +1986,12 @@ fn vendor_name(id: &str) -> SharedString {
     }
 }
 
-/// `.color-picker-swatch`
-fn swatch(id: SharedString, value: u32, open: bool) -> ObservedElement<Stateful<Div>> {
+/// `.color-picker-swatch`: it opens the picker for `key`.
+fn swatch(id: SharedString, key: &'static str, value: u32, open: bool) -> ObservedElement<Stateful<Div>> {
     div()
         .id(id)
         .test_support()
+        .map(|el| crate::ui::popover_trigger(el, picker_popover(key)))
         .flex_none()
         .w(px(32.))
         .h(px(24.))

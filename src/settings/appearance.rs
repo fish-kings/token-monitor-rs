@@ -439,8 +439,8 @@ impl AppearanceSettings {
     /// `applyNativeMaterial()` for the main window: the macOS material and
     /// the Windows backdrop.
     fn sync_native_material(&self, scheme: Scheme, window: &mut Window) -> NativeMaterialState {
-        #[allow(unused_mut)]
         let options = self.material_options(scheme);
+        #[cfg_attr(not(feature = "driver"), allow(unused_mut))]
         let mut state = glass::sync_window_material(window, &options);
         // Driver builds: `TOKEN_MONITOR_FORCE_LIQUID_GLASS=1` publishes a Liquid
         // Glass material where AppKit has none (macOS < 26), so the chrome

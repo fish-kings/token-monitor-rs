@@ -1,5 +1,7 @@
 //! Small building blocks shared by the views.
 
+use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui_kit::component::input::{Input, InputState};
@@ -124,6 +126,136 @@ pub fn popover_outside<E: InteractiveElement>(
     })
 }
 
+/// `align` of `popupPosition` (`selectControl.js`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PopupAlign {
+    Center,
+    End,
+}
+
+/// The room `popupPosition` has below and above the trigger `rect`.
+fn popup_room(rect: Bounds<Pixels>, viewport: Size<Pixels>) -> (Pixels, Pixels) {
+    const GAP_AND_GUTTER: Pixels = px(12.);
+    ((viewport.height - rect.bottom() - GAP_AND_GUTTER).max(px(0.)), (rect.top() - GAP_AND_GUTTER).max(px(0.)))
+}
+
+/// `popupPosition`: the origin of a popup of `popup` size at the trigger
+/// `rect`, 4px from it and 8px inside the window.
+fn popup_origin(
+    rect: Bounds<Pixels>,
+    viewport: Size<Pixels>,
+    popup: Size<Pixels>,
+    align: PopupAlign,
+    prefer_above: bool,
+) -> Point<Pixels> {
+    let (gap, gutter) = (px(4.), px(8.));
+    let (below, above) = popup_room(rect, viewport);
+    let opens_above = (prefer_above && above >= popup.height) || (popup.height > below && above > below);
+    let left = match align {
+        PopupAlign::Center => rect.left() + (rect.size.width - popup.width) / 2.,
+        PopupAlign::End => rect.right() - popup.width,
+    };
+    let left = left.min(viewport.width - popup.width - gutter).max(gutter);
+    point(left, if opens_above { rect.top() - gap - popup.height } else { rect.bottom() + gap })
+}
+
+type CloseFn = Box<dyn Fn(&mut Window, &mut App)>;
+
+/// A popup drawn over everything at its trigger, which is this element's
+/// `relative` parent (`popover` with `popupPosition`). It follows the trigger
+/// and calls `close` once the trigger is scrolled out of view.
+pub struct Floating {
+    content: Option<Stateful<Div>>,
+    width: f32,
+    align: PopupAlign,
+    prefer_above: bool,
+    close: Option<CloseFn>,
+    pinned: Option<Rc<Cell<Option<Point<Pixels>>>>>,
+}
+
+impl Floating {
+    pub fn new(
+        content: Stateful<Div>,
+        width: f32,
+        align: PopupAlign,
+        prefer_above: bool,
+        close: impl Fn(&mut Window, &mut App) + 'static,
+    ) -> Self {
+        Self { content: Some(content), width, align, prefer_above, close: Some(Box::new(close)), pinned: None }
+    }
+
+    /// Close it also when the trigger moves from where it was first drawn.
+    pub fn pinned(mut self, at: Rc<Cell<Option<Point<Pixels>>>>) -> Self {
+        self.pinned = Some(at);
+        self
+    }
+}
+
+impl Element for Floating {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        // The trigger's box.
+        let style = Style { position: Position::Absolute, inset: Edges::<Length>::zero(), ..Style::default() };
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        rect: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let (Some(content), Some(close)) = (self.content.take(), self.close.take()) else { return };
+        let moved = self.pinned.as_ref().is_some_and(|at| {
+            let first = at.get().unwrap_or(rect.origin);
+            at.set(Some(first));
+            first != rect.origin
+        });
+        if moved || !window.content_mask().bounds.intersects(&rect) {
+            window.defer(cx, close);
+            return;
+        }
+        let viewport = window.viewport_size();
+        let (below, above) = popup_room(rect, viewport);
+        let width = px(self.width).min(viewport.width - px(16.));
+        let mut popup = content.w(width).max_h(below.max(above)).overflow_y_scroll().test_support().into_any_element();
+        let size = popup.layout_as_root(size(width.into(), AvailableSpace::MinContent), window, cx);
+        let origin = popup_origin(rect, viewport, size, self.align, self.prefer_above);
+        window.defer_draw(popup, origin, 2, None);
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut (),
+        _: &mut Window,
+        _: &mut App,
+    ) {
+    }
+}
+
 /// `handlePeriodMenuNavigation`: the item a key moves a menu's focus to.
 pub fn menu_target_index(key: &str, current: Option<usize>, count: usize) -> Option<usize> {
     let last = count.checked_sub(1)?;
@@ -139,7 +271,24 @@ pub fn menu_target_index(key: &str, current: Option<usize>, count: usize) -> Opt
 
 #[cfg(test)]
 mod tests {
-    use super::menu_target_index;
+    use gpui_kit::{Bounds, point, px, size};
+
+    use super::{PopupAlign, menu_target_index, popup_origin};
+
+    #[test]
+    fn popups_open_where_they_fit() {
+        let viewport = size(px(340.), px(650.));
+        let at = |x: f32, y: f32| Bounds::new(point(px(x), px(y)), size(px(18.), px(18.)));
+        let popup = size(px(280.), px(200.));
+        // Below and right-aligned, kept 8px inside the window.
+        assert_eq!(popup_origin(at(300., 100.), viewport, popup, PopupAlign::End, false), point(px(38.), px(122.)));
+        assert_eq!(popup_origin(at(100., 100.), viewport, popup, PopupAlign::End, false), point(px(8.), px(122.)));
+        // Too little room below.
+        assert_eq!(popup_origin(at(300., 500.), viewport, popup, PopupAlign::End, false), point(px(38.), px(296.)));
+        // Above when it fits there, else below.
+        assert_eq!(popup_origin(at(161., 300.), viewport, popup, PopupAlign::Center, true), point(px(30.), px(96.)));
+        assert_eq!(popup_origin(at(161., 100.), viewport, popup, PopupAlign::Center, true), point(px(30.), px(122.)));
+    }
 
     #[test]
     fn menu_keys_wrap_around() {
