@@ -18,6 +18,7 @@ use gpui_kit::*;
 use serde_json::Value;
 
 use super::controls::{SelectOption, item_desc, item_title, note, page_card, settings_item, switch};
+use super::help::SYNC_TITLE_HELP;
 use crate::app::TokenMonitor;
 use crate::assets::ui_icon;
 use crate::i18n::{t, t_with};
@@ -43,6 +44,60 @@ fn stream_reason_key(reason: &str) -> Option<&'static str> {
         "unreachable" => "settings.sync.offline.unreachable",
         _ => return None,
     })
+}
+
+/// `#syncContentTitleHelpPopover`
+fn sync_title_help(text: &impl Fn(&str) -> SharedString) -> Vec<AnyElement> {
+    let code = |value: &'static str| {
+        div()
+            .mt(px(7.))
+            .py(px(6.))
+            .px(px(8.))
+            .border_1()
+            .border_color(alpha(theme::line_rgb(), 0.12))
+            .rounded(px(4.))
+            .bg(alpha(theme::overlay_rgb(), 0.04))
+            .font_family("Menlo")
+            .text_size(theme::ts(9.5))
+            .line_height(relative(1.5))
+            .text_color(theme::text())
+            .child(value)
+    };
+    let term = |first: bool, title: SharedString, body: &str, value: Option<&'static str>| {
+        let title = div()
+            .when(!first, |el| el.mt(px(14.)))
+            .text_size(theme::ts(10.5))
+            .font_weight(FontWeight::SEMIBOLD)
+            .line_height(relative(1.4))
+            .child(title);
+        let body = div().mt(px(5.)).text_color(theme::muted()).child(text(body)).children(value.map(code));
+        div().child(title).child(body)
+    };
+    let node = t("settings.sync.hubBuild.targetNode");
+    let worker = t("settings.sync.hubBuild.targetWorker");
+    vec![
+        div()
+            .text_size(theme::ts(12.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .line_height(relative(1.4))
+            .child(text("helpTitle"))
+            .into_any_element(),
+        div()
+            .mt(px(12.))
+            .child(term(true, text("helpDesktop"), "helpDesktopBody", None))
+            .child(term(false, node, "helpNodeBody", Some("TOKEN_MONITOR_SYNC_SESSION_TITLES=1")))
+            .child(term(false, worker, "helpWorkerBody", Some("TOKEN_MONITOR_SYNC_SESSION_TITLES")))
+            .into_any_element(),
+        div()
+            .mt(px(12.))
+            .pt(px(10.))
+            .border_t_1()
+            .border_color(alpha(theme::line_rgb(), 0.14))
+            .text_size(theme::ts(9.5))
+            .text_color(theme::muted())
+            .child(text("helpAfter"))
+            .into_any_element(),
+    ]
 }
 
 /// `SYNC_UPLOAD_INTERVAL_KEYS`
@@ -664,6 +719,7 @@ impl TokenMonitor {
         } else if kind == "sessionTitles" {
             // The privacy confirmation comes first.
             self.settings_panel.sync.content_confirm = true;
+            self.close_sync_title_help(cx);
             cx.notify();
         }
     }
@@ -712,6 +768,9 @@ impl TokenMonitor {
             sync_error
         };
         let text = |key: &str| t(&format!("settings.sync.content.{key}"));
+        if !shared || status.is_none() || !flag("supported") || flag("serverTitlesEnabled") {
+            self.close_sync_title_help(cx);
+        }
         let summary = enabled_count.filter(|_| shared).map(|count| {
             div()
                 .px(px(6.))
@@ -742,6 +801,7 @@ impl TokenMonitor {
                     this.run_sync_content(|c| c.status(true), cx);
                 } else {
                     state.content_confirm = false;
+                    this.close_sync_title_help(cx);
                 }
                 cx.notify();
             }))
@@ -855,9 +915,14 @@ impl TokenMonitor {
                             )
                         },
                     );
+                    // `#syncContentTitleHelp`: how to turn it on at the server.
+                    let help = (desc == "titleUnavailable").then(|| {
+                        let content = || sync_title_help(&text);
+                        self.render_help(SYNC_TITLE_HELP.into(), text("helpLabel"), false, content, cx)
+                    });
+                    let heading = div().flex().items_center().gap(px(3.)).child(text(title)).children(help);
                     options = options.child(
-                        settings_item(text(title), toggle, index > 0 || mode == HubMode::Host)
-                            .child(item_desc(text(desc))),
+                        settings_item(heading, toggle, index > 0 || mode == HubMode::Host).child(item_desc(text(desc))),
                     );
                 }
                 body = body.child(options);

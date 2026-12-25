@@ -5,6 +5,7 @@
 //! (Dashboard tab + drawer) and `views/limits/subscription_card.rs` (the
 //! plan-cell hover card).
 
+pub mod accounts;
 pub mod demo;
 pub mod editor;
 pub mod limits_card;
@@ -254,21 +255,10 @@ impl TokenMonitor {
     /// (`limitProvidersForSubscriptions` / `subscriptionDisplayAccounts`),
     /// as the JSON rows the binding ladder reads.
     pub(crate) fn subscription_accounts(&self) -> Vec<Value> {
-        let mut out: Vec<Value> = Vec::new();
         // This device's raw rows, then `state.stats.limits.providers` (the
         // aggregate, in local mode too) — app.js:3819-3827.
-        for p in self.limits.summary.providers.iter().chain(&self.displayed_limits().providers) {
-            let Ok(v) = serde_json::to_value(p) else { continue };
-            let same = |o: &Value| {
-                o.get("provider") == v.get("provider")
-                    && (o.get("accountKey").and_then(Value::as_str).is_some_and(|k| !k.is_empty())
-                        && o.get("accountKey") == v.get("accountKey"))
-            };
-            if !out.iter().any(same) {
-                out.push(v);
-            }
-        }
-        out
+        let rows = self.limits.summary.providers.iter().chain(&self.displayed_limits().providers);
+        accounts::dedupe_accounts(rows.filter_map(|p| serde_json::to_value(p).ok()).collect())
     }
 
     /// `maskLimitAccountEmails`

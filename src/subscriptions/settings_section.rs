@@ -9,6 +9,7 @@ use tm_core::subscription::{self as model, Status};
 
 use crate::app::TokenMonitor;
 use crate::i18n::{t, t_with};
+use crate::subscriptions::editor::SheetStart;
 use crate::subscriptions::text as st;
 use crate::subscriptions::ui::{self as sui, TileSize};
 use crate::theme::{self, alpha, ts};
@@ -172,7 +173,7 @@ impl TokenMonitor {
                 ));
             }
             let provider = lead.provider.clone();
-            let lead_id = lead.id.clone();
+            let name = lead.custom_name.clone();
             body = body.child(
                 div()
                     .flex()
@@ -194,21 +195,13 @@ impl TokenMonitor {
                         sui::add_button(SharedString::from(format!("subscription-group-add-{}", g.key)))
                             .size(px(18.))
                             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                let custom = model::is_custom_provider(&provider);
-                                if custom {
-                                    // A custom service's add keeps its name and look.
-                                    this.open_subscription_sheet(None, Some(provider.clone()), window, cx);
-                                    let lead = this.subscriptions.list.iter().find(|s| s.id == lead_id).cloned();
-                                    if let (Some(state), Some(lead)) = (this.subscriptions.editor.as_mut(), lead) {
-                                        state.custom_color = lead.custom_color.clone();
-                                        state.custom_icon = lead.custom_icon.clone();
-                                        state.custom_icon_monochrome = lead.custom_icon_monochrome;
-                                        let name = lead.custom_name.clone();
-                                        state.inputs.custom_name.update(cx, |s, cx| s.set_value(name, window, cx));
-                                    }
-                                } else {
-                                    this.open_subscription_sheet(None, Some(provider.clone()), window, cx);
-                                }
+                                // A custom service's add keeps its name and look.
+                                let start = SheetStart {
+                                    provider: provider.clone(),
+                                    custom_name: name.clone(),
+                                    ..Default::default()
+                                };
+                                this.start_subscription_sheet(start, window, cx);
                             })),
                     ),
             );

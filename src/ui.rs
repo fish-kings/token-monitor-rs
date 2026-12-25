@@ -126,6 +126,29 @@ pub fn popover_outside<E: InteractiveElement>(
     })
 }
 
+/// `:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px }`
+/// around its `relative` parent of the given corner radius.
+pub fn focus_outline(focus: &FocusHandle, radius: f32) -> impl IntoElement + use<> {
+    let focus = focus.clone();
+    canvas(
+        |_, _, _| {},
+        move |bounds, (), window, _| {
+            if focus.is_focused(window) && window.last_input_was_keyboard() {
+                window.paint_quad(quad(
+                    bounds.dilate(px(4.)),
+                    px(radius + 4.),
+                    transparent_black(),
+                    px(2.),
+                    theme::accent(),
+                    BorderStyle::Solid,
+                ));
+            }
+        },
+    )
+    .absolute()
+    .inset_0()
+}
+
 /// `align` of `popupPosition` (`selectControl.js`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PopupAlign {

@@ -727,12 +727,18 @@ impl TokenMonitor {
     /// Escape in the main window: the colour picker keeps it to itself
     /// (`appearanceColorPicker.js`), then the range menu, then the Dashboard.
     pub(crate) fn window_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.appearance_close_color_picker(cx) {
+        if self.appearance_escape_picker(window, cx) {
             return;
         }
         self.close_help(cx);
         if self.period_menu_open {
             self.close_period_menu(window, cx);
+        } else if self.subscriptions.editor.is_some() && !self.dashboard.open {
+            // An open list in the sheet goes first, then the sheet.
+            if self.settings_panel.open_select.take().is_none() {
+                self.close_subscription_sheet(cx);
+            }
+            cx.notify();
         } else {
             self.dashboard_escape(window, cx);
         }

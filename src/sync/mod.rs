@@ -565,6 +565,9 @@ impl TokenMonitor {
             SyncEvent::ContentStatus { status, message } => {
                 self.sync.content_busy = false;
                 self.sync.content_message = message;
+                if self.sync.content_status.as_ref().is_none_or(|s| s["identity"] != status["identity"]) {
+                    self.close_sync_title_help(cx);
+                }
                 self.sync.content_status = Some(status);
                 self.apply_shared_sync_values(cx);
             }

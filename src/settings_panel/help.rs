@@ -16,6 +16,7 @@ use crate::ui::{Floating, PopupAlign};
 
 pub(super) const MODEL_ALIAS_HELP: &str = "model-alias-grouping-help";
 pub(super) const CUSTOM_PRICING_HELP: &str = "custom-pricing-help";
+pub(super) const SYNC_TITLE_HELP: &str = "sync-content-title-help";
 
 /// The one help popover that can be open (`active`).
 #[derive(Default)]
@@ -44,15 +45,13 @@ impl TokenMonitor {
             return;
         }
         let keys = DisplaySurface::ALL.map(display_help).into_iter();
-        for key in keys.chain([MODEL_ALIAS_HELP.into(), CUSTOM_PRICING_HELP.into()]) {
+        for key in keys.chain([MODEL_ALIAS_HELP.into(), CUSTOM_PRICING_HELP.into(), SYNC_TITLE_HELP.into()]) {
             let focus = cx.focus_handle().tab_stop(true).tab_index(0);
             let (opens, closes) = (key.clone(), key.clone());
             let subs = [
                 cx.on_focus(&focus, window, move |this, _, cx| this.open_help(&opens, cx)),
                 cx.on_blur(&focus, window, move |this, _, cx| {
-                    if this.settings_panel.help.open.as_ref() == Some(&closes) {
-                        this.close_help(cx);
-                    }
+                    this.close_help_of(&closes, cx);
                 }),
             ];
             self.settings_panel._subscriptions.extend(subs);
@@ -75,6 +74,18 @@ impl TokenMonitor {
             help.at.set(None);
             cx.notify();
         }
+    }
+
+    /// Closes the help `key` when it is the open one.
+    fn close_help_of(&mut self, key: &str, cx: &mut Context<Self>) {
+        if self.settings_panel.help.open.as_ref().is_some_and(|k| k == key) {
+            self.close_help(cx);
+        }
+    }
+
+    /// `closeHelp` (`syncContentForm.js`).
+    pub(crate) fn close_sync_title_help(&mut self, cx: &mut Context<Self>) {
+        self.close_help_of(SYNC_TITLE_HELP, cx);
     }
 
     pub(crate) fn close_help(&mut self, cx: &mut Context<Self>) {

@@ -39,12 +39,52 @@ pub(crate) fn picker_popover(key: &str) -> SharedString {
     format!("color-picker-{key}").into()
 }
 
+/// The focus of the swatch `key`: a button with its own Tab stop.
+pub(crate) fn swatch_focus(key: &'static str, cx: &mut App) -> FocusHandle {
+    ui(|u| u.swatches.entry(key).or_insert_with(|| cx.focus_handle().tab_stop(true).tab_index(0)).clone())
+}
+
+/// One key press on the colour plane (`plane.addEventListener('keydown')`).
+fn plane_key(mut hsv: Hsv, key: &str, shift: bool) -> Option<Hsv> {
+    let (dx, dy) = match key {
+        "left" => (-1., 0.),
+        "right" => (1., 0.),
+        "up" => (0., 1.),
+        "down" => (0., -1.),
+        _ => return None,
+    };
+    let step = if shift { 0.1 } else { 0.025 };
+    hsv.saturation = (hsv.saturation + dx * step).clamp(0., 1.);
+    hsv.value = (hsv.value + dy * step).clamp(0., 1.);
+    Some(hsv)
+}
+
+/// One key press on the hue bar, a native range input from 0 to 359.
+fn hue_key(hue: f64, key: &str) -> Option<f64> {
+    let hue = hue.floor();
+    let next = match key {
+        "left" | "down" => hue - 1.,
+        "right" | "up" => hue + 1.,
+        // A tenth of the range.
+        "pagedown" => (hue - 35.9).round(),
+        "pageup" => (hue + 35.9).round(),
+        "home" => 0.,
+        "end" => 359.,
+        _ => return None,
+    };
+    Some(next.clamp(0., 359.))
+}
+
 struct Picker {
     slot: PaletteSlot,
     key: &'static str,
     hsv: Hsv,
     hex_input: Entity<InputState>,
     invalid: bool,
+    /// The colour plane, the hue bar and the swatch it opened from.
+    plane: FocusHandle,
+    hue: FocusHandle,
+    trigger: FocusHandle,
     /// A Vendor Colours row (`key` is the vendor id), not a theme colour.
     vendor: bool,
 }
@@ -67,6 +107,8 @@ struct Ui {
     code_status: Option<(&'static str, bool)>,
     bounds: HashMap<&'static str, Bounds<Pixels>>,
     dragging: Option<&'static str>,
+    /// The swatches' focus, by colour key.
+    swatches: HashMap<&'static str, FocusHandle>,
 }
 
 thread_local! {
@@ -303,11 +345,21 @@ impl TokenMonitor {
                         div()
                             .relative()
                             .flex_none()
-                            .child(swatch(SharedString::from(format!("theme-color-{key}")), key, value, open).on_click(
-                                cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                    this.appearance_toggle_color_picker(slot, key, value, window, cx);
-                                }),
-                            ))
+                            .child(
+                                swatch(
+                                    SharedString::from(format!("theme-color-{key}")),
+                                    key,
+                                    t(&format!("settings.appearance.color.{key}")),
+                                    value,
+                                    open,
+                                    cx,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, click: &ClickEvent, window, cx| {
+                                        this.appearance_toggle_color_picker(slot, key, value, click, window, cx);
+                                    },
+                                )),
+                            )
                             .when(open, |el| el.child(self.render_appearance_color_picker(cx))),
                     ),
             )
@@ -319,18 +371,23 @@ impl TokenMonitor {
         slot: PaletteSlot,
         key: &'static str,
         value: u32,
+        click: &ClickEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.appearance_open_picker(slot, key, value, false, window, cx);
+        self.appearance_open_picker(slot, key, value, false, click, window, cx);
     }
 
+    /// `open(next, keyboard)`: the plane takes the focus when a key opened
+    /// it, else the swatch does.
+    #[allow(clippy::too_many_arguments)]
     fn appearance_open_picker(
         &mut self,
         slot: PaletteSlot,
         key: &'static str,
         value: u32,
         vendor: bool,
+        click: &ClickEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -365,9 +422,13 @@ impl TokenMonitor {
             }
             _ => {}
         });
+        let focus = || cx.focus_handle().tab_stop(true).tab_index(0);
+        let (plane, hue) = (focus(), focus());
+        let trigger = swatch_focus(key, cx);
+        window.focus(if click.is_keyboard() { &plane } else { &trigger }, cx);
         ui(|u| {
-            u.picker =
-                Some(Picker { slot, key, hsv: presets::to_hsv(value), hex_input: input, invalid: false, vendor });
+            let hsv = presets::to_hsv(value);
+            u.picker = Some(Picker { slot, key, hsv, hex_input: input, invalid: false, plane, hue, trigger, vendor });
             u.subscriptions.push(sub);
         });
         cx.notify();
@@ -383,6 +444,32 @@ impl TokenMonitor {
         }
         cx.notify();
         true
+    }
+
+    /// Escape closes the picker and goes back to its swatch.
+    pub(crate) fn appearance_escape_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(trigger) = ui(|u| u.picker.as_ref().map(|p| p.trigger.clone())) else { return false };
+        window.focus(&trigger, cx);
+        self.appearance_close_color_picker(cx)
+    }
+
+    /// `commit()`: the subscription editor's colour waits for its Save.
+    fn appearance_picker_commit(&mut self, cx: &mut Context<Self>) {
+        if !subscription_picker_open() {
+            self.save_settings();
+        }
+        cx.notify();
+    }
+
+    /// `preview()` after a key press moved the colour.
+    fn appearance_picker_step(&mut self, hsv: Hsv, window: &mut Window, cx: &mut Context<Self>) {
+        ui(|u| {
+            if let Some(p) = &mut u.picker {
+                p.hsv = hsv;
+                p.invalid = false;
+            }
+        });
+        self.appearance_picker_set_color(presets::from_hsv(hsv), true, window, cx);
     }
 
     /// Set the picked colour; `sync_hex` rewrites the HEX field.
@@ -422,9 +509,11 @@ impl TokenMonitor {
     /// `.appearance-color-picker`, over the page at its swatch (this
     /// element's `relative` parent). A press outside closes it.
     pub(crate) fn render_appearance_color_picker(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let Some((key, hsv, input, invalid, vendor)) =
-            ui(|u| u.picker.as_ref().map(|p| (p.key, p.hsv, p.hex_input.clone(), p.invalid, p.vendor)))
-        else {
+        let Some((key, hsv, input, invalid, vendor, plane_focus, hue_focus)) = ui(|u| {
+            u.picker
+                .as_ref()
+                .map(|p| (p.key, p.hsv, p.hex_input.clone(), p.invalid, p.vendor, p.plane.clone(), p.hue.clone()))
+        }) else {
             return Empty.into_any_element();
         };
         let current = presets::from_hsv(hsv);
@@ -479,6 +568,26 @@ impl TokenMonitor {
                     inset: false,
                 }]),
         );
+        let plane = div()
+            .relative()
+            .child(
+                plane
+                    .role(Role::Group)
+                    .aria_label(t("settings.appearance.colorPlane"))
+                    .track_focus(&plane_focus)
+                    .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
+                        if let Some(hsv) = plane_key(hsv, &ev.keystroke.key, ev.keystroke.modifiers.shift) {
+                            cx.stop_propagation();
+                            this.appearance_picker_step(hsv, window, cx);
+                        }
+                    }))
+                    .on_key_up(cx.listener(|this, ev: &KeyUpEvent, _, cx| {
+                        if ["left", "right", "up", "down"].contains(&ev.keystroke.key.as_str()) {
+                            this.appearance_picker_commit(cx);
+                        }
+                    })),
+            )
+            .child(crate::ui::focus_outline(&plane_focus, 7.));
         // `.appearance-color-hue`: six gradient segments for the hue wheel.
         let stops = [0xff0000, 0xffff00, 0x00ff00, 0x00ffff, 0x0000ff, 0xff00ff, 0xff0000];
         let hue = drag_area("picker-hue", cx, |this, x, _, window, cx| {
@@ -493,6 +602,16 @@ impl TokenMonitor {
                 this.appearance_picker_set_color(c, true, window, cx);
             }
         })
+        .role(Role::Slider)
+        .aria_label(t("settings.appearance.colorHue"))
+        .track_focus(&hue_focus)
+        .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
+            if let Some(hue) = hue_key(hsv.hue, &ev.keystroke.key) {
+                cx.stop_propagation();
+                this.appearance_picker_step(Hsv { hue, ..hsv }, window, cx);
+                this.appearance_picker_commit(cx);
+            }
+        }))
         .relative()
         .h(px(9.))
         .my(px(2.))
@@ -524,6 +643,7 @@ impl TokenMonitor {
                     inset: false,
                 }]),
         );
+        let hue = hue.child(crate::ui::focus_outline(&hue_focus, 8.));
         let field = |label: &'static str, child: AnyElement, bad: bool| {
             div().flex().flex_col().gap(px(4.)).text_size(ts(10.)).text_color(theme::muted()).child(label).child(
                 div()
@@ -1592,16 +1712,19 @@ impl TokenMonitor {
                                                 swatch(
                                                     SharedString::from(format!("vendor-color-{id}")),
                                                     id,
+                                                    vendor_name(id),
                                                     value,
                                                     open,
+                                                    cx,
                                                 )
                                                 .on_click(cx.listener(
-                                                    move |this, _: &ClickEvent, window, cx| {
+                                                    move |this, click: &ClickEvent, window, cx| {
                                                         this.appearance_open_picker(
                                                             PaletteSlot::Manual,
                                                             id,
                                                             value,
                                                             true,
+                                                            click,
                                                             window,
                                                             cx,
                                                         );
@@ -1987,11 +2110,25 @@ fn vendor_name(id: &str) -> SharedString {
 }
 
 /// `.color-picker-swatch`: it opens the picker for `key`.
-fn swatch(id: SharedString, key: &'static str, value: u32, open: bool) -> ObservedElement<Stateful<Div>> {
+fn swatch(
+    id: SharedString,
+    key: &'static str,
+    label: SharedString,
+    value: u32,
+    open: bool,
+    cx: &mut App,
+) -> ObservedElement<Stateful<Div>> {
+    let focus = swatch_focus(key, cx);
     div()
         .id(id)
         .test_support()
+        .role(Role::Button)
+        .aria_label(label)
+        .aria_expanded(open)
         .map(|el| crate::ui::popover_trigger(el, picker_popover(key)))
+        .relative()
+        .track_focus(&focus)
+        .child(crate::ui::focus_outline(&focus, 6.))
         .flex_none()
         .w(px(32.))
         .h(px(24.))
@@ -2162,4 +2299,25 @@ fn popup_surface() -> Div {
             inset: false,
         }])
         .map(crate::native::glass_chrome::popup)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn picker_keys_step_and_stop_at_the_edges() {
+        let at = Hsv { hue: 200., saturation: 0.5, value: 0.95 };
+        let step = |key: &str, shift: bool| plane_key(at, key, shift).map(|h| (h.saturation, h.value));
+        assert_eq!(step("left", false), Some((0.475, 0.95)));
+        assert_eq!(step("right", true), Some((0.6, 0.95)));
+        assert_eq!(step("up", true), Some((0.5, 1.)));
+        assert_eq!(step("tab", false), None);
+        assert_eq!(hue_key(200.7, "right"), Some(201.));
+        assert_eq!(hue_key(0., "left"), Some(0.));
+        assert_eq!(hue_key(359., "up"), Some(359.));
+        assert_eq!(hue_key(10., "end"), Some(359.));
+        assert_eq!(hue_key(10., "pageup"), Some(46.));
+        assert_eq!(hue_key(10., "enter"), None);
+    }
 }
