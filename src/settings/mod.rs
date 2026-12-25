@@ -565,6 +565,10 @@ impl Settings {
         out.insert("projectsEnabled".into(), json!(self.collect.projects));
         if let Some(id) = &self.device_id {
             out.insert("deviceId".into(), json!(id));
+        } else if out.contains_key("deviceId") {
+            // Back to the automatic ID: a saved one must not return on the
+            // next launch as a rename.
+            out.insert("deviceId".into(), json!(""));
         }
         out.insert("showToolIcons".into(), json!(self.show_tool_icons));
         out.insert("homeModuleOrder".into(), json!(self.home_module_order));
@@ -741,6 +745,32 @@ mod tests {
             [("tool", 1), ("model", 12), ("session", 50), ("device", 4)]
         );
         assert_eq!(normalize_home_module_counts(None), HOME_MODULE_COUNT_DEFAULTS);
+    }
+
+    /// `lastPostedDeviceId` gets deleted from a Hub: upstream's own value,
+    /// which this app did not post, must never be taken over.
+    #[::core::prelude::v1::test]
+    fn the_last_posted_device_is_only_ever_our_own() {
+        let dir = std::env::temp_dir().join(format!("tm-settings-posted-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let upstream =
+            r#"{"hubMode":"client","hubUrl":"http://hub:1","deviceId":"u","lastPostedDeviceId":"upstreams"}"#;
+        std::fs::write(dir.join(UPSTREAM_FILE), upstream).unwrap();
+        let settings = Settings::load_from(&dir);
+        assert_eq!(settings.sync.last_posted_device_id, "");
+        assert_eq!(settings.device_id.as_deref(), Some("u"));
+        std::fs::write(dir.join(RS_FILE), r#"{"lastPostedDeviceId":"ours","deviceId":"d"}"#).unwrap();
+        let mut settings = Settings::load_from(&dir);
+        assert_eq!(settings.sync.last_posted_device_id, "ours");
+        // An ID set back to automatic stays so after a restart.
+        settings.device_id = None;
+        let mut out = read_object(&dir.join(RS_FILE)).unwrap();
+        settings.write_json(&mut out);
+        std::fs::write(dir.join(RS_FILE), Value::Object(out).to_string()).unwrap();
+        let reloaded = Settings::load_from(&dir);
+        assert_eq!((reloaded.device_id, reloaded.sync.last_posted_device_id.as_str()), (None, "ours"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[::core::prelude::v1::test]

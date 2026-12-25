@@ -32,6 +32,7 @@ pub mod fixed_ranges;
 pub mod host;
 pub mod icloud;
 pub mod period;
+pub(crate) mod posted;
 pub mod profiles;
 mod removal;
 pub mod secrets;
@@ -39,6 +40,7 @@ pub mod secrets;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 
 use gpui_kit::*;
 use serde_json::{Value, json};
@@ -94,7 +96,7 @@ enum Runtime {
 impl Runtime {
     /// Stop on a background thread: joins network workers and flushes the
     /// Hub, which must not block the UI.
-    fn shutdown(self) {
+    fn shutdown(self) -> JoinHandle<()> {
         std::thread::spawn(move || match self {
             Runtime::Client { mut scheduler, stream, .. } => {
                 scheduler.stop();
@@ -111,7 +113,7 @@ impl Runtime {
                 }
             }
             Runtime::Icloud(started) => icloud::stop(started),
-        });
+        })
     }
 }
 
@@ -123,6 +125,8 @@ enum SyncEvent {
         ok: bool,
         at: i64,
     },
+    /// A post was accepted: `lastPostedDeviceId` may have changed.
+    Posted(Arc<posted::Posted>),
     HostStarted {
         handle: Arc<tm_hub::HubHandle>,
         listener: u64,
@@ -167,6 +171,12 @@ pub struct SyncState {
     pub running: HubMode,
     runtime: Option<Runtime>,
     generation: u64,
+    /// Cleared when the runtime is over: its queued posts are not sent.
+    live: Arc<AtomicBool>,
+    /// What was last posted to the current destination.
+    posted: Option<Arc<posted::Posted>>,
+    /// Runtimes still stopping; a hosted Hub waits for the one before it.
+    stopping: Vec<JoinHandle<()>>,
     sender: Option<async_channel::Sender<(u64, SyncEvent)>>,
     _task: Option<Task<()>>,
     /// The latest Hub aggregate (`/api/stats` shape).
@@ -300,6 +310,65 @@ pub fn compose_local_sync_stats(hub_stats: &Value, local: Option<&Value>, now: i
     stats
 }
 
+/// `postToHub(summary)`: delete the record under a former Device ID, then
+/// upload. A failed deletion is logged and the upload goes on. `None`: the
+/// connection is over.
+fn post_to_hub(
+    posted: &posted::Posted,
+    live: &AtomicBool,
+    uploader: &mut SyncUploader,
+    transport: &dyn tm_limits::http::Transport,
+    endpoint: &HubEndpoint,
+    summary: &Value,
+    permission: &dyn Fn() -> (bool, Option<i64>),
+) -> Option<anyhow::Result<()>> {
+    let mut result = None;
+    posted.post(summary["deviceId"].as_str().unwrap_or(""), live, |former| {
+        if let Some(former) = former {
+            if let Err(error) = tm_sync::client::delete_device(transport, endpoint, former) {
+                eprintln!("[sync] cleanup of the former device ID failed: {error}");
+            }
+            if !live.load(Ordering::SeqCst) {
+                return false;
+            }
+        }
+        // `prepareUpload()`: titles only with this device's consent.
+        let (titles, generation) = permission();
+        let options = UploadOptions {
+            sync_session_titles: titles,
+            session_title_sync_generation: generation,
+            ..UploadOptions::default()
+        };
+        let uploaded = uploader.upload(transport, endpoint, summary, &options, &|_| {}, now_ms());
+        let uploaded = match uploaded {
+            Ok(outcome) if outcome.response.ok() => Ok(()),
+            Ok(outcome) => Err(anyhow::anyhow!("Hub upload failed with HTTP {}", outcome.response.status)),
+            Err(_) => Err(anyhow::anyhow!("Hub upload failed")),
+        };
+        result.insert(uploaded).is_ok()
+    });
+    result
+}
+
+/// `embeddedHubWorker.ingest`'s start: a deletion that fails there fails the
+/// ingest, and the next record tries both again.
+fn ingest_into_host(
+    posted: &posted::Posted,
+    live: &AtomicBool,
+    hub: &tm_hub::Hub,
+    payload: &Value,
+) -> Option<Result<Value, tm_hub::HubError>> {
+    let mut result = None;
+    posted.post(payload["deviceId"].as_str().unwrap_or(""), live, |former| {
+        let accepted = former.map_or(Ok(()), |former| hub.delete_device(former)).and_then(|()| hub.ingest(payload));
+        if let Err(error) = &accepted {
+            eprintln!("[host-ingest] failed: {error}");
+        }
+        result.insert(accepted).is_ok()
+    });
+    result
+}
+
 impl TokenMonitor {
     /// This machine's id (`settings.deviceId`, else derived from the hostname).
     pub(crate) fn local_device_id(&self) -> Option<String> {
@@ -369,8 +438,16 @@ impl TokenMonitor {
     }
 
     pub(crate) fn start_sync(&mut self, cx: &mut Context<Self>) {
+        self.sync.live.store(false, Ordering::SeqCst);
+        self.sync.live = Arc::new(AtomicBool::new(true));
+        self.sync.stopping.retain(|stop| !stop.is_finished());
         if let Some(runtime) = self.sync.runtime.take() {
-            runtime.shutdown();
+            self.sync.stopping.push(runtime.shutdown());
+        }
+        let destination = posted::destination(&self.settings.sync);
+        if self.sync.posted.as_ref().map(|p| &p.destination) != destination.as_ref() {
+            let last = &self.settings.sync.last_posted_device_id;
+            self.sync.posted = destination.map(|d| posted::Posted::new(d, last));
         }
         // The collector's `dailySessionSyncEnabled` follows the mode
         // (`electronUsageConfig({synced})`): restart it when that flips.
@@ -476,10 +553,14 @@ impl TokenMonitor {
             while let Ok((generation, event)) = rx.recv().await {
                 let alive = this
                     .update(cx, |this, cx| {
-                        if generation == this.sync.generation {
+                        if let SyncEvent::Posted(posted) = event {
+                            // Also from a runtime a rename has just replaced.
+                            this.note_posted_device(&posted);
+                        } else if generation == this.sync.generation {
                             this.handle_sync_event(event, cx);
                         } else if let SyncEvent::HostStarted { handle, listener, demo_path } = event {
-                            Runtime::Host { handle, listener, demo_path }.shutdown();
+                            let stop = Runtime::Host { handle, listener, demo_path }.shutdown();
+                            this.sync.stopping.push(stop);
                         } else if let SyncEvent::IcloudStarted(started) = event {
                             Runtime::Icloud(*started).shutdown();
                         }
@@ -494,6 +575,7 @@ impl TokenMonitor {
 
     fn handle_sync_event(&mut self, event: SyncEvent, cx: &mut Context<Self>) {
         match event {
+            SyncEvent::Posted(posted) => self.note_posted_device(&posted),
             SyncEvent::FixedRanges { key, resolved } => {
                 if self.sync.range_resolution.as_ref().is_some_and(|(k, _)| *k == key) {
                     self.apply_fixed_ranges(&resolved);
@@ -527,7 +609,6 @@ impl TokenMonitor {
                 self.sync.upload_failed = !ok;
                 if ok {
                     self.sync.last_upload_at = Some(at);
-                    self.note_posted_device();
                 }
             }
             SyncEvent::HostStarted { handle, listener, demo_path } => {
@@ -620,6 +701,8 @@ impl TokenMonitor {
     /// Client mode with an endpoint: the upload scheduler and the stream.
     fn start_client(&mut self, endpoint: HubEndpoint, cx: &mut Context<Self>) {
         let Some(sender) = self.sync.sender.clone() else { return };
+        let Some(posted) = self.sync.posted.clone() else { return };
+        let live = self.sync.live.clone();
         let generation = self.sync.generation;
         let transport = default_transport();
         let uploader = Arc::new(Mutex::new(SyncUploader::new()));
@@ -637,21 +720,22 @@ impl TokenMonitor {
                 if upload_reset.swap(false, Ordering::SeqCst) {
                     uploader.reset_history(true);
                 }
-                let (titles, generation_id) = content.upload_permission();
-                let options = UploadOptions {
-                    sync_session_titles: titles,
-                    session_title_sync_generation: generation_id,
-                    ..UploadOptions::default()
-                };
-                let result =
-                    uploader.upload(upload_transport.as_ref(), &upload_endpoint, summary, &options, &|_| {}, now_ms());
-                let ok = matches!(&result, Ok(outcome) if outcome.response.ok());
-                let _ = upload_sender.send_blocking((generation, SyncEvent::Uploaded { ok, at: now_ms() }));
-                match result {
-                    Ok(outcome) if outcome.response.ok() => Ok(()),
-                    Ok(outcome) => Err(anyhow::anyhow!("Hub upload failed with HTTP {}", outcome.response.status)),
-                    Err(_) => Err(anyhow::anyhow!("Hub upload failed")),
+                let result = post_to_hub(
+                    &posted,
+                    &live,
+                    &mut uploader,
+                    upload_transport.as_ref(),
+                    &upload_endpoint,
+                    summary,
+                    &|| content.upload_permission(),
+                );
+                let Some(result) = result else { return Err(anyhow::anyhow!("hub_changed")) };
+                let ok = result.is_ok();
+                if ok {
+                    let _ = upload_sender.send_blocking((generation, SyncEvent::Posted(posted.clone())));
                 }
+                let _ = upload_sender.send_blocking((generation, SyncEvent::Uploaded { ok, at: now_ms() }));
+                result
             }),
             None,
         );
@@ -702,6 +786,8 @@ impl TokenMonitor {
         cx: &mut Context<Self>,
     ) {
         self.sync.host.starting = true;
+        // `await stopHost()`: the last Hub still owes its store a flush.
+        let stopping = std::mem::take(&mut self.sync.stopping);
         let settings = self.settings.sync.clone();
         let data_dir = crate::settings::shared_data_dir();
         let demo_seed = demo.then(|| {
@@ -763,6 +849,9 @@ impl TokenMonitor {
                     sync_session_titles: settings.hub_sync_session_titles,
                     ..tm_hub::HubConfig::default()
                 };
+                for stop in stopping {
+                    let _ = stop.join();
+                }
                 match tm_hub::Hub::start(config) {
                     Ok(handle) => {
                         let handle = Arc::new(handle);
@@ -908,6 +997,8 @@ impl TokenMonitor {
                 let publisher = self.sync.host_ranges.clone();
                 let generation = self.sync.generation;
                 let sender = self.sync.sender.clone();
+                let Some(posted) = self.sync.posted.clone() else { return };
+                let live = self.sync.live.clone();
                 std::thread::spawn(move || {
                     // `embeddedHubWorker.ingest`: the wire payload, then the
                     // native ranges in-process (`publishRanges`).
@@ -918,8 +1009,11 @@ impl TokenMonitor {
                         ..Default::default()
                     };
                     let payload = tm_sync::payload::sync_payload(&summary, &options);
-                    let accepted = handle.ingest(&payload);
+                    let Some(accepted) = ingest_into_host(&posted, &live, &handle, &payload) else { return };
                     let ok = accepted.is_ok();
+                    if ok && let Some(sender) = &sender {
+                        let _ = sender.send_blocking((generation, SyncEvent::Posted(posted.clone())));
+                    }
                     if let Ok(accepted) = accepted
                         && publisher.publish(&handle, &summary, titles, title_generation)
                         && summary.get("dailySessionPeriods").is_some()
@@ -959,10 +1053,14 @@ impl TokenMonitor {
         }
     }
 
-    /// `lastPostedDeviceId`: remember where this device's record went.
-    fn note_posted_device(&mut self) {
-        let Some(id) = self.local_device_id() else { return };
-        if self.settings.sync.last_posted_device_id != id && !crate::app::demo_mode_requested() {
+    /// Save `lastPostedDeviceId`, unless the settings already point at another
+    /// destination than the one `posted` is about.
+    fn note_posted_device(&mut self, posted: &posted::Posted) {
+        let id = posted.last();
+        if self.settings.sync.last_posted_device_id != id
+            && posted::destination(&self.settings.sync).as_ref() == Some(&posted.destination)
+            && !crate::app::demo_mode_requested()
+        {
             self.settings.sync.last_posted_device_id = id;
             self.save_settings();
         }
@@ -1264,6 +1362,9 @@ impl TokenMonitor {
             self.start_sync(cx);
             return;
         }
+        // The settings name another connection already; the runtime of the old
+        // one must not post this device's new record to it.
+        self.sync.live.store(false, Ordering::SeqCst);
         cx.spawn(async move |this, cx| {
             let result = cx.background_executor().spawn(async move { profiles::run(&ops) }).await;
             let _ = this.update(cx, |this, cx| {

@@ -89,14 +89,15 @@ fn connect(settings: &mut SyncSettings, device_id: &mut Option<String>, profile:
 
 /// `prepareHubProfilePatch` for one action. `typed_secret` is the secret
 /// field's new value (`None` when left untouched). The connection form's
-/// URL and Device ID are already in `settings` / `device_id`.
+/// URL and Device ID are already in `settings` / `device_id`, so the caller
+/// saving it compares the destinations (`posted::forget_if_moved`).
 pub fn apply(
     settings: &mut SyncSettings,
     device_id: &mut Option<String>,
     action: ProfileAction,
     typed_secret: Option<String>,
 ) -> Result<Vec<SecretOp>, &'static str> {
-    let before = SyncSettings::hub_base(&settings.hub_url);
+    let before = settings.clone();
     let ops = match action {
         ProfileAction::Select(id) => {
             let profile = settings.hub_profiles.iter().find(|p| p.id == id).cloned().ok_or("hub_profile_not_found")?;
@@ -126,9 +127,7 @@ pub fn apply(
         ProfileAction::Save { name } => save_profile(settings, device_id, false, name, typed_secret)?,
         ProfileAction::Add { name } => save_profile(settings, device_id, true, name, typed_secret)?,
     };
-    if SyncSettings::hub_base(&settings.hub_url) != before {
-        settings.last_posted_device_id.clear();
-    }
+    super::posted::forget_if_moved(&before, settings);
     Ok(ops)
 }
 

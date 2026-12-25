@@ -83,6 +83,19 @@ pub fn send(transport: &dyn Transport, request: Request, timeout_ms: u64) -> Res
     transport.execute(&request, Duration::from_millis(timeout_ms))
 }
 
+/// `hubBase`: a Hub URL as origin + path without a trailing slash, the same
+/// for every spelling of one address.
+pub fn hub_base(value: &str) -> String {
+    let text = value.trim();
+    match reqwest::Url::parse(text) {
+        Ok(url) => {
+            let path = url.path();
+            format!("{}{}", url.origin().ascii_serialization(), path.strip_suffix('/').unwrap_or(path))
+        }
+        Err(_) => text.strip_suffix('/').unwrap_or(text).to_string(),
+    }
+}
+
 /// `encodeURIComponent`.
 pub fn encode_uri_component(value: &str) -> String {
     let mut out = String::with_capacity(value.len());

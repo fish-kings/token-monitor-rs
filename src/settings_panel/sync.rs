@@ -24,6 +24,7 @@ use crate::assets::ui_icon;
 use crate::i18n::{t, t_with};
 use crate::settings::sync::{HubMode, SyncSettings};
 use crate::sync::host::order_addresses;
+use crate::sync::posted::forget_if_moved;
 use crate::theme::{self, alpha};
 
 /// `t` with `{name}` arguments.
@@ -161,6 +162,22 @@ pub struct SyncPanelState {
     /// The window losing focus blurs the armed button.
     blur: Option<Subscription>,
     pub(crate) _subscriptions: Vec<Subscription>,
+}
+
+/// The Device ID the form saves. An emptied field is no rename in client mode
+/// (`prepareHubProfilePatch`) and the hostname's ID elsewhere (`defaultDeviceId()`).
+fn typed_device_id(typed: &str, current: Option<&str>, mode: HubMode, default: Option<&str>) -> Option<String> {
+    match (typed.trim(), current) {
+        ("", None) => None,
+        ("", Some(current)) if mode == HubMode::Client => Some(current.to_string()),
+        ("", Some(current)) => Some(default.unwrap_or(current).to_string()),
+        (typed, _) => Some(typed.to_string()),
+    }
+}
+
+/// `defaultDeviceId()`
+fn local_device_name() -> Option<String> {
+    crate::views::devices::local_device().map(|d| d.record(None).device_id)
 }
 
 /// The Remove button waiting for its second click (`data-confirm`).
@@ -517,9 +534,9 @@ impl TokenMonitor {
             return;
         }
         let previous = (self.settings.sync.hub_mode, self.settings.device_id.clone());
+        let before = self.settings.sync.clone();
         self.settings.sync.hub_mode = mode;
-        // `lastPostedDeviceId` names a device on the previous destination.
-        self.settings.sync.last_posted_device_id.clear();
+        forget_if_moved(&before, &mut self.settings.sync);
         self.settings_panel.sync.error = None;
         self.settings_panel.sync.editing = false;
         self.settings_panel.sync.adding = false;
@@ -611,7 +628,8 @@ impl TokenMonitor {
                 }
             }
         }
-        let mut device_id = (!device_id.is_empty()).then_some(device_id);
+        let mut device_id =
+            typed_device_id(&device_id, self.settings.device_id.as_deref(), mode, local_device_name().as_deref());
         // `prepareHubProfilePatch`: the connection is saved as a Hub profile.
         let mut ops = Vec::new();
         if mode == HubMode::Client {
@@ -630,12 +648,8 @@ impl TokenMonitor {
                 }
             }
         }
-        let destination_changed = SyncSettings::hub_base(&next.hub_url)
-            != SyncSettings::hub_base(&self.settings.sync.hub_url)
-            || device_id != self.settings.device_id;
-        if destination_changed {
-            next.last_posted_device_id.clear();
-        }
+        // A new Device ID alone keeps the old one for the cleanup.
+        forget_if_moved(&self.settings.sync, &mut next);
         let changed = next != self.settings.sync || device_id != self.settings.device_id;
         self.settings.sync = next;
         self.settings.device_id = device_id;
@@ -2037,6 +2051,15 @@ mod tests {
         assert!(c.is_armed("b"));
         c.keep_if(|_| false);
         assert!(!c.is_armed("b"));
+    }
+
+    #[::core::prelude::v1::test]
+    fn an_emptied_device_id_is_not_a_blank_rename() {
+        let save = |typed, current, mode| typed_device_id(typed, current, mode, Some("host-name"));
+        assert_eq!(save("new", Some("old"), HubMode::Client).as_deref(), Some("new"));
+        assert_eq!(save("  ", Some("old"), HubMode::Client).as_deref(), Some("old"));
+        assert_eq!(save("", Some("old"), HubMode::Host).as_deref(), Some("host-name"));
+        assert_eq!(save("", None, HubMode::Client), None);
     }
 
     #[::core::prelude::v1::test]
