@@ -110,6 +110,7 @@ fn main() {
             // M7d: the floating bubble collapses this window into a pill.
             floating_bubble::install(&monitor, window, cx);
             settings::appearance::extra::install_zoom_shortcuts(&monitor, window, cx);
+            dashboard::install_escape(&monitor, window, cx);
             // M7d: the macOS Widget snapshot (inert without an rs App Group).
             let widget_source = monitor.clone();
             cx.defer(move |cx| mac_widget::install(&widget_source, cx));

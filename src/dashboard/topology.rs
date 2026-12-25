@@ -99,8 +99,11 @@ struct EndNode {
     tokens: u64,
     cost: f64,
     unpriced: u64,
+    /// `sessionModelMetadataLabel`, for the tooltip.
     sub: String,
-    /// The reasoning effort `sub` ends with.
+    /// The card's model, else its client (`modelOrClient`).
+    model: String,
+    /// `sessionReasoningEffortForRow`
     effort: String,
     context: Option<tm_core::session_live::ContextReading>,
     project: String,
@@ -109,6 +112,22 @@ struct EndNode {
     owner: Option<usize>,
     /// `sessionGroupBadgeLabel`
     badge: String,
+    /// `isAutomatedSessionGroup`: a background-review or bot group.
+    automated: bool,
+}
+
+impl EndNode {
+    /// `topologyEndpointSubHtml`: the model or client, the effort and the
+    /// group's count, each empty when absent.
+    fn sub_parts(&self) -> [&str; 3] {
+        [&self.model, &self.effort, if self.automated { "" } else { &self.badge }]
+    }
+
+    /// The card's right-hand slot when it has no context reading: an
+    /// automated group's run count, else the cost.
+    fn right(&self) -> String {
+        if self.automated { self.badge.clone() } else { cost(self.cost, self.unpriced) }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -326,6 +345,10 @@ fn build_graph(o: &Overview, local_id: &str, rates: &BTreeMap<String, (f64, bool
             // Unknown owners disqualify the group label.
             let owners: BTreeSet<Option<usize>> = members.iter().map(|m| device_of(m.source_device.as_ref())).collect();
             let ambiguous = s.source_device.as_ref().is_some_and(|d| d.ambiguous);
+            let automated = (s.background_review || s.grok_bot) && !s.group_rows.is_empty();
+            let latest = s.latest_model.as_deref().unwrap_or_default();
+            let model = if s.model_label.is_empty() { latest } else { &s.model_label };
+            let effort = s.shown_effort().unwrap_or_default();
             (key.is_empty() || visible).then(|| EndNode {
                 id: s.key.clone(),
                 hub: if visible { hub } else { String::new() },
@@ -335,23 +358,14 @@ fn build_graph(o: &Overview, local_id: &str, rates: &BTreeMap<String, (f64, bool
                 tokens: s.value,
                 cost: s.cost,
                 unpriced: s.unpriced,
-                sub: {
-                    let model = if s.model_label.is_empty() {
-                        s.latest_model.clone().unwrap_or_default()
-                    } else {
-                        s.model_label.clone()
-                    };
-                    [model, s.shown_effort().unwrap_or_default().to_string()]
-                        .into_iter()
-                        .filter(|p| !p.is_empty())
-                        .collect::<Vec<_>>()
-                        .join(" · ")
-                },
-                effort: s.shown_effort().unwrap_or_default().to_string(),
+                sub: [model, effort].into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join(" · "),
+                model: end_model(model, &s.name, if automated { "" } else { &s.client_label }),
+                effort: effort.to_string(),
                 context: s.context,
                 project: s.project_label.clone(),
                 owner: owners.first().copied().flatten().filter(|_| owners.len() == 1 && !ambiguous),
                 badge: super::drawer::group_badge(s),
+                automated,
             })
         })
         .take(40)
@@ -451,11 +465,13 @@ fn tools_graph(o: &Overview, devices: Vec<DeviceNode>) -> Graph {
             cost: m.cost,
             unpriced: m.unpriced,
             sub: String::new(),
+            model: end_model(&m.id, &m.label, m.vendor.unwrap_or_default()),
             effort: String::new(),
             context: None,
             project: String::new(),
             owner: None,
             badge: String::new(),
+            automated: false,
         })
         .collect();
     let mut edges = Vec::new();
@@ -509,6 +525,12 @@ fn tools_graph(o: &Overview, devices: Vec<DeviceNode>) -> Graph {
         }
     }
     Graph { tools: true, devices, hubs, ends, edges }
+}
+
+/// The model a session or model card names: none that repeats its title,
+/// where `client` stands in.
+fn end_model(model: &str, title: &str, client: &str) -> String {
+    if model.is_empty() || model == title { client } else { model }.to_string()
 }
 
 /// `displayPercent`
@@ -690,16 +712,13 @@ impl Graph {
             }
             _ => {
                 let e = &self.ends[idx];
-                let sub = match e.sub.strip_suffix(&e.effort).filter(|_| !e.effort.is_empty()) {
-                    Some(model) => {
-                        let effort = crate::i18n::t_with("session.reasoningEffortLabel", &[("effort", &e.effort)]);
-                        format!("{model}{effort}")
-                    }
-                    None => e.sub.clone(),
-                };
+                let [model, effort, count] = e.sub_parts();
+                let spoken = crate::i18n::t_with("session.reasoningEffortLabel", &[("effort", effort)]);
+                let effort = if effort.is_empty() { "" } else { &*spoken };
+                let sub = [model, effort, count].into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join(" · ");
                 let right = match &e.context {
                     Some(c) => format!("{}%", context_percent(c, show_used)),
-                    None => cost(e.cost, e.unpriced),
+                    None => e.right(),
                 };
                 [e.title.clone(), compact(e.tokens as f64), sub, right]
             }
@@ -961,16 +980,14 @@ impl TokenMonitor {
         let handles = self.dashboard.topology_handles.clone();
         // `:focus-visible`. A press focuses its card too, but the pointer is
         // already on it and its click closes the tooltip.
-        let focus_ring = handles
-            .iter()
-            .find(|(key, h)| {
-                // It stays visible when the mouse moves afterwards.
-                h.is_focused(window)
-                    && (window.last_input_was_keyboard() || self.dashboard.topology_key_focus.as_ref() == Some(*key))
-            })
-            .map(|(key, _)| key.clone());
+        let focused = handles.iter().find(|(_, h)| h.is_focused(window)).map(|(key, _)| key.clone());
+        // It stays visible when the mouse moves afterwards.
+        let ring = focused
+            .clone()
+            .filter(|key| window.last_input_was_keyboard() || self.dashboard.topology_key_focus.as_ref() == Some(key));
         let tips = self.settings.dashboard.show_flow_tooltips;
-        self.dashboard.follow_topology_key_focus(focus_ring.clone(), &graph, &l, narrow, tips);
+        self.dashboard.follow_topology_focus(focused.is_some());
+        self.dashboard.follow_topology_key_focus(ring.clone(), &graph, &l, narrow, tips);
         let scroll: [f32; 3] = std::array::from_fn(|i| {
             (-f32::from(self.dashboard.topology_scroll[i].offset().y)).clamp(0., l.max_scroll(i))
         });
@@ -1197,19 +1214,10 @@ impl TokenMonitor {
                     ))
                     .cursor_pointer()
                     .track_focus(&handles[&key])
-                    // `:focus-visible { outline: 1.5px; outline-offset: 2px }`
-                    .when(focus_ring.as_ref() == Some(&key), |el| {
-                        el.child(
-                            div()
-                                .absolute()
-                                .top(px(-4.5))
-                                .left(px(-4.5))
-                                .right(px(-4.5))
-                                .bottom(px(-4.5))
-                                .rounded(px(13.5))
-                                .border(px(1.5))
-                                .border_color(alpha(theme::accent_rgb(), 0.78)),
-                        )
+                    .when(ring.as_ref() == Some(&key), |el| el.child(focus_ring(10., 1.)))
+                    // A press anywhere else takes the focus away.
+                    .when(focused.as_ref() == Some(&key), |el| {
+                        el.on_mouse_down_out(|_: &MouseDownEvent, window, cx| window.blur(cx))
                     })
                     .when(opacity < 1., |el| el.opacity(opacity))
                     .children({
@@ -1234,6 +1242,8 @@ impl TokenMonitor {
                                 .child(super::sweep::element(s))
                         })
                     })
+                    // A key press does not take the pointer off the card.
+                    .hover_listener_mode(HoverListenerMode::InputModalityIndependent)
                     .on_hover(cx.listener(move |this, hovered: &bool, window, cx| {
                         if *hovered {
                             this.enter_topology_node(&hover_key, window, cx);
@@ -1265,7 +1275,7 @@ impl TokenMonitor {
                             linear_color_stop(alpha(theme::accent_rgb(), 0.04), 1.),
                         ))
                     })
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         this.dashboard.clear_topology_hover();
                         // Fleet: the card toggles the device scope; one device
                         // opens its drawer (`els.topology` click).
@@ -1273,6 +1283,7 @@ impl TokenMonitor {
                             let next = if this.dashboard.device == id { "all".to_string() } else { id.clone() };
                             this.select_dashboard_device(&next, cx);
                         } else if id != "local" {
+                            window.blur(cx);
                             this.dashboard.drawer = Some(Drawer::Machine { id: id.clone() });
                             cx.notify();
                         }
@@ -1342,8 +1353,10 @@ impl TokenMonitor {
             let title = if h.general { t("dashboard.topology.generalWorkspace").to_string() } else { h.name.clone() };
             nodes[1].push(
                 shell
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         this.dashboard.clear_topology_hover();
+                        // The drawer's Close button takes the focus.
+                        window.blur(cx);
                         // Tools mode opens the tool's attribution drawer.
                         this.dashboard.drawer = Some(if tools_mode {
                             Drawer::Attribution { kind: super::model::Axis::Client, id: key.clone() }
@@ -1385,15 +1398,20 @@ impl TokenMonitor {
                 break;
             };
             let right = match &e.context {
-                Some(c) => format!("{}%", context_percent(c, show_used)),
-                None => cost(e.cost, e.unpriced),
+                Some(c) => context_meter(context_percent(c, show_used), c.tone).into_any_element(),
+                // `.topo-node-runs`
+                None if e.automated => {
+                    div().text_color(theme::text()).opacity(0.82).child(e.right()).into_any_element()
+                }
+                None => e.right().into_any_element(),
             };
             nodes[2].push(
                 div()
                     .child(
                         shell
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                                 this.dashboard.clear_topology_hover();
+                                window.blur(cx);
                                 this.dashboard.drawer = Some(if tools_mode {
                                     Drawer::Attribution { kind: super::model::Axis::Model, id: key.clone() }
                                 } else {
@@ -1426,7 +1444,7 @@ impl TokenMonitor {
                                 e.title.clone(),
                                 compact(e.tokens as f64),
                             ))
-                            .child(sub_row(div().truncate().child(e.sub.clone()).into_any_element(), right)),
+                            .child(sub_row(end_sub(e.sub_parts()).into_any_element(), right)),
                     )
                     .into_any_element(),
             );
@@ -1595,6 +1613,7 @@ impl TokenMonitor {
         let warm = self.dashboard.topology_tip_warm_until.take().is_some_and(|t| t > std::time::Instant::now());
         let warm = self.dashboard.hide_topology_tip() || warm;
         self.dashboard.topology_focus = Some(key.to_string());
+        self.dashboard.topology_hovered = Some(key.to_string());
         cx.notify();
         if !self.settings.dashboard.show_flow_tooltips {
             return;
@@ -1615,16 +1634,9 @@ impl TokenMonitor {
         self.dashboard.topology_tip_timer = Some((due, wake));
     }
 
-    /// `leaveTopologyNode`: only when no other card was entered.
+    /// The `pointerout` of a card.
     fn leave_topology_node(&mut self, key: &str, cx: &mut Context<Self>) {
-        if self.dashboard.topology_focus.as_deref() != Some(key) {
-            return;
-        }
-        self.dashboard.topology_focus = None;
-        if self.dashboard.hide_topology_tip() {
-            self.dashboard.topology_tip_warm_until =
-                Some(std::time::Instant::now() + std::time::Duration::from_millis(500));
-        }
+        self.dashboard.topology_pointer_out(key);
         cx.notify();
     }
 }
@@ -1651,6 +1663,34 @@ impl super::DashboardState {
     fn open_topology_tip(&mut self, key: String) {
         self.topology_tip_timer = None;
         self.hover = Some((key, Tip { flow: Some(FlowTip::default()), ..Tip::default() }));
+    }
+
+    /// `leaveTopologyNode` on `pointerout`: clears whatever path is lit, unless
+    /// another card was entered. Only an open tooltip earns the warm window.
+    fn topology_pointer_out(&mut self, key: &str) {
+        if self.topology_hovered.as_deref() != Some(key) {
+            return;
+        }
+        self.topology_hovered = None;
+        self.topology_focus = None;
+        if self.hide_topology_tip() {
+            self.topology_tip_warm_until = Some(std::time::Instant::now() + std::time::Duration::from_millis(500));
+        }
+    }
+
+    /// `leaveTopologyNode` on `focusout`, read from the frame: focus that left
+    /// the cards clears whatever path is lit, a hovered card's too.
+    fn follow_topology_focus(&mut self, focused: bool) {
+        if std::mem::replace(&mut self.topology_focused, focused) && !focused {
+            self.clear_topology_hover();
+        }
+    }
+
+    /// The window's Escape (dashboard.js:6251) for the flow and the tooltips.
+    pub(super) fn escape_hover(&mut self) {
+        self.topology_tip_warm_until = None;
+        self.clear_topology_hover();
+        self.hover = None;
     }
 
     /// `focusin` / `focusout` of the cards, read from the frame: a card that
@@ -1841,7 +1881,7 @@ fn top_row(narrow: bool, icon: AnyElement, title: String, value: String) -> Div 
 }
 
 /// `.topo-node-sub`
-fn sub_row(left: AnyElement, right: String) -> Div {
+fn sub_row(left: AnyElement, right: impl IntoElement) -> Div {
     div()
         .flex()
         .items_center()
@@ -1853,6 +1893,63 @@ fn sub_row(left: AnyElement, right: String) -> Div {
         .font_features(tabular_nums())
         .child(div().min_w_0().overflow_hidden().child(left))
         .child(div().flex_none().child(right))
+}
+
+/// `.topo-session-meta`: the model and the count give way, the effort does
+/// not (`.dash-session-effort { flex: none }`).
+fn end_sub([model, effort, count]: [&str; 3]) -> Div {
+    let text = |text: String| div().min_w_0().truncate().child(text);
+    if effort.is_empty() {
+        return text([model, count].into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join(" · "));
+    }
+    let effort = if model.is_empty() { effort.to_string() } else { format!(" · {effort}") };
+    div()
+        .flex()
+        .min_w_0()
+        .when(!model.is_empty(), |el| el.child(text(model.to_string())))
+        .child(div().flex_none().whitespace_nowrap().child(effort))
+        .when(!count.is_empty(), |el| el.child(text(format!(" · {count}"))))
+}
+
+/// `.home-session-context`
+fn context_meter(percent: u32, tone: &str) -> Div {
+    let tone = match tone {
+        "low" => Some(theme::orange()),
+        "caution" => Some(theme::yellow()),
+        _ => None,
+    };
+    let fill = relative((percent as f32 / 100.).clamp(0., 1.));
+    div()
+        .flex()
+        .items_center()
+        .gap(px(4.))
+        .text_color(tone.unwrap_or(theme::muted()))
+        .child(
+            div()
+                .flex_none()
+                .w(px(16.))
+                .h(px(3.))
+                .rounded(px(2.))
+                .overflow_hidden()
+                .bg(alpha(theme::overlay_rgb(), 0.18))
+                .child(div().h_full().w(fill).bg(tone.unwrap_or(alpha(theme::overlay_rgb(), 0.5)))),
+        )
+        .child(div().min_w(px(18.)).text_right().child(format!("{percent}%")))
+}
+
+/// `:focus-visible { outline: 1.5px; outline-offset: 2px }` around a box
+/// with corner `radius` and a `border` wide border.
+pub(super) fn focus_ring(radius: f32, border: f32) -> Div {
+    let out = px(-3.5 - border);
+    div()
+        .absolute()
+        .top(out)
+        .left(out)
+        .right(out)
+        .bottom(out)
+        .rounded(px(radius + 3.5))
+        .border(px(1.5))
+        .border_color(alpha(theme::accent_rgb(), 0.78))
 }
 
 /// `.topo-live-rate.is-rate`
@@ -2128,6 +2225,58 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
+    fn a_session_card_says_what_its_title_does_not() {
+        assert_eq!(end_model("opus", "Fix tests", "Claude"), "opus");
+        assert_eq!(end_model("opus", "opus", "Claude"), "Claude");
+        assert_eq!(end_model("", "Fix tests", "Claude"), "Claude");
+        // An automated group has no client to fall back on.
+        assert_eq!(end_model("opus", "opus", ""), "");
+
+        let mut e =
+            EndNode { model: "opus".into(), effort: "high".into(), badge: "3 runs".into(), ..Default::default() };
+        assert_eq!(e.sub_parts(), ["opus", "high", "3 runs"]);
+        assert_eq!(e.right(), cost(0., 0));
+        e.automated = true;
+        assert_eq!(e.sub_parts(), ["opus", "high", ""]);
+        assert_eq!(e.right(), "3 runs");
+
+        let mut g = graph();
+        g.ends[0] = EndNode { title: "e0".into(), ..e };
+        let effort = crate::i18n::t_with("session.reasoningEffortLabel", &[("effort", "high")]);
+        assert_eq!(g.label(2, 0, true), format!("e0 {} opus · {effort} 3 runs", compact(0.)));
+    }
+
+    #[::core::prelude::v1::test]
+    fn leaving_clears_any_path_and_only_the_pointer_warms() {
+        let mut d = super::super::DashboardState::default();
+        // Focus on h0, the pointer on h1: the blur clears h1's path.
+        d.follow_topology_focus(true);
+        d.topology_hovered = Some("hub:h1".into());
+        d.topology_focus = Some("hub:h1".into());
+        d.open_topology_tip("hub:h1".into());
+        d.follow_topology_focus(true);
+        assert_eq!(shown(&d), (Some("hub:h1"), Some("hub:h1")));
+        d.follow_topology_focus(false);
+        assert_eq!(shown(&d), (None, None));
+        assert!(d.topology_tip_warm_until.is_none());
+        // The pointer leaves h1 after h0 took keyboard focus.
+        d.topology_focus = Some("hub:h0".into());
+        d.open_topology_tip("hub:h0".into());
+        // `h2` was not the hovered card any more: another one was entered.
+        d.topology_pointer_out("hub:h2");
+        assert_eq!(shown(&d), (Some("hub:h0"), Some("hub:h0")));
+        d.topology_pointer_out("hub:h1");
+        assert_eq!(shown(&d), (None, None));
+        assert!(d.topology_tip_warm_until.is_some());
+
+        d.topology_focus = Some("hub:h0".into());
+        d.open_topology_tip("hub:h0".into());
+        d.escape_hover();
+        assert_eq!(shown(&d), (None, None));
+        assert!(d.topology_tip_warm_until.is_none());
+    }
+
+    #[::core::prelude::v1::test]
     fn a_card_is_named_by_its_text() {
         let mut g = graph();
         (g.devices[0].tokens, g.devices[0].sub) = (1500, "app".into());
@@ -2135,7 +2284,7 @@ mod tests {
         g.hubs[0].marks = vec![("claude".into(), None), ("codex".into(), None)];
         let marks = ["claude", "codex"].map(tm_core::catalog::client_label).join(", ");
         assert_eq!(g.label(1, 0, true), format!("h0 {} {marks} {}", compact(1.), cost(0., 0)));
-        (g.ends[0].sub, g.ends[0].effort) = ("opus · high".into(), "high".into());
+        (g.ends[0].model, g.ends[0].effort) = ("opus".into(), "high".into());
         let effort = crate::i18n::t_with("session.reasoningEffortLabel", &[("effort", "high")]);
         assert_eq!(g.label(2, 0, true), format!("e0 {} opus · {effort} {}", compact(1.), cost(0., 0)));
     }

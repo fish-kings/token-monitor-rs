@@ -273,7 +273,7 @@ impl TokenMonitor {
     }
 
     /// Closing the popover clears its search (`toggle` → closed).
-    fn close_trend_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn close_trend_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.dashboard.trend_filter_open = false;
         self.dashboard.trend_filter_query.clear();
         if let Some(input) = &self.dashboard.trend_filter_input {

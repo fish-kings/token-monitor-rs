@@ -89,8 +89,19 @@ impl TokenMonitor {
         }
     }
 
+    /// `els.deviceTrigger.focus({ preventScroll: true })`
+    pub(super) fn focus_device_trigger(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(focus) = &self.dashboard.device_trigger_focus {
+            window.focus(focus, cx);
+        }
+    }
+
     /// `#dashDeviceTrigger`: shown in fleet mode (more than one device).
-    pub(super) fn render_dashboard_device_trigger(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(super) fn render_dashboard_device_trigger(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         // `renderDeviceSelector`: hidden without devices; one device shows
         // its name and opens its drawer.
         let o = self.dashboard_overview();
@@ -127,10 +138,21 @@ impl TokenMonitor {
         let selected = devices.iter().find(|m| m.0 == self.dashboard.device);
         let label = selected.map(|m| m.1.clone()).unwrap_or_else(|| t("dashboard.fleet.all").to_string());
         let open = self.dashboard.device_menu_open;
+        let focus = self
+            .dashboard
+            .device_trigger_focus
+            .get_or_insert_with(|| cx.focus_handle().tab_stop(true).tab_index(0))
+            .clone();
+        let focused = focus.is_focused(window);
         Some(
             div()
                 .id("dash-device-trigger")
                 .test_support()
+                .relative()
+                .track_focus(&focus)
+                .when(focused && window.last_input_was_keyboard(), |el| el.child(super::topology::focus_ring(6., 0.)))
+                // A press anywhere else takes the focus away.
+                .when(focused, |el| el.on_mouse_down_out(|_: &MouseDownEvent, window, cx| window.blur(cx)))
                 .ml(px(2.))
                 .flex()
                 .items_center()
@@ -243,7 +265,10 @@ impl TokenMonitor {
                     .cursor_pointer()
                     .when(chosen, |el| el.bg(alpha(theme::accent_rgb(), 0.13)).text_color(theme::accent()))
                     .when(!chosen, |el| el.hover(|s| s.bg(alpha(theme::overlay_rgb(), 0.07))))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.select_dashboard_device(&pick, cx)))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.focus_device_trigger(window, cx);
+                        this.select_dashboard_device(&pick, cx);
+                    }))
                     .children(icon.map(|i| svg().path(i).size(px(14.)).flex_none().text_color(theme::text())))
                     .child(
                         div()

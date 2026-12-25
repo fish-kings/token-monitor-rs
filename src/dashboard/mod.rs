@@ -154,6 +154,12 @@ pub struct DashboardState {
     pub topology_handles: std::collections::HashMap<String, FocusHandle>,
     /// The card that had keyboard focus in the last frame.
     pub topology_key_focus: Option<String>,
+    /// Whether a card had the focus in the last frame, visibly or not.
+    pub topology_focused: bool,
+    /// The card under the pointer.
+    pub topology_hovered: Option<String>,
+    /// `#dashDeviceTrigger`'s focus.
+    pub device_trigger_focus: Option<FocusHandle>,
     /// `.dash-stage`'s scroller.
     pub stage_scroll: ScrollHandle,
     /// Its offset in the last frame.
@@ -229,6 +235,9 @@ impl Default for DashboardState {
             topology_focus: None,
             topology_handles: Default::default(),
             topology_key_focus: None,
+            topology_focused: false,
+            topology_hovered: None,
+            device_trigger_focus: None,
             stage_scroll: Default::default(),
             stage_scroll_seen: px(0.),
             topology_tip_timer: None,
@@ -348,6 +357,19 @@ pub(crate) fn month_label(ym: &str) -> String {
     chrono::NaiveDate::from_ymd_opt(2000, month, 1).map(|d| d.format("%b").to_string()).unwrap_or_default()
 }
 
+/// The Dashboard's window-level Escape (main window only).
+pub fn install_escape(monitor: &Entity<TokenMonitor>, window: &mut Window, cx: &mut App) {
+    let main_id = window.window_handle().window_id();
+    monitor.update(cx, |_, cx| {
+        cx.observe_keystrokes(move |this: &mut TokenMonitor, event, window, cx| {
+            if window.window_handle().window_id() == main_id && event.keystroke.key == "escape" {
+                this.dashboard_escape(window, cx);
+            }
+        })
+        .detach();
+    });
+}
+
 impl TokenMonitor {
     /// `dashboard:open`: the Dashboard becomes the main window's view (user
     /// rule: a normal view, same window and chrome as the others).
@@ -383,6 +405,40 @@ impl TokenMonitor {
         self.dashboard.settings_open = false;
         self.dashboard.device_menu_open = false;
         self.dashboard.hover = None;
+    }
+
+    /// The Dashboard window's Escape (dashboard.js:6251), then the light
+    /// dismissal of its `popover="auto"` panels, which closing a drawer
+    /// prevents. A select menu or the colour picker keeps the key to itself
+    /// (`selectControl.js`, `appearanceColorPicker.js`), as the calendar does.
+    pub(crate) fn dashboard_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.dashboard.open || self.settings_open {
+            return;
+        }
+        cx.notify();
+        if self.settings_panel.open_select.take().is_some() {
+            return;
+        }
+        if crate::settings_panel::appearance::subscription_picker_open() {
+            self.appearance_close_color_picker(cx);
+            return;
+        }
+        // `rowDragController.js`: it aborts a quota row's drag, not the panel.
+        let dragged = cx.stop_active_drag(window);
+        // The subscription sheet is a drawer here.
+        if self.subscriptions.editor.is_some() {
+            self.close_subscription_sheet(cx);
+        } else if self.dashboard.drawer.take().is_none() && !dragged {
+            self.dashboard.settings_open = false;
+            self.dashboard.quota_order_open = false;
+            if self.dashboard.trend_filter_open {
+                self.close_trend_filter(window, cx);
+            }
+        }
+        if std::mem::take(&mut self.dashboard.device_menu_open) {
+            self.focus_device_trigger(window, cx);
+        }
+        self.dashboard.escape_hover();
     }
 
     /// The accounting for a Dashboard period: the period, a native range for
@@ -516,7 +572,7 @@ impl TokenMonitor {
     /// `.dash-header` inside the view: the device scope, the
     /// Overview / Trends / Subscriptions tabs, refresh and settings (the
     /// period tabs and window buttons are the main window's).
-    fn render_dashboard_header(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn render_dashboard_header(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let tab_bar = ui::seg(
             "dash-tabs",
             Tab::ALL
@@ -585,7 +641,14 @@ impl TokenMonitor {
             .flex_wrap()
             .items_center()
             .gap(px(6.))
-            .child(div().flex_1().min_w_0().flex().items_center().children(self.render_dashboard_device_trigger(cx)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .children(self.render_dashboard_device_trigger(window, cx)),
+            )
             .child(tab_bar)
             .child(actions)
             .into_any_element()
