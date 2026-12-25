@@ -956,10 +956,16 @@ impl TokenMonitor {
                         .bg(alpha(theme::glass_rgb(), 0.96))
                         .shadow_lg()
                         .text_size(theme::ts(11.))
-                        .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                            this.settings_panel.collection.models.open_menu = None;
-                            cx.notify();
-                        }))
+                        .map(|el| {
+                            crate::ui::popover_outside(
+                                el,
+                                format!("model-row-menu-{key}"),
+                                cx.listener(|this, _, _, cx| {
+                                    this.settings_panel.collection.models.open_menu = None;
+                                    cx.notify();
+                                }),
+                            )
+                        })
                         .child(item(format!("model-row-edit-{key}"), t("settings.common.edit"), false).on_click(
                             cx.listener(move |this, _: &ClickEvent, window, cx| {
                                 this.settings_panel.collection.models.open_menu = None;
@@ -994,6 +1000,7 @@ impl TokenMonitor {
                         div()
                             .id(SharedString::from(format!("model-row-menu-{menu_key}")))
                             .test_support()
+                            .map(|el| crate::ui::popover_trigger(el, format!("model-row-menu-{menu_key}")))
                             .size(px(22.))
                             .flex()
                             .items_center()
@@ -1039,6 +1046,7 @@ impl TokenMonitor {
         let trigger = div()
             .id(SharedString::from(picker.key.clone()))
             .test_support()
+            .map(|el| crate::ui::popover_trigger(el, picker.key.clone()))
             .flex()
             .items_center()
             .gap(px(7.))
@@ -1082,10 +1090,16 @@ impl TokenMonitor {
                         .bg(alpha(theme::glass_rgb(), 0.96))
                         .shadow_lg()
                         .text_size(theme::ts(11.))
-                        .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                            this.settings_panel.collection.models.open_picker = None;
-                            cx.notify();
-                        }))
+                        .map(|el| {
+                            crate::ui::popover_outside(
+                                el,
+                                picker.key.clone(),
+                                cx.listener(|this, _, _, cx| {
+                                    this.settings_panel.collection.models.open_picker = None;
+                                    cx.notify();
+                                }),
+                            )
+                        })
                         .children(options.into_iter().enumerate().map(|(i, (choice, label))| {
                             let is_selected = choice == selected;
                             div()

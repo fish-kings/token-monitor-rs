@@ -153,6 +153,17 @@ enum Menu {
     Collection,
 }
 
+impl Menu {
+    /// Its trigger's id.
+    fn trigger(self) -> &'static str {
+        match self {
+            Menu::Language => "onboarding-language",
+            Menu::Currency => "onboarding-currency",
+            Menu::Collection => "onboarding-collection",
+        }
+    }
+}
+
 pub struct Onboarding {
     monitor: Entity<TokenMonitor>,
     main: AnyWindowHandle,
@@ -563,6 +574,7 @@ impl Onboarding {
                 div()
                     .id("onboarding-language")
                     .test_support()
+                    .map(|el| crate::ui::popover_trigger(el, Menu::Language.trigger()))
                     .flex()
                     .items_center()
                     .gap(px(6.))
@@ -1143,6 +1155,7 @@ impl Onboarding {
             div()
                 .id(id)
                 .test_support()
+                .map(|el| crate::ui::popover_trigger(el, menu.trigger()))
                 .flex_1()
                 .min_w_0()
                 .h(px(40.))
@@ -1302,10 +1315,16 @@ impl Onboarding {
                         .border_color(alpha(ink.overlay, 0.16))
                         .bg(alpha(ink.glass, 0.97))
                         .shadow_lg()
-                        .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                            this.menu = None;
-                            cx.notify();
-                        }))
+                        .map(|el| {
+                            crate::ui::popover_outside(
+                                el,
+                                menu.trigger(),
+                                cx.listener(|this, _, _, cx| {
+                                    this.menu = None;
+                                    cx.notify();
+                                }),
+                            )
+                        })
                         .children(items.into_iter().map(|(value, label, current)| {
                             div()
                                 .id(SharedString::from(format!("onboarding-menu-{value}")))

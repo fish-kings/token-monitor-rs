@@ -20,7 +20,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 use std::sync::OnceLock;
 
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use serde_json::{Map, Value, json};
@@ -157,6 +157,7 @@ pub(super) fn dyn_select(
     let trigger = div()
         .id(id.clone())
         .test_support()
+        .map(|el| crate::ui::popover_trigger(el, id.clone()))
         .flex()
         .items_center()
         .gap(px(7.))
@@ -201,10 +202,16 @@ pub(super) fn dyn_select(
                     .map(crate::native::glass_chrome::popup)
                     .text_size(theme::ts(11.))
                     .text_color(theme::text())
-                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                        this.settings_panel.limits.panels.open_select = None;
-                        cx.notify();
-                    }))
+                    .map(|el| {
+                        crate::ui::popover_outside(
+                            el,
+                            id.clone(),
+                            cx.listener(|this, _, _, cx| {
+                                this.settings_panel.limits.panels.open_select = None;
+                                cx.notify();
+                            }),
+                        )
+                    })
                     .children(options.into_iter().map(|(option, label)| {
                         let selected = option == current;
                         let pick = on_pick.clone();
@@ -250,9 +257,7 @@ pub(super) fn field_box(input: Option<&Entity<InputState>>) -> Div {
         .rounded(px(6.))
         .bg(alpha(theme::sunken_rgb(), 0.48))
         .text_size(theme::ts(11.))
-        .children(input.map(|input| {
-            Input::new(input).appearance(false).bordered(false).text_size(theme::ts(11.)).h(px(16.)).px_0().py_0()
-        }))
+        .children(input.map(|input| crate::ui::field_input(input, px(16.))))
 }
 
 /// `credentialWord`: what the form's credential is called in the menu.
@@ -1105,6 +1110,7 @@ impl TokenMonitor {
         let more = div()
             .id(SharedString::from(format!("limit-slot-menu-{id}-{}", slot.id)))
             .test_support()
+            .map(|el| crate::ui::popover_trigger(el, format!("limit-slot-menu-{id}-{}", slot.id)))
             .size(px(24.))
             .flex()
             .flex_none()
@@ -1423,12 +1429,18 @@ impl TokenMonitor {
                     .shadow_lg()
                     .map(crate::native::glass_chrome::popup)
                     .text_size(theme::ts(11.))
-                    .on_mouse_down_out(cx.listener(move |this, _, _, cx| {
-                        let panel = this.settings_panel.limits.panels.slots.entry(id).or_default();
-                        panel.menu = None;
-                        panel.confirm_remove = None;
-                        cx.notify();
-                    }))
+                    .map(|el| {
+                        crate::ui::popover_outside(
+                            el,
+                            format!("limit-slot-menu-{id}-{sid}"),
+                            cx.listener(move |this, _, _, cx| {
+                                let panel = this.settings_panel.limits.panels.slots.entry(id).or_default();
+                                panel.menu = None;
+                                panel.confirm_remove = None;
+                                cx.notify();
+                            }),
+                        )
+                    })
                     .child(item("rename", t("settings.slots.rename"), false).on_click(cx.listener(
                         move |this, _: &ClickEvent, window, cx| {
                             this.close_slot_menu(id);

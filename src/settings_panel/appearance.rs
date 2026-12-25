@@ -9,10 +9,9 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::time::{Duration, Instant};
 
 use gpui_kit::base::ObservedElement;
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use tm_core::theme_presets::{self as presets, FontRole, Hsv, PaletteSlot, ThemeCodeError};
@@ -55,9 +54,6 @@ struct Ui {
     background_busy: bool,
     background_error: bool,
     open_select: Option<&'static str>,
-    /// When a dropdown was closed by a click outside it (so the click that
-    /// closed it on its own trigger does not reopen it).
-    select_closed: Option<(&'static str, Instant)>,
     picker: Option<Picker>,
     /// "Custom…" chosen for the interface / display font.
     custom_font: [bool; 2],
@@ -598,25 +594,22 @@ impl TokenMonitor {
                     .flex()
                     .gap(px(8.))
                     .child(
+                        field("HEX", crate::ui::field_input(&input, ts(14.)).into_any_element(), invalid)
+                            .flex_1()
+                            .min_w_0(),
+                    )
+                    .child(
                         field(
-                            "HEX",
-                            Input::new(&input)
-                                .appearance(false)
-                                .bordered(false)
-                                .px_0()
-                                .py_0()
+                            "RGB",
+                            div()
                                 .h(ts(14.))
-                                .text_size(ts(11.))
+                                .line_height(ts(14.))
+                                .child(presets::rgb_triplet(current))
                                 .into_any_element(),
-                            invalid,
+                            false,
                         )
                         .flex_1()
                         .min_w_0(),
-                    )
-                    .child(
-                        field("RGB", div().child(presets::rgb_triplet(current)).into_any_element(), false)
-                            .flex_1()
-                            .min_w_0(),
                     ),
             )
             // `#appearanceColorError` (styles.css:4176: red, .625rem).
@@ -1237,15 +1230,7 @@ impl TokenMonitor {
                                 .text_color(theme::text())
                                 .text_size(ts(11.))
                                 .map(|el| match input {
-                                    Some(input) => el.child(
-                                        Input::new(&input)
-                                            .appearance(false)
-                                            .bordered(false)
-                                            .px_0()
-                                            .py_0()
-                                            .h(ts(14.))
-                                            .text_size(ts(11.)),
-                                    ),
+                                    Some(input) => el.child(crate::ui::field_input(&input, ts(14.))),
                                     // Created on first click (needs the window).
                                     None => el
                                         .cursor_text()
@@ -1737,6 +1722,7 @@ impl TokenMonitor {
         let trigger = div()
             .id(SharedString::from(format!("{id}-select")))
             .test_support()
+            .map(|el| crate::ui::popover_trigger(el, id))
             .flex()
             .items_center()
             .gap(px(7.))
@@ -1759,11 +1745,7 @@ impl TokenMonitor {
             .child(svg().path(ui_icon("actions", "chevron-down")).size(px(12.)).flex_none().text_color(theme::muted()))
             .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
                 ui(|u| {
-                    let just_closed = u
-                        .select_closed
-                        .take()
-                        .is_some_and(|(s, at)| s == id && at.elapsed() < Duration::from_millis(400));
-                    u.open_select = if u.open_select == Some(id) || just_closed { None } else { Some(id) };
+                    u.open_select = if u.open_select == Some(id) { None } else { Some(id) };
                 });
                 cx.notify();
             }));
@@ -1820,15 +1802,20 @@ impl TokenMonitor {
                         .flex()
                         .flex_col()
                         .children(items)
-                        .on_mouse_down_out(cx.listener(move |_, _: &MouseDownEvent, _, cx| {
-                            ui(|u| {
-                                if u.open_select == Some(id) {
-                                    u.open_select = None;
-                                    u.select_closed = Some((id, Instant::now()));
-                                }
-                            });
-                            cx.notify();
-                        })),
+                        .map(|el| {
+                            crate::ui::popover_outside(
+                                el,
+                                id,
+                                cx.listener(move |_, _: &MouseDownEvent, _, cx| {
+                                    ui(|u| {
+                                        if u.open_select == Some(id) {
+                                            u.open_select = None;
+                                        }
+                                    });
+                                    cx.notify();
+                                }),
+                            )
+                        }),
                 ),
             )
             .with_priority(1)

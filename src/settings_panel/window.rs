@@ -52,6 +52,10 @@ pub struct ShortcutRecorder {
     pub surface: DisplaySurface,
     /// The hero help popover that is open, if any.
     pub help_open: Option<DisplaySurface>,
+    /// `helpPopover.js` `closeTimer`: the pointer left the "i" and the popover.
+    pub help_close: Option<Task<()>>,
+    /// Whether the pointer is on the "i" and on the popover.
+    pub help_over: [bool; 2],
     /// The tile dock's focus (`wireArrows`).
     pub dock_focus: Option<FocusHandle>,
 }
@@ -478,6 +482,29 @@ impl TokenMonitor {
             .child(div().flex().flex_col().gap(px(8.)).min_w_0().when(!enabled, |el| el.opacity(0.55)).children(cards))
     }
 
+    /// `helpPopover.js` `open` / `leave`: it closes 150ms after the pointer
+    /// left both the trigger and the popover.
+    fn hover_hero_help(&mut self, surface: DisplaySurface, part: usize, hovered: bool, cx: &mut Context<Self>) {
+        let state = &mut self.settings_panel.shortcut;
+        if state.help_open.is_none() {
+            state.help_over = [false; 2];
+        }
+        state.help_over[part] = hovered;
+        state.help_close = None;
+        if hovered {
+            state.help_open = Some(surface);
+            cx.notify();
+        } else if state.help_open.is_some() && state.help_over == [false; 2] {
+            state.help_close = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(std::time::Duration::from_millis(150)).await;
+                let _ = this.update(cx, |this, cx| {
+                    this.settings_panel.shortcut.help_open = None;
+                    cx.notify();
+                });
+            }));
+        }
+    }
+
     /// `.display-settings-hero-help`: an "i" that opens the intro as a
     /// `.settings-help-popover`.
     fn render_hero_help(&mut self, surface: DisplaySurface, open: bool, cx: &mut Context<Self>) -> Div {
@@ -506,11 +533,10 @@ impl TokenMonitor {
                     .border_color(alpha(theme::overlay_rgb(), if open { 0.9 } else { 0.5 })),
             )
             .child("i")
-            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                let state = &mut this.settings_panel.shortcut;
-                state.help_open = if state.help_open == Some(surface) { None } else { Some(surface) };
-                cx.notify();
-            }));
+            .map(|el| crate::ui::popover_trigger(el, "display-help"))
+            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| this.hover_hero_help(surface, 0, *hovered, cx)))
+            // A click opens it as the pointer does; it never closes it.
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.hover_hero_help(surface, 0, true, cx)));
         let popover = open.then(|| {
             deferred(
                 anchored().snap_to_window_with_margin(px(8.)).child(
@@ -529,9 +555,18 @@ impl TokenMonitor {
                         .text_size(theme::ts(10.))
                         .line_height(relative(1.6))
                         .text_color(theme::text())
-                        .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                            this.settings_panel.shortcut.help_open = None;
-                            cx.notify();
+                        .map(|el| {
+                            crate::ui::popover_outside(
+                                el,
+                                "display-help",
+                                cx.listener(|this, _, _, cx| {
+                                    this.settings_panel.shortcut.help_open = None;
+                                    cx.notify();
+                                }),
+                            )
+                        })
+                        .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                            this.hover_hero_help(surface, 1, *hovered, cx)
                         }))
                         .child(t(surface.intro_key())),
                 ),

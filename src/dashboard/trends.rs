@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
@@ -200,6 +200,7 @@ impl TokenMonitor {
         let trigger = div()
             .id("dash-trend-filter-trigger")
             .test_support()
+            .map(|el| crate::ui::popover_trigger(el, "dash-trend-filter"))
             .flex()
             .items_center()
             .justify_between()
@@ -324,10 +325,16 @@ impl TokenMonitor {
                     .bg(alpha(theme::glass_rgb(), 0.96))
                     .shadow_lg()
                     .text_size(ts(11.))
-                    .on_mouse_down_out(cx.listener(|this, _, window, cx| {
-                        this.close_trend_filter(window, cx);
-                        cx.notify();
-                    }))
+                    .map(|el| {
+                        crate::ui::popover_outside(
+                            el,
+                            "dash-trend-filter",
+                            cx.listener(|this, _, window, cx| {
+                                this.close_trend_filter(window, cx);
+                                cx.notify();
+                            }),
+                        )
+                    })
                     .children(input.map(|input| {
                         div()
                             .py(px(6.))
@@ -336,9 +343,7 @@ impl TokenMonitor {
                             .border_1()
                             .border_color(theme::line())
                             .bg(alpha(theme::overlay_rgb(), 0.06))
-                            .child(
-                                Input::new(&input).appearance(false).bordered(false).text_size(ts(11.)).px_0().py_0(),
-                            )
+                            .child(crate::ui::field_input(&input, ts(14.)))
                     }))
                     .child(
                         div()

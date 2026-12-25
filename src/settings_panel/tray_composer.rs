@@ -1060,6 +1060,8 @@ pub struct TrayComposer {
     drag: Option<Drag>,
     /// `suppressClick`: the press that ended a drag is not a click.
     suppress_click: bool,
+    /// The last press outside the item editor while its picker was open.
+    editor_left_at: Option<Point<Pixels>>,
     inputs: HashMap<String, Entity<InputState>>,
     focus: HashMap<String, FocusHandle>,
     text_commit: Option<Task<()>>,
@@ -1079,6 +1081,7 @@ impl TrayComposer {
             picker_search: None,
             drag: None,
             suppress_click: false,
+            editor_left_at: None,
             inputs: HashMap::new(),
             focus: HashMap::new(),
             text_commit: None,
@@ -1673,9 +1676,12 @@ impl TrayComposer {
         let hero = ctx.item(item, 36, false);
         let fields = editor_fields(ctx, item);
         let mut frame = popover_frame("tray-composer-editor", 276.)
-            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+            .on_mouse_down_out(cx.listener(|this, press: &MouseDownEvent, _, cx| {
                 if this.picker.is_none() {
                     this.close_popover(cx);
+                } else {
+                    // Its menu may reach past the editor: it knows better.
+                    this.editor_left_at = Some(press.position);
                 }
             }))
             .child(popover_head(title, cx))
@@ -1782,6 +1788,7 @@ impl TrayComposer {
                     div()
                         .id(SharedString::from(format!("tray-composer-picker-{key}")))
                         .test_support()
+                        .map(|el| crate::ui::popover_trigger(el, format!("tray-composer-picker-{key}")))
                         .flex()
                         .items_center()
                         .gap(px(5.))
@@ -1942,11 +1949,21 @@ impl TrayComposer {
                     .bg(alpha(theme::panel_rgb(), 0.99))
                     .shadow_lg()
                     .text_color(theme::text())
-                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                        this.picker = None;
-                        this.picker_search = None;
-                        cx.notify();
-                    }))
+                    .map(|el| {
+                        crate::ui::popover_outside(
+                            el,
+                            format!("tray-composer-picker-{key}"),
+                            cx.listener(|this, press: &MouseDownEvent, _, cx| {
+                                this.picker = None;
+                                this.picker_search = None;
+                                // Outside the editor too: both close.
+                                if this.editor_left_at.take() == Some(press.position) {
+                                    this.close_popover(cx);
+                                }
+                                cx.notify();
+                            }),
+                        )
+                    })
                     .children(search)
                     .child(list),
             ),

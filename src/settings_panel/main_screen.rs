@@ -1243,15 +1243,9 @@ impl TokenMonitor {
                         .rounded(px(6.))
                         .bg(alpha(theme::sunken_rgb(), 0.48))
                         .text_color(theme::text())
-                        .children(self.settings_panel.rate_input.as_ref().map(|input| {
-                            gpui_kit::component::input::Input::new(input)
-                                .appearance(false)
-                                .bordered(false)
-                                .text_size(theme::ts(11.))
-                                .h(px(16.))
-                                .px_0()
-                                .py_0()
-                        })),
+                        .children(
+                            self.settings_panel.rate_input.as_ref().map(|input| crate::ui::field_input(input, px(16.))),
+                        ),
                 )
         });
         div().flex().flex_col().child(row).children(field)

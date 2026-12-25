@@ -20,7 +20,7 @@
 
 use std::collections::HashMap;
 
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use tm_core::limits::catalog::{provider_ids, provider_settings_label};
@@ -302,15 +302,7 @@ impl TokenMonitor {
             .bg(alpha(theme::sunken_rgb(), 0.48))
             .child(svg().path(ui_icon("actions", "search")).size(px(10.)).flex_none().text_color(theme::muted()))
             .child(div().flex_1().min_w_0().text_size(theme::ts(11.)).text_color(theme::text()).children(
-                self.settings_panel.limits.search.as_ref().map(|input| {
-                    Input::new(input)
-                        .appearance(false)
-                        .bordered(false)
-                        .text_size(theme::ts(11.))
-                        .h(px(16.))
-                        .px_0()
-                        .py_0()
-                }),
+                self.settings_panel.limits.search.as_ref().map(|input| crate::ui::field_input(input, px(16.))),
             ))
     }
 
@@ -835,15 +827,7 @@ impl TokenMonitor {
                             .rounded(px(6.))
                             .bg(alpha(theme::sunken_rgb(), 0.48))
                             .text_size(theme::ts(11.))
-                            .children(state.inputs.get(key).map(|input| {
-                                Input::new(input)
-                                    .appearance(false)
-                                    .bordered(false)
-                                    .text_size(theme::ts(11.))
-                                    .h(px(16.))
-                                    .px_0()
-                                    .py_0()
-                            })),
+                            .children(state.inputs.get(key).map(|input| crate::ui::field_input(input, px(16.)))),
                     )
                     .child(button(format!("limit-credential-save-{key}"), save_label, true).when(!busy, |el| {
                         el.on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {

@@ -7,7 +7,7 @@
 //!
 //! A child module of `main_screen` so it shares the inspector helpers.
 
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use serde_json::json;
@@ -247,16 +247,7 @@ impl TokenMonitor {
             .rounded(px(6.))
             .bg(alpha(theme::sunken_rgb(), 0.48))
             .text_color(theme::text())
-            .children(input.map(|input| {
-                Input::new(&input)
-                    .appearance(false)
-                    .bordered(false)
-                    .text_size(theme::ts(11.))
-                    .text_align(TextAlign::Right)
-                    .h(px(15.))
-                    .px_0()
-                    .py_0()
-            }))
+            .children(input.map(|input| crate::ui::field_input(&input, px(15.)).text_align(TextAlign::Right)))
     }
 
     // ------------------------------------------------------------ modules

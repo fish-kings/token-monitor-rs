@@ -1571,6 +1571,7 @@ impl TokenMonitor {
         let trigger = div()
             .id(SharedString::from(format!("sync-device-icon-{key}")))
             .test_support()
+            .map(|el| crate::ui::popover_trigger(el, key.clone()))
             .flex()
             .items_center()
             .gap(px(3.))
@@ -1649,10 +1650,16 @@ impl TokenMonitor {
                         .shadow_lg()
                         .text_size(theme::ts(11.))
                         .text_color(theme::text())
-                        .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                            this.settings_panel.sync.icon_menu = None;
-                            cx.notify();
-                        }))
+                        .map(|el| {
+                            crate::ui::popover_outside(
+                                el,
+                                key.clone(),
+                                cx.listener(|this, _, _, cx| {
+                                    this.settings_panel.sync.icon_menu = None;
+                                    cx.notify();
+                                }),
+                            )
+                        })
                         .children(options),
                 ),
             )

@@ -71,9 +71,6 @@ pub struct TokenMonitor {
     pub(crate) settings_panel: SettingsPanelState,
     /// `state.periodMenuOpen`: the MONTH tab's range menu.
     pub(crate) period_menu_open: bool,
-    /// When a click outside closed the menu (so that click on the MONTH tab
-    /// does not reopen it).
-    period_menu_closed_at: Option<std::time::Instant>,
     /// First day of the week for This week (`collectorWeekStartsOn`).
     pub(crate) week_starts_on: u32,
     /// History-derived ranges for a selection the collector did not compose
@@ -191,7 +188,6 @@ impl TokenMonitor {
             error: None,
             period: initial_period,
             period_menu_open: false,
-            period_menu_closed_at: None,
             week_starts_on,
             range_fallback: BTreeMap::new(),
             range_partial: BTreeMap::new(),
@@ -889,6 +885,7 @@ impl TokenMonitor {
                 div()
                     .id(("period-tab", i))
                     .test_support()
+                    .when(i == 1, |el| crate::ui::popover_trigger(el, "period-menu"))
                     .relative()
                     .flex_1()
                     .min_w_0()
@@ -908,9 +905,7 @@ impl TokenMonitor {
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         if !custom_mode && i == 1 && this.period.slot() == PeriodKind::Month {
                             // The selected MONTH tab opens its range menu.
-                            let just_closed =
-                                this.period_menu_closed_at.is_some_and(|at| at.elapsed().as_millis() < 250);
-                            this.period_menu_open = !this.period_menu_open && !just_closed;
+                            this.period_menu_open = !this.period_menu_open;
                             cx.notify();
                         } else {
                             this.set_period(period, cx);
@@ -973,11 +968,16 @@ impl TokenMonitor {
                     .border_color(alpha(theme::line_rgb(), 0.18))
                     .bg(alpha(theme::glass_rgb(), 0.96))
                     .shadow_lg()
-                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                        this.period_menu_open = false;
-                        this.period_menu_closed_at = Some(std::time::Instant::now());
-                        cx.notify();
-                    }))
+                    .map(|el| {
+                        crate::ui::popover_outside(
+                            el,
+                            "period-menu",
+                            cx.listener(|this, _, _, cx| {
+                                this.period_menu_open = false;
+                                cx.notify();
+                            }),
+                        )
+                    })
                     .children(PeriodKind::MONTH_MODES.iter().map(|kind| {
                         let kind = *kind;
                         let is_current = kind == current;
@@ -1327,6 +1327,7 @@ impl TokenMonitor {
 
         div()
             .id("view-switcher")
+            .map(|el| crate::ui::popover_trigger(el, "view-menu"))
             .relative()
             .flex()
             .items_center()
@@ -1390,10 +1391,16 @@ impl TokenMonitor {
                     .shadow_lg()
                     .map(crate::native::glass_chrome::popup)
                     .map(crate::native::glass_chrome::menu_padding)
-                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                        this.view_menu_open = false;
-                        cx.notify();
-                    }))
+                    .map(|el| {
+                        crate::ui::popover_outside(
+                            el,
+                            "view-menu",
+                            cx.listener(|this, _, _, cx| {
+                                this.view_menu_open = false;
+                                cx.notify();
+                            }),
+                        )
+                    })
                     .on_hover(cx.listener(|this, hovered: &bool, _, cx| this.view_switcher_hovered(*hovered, cx)))
                     .children(self.switcher_views().into_iter().map(|view| {
                         let current = view == self.view && !self.dashboard.open;

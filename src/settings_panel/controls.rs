@@ -235,6 +235,7 @@ impl TokenMonitor {
         let trigger = div()
             .id(id)
             .test_support()
+            .map(|el| crate::ui::popover_trigger(el, id))
             .flex()
             .items_center()
             .gap(px(7.))
@@ -287,10 +288,16 @@ impl TokenMonitor {
                         .text_size(theme::ts(11.))
                         .line_height(relative(1.4))
                         .text_color(theme::text())
-                        .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                            this.settings_panel.open_select = None;
-                            cx.notify();
-                        }))
+                        .map(|el| {
+                            crate::ui::popover_outside(
+                                el,
+                                id,
+                                cx.listener(|this, _, _, cx| {
+                                    this.settings_panel.open_select = None;
+                                    cx.notify();
+                                }),
+                            )
+                        })
                         .children(options.into_iter().map(|option| {
                             let selected = option.value.as_ref() == current;
                             let picked = option.value.clone();

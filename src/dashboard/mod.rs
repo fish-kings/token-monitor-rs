@@ -160,6 +160,8 @@ pub struct DashboardState {
     pub topology_hovered: Option<String>,
     /// `#dashDeviceTrigger`'s focus.
     pub device_trigger_focus: Option<FocusHandle>,
+    /// The device menu items' focus, by device id.
+    pub device_item_focus: std::collections::HashMap<String, FocusHandle>,
     /// `.dash-stage`'s scroller.
     pub stage_scroll: ScrollHandle,
     /// Its offset in the last frame.
@@ -238,6 +240,7 @@ impl Default for DashboardState {
             topology_focused: false,
             topology_hovered: None,
             device_trigger_focus: None,
+            device_item_focus: Default::default(),
             stage_scroll: Default::default(),
             stage_scroll_seen: px(0.),
             topology_tip_timer: None,
@@ -627,6 +630,7 @@ impl TokenMonitor {
             )
             .child(
                 ui::icon_button("dash-settings-trigger")
+                    .map(|el| crate::ui::popover_trigger(el, "dash-settings"))
                     .child(svg().path(ui_icon("actions", "settings")).size(px(13.)).text_color(theme::text()))
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.dashboard.settings_open = !this.dashboard.settings_open;

@@ -437,15 +437,7 @@ impl TokenMonitor {
                         svg().path(ui_icon("actions", "search")).size(px(10.)).flex_none().text_color(theme::muted()),
                     )
                     .child(div().flex_1().min_w_0().text_size(theme::ts(11.)).text_color(theme::text()).children(
-                        self.settings_panel.tool_search.as_ref().map(|input| {
-                            gpui_kit::component::input::Input::new(input)
-                                .appearance(false)
-                                .bordered(false)
-                                .text_size(theme::ts(11.))
-                                .h(px(16.))
-                                .px_0()
-                                .py_0()
-                        }),
+                        self.settings_panel.tool_search.as_ref().map(|input| crate::ui::field_input(input, px(16.))),
                     )),
             )
             .child(div().id("client-display-list").mt(px(8.)).flex().flex_col().gap(px(6.)).children(list))

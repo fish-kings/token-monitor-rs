@@ -8,11 +8,11 @@
 //! version the sheet opened on; a refused write keeps the sheet open with
 //! the reason.
 //!
-//! Dates are typed as `YYYY-MM-DD`: GPUI has no native date picker
-//! (upstream anchors `input[type=date].showPicker()`); the button reads the
-//! date in the app's own wording, as upstream's does.
+//! A date's input only holds the value (`YYYY-MM-DD`): what shows is a button
+//! in the app's own wording. It opens our calendar, GPUI having no native date
+//! picker (upstream anchors `input[type=date].showPicker()`).
 
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::InputState;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
@@ -846,13 +846,7 @@ impl TokenMonitor {
             .flex_col()
             .gap(px(2.))
             .child(div().text_size(ts(12.)).font_weight(FontWeight::SEMIBOLD).child(t("settings.subscriptions.add")))
-            .child(field_box(
-                Input::new(&state.inputs.search)
-                    .appearance(false)
-                    .bordered(false)
-                    .text_size(ts(11.))
-                    .into_any_element(),
-            ))
+            .child(field_box(crate::ui::field_input(&state.inputs.search, ts(14.)).into_any_element()))
             .when(!detected_rows.is_empty(), |el| {
                 el.child(group("subscriptions.settings.detected")).children(detected_rows)
             })
@@ -1050,7 +1044,8 @@ impl TokenMonitor {
             Fx::Codes,
         );
         let input = |e: &Entity<InputState>| {
-            Input::new(e).appearance(false).bordered(false).text_size(ts(11.)).into_any_element()
+            // `.subs-editor-input`
+            crate::ui::field_input(e, px(28.)).px(px(6.)).text_align(TextAlign::Right).into_any_element()
         };
         let mut form = div().flex().flex_col().gap(px(8.));
         // Head: tile, service, back to the picker.
@@ -1335,6 +1330,7 @@ impl TokenMonitor {
                 )
                 .flex_none()
                 .w(px(84.))
+                .min_w(px(84.))
                 .into_any_element();
             let probe_record = model::parse_subscription(
                 &json!({"id": "p", "provider": "x", "kind": "topup", "currency": ledger_currency,
@@ -1448,7 +1444,24 @@ impl TokenMonitor {
                 .children(calendar_for(DateField::TopUp));
         } else {
             let interval_value = if state.custom_cycle { "custom" } else { state.interval };
-            let date_label = if state.renewing {
+            // Only the latest plan renews; an earlier one just has an end.
+            let earlier = state.periods.last().is_some_and(|p| p.id != state.open_id);
+            let date_set = !input_text(&state.inputs.date, cx).is_empty();
+            // Worked out until the user sets one (`dateAutoText`).
+            let automatic = (earlier || state.renewing) && !date_set;
+            let auto_text = automatic.then(|| {
+                if earlier {
+                    return t("subscriptions.plans.runsToNext").to_string();
+                }
+                let next = self.scheduled_charge(state, &today, cx);
+                if next.is_empty() {
+                    return "—".to_string();
+                }
+                t_with("subscriptions.editor.autoDate", &[("date", &st::date_text(&next))]).to_string()
+            });
+            let date_label = if earlier {
+                t("subscriptions.plans.endDate")
+            } else if state.renewing {
                 t("settings.subscriptions.nextRenewal")
             } else {
                 t("settings.subscriptions.coverageEnd")
@@ -1517,38 +1530,48 @@ impl TokenMonitor {
                 t("settings.subscriptions.startDate").to_string(),
                 self.date_input(DateField::Start, &state.inputs.start, cx),
             ));
-            rows.push(sheet_row(
-                t("subscriptions.editor.status").to_string(),
-                self.segmented(
-                    "subs-status",
-                    &[
-                        ("renewing", t("subscriptions.editor.renewing")),
-                        ("cancelled", t("subscriptions.editor.cancelled")),
-                    ],
-                    if state.renewing { "renewing" } else { "cancelled" },
-                    |this, v| {
-                        if let Some(s) = this.subscriptions.editor.as_mut() {
-                            s.renewing = v == "renewing";
-                        }
-                    },
-                    cx,
-                ),
-            ));
+            if !earlier {
+                rows.push(sheet_row(
+                    t("subscriptions.editor.status").to_string(),
+                    self.segmented(
+                        "subs-status",
+                        &[
+                            ("renewing", t("subscriptions.editor.renewing")),
+                            ("cancelled", t("subscriptions.editor.cancelled")),
+                        ],
+                        if state.renewing { "renewing" } else { "cancelled" },
+                        |this, v| {
+                            if let Some(s) = this.subscriptions.editor.as_mut() {
+                                s.renewing = v == "renewing";
+                            }
+                        },
+                        cx,
+                    ),
+                ));
+            }
             rows.push(sheet_row(
                 date_label.to_string(),
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(8.))
+                    .flex_wrap()
+                    .justify_end()
+                    .gap_x(px(8.))
+                    .gap_y(px(2.))
+                    .children(
+                        auto_text.map(|text| div().text_size(ts(11.)).text_color(theme::readable_muted()).child(text)),
+                    )
                     .child(self.date_input(DateField::Date, &state.inputs.date, cx))
-                    .child(sheet_link("subs-date-reset", t("subscriptions.editor.autoReset"), "undo-2").on_click(
-                        cx.listener(|this, _: &ClickEvent, window, cx| {
-                            if let Some(s) = this.subscriptions.editor.as_ref() {
-                                set_input(&s.inputs.date, "", window, cx);
-                            }
-                            cx.notify();
-                        }),
-                    ))
+                    .when((earlier || state.renewing) && date_set, |el| {
+                        el.child(sheet_link("subs-date-reset", t("subscriptions.editor.autoReset"), "undo-2").on_click(
+                            cx.listener(|this, _: &ClickEvent, window, cx| {
+                                if let Some(s) = this.subscriptions.editor.as_ref() {
+                                    set_input(&s.inputs.date, "", window, cx);
+                                }
+                                cx.notify();
+                            }),
+                        ))
+                    })
                     .into_any_element(),
             ));
             form = form.child(sheet_group(rows.into_iter()));
@@ -1687,7 +1710,7 @@ impl TokenMonitor {
     }
 
     /// A date field (`dateControl`): the date in the app's wording on a
-    /// button that opens the calendar, with typed `YYYY-MM-DD` entry beside.
+    /// button that opens the calendar.
     fn date_input(&self, field: DateField, input: &Entity<InputState>, cx: &mut Context<Self>) -> AnyElement {
         let value = input.read(cx).value().trim().to_string();
         let text = if value.is_empty() {
@@ -1703,15 +1726,26 @@ impl TokenMonitor {
             DateField::Date => "subs-date-next",
             DateField::TopUp => "subs-date-topup",
         };
-        div()
-            .flex()
-            .items_center()
-            .gap(px(6.))
-            .child(div().w(px(78.)).child(Input::new(input).appearance(false).bordered(false).text_size(ts(10.))))
-            .child(sheet_link(id, text.into(), "calendar").when(open, |el| el.opacity(0.7)).on_click(
-                cx.listener(move |this, _: &ClickEvent, window, cx| this.toggle_date_popover(field, window, cx)),
-            ))
+        sheet_link(id, text.into(), "calendar")
+            .when(open, |el| el.opacity(0.7))
+            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.toggle_date_popover(field, window, cx)))
             .into_any_element()
+    }
+
+    /// `scheduledCharge`: the open plan's next charge. One due today, or on a
+    /// start still ahead, is a payment already made.
+    fn scheduled_charge(&self, state: &EditorState, today: &str, cx: &App) -> String {
+        let start = input_text(&state.inputs.start, cx);
+        let every = input_text(&state.inputs.every, cx).parse::<i64>().unwrap_or(1).clamp(1, 24);
+        let after = model::shift_days_str(if start.as_str() > today { &start } else { today }, 1);
+        let period = Period {
+            start_date: start,
+            interval: state.interval,
+            interval_count: if state.custom_cycle { every } else { 1 },
+            auto_renew: true,
+            ..model::new_period_draft(None, false, today)
+        };
+        model::period_scheduled_renewal_date(&period, &after)
     }
 
     fn date_field_input(state: &EditorState, field: DateField) -> Entity<InputState> {
@@ -1994,11 +2028,20 @@ fn sheet_row(label: String, control: AnyElement) -> AnyElement {
     div()
         .flex()
         .items_center()
-        .gap(px(10.))
+        .gap(px(8.))
         .px(px(10.))
-        .py(px(6.))
-        .min_h(px(30.))
-        .child(div().w(px(96.)).flex_none().text_size(ts(10.)).text_color(theme::muted()).child(label))
+        .py(px(3.))
+        .min_h(px(36.))
+        // `.subs-sheet-label`
+        .child(
+            div()
+                .min_w(ts(57.2))
+                .flex_none()
+                .whitespace_nowrap()
+                .text_size(ts(11.))
+                .text_color(theme::readable_muted())
+                .child(label),
+        )
         .child(div().flex_1().min_w_0().flex().justify_end().child(control))
         .into_any_element()
 }
@@ -2006,7 +2049,7 @@ fn sheet_row(label: String, control: AnyElement) -> AnyElement {
 fn field_box(input: AnyElement) -> AnyElement {
     div()
         .px(px(8.))
-        .py(px(5.))
+        .py(px(7.))
         .border_1()
         .border_color(theme::line())
         .rounded(px(6.))

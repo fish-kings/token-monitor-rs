@@ -257,6 +257,7 @@ impl TokenMonitor {
         let more = div()
             .id(SharedString::from(format!("limit-slot-menu-{id}-{}", row.id)))
             .test_support()
+            .map(|el| crate::ui::popover_trigger(el, format!("limit-slot-menu-{id}-{}", row.id)))
             .size(px(24.))
             .flex()
             .flex_none()
@@ -429,10 +430,16 @@ impl TokenMonitor {
                     .shadow_lg()
                     .map(crate::native::glass_chrome::popup)
                     .text_size(theme::ts(11.))
-                    .on_mouse_down_out(cx.listener(move |this, _, _, cx| {
-                        this.close_slot_menu(id);
-                        cx.notify();
-                    }))
+                    .map(|el| {
+                        crate::ui::popover_outside(
+                            el,
+                            format!("limit-slot-menu-{id}-{rid}"),
+                            cx.listener(move |this, _, _, cx| {
+                                this.close_slot_menu(id);
+                                cx.notify();
+                            }),
+                        )
+                    })
                     .children(items),
             ),
         )

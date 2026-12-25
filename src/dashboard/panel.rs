@@ -96,6 +96,16 @@ impl TokenMonitor {
         }
     }
 
+    /// `.dash-device-menu-item[data-device=id].focus()`
+    fn focus_device_item(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let focus = self
+            .dashboard
+            .device_item_focus
+            .entry(id.to_string())
+            .or_insert_with(|| cx.focus_handle().tab_stop(true).tab_index(0));
+        window.focus(focus, cx);
+    }
+
     /// `#dashDeviceTrigger`: shown in fleet mode (more than one device).
     pub(super) fn render_dashboard_device_trigger(
         &mut self,
@@ -165,8 +175,14 @@ impl TokenMonitor {
                 .cursor_pointer()
                 .when(open, |el| el.bg(alpha(theme::overlay_rgb(), 0.09)))
                 .hover(|s| s.bg(alpha(theme::overlay_rgb(), 0.09)))
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                .map(|el| crate::ui::popover_trigger(el, "dash-device-menu"))
+                .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
                     this.dashboard.device_menu_open = !this.dashboard.device_menu_open;
+                    // `ev.detail === 0`: the keyboard lands on the checked item.
+                    if this.dashboard.device_menu_open && event.is_keyboard() {
+                        let checked = this.dashboard.device.clone();
+                        this.focus_device_item(&checked, window, cx);
+                    }
                     cx.notify();
                 }))
                 .child(
@@ -220,7 +236,7 @@ impl TokenMonitor {
             self.dashboard.rendered_calendar = Some((kind, day));
         }
         if self.dashboard.device_menu_open {
-            out.push(self.render_device_menu(cx));
+            out.push(self.render_device_menu(window, cx));
         }
         if self.dashboard.settings_open {
             out.push(self.render_dashboard_settings(cx));
@@ -238,10 +254,19 @@ impl TokenMonitor {
     }
 
     /// `#dashDeviceMenu` (`renderDeviceMenu`).
-    fn render_device_menu(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_device_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let machines = self.dashboard_overview_machines();
         let total: u64 = machines.iter().map(|m| m.3).sum();
         let selected = self.dashboard.device.clone();
+        let ids: Vec<String> = std::iter::once("all".to_string()).chain(machines.iter().map(|m| m.0.clone())).collect();
+        let handles = &mut self.dashboard.device_item_focus;
+        handles.retain(|id, _| ids.contains(id));
+        for id in &ids {
+            handles.entry(id.clone()).or_insert_with(|| cx.focus_handle().tab_stop(true).tab_index(0));
+        }
+        let handles = handles.clone();
+        let focused = ids.iter().position(|id| handles[id].is_focused(window));
+        let ring = window.last_input_was_keyboard();
         let item =
             |id: String,
              name: String,
@@ -252,9 +277,16 @@ impl TokenMonitor {
              cx: &mut Context<Self>| {
                 let chosen = selected == id;
                 let pick = id.clone();
+                let focus = &handles[&id];
                 div()
                     .id(SharedString::from(format!("dash-device-{id}")))
                     .test_support()
+                    .role(Role::MenuItemRadio)
+                    .aria_label([name.as_str(), sub.as_deref().unwrap_or_default(), &tokens].join(" "))
+                    .aria_toggled(chosen.into())
+                    .relative()
+                    .track_focus(focus)
+                    .when(ring && focus.is_focused(window), |el| el.child(super::topology::focus_ring(8., 0.)))
                     .flex()
                     .items_center()
                     .gap(px(8.))
@@ -320,9 +352,27 @@ impl TokenMonitor {
                     .flex()
                     .flex_col()
                     .gap(px(2.))
-                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                        this.dashboard.device_menu_open = false;
-                        cx.notify();
+                    .map(|el| {
+                        crate::ui::popover_outside(
+                            el,
+                            "dash-device-menu",
+                            cx.listener(move |this, _, window, cx| {
+                                this.dashboard.device_menu_open = false;
+                                // The focus goes with its item.
+                                if focused.is_some() {
+                                    window.blur(cx);
+                                }
+                                cx.notify();
+                            }),
+                        )
+                    })
+                    .role(Role::Menu)
+                    .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                        if let Some(to) = crate::ui::menu_target_index(&event.keystroke.key, focused, ids.len()) {
+                            this.focus_device_item(&ids[to], window, cx);
+                            cx.stop_propagation();
+                            cx.notify();
+                        }
                     }))
                     .child(all)
                     .child(div().h(px(1.)).mx(px(6.)).my(px(3.)).bg(alpha(theme::line_rgb(), 0.12)))
@@ -478,11 +528,17 @@ impl TokenMonitor {
                     .overflow_y_scroll()
                     .p(px(14.))
                     .text_size(ts(11.5))
-                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                        this.dashboard.settings_open = false;
-                        this.dashboard.quota_order_open = false;
-                        cx.notify();
-                    }))
+                    .map(|el| {
+                        crate::ui::popover_outside(
+                            el,
+                            "dash-settings",
+                            cx.listener(|this, _, _, cx| {
+                                this.dashboard.settings_open = false;
+                                this.dashboard.quota_order_open = false;
+                                cx.notify();
+                            }),
+                        )
+                    })
                     .child(body),
             ),
         )
