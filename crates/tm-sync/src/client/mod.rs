@@ -1,9 +1,9 @@
 //! The desktop Hub client: uploads, the stats stream and scheduling.
 //!
-//! HTTP goes through `tm_limits::http` (blocking reqwest, rustls, upstream's
-//! proxy policy: env proxy first, else the OS proxy). The SSE stream uses
-//! the async client on a private current-thread runtime so the 90 s activity
-//! timeout can bound every read.
+//! HTTP goes through `tm_limits::http` (blocking reqwest, rustls): direct to a
+//! Hub on the user's own network, else by upstream's proxy policy ([`route`]).
+//! The SSE stream uses the async client on a private current-thread runtime so
+//! the 90 s activity timeout can bound every read.
 
 // `tm_limits::ProbeError` is the shared transport error (same allowance as tm-limits).
 #![allow(clippy::result_large_err)]
@@ -13,6 +13,7 @@ pub mod content_credentials;
 pub mod content_runtime;
 pub mod fixed_ranges;
 pub mod project_pages;
+pub mod route;
 pub mod scheduler;
 pub mod stream;
 pub mod subscriptions;
@@ -24,7 +25,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 use tm_limits::error::ProbeError;
-use tm_limits::http::{HttpClient, Request, Response, Transport};
+use tm_limits::http::{Request, Response, Transport};
 
 /// Where to sync: the Hub base URL and its shared secret.
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -71,10 +72,10 @@ impl HubEndpoint {
 /// A shared HTTP transport (the real client or a test fixture).
 pub type SharedTransport = Arc<dyn Transport>;
 
-/// The default transport: `tm_limits` HTTP with the process env's proxy.
+/// The default transport: local Hubs direct, others by the process env's proxy.
 pub fn default_transport() -> SharedTransport {
     let env: tm_limits::Env = std::env::vars().collect();
-    Arc::new(HttpClient::for_env(&env))
+    Arc::new(route::HubTransport::for_env(&env))
 }
 
 /// One request through `transport` with `timeout_ms`.

@@ -164,14 +164,16 @@ impl Drop for StatsStream {
     }
 }
 
-fn async_client() -> Result<reqwest::Client, String> {
-    let env: tm_limits::Env = std::env::vars().collect();
-    let cfg = tm_limits::http::resolve_proxy_config(&env);
+/// The client for `endpoint`'s stream, routed like [`super::route::HubTransport`].
+fn async_client(endpoint: &HubEndpoint, env: &tm_limits::Env) -> Result<reqwest::Client, String> {
+    let cfg = tm_limits::http::resolve_proxy_config(env);
     let mut builder = reqwest::Client::builder()
         .user_agent(tm_limits::http::token_monitor_user_agent())
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(STREAM_OPEN_TIMEOUT);
-    if cfg.is_configured() {
+    if super::route::is_private_network_hub(&endpoint.url) {
+        builder = builder.no_proxy();
+    } else if cfg.is_configured() {
         builder = builder.no_proxy();
         let no_proxy = reqwest::NoProxy::from_string(&cfg.no_proxy);
         if !cfg.http_proxy.is_empty() {
@@ -239,7 +241,7 @@ async fn connect_once(
     let network = |code: Option<&str>, message: Option<&str>| {
         classify_stream_failure(&FailureInput { error_code: code, message, ..Default::default() })
     };
-    let client = match async_client() {
+    let client = match async_client(endpoint, &std::env::vars().collect()) {
         Ok(c) => c,
         Err(message) => return network(None, Some(&message)),
     };
@@ -373,7 +375,6 @@ mod tests {
             );
             socket.write_all(response.as_bytes()).expect("write");
         });
-        // Bypass any developer proxy for loopback.
         let endpoint = HubEndpoint::new(&format!("http://127.0.0.1:{port}"), Some("pw"));
         let (tx, rx) = channel();
         let mut stream = StatsStream::start(endpoint, move |u| {
@@ -395,5 +396,25 @@ mod tests {
         assert_eq!(got[0], StreamUpdate::Connected);
         assert!(matches!(&got[1], StreamUpdate::Stats { stats, .. } if stats == &json!({ "devices": [] })));
         assert_eq!(got[2], StreamUpdate::Offline(StreamFailure { reason: "disconnected", detail: None }));
+    }
+
+    /// Loopback only: the request for the public address ends at the proxy.
+    #[test]
+    fn a_local_hub_streams_past_an_env_proxy() {
+        use super::super::route::tests::{line_server, proxy_env};
+        let (hub, hub_saw) = line_server();
+        let (proxy, proxy_saw) = line_server();
+        let env = proxy_env(&proxy);
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
+        let get = |base: &str| {
+            let endpoint = HubEndpoint::new(base, None);
+            let client = async_client(&endpoint, &env).expect("client");
+            runtime.block_on(client.get(endpoint.endpoint("/s")).send()).expect("answer");
+        };
+        get(&hub);
+        assert_eq!(hub_saw.try_recv().as_deref(), Ok("GET /s HTTP/1.1"));
+        assert!(proxy_saw.try_recv().is_err(), "the proxy saw a request for a local Hub");
+        get("http://192.0.2.1:17321");
+        assert_eq!(proxy_saw.try_recv().as_deref(), Ok("GET http://192.0.2.1:17321/s HTTP/1.1"));
     }
 }
