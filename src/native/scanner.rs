@@ -9,7 +9,6 @@
 //!   running `tm` Agent never collect at the same time; when the Agent
 //!   holds it, the app explains why and exits.
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use gpui_kit::*;
@@ -18,7 +17,7 @@ use tm_collector::collector_lock::{ClaimError, Owner, Role};
 use tm_collector::vendored::{self, DOWNLOAD_TIMEOUT_MS, MAX_BYTES, Manifest, Status};
 use tm_limits::http::{HttpClient, Redirect, Request, Transport};
 
-use crate::app::{DataState, TokenMonitor};
+use crate::app::TokenMonitor;
 use crate::i18n::t;
 
 /// `downloadAsset`: follow redirects, 60 s, 50 MiB cap.
@@ -67,20 +66,15 @@ impl TokenMonitor {
             let result = cx.background_executor().spawn(async move { ensure_pinned() }).await;
             match result {
                 Ok(scanner) => {
+                    let _ = this.update(cx, |this, cx| this.go_live(scanner, cx));
+                }
+                Err(error) => {
+                    eprintln!("[scanner] pinned tokscale unavailable: {error:#}");
                     let _ = this.update(cx, |this, cx| {
-                        if this.tokscale.is_some() {
-                            return;
-                        }
-                        this.tokscale = Some(Arc::new(scanner));
-                        this.summary = Default::default();
-                        this.data = DataState::Loading;
-                        this.trends.history = None;
-                        this.usage_revision += 1;
-                        this.restart_collector(cx);
+                        this.scanner_failed = true;
                         cx.notify();
                     });
                 }
-                Err(error) => eprintln!("[scanner] pinned tokscale unavailable: {error:#}"),
             }
         })
         .detach();

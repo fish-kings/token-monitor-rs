@@ -294,7 +294,14 @@ impl MacWidget {
         self.pending = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_millis(WRITE_DEBOUNCE_MS)).await;
             let now = chrono::Utc::now();
-            let Ok(snapshot) = monitor.read_with(cx, |m, _| snapshot_of(m, now)) else { return };
+            let Ok(snapshot) = monitor.read_with(cx, |m, _| (!m.placeholder_data()).then(|| snapshot_of(m, now)))
+            else {
+                return;
+            };
+            let Some(snapshot) = snapshot else {
+                this.update(cx, |this, _| this.pending = None).ok();
+                return;
+            };
             let written = cx.background_executor().spawn(async move { write_snapshot(&path, &snapshot, now) }).await;
             if let Err(err) = written {
                 eprintln!("[mac-widget] snapshot write failed: {err}");

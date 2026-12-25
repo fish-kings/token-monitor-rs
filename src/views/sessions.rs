@@ -96,6 +96,17 @@ pub struct SessionsState {
     reasonix: Option<ReasonixList>,
 }
 
+impl SessionsState {
+    /// Leave an open demo session and drop what was read for it.
+    pub(crate) fn clear_demo(&mut self) {
+        self.open_session = None;
+        self.detail = None;
+        self.expanded.clear();
+        self.tool_filter = None;
+        self.page = 0;
+    }
+}
+
 /// One `listReasonixSessions` read, keyed by All Time start and local day.
 struct ReasonixList {
     key: String,

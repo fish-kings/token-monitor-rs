@@ -108,6 +108,16 @@ impl StartTime {
 const ROW_SHAPES_FILE: &str = "rs-limit-row-shapes.json";
 
 impl LimitsState {
+    /// Forget the demo snapshot before the runtime starts; display settings
+    /// and the stored row shapes stay.
+    pub(crate) fn clear_demo(&mut self) {
+        self.summary = LimitsSummary::default();
+        self.local_display = None;
+        self.received = false;
+        self.probing = 0;
+        self.refresh = Default::default();
+    }
+
     /// `storedLimitRowShapes`.
     fn shapes(&mut self) -> &std::collections::HashMap<String, Vec<String>> {
         self.shapes.get_or_insert_with(|| {
@@ -690,7 +700,9 @@ impl TokenMonitor {
                 model.map(|m| (id.to_string(), m))
             })
             .collect();
-        self.limits.remember_shapes(rows::shapes_of(&models));
+        if !self.placeholder_data() {
+            self.limits.remember_shapes(rows::shapes_of(&models));
+        }
         let hooks = self.limit_history_hooks(cx);
         let forecast = self.forecast_view();
         let mut motion = std::mem::take(&mut self.limits.motion);
@@ -826,6 +838,20 @@ mod tests {
         LimitStatus, LimitWindow, boundary_text, duration_text, ordered_limit_providers, parse_iso_ms,
         remaining_percent,
     };
+
+    #[test]
+    fn the_demo_snapshot_is_dropped_before_the_runtime_starts() {
+        let mut state = super::LimitsState::default();
+        state.summary = tm_core::limits::demo::demo_limits_summary(1_765_000_000_000);
+        state.local_display = Some(state.summary.clone());
+        state.received = true;
+        state.shapes = Some([("codex".to_string(), vec!["weekly".to_string()])].into());
+        state.clear_demo();
+        assert!(state.summary.providers.is_empty() && state.local_display.is_none());
+        assert!(!state.received, "the view must show the accounts as pending");
+        assert!(state.service.is_none());
+        assert!(state.shapes().contains_key("codex"), "stored row shapes stay");
+    }
 
     #[test]
     fn only_a_reading_of_the_local_app_names_the_antigravity_account() {

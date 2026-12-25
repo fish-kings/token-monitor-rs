@@ -47,6 +47,14 @@ pub(crate) enum DataState {
     Demo,
 }
 
+impl DataState {
+    /// Demo figures standing in until the scanner is downloaded, as opposed
+    /// to the requested demo mode: they must never be published or saved.
+    fn is_placeholder(&self, demo_requested: bool) -> bool {
+        matches!(self, DataState::Demo) && !demo_requested
+    }
+}
+
 pub struct TokenMonitor {
     pub(crate) settings: Settings,
     pub(crate) tokscale: Option<Arc<Tokscale>>,
@@ -123,6 +131,8 @@ pub struct TokenMonitor {
     /// (`summary`, the synced summary, the trends history): the edge dock
     /// and notch re-project on it instead of on every repaint.
     pub(crate) usage_revision: u64,
+    /// The pinned scanner could not be downloaded (first launch without one).
+    pub(crate) scanner_failed: bool,
     /// The footer update card (`src/updater/pill.rs`).
     pub(crate) update_card: crate::updater::pill::CardState,
     /// `window.innerWidth` of the last frame (popover sizing).
@@ -238,6 +248,7 @@ impl TokenMonitor {
             tab_indicator_index: 0,
             screen_ui_suspended: false,
             usage_revision: 0,
+            scanner_failed: false,
             update_card: Default::default(),
             viewport_width: 340.,
             dashboard: crate::dashboard::DashboardState::default(),
@@ -281,6 +292,34 @@ impl TokenMonitor {
             tm_core::compact::Units::from_setting(&self.settings.appearance.compact_token_units),
             crate::i18n::resolved_language(),
         );
+    }
+
+    /// Whether [`DataState::is_placeholder`] holds right now.
+    pub(crate) fn placeholder_data(&self) -> bool {
+        self.data.is_placeholder(demo_mode_requested())
+    }
+
+    /// The scanner arrived after a start without one: drop every placeholder
+    /// figure, then start what [`Self::new`] skipped (collector, limits).
+    pub(crate) fn go_live(&mut self, scanner: Tokscale, cx: &mut Context<Self>) {
+        if self.tokscale.is_some() {
+            return;
+        }
+        self.tokscale = Some(Arc::new(scanner));
+        self.summary = UsageSummary::default();
+        self.data = DataState::Loading;
+        self.collected_at = None;
+        self.trends = TrendsState::default();
+        self.sessions.clear_demo();
+        self.refresh_range_fallback();
+        self.usage_revision += 1;
+        // The live rate must not measure from the demo counters.
+        self.tick_live_rates(cx);
+        self.restart_collector(cx);
+        self.hide_limit_history(cx);
+        self.limits.clear_demo();
+        self.start_limits(cx);
+        cx.notify();
     }
 
     /// Restart the collector with the current settings. The predecessor is
@@ -1801,5 +1840,19 @@ impl Render for TokenMonitor {
                 )),
             )
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DataState;
+
+    #[::core::prelude::v1::test]
+    fn only_unrequested_demo_data_is_a_placeholder() {
+        assert!(DataState::Demo.is_placeholder(false));
+        // `TOKEN_MONITOR_DEMO=1` keeps its demo fleet.
+        assert!(!DataState::Demo.is_placeholder(true));
+        assert!(!DataState::Loading.is_placeholder(false));
+        assert!(!DataState::Live.is_placeholder(false));
     }
 }

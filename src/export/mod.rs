@@ -382,7 +382,7 @@ impl TokenMonitor {
         cx: &mut gpui_kit::Context<Self>,
     ) -> gpui_kit::Task<ExportOutcome> {
         let periods = self.export_periods();
-        let history = self.export_history();
+        let history = self.export_history().filter(|_| !self.placeholder_data());
         cx.background_executor().spawn(async move {
             let Some(history) = history else { return ExportOutcome::HistoryUnavailable };
             let signature = skip_unchanged.then(|| export_signature(&periods, Some(&history)));
