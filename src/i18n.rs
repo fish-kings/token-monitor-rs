@@ -8,7 +8,7 @@
 //! empty, except the platform parameters (`{devtoolsKeys}`) upstream supplies.
 
 use std::collections::HashMap;
-use std::sync::{OnceLock, RwLock};
+use std::sync::OnceLock;
 
 use gpui_kit::SharedString;
 
@@ -272,6 +272,7 @@ pub fn translate(locale: &str, key: &str, args: &[(&str, &str)], platform: Optio
 // ---------------------------------------------------------------------------
 // Active language
 
+#[derive(Clone, Copy)]
 struct Active {
     #[allow(dead_code)]
     /// Normalised setting: `auto` or a locale code.
@@ -280,30 +281,68 @@ struct Active {
     locale: &'static str,
 }
 
-fn active() -> &'static RwLock<Active> {
-    static ACTIVE: OnceLock<RwLock<Active>> = OnceLock::new();
-    ACTIVE.get_or_init(|| RwLock::new(Active { language: "auto", locale: resolve_locale("auto", system_languages()) }))
+impl Active {
+    fn new(language: &'static str) -> Self {
+        Active { language, locale: resolve_locale(language, system_languages()) }
+    }
+}
+
+#[cfg(not(test))]
+mod store {
+    use std::sync::RwLock;
+
+    use super::*;
+
+    fn active() -> &'static RwLock<Active> {
+        static ACTIVE: OnceLock<RwLock<Active>> = OnceLock::new();
+        ACTIVE.get_or_init(|| RwLock::new(Active::new("auto")))
+    }
+
+    pub fn get() -> Active {
+        active().read().map(|a| *a).unwrap_or(Active { language: "auto", locale: "en" })
+    }
+
+    pub fn set(value: Active) {
+        if let Ok(mut a) = active().write() {
+            *a = value;
+        }
+    }
+}
+
+/// Tests run side by side, each on its own thread with its own language: one
+/// that changes it cannot disturb those that compare translated text.
+#[cfg(test)]
+mod store {
+    use super::*;
+
+    thread_local! {
+        static ACTIVE: std::cell::Cell<Active> = std::cell::Cell::new(Active::new("auto"));
+    }
+
+    pub fn get() -> Active {
+        ACTIVE.get()
+    }
+
+    pub fn set(value: Active) {
+        ACTIVE.set(value);
+    }
 }
 
 /// Select the interface language: `auto` or a code such as `zh-CN`
 /// (anything unrecognised means `auto`, like upstream `normalizeLanguage`).
 pub fn set_language(code: &str) {
-    let language = normalize_language(code);
-    let locale = resolve_locale(language, system_languages());
-    if let Ok(mut a) = active().write() {
-        *a = Active { language, locale };
-    }
+    store::set(Active::new(normalize_language(code)));
 }
 
 /// The normalised language setting (`auto` or a locale code).
 #[allow(dead_code)]
 pub fn current_language() -> &'static str {
-    active().read().map(|a| a.language).unwrap_or("auto")
+    store::get().language
 }
 
 /// The locale actually used for lookups (`auto` resolved from the system).
 pub fn resolved_language() -> &'static str {
-    active().read().map(|a| a.locale).unwrap_or("en")
+    store::get().locale
 }
 
 /// Regional locale for calendar rules such as the first weekday
@@ -447,7 +486,6 @@ mod tests {
         assert_eq!(resolve_regional_locale(&[]), "en");
     }
 
-    // The only test touching the global language, so it cannot race others.
     #[::core::prelude::v1::test]
     fn active_language() {
         set_language("zh_CN");
@@ -460,5 +498,8 @@ mod tests {
         assert_eq!(resolved_language(), resolve_locale("auto", system_languages()));
         set_language("en");
         assert_eq!(t("settings.language.title"), "Language");
+        // Another test's thread keeps its own.
+        let other = std::thread::spawn(current_language).join().unwrap();
+        assert_eq!(other, "auto");
     }
 }

@@ -487,114 +487,172 @@ fn ghost_card(title: &'static str, rows: &[&'static str]) -> Div {
 
 // ------------------------------------------------------------- the overview
 
-/// A line's height, and the least and the greatest width of the three beside
-/// the big number: the longer labels need the latter.
-const LINE: f32 = 14.;
-pub(super) const LINES_WIDTH: (f32, f32) = (190., 240.);
-
-/// One line: its name, then a value cut to the room left.
-fn line(id: &'static str, label: SharedString, value: AnyElement, spoken: &str, help: Option<String>) -> Stateful<Div> {
-    let row = div()
-        .id(id)
-        .role(Role::Status)
-        .aria_label(format!("{label}: {spoken}"))
-        .w_full()
-        .h(ts(LINE))
-        .line_height(ts(LINE))
-        .flex()
-        .items_center()
-        .justify_end()
-        .gap(px(8.))
-        .whitespace_nowrap()
-        .child(div().flex_none().child(label))
-        .child(value);
-    with_tooltip(row, help.map(tip).unwrap_or_default(), None, false)
+/// What stands before a value.
+enum Mark {
+    None,
+    Dot(Rgba),
+    Stale,
+    Flag(&'static str),
 }
 
-fn line_value(text: impl Into<SharedString>, color: Rgba) -> Div {
-    div()
-        .min_w_0()
-        .truncate()
-        .font_weight(FontWeight::SEMIBOLD)
-        .font_features(tabular_nums())
-        .text_color(color)
-        .child(text.into())
+/// One of the overview's network facts. They show no labels: the tooltip and
+/// the accessible name say what each is.
+struct Fact {
+    label: SharedString,
+    /// `None` until it is known.
+    text: Option<SharedString>,
+    color: Rgba,
+    mark: Mark,
+    spoken: String,
+    /// More for the tooltip.
+    help: Option<String>,
 }
 
-/// The overview's three lines: IP address, proxy address, proxy state.
-pub(super) fn overview_lines(state: &ip_check::IpCheck) -> Div {
-    let ghost = || ui::ghost_bar(84., 7.).into_any_element();
-    let (value, spoken, help) = match state.address_line() {
-        AddressLine::Waiting => (ghost(), t("ipCheck.checking").to_string(), None),
-        AddressLine::Known(ip) => {
-            // Only an IPv6 address can be cut.
-            let help = ip.is_ipv6().then(|| ip.to_string());
-            (line_value(ip.to_string(), theme::text()).into_any_element(), ip.to_string(), help)
+impl Fact {
+    fn waiting(label: &str) -> Self {
+        Fact {
+            label: t(label),
+            text: None,
+            color: theme::text(),
+            mark: Mark::None,
+            spoken: t("ipCheck.checking").to_string(),
+            help: None,
         }
+    }
+
+    fn new(label: &str, text: impl Into<SharedString>, color: Rgba) -> Self {
+        let text = text.into();
+        Fact { spoken: text.to_string(), text: Some(text), color, ..Fact::waiting(label) }
+    }
+
+    fn aria(&self) -> String {
+        format!("{}: {}", self.label, self.spoken)
+    }
+
+    /// The name and the whole value, then the rest.
+    fn tooltip(&self) -> String {
+        let shown = self.text.as_ref().map_or(self.spoken.as_str(), |text| text.as_ref());
+        let help = self.help.iter().map(|help| format!("\n{help}"));
+        std::iter::once(format!("{}: {shown}", self.label)).chain(help).collect()
+    }
+
+    /// The value, cut to the room left.
+    fn value(&self) -> Div {
+        let mark = match self.mark {
+            Mark::None => None,
+            Mark::Dot(color) => Some(div().size(px(6.)).flex_none().rounded_full().bg(color)),
+            Mark::Stale => Some(div().flex_none().child(icon("actions", "attention", ink(Tone::Alert)))),
+            Mark::Flag(code) => flag(code, 11.),
+        };
+        let el = div().min_w_0().flex().items_center().gap(px(5.)).children(mark);
+        match &self.text {
+            Some(text) => el.child(div().min_w_0().truncate().text_color(self.color).child(text.clone())),
+            None => el.child(ui::ghost_bar(110., 7.)),
+        }
+    }
+}
+
+fn icon(group: &str, name: &str, color: Rgba) -> Svg {
+    svg().path(ui_icon(group, name)).size(px(11.)).flex_none().text_color(color)
+}
+
+/// The address and where it is.
+fn address_facts(state: &ip_check::IpCheck) -> (Fact, Fact) {
+    const IP: &str = "ipCheck.ip";
+    const PLACE: &str = "ipCheck.location";
+    let place = || {
+        let address = state.geo.as_ref().map(|(geo, _)| geo.address.clone()).filter(|address| !address.is_empty());
+        let Some(address) = address else { return Fact::new(PLACE, "-", theme::readable_muted()) };
+        let mark = regions::code_of_address(&address).map_or(Mark::None, Mark::Flag);
+        Fact { mark, ..Fact::new(PLACE, address, theme::readable_muted()) }
+    };
+    match state.address_line() {
+        AddressLine::Waiting => (Fact::waiting(IP), Fact::waiting(PLACE)),
+        AddressLine::Known(ip) => (Fact::new(IP, ip.to_string(), theme::text()), place()),
         AddressLine::Stale(ip, at, error) => {
             let since = t_with("ipCheck.error.stale", &[("time", &clock_label(at))]);
-            let mark =
-                svg().path(ui_icon("actions", "attention")).size(px(10.)).flex_none().text_color(ink(Tone::Alert));
-            let value = div()
-                .min_w_0()
-                .flex()
-                .items_center()
-                .gap(px(4.))
-                .child(mark)
-                .child(line_value(ip.to_string(), theme::readable_muted()));
-            let why = format!("{ip}\n{}\n{}\n{since}", t("ipCheck.error.geo"), error.text().show());
-            (value.into_any_element(), format!("{ip}, {since}"), Some(why))
+            let help = format!("{}\n{}\n{since}", t("ipCheck.error.geo"), error.text().show());
+            let fact = Fact::new(IP, ip.to_string(), theme::readable_muted());
+            (Fact { mark: Mark::Stale, spoken: format!("{ip}, {since}"), help: Some(help), ..fact }, place())
         }
         AddressLine::Failed(error) => {
-            let short = t("ipCheck.failed");
-            let value = line_value(short.clone(), ink(Tone::Bad)).into_any_element();
-            (value, format!("{short}, {}", error.text().show()), Some(error.text().show().to_string()))
+            let (short, why) = (t("ipCheck.failed"), error.text().show().to_string());
+            let spoken = format!("{short}, {why}");
+            // The reason stands where the place would be.
+            let reason = Fact { text: Some(why.clone().into()), ..place() };
+            (Fact { spoken, help: Some(why), ..Fact::new(IP, short, ink(Tone::Bad)) }, reason)
         }
+    }
+}
+
+/// The proxy's address, if there is one, and its state in words that stand
+/// without a label.
+fn proxy_facts(state: &ip_check::IpCheck) -> (Option<Fact>, Fact) {
+    const STATE: &str = "ipCheck.row.proxyState";
+    let Some(proxy) = &state.proxy else { return (None, Fact::waiting(STATE)) };
+    let (chip, address) = ip_check::proxy_rows(proxy);
+    let address = Some(address.show()).filter(|address| address.as_ref() != "-");
+    let words = match chip.text {
+        Text::Key("ipCheck.proxy.on") => "ipCheck.proxyLine.on",
+        Text::Key("ipCheck.proxy.unused") => "ipCheck.proxyLine.unused",
+        Text::Key("ipCheck.proxy.unusable") => "ipCheck.proxyLine.unusable",
+        _ => "ipCheck.proxyLine.off",
     };
-    let ip = line("dash-hero-ip", t("ipCheck.ip"), value, &spoken, help);
-    let (address, status) = match &state.proxy {
-        None => {
-            let wait = t("ipCheck.checking");
-            (
-                line("dash-hero-proxy-address", t("ipCheck.row.proxyAddress"), ghost(), &wait, None),
-                line("dash-hero-proxy-state", t("ipCheck.row.proxyState"), ghost(), &wait, None),
-            )
-        }
-        Some(proxy) => {
-            let (chip, address) = ip_check::proxy_rows(proxy);
-            let (address, status) = (address.show(), chip.text.show());
-            // It can be cut beside a long label.
-            let help = (address.as_ref() != "-").then(|| address.to_string());
-            let dot = div().size(px(6.)).flex_none().rounded_full().bg(ink(chip.tone));
-            let shown = div()
-                .min_w_0()
-                .flex()
-                .items_center()
-                .gap(px(5.))
-                .child(dot)
-                .child(line_value(status.clone(), ink(chip.tone)));
-            let why = chip.tip.map(|text| text.show().to_string());
-            (
-                line(
-                    "dash-hero-proxy-address",
-                    t("ipCheck.row.proxyAddress"),
-                    line_value(address.clone(), theme::text()).into_any_element(),
-                    &address,
-                    help,
-                ),
-                line("dash-hero-proxy-state", t("ipCheck.row.proxyState"), shown.into_any_element(), &status, why),
-            )
-        }
+    let status = Fact {
+        mark: Mark::Dot(ink(chip.tone)),
+        help: chip.tip.map(|text| text.show().to_string()),
+        ..Fact::new(STATE, t(words), ink(chip.tone))
     };
+    (address.map(|at| Fact::new("ipCheck.row.proxyAddress", at, theme::readable_muted())), status)
+}
+
+fn network_line(id: &'static str, aria: String, tooltip: String, height: f32, content: Div) -> Stateful<Div> {
+    let row = content
+        .id(id)
+        .role(Role::Status)
+        .aria_label(aria)
+        .w_full()
+        .h(ts(height))
+        .line_height(ts(height))
+        .flex()
+        .items_center()
+        .whitespace_nowrap()
+        .font_features(tabular_nums());
+    with_tooltip(row, tip(tooltip), None, false)
+}
+
+/// The address, its place, then the proxy; `end` aligns them right.
+pub(super) fn network_lines(state: &ip_check::IpCheck, end: bool) -> Div {
+    let (ip, place) = address_facts(state);
+    let (address, status) = proxy_facts(state);
+    let line = |id, aria, tooltip, height, content: Div| {
+        network_line(id, aria, tooltip, height, content.when(end, |el| el.justify_end()))
+    };
+    let first = ip.value().font_family(theme::display_font()).text_size(ts(14.)).font_weight(FontWeight::SEMIBOLD);
+    let globe = matches!(ip.mark, Mark::None).then(|| icon("sources", "globe", theme::readable_muted()));
+    let mut proxy_aria = status.aria();
+    let mut proxy_tip = status.tooltip();
+    if let Some(address) = &address {
+        proxy_aria = format!("{proxy_aria}; {}", address.aria());
+        proxy_tip = format!("{}\n{proxy_tip}", address.tooltip());
+    }
+    let proxy = div()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .child(status.value().flex_none().font_weight(FontWeight::MEDIUM))
+        .children(address.map(|address| address.value()));
     div()
         .flex()
         .flex_col()
-        .max_w_full()
+        .min_w_0()
+        .gap(px(1.))
         .text_size(ts(11.))
         .text_color(theme::readable_muted())
-        .child(ip)
-        .child(address)
-        .child(status)
+        .child(line("dash-hero-ip", ip.aria(), ip.tooltip(), 18., div().gap(px(5.)).children(globe).child(first)))
+        .child(line("dash-hero-place", place.aria(), place.tooltip(), 15., div().child(place.value())))
+        .child(line("dash-hero-proxy", proxy_aria, proxy_tip, 15., div().child(proxy)))
 }
 
 // -------------------------------------------------------------------- page
@@ -1191,5 +1249,38 @@ mod tests {
         for ms in ip_check::INTERVALS_MS {
             assert_eq!(ip_check::normalize_interval(Some(ms)), ms);
         }
+    }
+
+    #[::core::prelude::v1::test]
+    fn the_overview_names_what_it_shows() {
+        let mut state = ip_check::IpCheck::default();
+        let tips = |state: &ip_check::IpCheck| {
+            let (ip, place) = address_facts(state);
+            let (address, status) = proxy_facts(state);
+            [Some(ip), Some(place), address, Some(status)].map(|fact| fact.map(|fact| fact.tooltip()))
+        };
+        let wait = |label| Some(format!("{}: {}", t(label), t("ipCheck.checking")));
+        let labels = ["ipCheck.ip", "ipCheck.location", "ipCheck.row.proxyState"];
+        assert_eq!(tips(&state), [wait(labels[0]), wait(labels[1]), None, wait(labels[2])]);
+
+        let (transport, proxy) = ip_check::connect(true);
+        state.proxy = Some(proxy);
+        state.geo = Some((ip_check::fetch_geo(transport.as_ref()).unwrap(), 0));
+        let [ip, place, address, status] = tips(&state).map(Option::unwrap);
+        assert_eq!(ip, format!("{}: 203.0.113.56", t(labels[0])));
+        assert_eq!(place, format!("{}: 美国 加利福尼亚州 洛杉矶 — EXAMPLE", t(labels[1])));
+        assert!(matches!(address_facts(&state).1.mark, Mark::Flag("US")));
+        assert_eq!(address, format!("{}: 127.0.0.1:7890", t("ipCheck.row.proxyAddress")));
+        assert!(status.starts_with(&format!("{}: {}\n", t(labels[2]), t("ipCheck.proxyLine.on"))));
+
+        // Later the address could not be checked, and the proxy is off.
+        state.geo_error = Some(CheckError::new("ping0.cc", ip_check::Problem::Http(503)));
+        state.proxy.as_mut().unwrap().address = None;
+        let [ip, _, address, status] = tips(&state);
+        assert!(ip.unwrap().contains("HTTP 503") && address.is_none());
+        assert_eq!(status, Some(format!("{}: {}", t(labels[2]), t("ipCheck.proxyLine.off"))));
+        state.geo = None;
+        let [ip, place, ..] = tips(&state).map(Option::unwrap_or_default);
+        assert!(ip.starts_with(&format!("{}: {}\n", t(labels[0]), t("ipCheck.failed"))) && place.contains("HTTP 503"));
     }
 }

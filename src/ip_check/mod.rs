@@ -81,7 +81,7 @@ pub enum Problem {
 }
 
 impl CheckError {
-    fn new(host: &'static str, problem: Problem) -> Self {
+    pub fn new(host: &'static str, problem: Problem) -> Self {
         Self { host, problem }
     }
 

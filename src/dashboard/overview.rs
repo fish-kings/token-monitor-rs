@@ -5,7 +5,7 @@
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
-use super::ip_check::LINES_WIDTH;
+use super::ip_check::network_lines;
 use super::model::{self, Metric};
 use super::ui::{self, SegItem, SegSize};
 use super::work::{Accounting, Overview};
@@ -61,6 +61,8 @@ pub(super) fn token_kind_color(key: &str) -> Rgba {
 
 /// A digit of the hero figure, as a share of its size.
 const NUMBER_ADVANCE: f32 = 0.6;
+/// The same on average, with the commas.
+const NUMBER_WIDTH: f32 = 0.56;
 
 impl TokenMonitor {
     /// `#activityPane`
@@ -263,13 +265,15 @@ impl TokenMonitor {
                         .child(t_with("dashboard.fleet.activeAgents", &[("count", &active.to_string())])),
                 )
             });
-        // Rewrite only: the network lines, above the stats. They go below
-        // the number where it leaves them too little room.
-        let network = super::ip_check::overview_lines(&self.dashboard.ip_check);
+        // Rewrite only: the network block beside the number, or below it where
+        // the number leaves too little room.
+        let state = &self.dashboard.ip_check;
         let left =
             div().flex_1().min_w_0().flex().flex_col().justify_between().gap(px(9.)).child(eyebrow).child(reading);
-        let room = self.hero_width() - figure * ems - 16.;
-        let head = if room >= LINES_WIDTH.0 {
+        // The number, "≈ 3.1B" and the gaps after them.
+        let taken = figure * NUMBER_WIDTH * tokens.chars().count() as f32 + 8. + 50. + 16.;
+        let room = self.hero_width() - taken;
+        let head = if room >= 170. {
             div().flex().gap(px(16.)).child(left).child(
                 div()
                     .flex()
@@ -277,20 +281,19 @@ impl TokenMonitor {
                     .flex_col()
                     .justify_between()
                     .gap(px(5.))
-                    .child(network.w_full())
+                    .child(network_lines(state, true).w_full())
                     .child(activity.w_full())
-                    .w(px(room.min(LINES_WIDTH.1))),
+                    .w(px(room.min(300.))),
             )
         } else {
             let below = div()
                 .flex()
                 .flex_wrap()
                 .items_end()
-                .justify_between()
-                .gap_x(px(16.))
-                .gap_y(px(8.))
-                .child(network.flex_grow(1.).flex_basis(px(LINES_WIDTH.0)))
-                .child(activity.flex_grow(1.).max_w_full());
+                .gap_x(px(24.))
+                .gap_y(px(10.))
+                .child(network_lines(state, false).flex_grow(1.).flex_basis(px(210.)))
+                .child(activity.flex_none().max_w_full().justify_start());
             div().flex().flex_col().gap(px(9.)).child(left).child(below)
         };
 
