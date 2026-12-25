@@ -5,6 +5,7 @@
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
+use super::ip_check::LINES_WIDTH;
 use super::model::{self, Metric};
 use super::ui::{self, SegItem, SegSize};
 use super::work::{Accounting, Overview};
@@ -58,6 +59,9 @@ pub(super) fn token_kind_color(key: &str) -> Rgba {
     }
 }
 
+/// A digit of the hero figure, as a share of its size.
+const NUMBER_ADVANCE: f32 = 0.6;
+
 impl TokenMonitor {
     /// `#activityPane`
     pub(super) fn render_dashboard_overview(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -91,6 +95,18 @@ impl TokenMonitor {
                     .child(div().flex_1().min_w_0().flex().flex_col().child(attribution))
             })
             .into_any_element()
+    }
+
+    /// The inner width of the TOTAL TOKENS card.
+    fn hero_width(&self) -> f32 {
+        let page = self.viewport_width - 28.;
+        let card = if self.dashboard_narrow() || !self.settings.dashboard.show_velocity {
+            page
+        } else {
+            // `primary_band`: the right column is a share, but at least 292px.
+            page - 14. - (page * 0.95 / 2.8).max(292.)
+        };
+        card - 38.
     }
 
     /// `#dashHero`
@@ -137,13 +153,145 @@ impl TokenMonitor {
                 .collect()
         };
         let ribbon_total: f32 = ribbon.iter().map(|r| r.1).sum::<f32>().max(1.);
-        // Hero figure: `clamp(30px, 3.6vw, 46px)`.
-        let figure = (self.viewport_width * 0.036).clamp(30., 46.);
+        // Hero figure: `clamp(30px, 3.6vw, 46px)`, smaller only where the
+        // card is too narrow for the whole number.
+        let ems = NUMBER_ADVANCE * tokens.chars().count() as f32;
+        let figure = (self.viewport_width * 0.036).clamp(30., 46.).min(self.hero_width().max(60.) / ems);
         let anatomy_tip = Tip {
             head: None,
             rows: o.anatomy.segments.iter().map(|s| (None, t(s.label_key).to_string(), exact(s.tokens))).collect(),
             subs: Vec::new(),
             flow: None,
+        };
+
+        // `.dash-hero-reading`
+        let reading = div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(px(5.))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_baseline()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .id("dash-hero-tokens")
+                            .test_support()
+                            .font_family(theme::display_font())
+                            .text_size(px(figure))
+                            .line_height(px(figure * 1.05))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::number())
+                            .font_features(tabular_nums())
+                            // `updateHeroTokens`: the total rolls to its new value.
+                            .child(crate::shell::rolled_number(
+                                "dash-hero-tokens",
+                                &tokens,
+                                (!unavailable).then_some(o.tokens as f64),
+                                1000.,
+                                px(figure),
+                                &|v| exact(v.max(0.).round() as u64),
+                            )),
+                    )
+                    .children(approx.map(|a| {
+                        div()
+                            .text_size(ts(12.))
+                            .text_color(theme::readable_muted())
+                            .font_features(tabular_nums())
+                            .child(a)
+                    })),
+            )
+            .child(
+                // `.dash-hero-sub-row`
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_baseline()
+                    .gap(px(8.))
+                    .text_size(ts(12.))
+                    .text_color(theme::readable_muted())
+                    .font_features(tabular_nums())
+                    // `animateMetricText(els.heroCost, …)`
+                    .child(crate::shell::rolled_number("dash-hero-cost", &cost_text, None, 1000., ts(12.), &|_| {
+                        String::new()
+                    }))
+                    // `.dash-hero-coverage`
+                    .when(o.accounting == Accounting::Partial, |el| {
+                        el.child(div().text_size(ts(11.)).child(t("dashboard.accounting.partial")))
+                    }),
+            );
+        // `.dash-hero-activity`
+        let activity = div()
+            .flex()
+            .items_end()
+            .justify_end()
+            .flex_wrap()
+            .gap_x(px(16.))
+            .gap_y(px(6.))
+            .text_size(ts(11.))
+            .text_color(theme::readable_muted())
+            .child(hero_metric(messages, "views", "message", t("dashboard.stat.messages")))
+            .child(hero_metric(active_time, "actions", "clock", t("trends.activeTime")));
+        // `.dash-hero-eyebrow`
+        let eyebrow = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.))
+            .min_h(px(18.))
+            .child(
+                div()
+                    .text_size(ts(11.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::readable_muted())
+                    .child("TOTAL TOKENS"),
+            )
+            .when(active > 0, |el| {
+                el.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .text_size(ts(10.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .opacity(0.88)
+                        .child(div().size(px(6.)).rounded_full().bg(theme::success()))
+                        .child(t_with("dashboard.fleet.activeAgents", &[("count", &active.to_string())])),
+                )
+            });
+        // Rewrite only: the network lines, above the stats. They go below
+        // the number where it leaves them too little room.
+        let network = super::ip_check::overview_lines(&self.dashboard.ip_check);
+        let left =
+            div().flex_1().min_w_0().flex().flex_col().justify_between().gap(px(9.)).child(eyebrow).child(reading);
+        let room = self.hero_width() - figure * ems - 16.;
+        let head = if room >= LINES_WIDTH.0 {
+            div().flex().gap(px(16.)).child(left).child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .flex_col()
+                    .justify_between()
+                    .gap(px(5.))
+                    .child(network.w_full())
+                    .child(activity.w_full())
+                    .w(px(room.min(LINES_WIDTH.1))),
+            )
+        } else {
+            let below = div()
+                .flex()
+                .flex_wrap()
+                .items_end()
+                .justify_between()
+                .gap_x(px(16.))
+                .gap_y(px(8.))
+                .child(network.flex_grow(1.).flex_basis(px(LINES_WIDTH.0)))
+                .child(activity.flex_grow(1.).max_w_full());
+            div().flex().flex_col().gap(px(9.)).child(left).child(below)
         };
 
         ui::glass_card()
@@ -153,122 +301,7 @@ impl TokenMonitor {
             .justify_between()
             .gap(px(9.))
             .h_full()
-            .child(
-                // `.dash-hero-eyebrow`
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.))
-                    .min_h(px(18.))
-                    .child(
-                        div()
-                            .text_size(ts(11.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme::readable_muted())
-                            .child("TOTAL TOKENS"),
-                    )
-                    .when(active > 0, |el| {
-                        el.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(5.))
-                                .text_size(ts(10.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .opacity(0.88)
-                                .child(div().size(px(6.)).rounded_full().bg(theme::success()))
-                                .child(t_with("dashboard.fleet.activeAgents", &[("count", &active.to_string())])),
-                        )
-                    }),
-            )
-            .child(
-                // `.dash-hero-reading`
-                div()
-                    .flex()
-                    .items_end()
-                    .gap(px(16.))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(px(5.))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_wrap()
-                                    .items_baseline()
-                                    .gap(px(8.))
-                                    .child(
-                                        div()
-                                            .id("dash-hero-tokens")
-                                            .test_support()
-                                            .font_family(theme::display_font())
-                                            .text_size(px(figure))
-                                            .line_height(px(figure * 1.05))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(theme::number())
-                                            .font_features(tabular_nums())
-                                            // `updateHeroTokens`: the total rolls to its new value.
-                                            .child(crate::shell::rolled_number(
-                                                "dash-hero-tokens",
-                                                &tokens,
-                                                (!unavailable).then_some(o.tokens as f64),
-                                                1000.,
-                                                px(figure),
-                                                &|v| exact(v.max(0.).round() as u64),
-                                            )),
-                                    )
-                                    .children(approx.map(|a| {
-                                        div()
-                                            .text_size(ts(12.))
-                                            .text_color(theme::readable_muted())
-                                            .font_features(tabular_nums())
-                                            .child(a)
-                                    })),
-                            )
-                            .child(
-                                // `.dash-hero-sub-row`
-                                div()
-                                    .flex()
-                                    .flex_wrap()
-                                    .items_baseline()
-                                    .gap(px(8.))
-                                    .text_size(ts(12.))
-                                    .text_color(theme::readable_muted())
-                                    .font_features(tabular_nums())
-                                    // `animateMetricText(els.heroCost, …)`
-                                    .child(crate::shell::rolled_number(
-                                        "dash-hero-cost",
-                                        &cost_text,
-                                        None,
-                                        1000.,
-                                        ts(12.),
-                                        &|_| String::new(),
-                                    ))
-                                    // `.dash-hero-coverage`
-                                    .when(o.accounting == Accounting::Partial, |el| {
-                                        el.child(div().text_size(ts(11.)).child(t("dashboard.accounting.partial")))
-                                    }),
-                            ),
-                    )
-                    .child(
-                        // `.dash-hero-activity`
-                        div()
-                            .flex()
-                            .items_end()
-                            .justify_end()
-                            .flex_wrap()
-                            .gap_x(px(16.))
-                            .gap_y(px(6.))
-                            .text_size(ts(11.))
-                            .text_color(theme::readable_muted())
-                            .child(hero_metric(messages, "views", "message", t("dashboard.stat.messages")))
-                            .child(hero_metric(active_time, "actions", "clock", t("trends.activeTime"))),
-                    ),
-            )
+            .child(head)
             .child(
                 // `.dash-hero-tracks`
                 div()

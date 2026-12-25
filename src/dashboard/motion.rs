@@ -162,6 +162,8 @@ thread_local! {
 }
 
 thread_local! {
+    /// When the last frame began.
+    static LAST_FRAME: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
     /// A tween moved this render: the view asks for another render.
     static PENDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -305,14 +307,14 @@ pub fn reset_all() {
     APPLIED.with(|a| a.borrow_mut().clear());
 }
 
-/// Drops tweens not drawn for a while (rows that left). A page's reveal
-/// stays until the tab changes ([`reset`]): a page that redraws after a quiet
-/// spell must not fade in again.
+/// Starts a frame: drops tweens not drawn for a while (rows that left). What
+/// the last frame drew stays, however long ago that was: a page that redraws
+/// after a quiet spell must not play its entry motion again.
 pub fn prune() {
-    TWEENS.with(|t| {
-        t.borrow_mut().retain(|key, tw| key.starts_with("reveal:") || tw.touched.elapsed().as_secs_f32() < 2.)
-    });
-    TRANSITIONS.with(|t| t.borrow_mut().retain(|_, tr| tr.touched.elapsed().as_secs_f32() < 2.));
+    let last = LAST_FRAME.with(|l| l.replace(Some(Instant::now())));
+    let keep = |touched: Instant| last.is_some_and(|last| touched >= last) || touched.elapsed().as_secs_f32() < 2.;
+    TWEENS.with(|t| t.borrow_mut().retain(|_, tw| keep(tw.touched)));
+    TRANSITIONS.with(|t| t.borrow_mut().retain(|_, tr| keep(tr.touched)));
 }
 
 /// One row's motion this frame: a vertical offset and an opacity.
@@ -433,19 +435,27 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
-    fn a_quiet_page_does_not_fade_in_again() {
+    fn a_quiet_page_does_not_enter_again() {
         reset_all();
+        let ago = |s| Instant::now() - std::time::Duration::from_secs(s);
+        let drawn = |key: &str, at: Instant| {
+            TWEENS.with(|t| {
+                let mut all = t.borrow_mut();
+                let tween = all.get_mut(key).unwrap();
+                (tween.start, tween.touched) = (at, at);
+            })
+        };
         reveal("page");
         bar("row", 0.5);
-        let long_ago = Instant::now() - std::time::Duration::from_secs(9);
-        TWEENS.with(|t| {
-            for tween in t.borrow_mut().values_mut() {
-                (tween.start, tween.touched) = (long_ago, long_ago);
-            }
-        });
+        bar("gone", 0.5);
+        // The last frame, 9 seconds ago, drew all but one row.
+        LAST_FRAME.with(|l| l.set(Some(ago(9))));
+        drawn("reveal:page", ago(8));
+        drawn("bar:row", ago(8));
+        drawn("bar:gone", ago(12));
         prune();
-        assert_eq!(reveal("page"), 1.);
-        assert!(!TWEENS.with(|t| t.borrow().contains_key("bar:row")));
+        assert_eq!((reveal("page"), bar("row", 0.5)), (1., 0.5));
+        assert!(!TWEENS.with(|t| t.borrow().contains_key("bar:gone")));
         reset("reveal:");
         assert!(reveal("page") < 1.);
     }

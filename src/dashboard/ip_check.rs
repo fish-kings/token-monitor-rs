@@ -12,7 +12,7 @@ use crate::app::{TokenMonitor, demo_mode_requested};
 use crate::assets::ui_icon;
 use crate::i18n::{resolved_language, t, t_with};
 use crate::ip_check::model::{self, Chip, Human, Scene, Scenes, Text, Tone, Traffic};
-use crate::ip_check::{self, CheckError, Details, regions};
+use crate::ip_check::{self, AddressLine, CheckError, Details, Page, Step, Trigger, regions};
 use crate::settings_panel::controls::SelectOption;
 use crate::theme::{self, alpha, ts};
 use crate::ui::tabular_nums;
@@ -21,8 +21,6 @@ use crate::views::limits::render::{info_node, with_tooltip};
 
 /// How often a hidden page looks whether it shows again.
 const HIDDEN_POLL: Duration = Duration::from_secs(1);
-/// The longest sleep: timers stand still while the Mac sleeps.
-const LONGEST_SLEEP: Duration = Duration::from_secs(5);
 
 fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
@@ -487,13 +485,171 @@ fn ghost_card(title: &'static str, rows: &[&'static str]) -> Div {
     card(title, rows.iter().map(|label| ghost_row(label)).collect())
 }
 
+// ------------------------------------------------------------- the overview
+
+/// A line's height, and the least and the greatest width of the three beside
+/// the big number: the longer labels need the latter.
+const LINE: f32 = 14.;
+pub(super) const LINES_WIDTH: (f32, f32) = (190., 240.);
+
+/// One line: its name, then a value cut to the room left.
+fn line(id: &'static str, label: SharedString, value: AnyElement, spoken: &str, help: Option<String>) -> Stateful<Div> {
+    let row = div()
+        .id(id)
+        .role(Role::Status)
+        .aria_label(format!("{label}: {spoken}"))
+        .w_full()
+        .h(ts(LINE))
+        .line_height(ts(LINE))
+        .flex()
+        .items_center()
+        .justify_end()
+        .gap(px(8.))
+        .whitespace_nowrap()
+        .child(div().flex_none().child(label))
+        .child(value);
+    with_tooltip(row, help.map(tip).unwrap_or_default(), None, false)
+}
+
+fn line_value(text: impl Into<SharedString>, color: Rgba) -> Div {
+    div()
+        .min_w_0()
+        .truncate()
+        .font_weight(FontWeight::SEMIBOLD)
+        .font_features(tabular_nums())
+        .text_color(color)
+        .child(text.into())
+}
+
+/// The overview's three lines: IP address, proxy address, proxy state.
+pub(super) fn overview_lines(state: &ip_check::IpCheck) -> Div {
+    let ghost = || ui::ghost_bar(84., 7.).into_any_element();
+    let (value, spoken, help) = match state.address_line() {
+        AddressLine::Waiting => (ghost(), t("ipCheck.checking").to_string(), None),
+        AddressLine::Known(ip) => {
+            // Only an IPv6 address can be cut.
+            let help = ip.is_ipv6().then(|| ip.to_string());
+            (line_value(ip.to_string(), theme::text()).into_any_element(), ip.to_string(), help)
+        }
+        AddressLine::Stale(ip, at, error) => {
+            let since = t_with("ipCheck.error.stale", &[("time", &clock_label(at))]);
+            let mark =
+                svg().path(ui_icon("actions", "attention")).size(px(10.)).flex_none().text_color(ink(Tone::Alert));
+            let value = div()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .child(mark)
+                .child(line_value(ip.to_string(), theme::readable_muted()));
+            let why = format!("{ip}\n{}\n{}\n{since}", t("ipCheck.error.geo"), error.text().show());
+            (value.into_any_element(), format!("{ip}, {since}"), Some(why))
+        }
+        AddressLine::Failed(error) => {
+            let short = t("ipCheck.failed");
+            let value = line_value(short.clone(), ink(Tone::Bad)).into_any_element();
+            (value, format!("{short}, {}", error.text().show()), Some(error.text().show().to_string()))
+        }
+    };
+    let ip = line("dash-hero-ip", t("ipCheck.ip"), value, &spoken, help);
+    let (address, status) = match &state.proxy {
+        None => {
+            let wait = t("ipCheck.checking");
+            (
+                line("dash-hero-proxy-address", t("ipCheck.row.proxyAddress"), ghost(), &wait, None),
+                line("dash-hero-proxy-state", t("ipCheck.row.proxyState"), ghost(), &wait, None),
+            )
+        }
+        Some(proxy) => {
+            let (chip, address) = ip_check::proxy_rows(proxy);
+            let (address, status) = (address.show(), chip.text.show());
+            // It can be cut beside a long label.
+            let help = (address.as_ref() != "-").then(|| address.to_string());
+            let dot = div().size(px(6.)).flex_none().rounded_full().bg(ink(chip.tone));
+            let shown = div()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap(px(5.))
+                .child(dot)
+                .child(line_value(status.clone(), ink(chip.tone)));
+            let why = chip.tip.map(|text| text.show().to_string());
+            (
+                line(
+                    "dash-hero-proxy-address",
+                    t("ipCheck.row.proxyAddress"),
+                    line_value(address.clone(), theme::text()).into_any_element(),
+                    &address,
+                    help,
+                ),
+                line("dash-hero-proxy-state", t("ipCheck.row.proxyState"), shown.into_any_element(), &status, why),
+            )
+        }
+    };
+    div()
+        .flex()
+        .flex_col()
+        .max_w_full()
+        .text_size(ts(11.))
+        .text_color(theme::readable_muted())
+        .child(ip)
+        .child(address)
+        .child(status)
+}
+
 // -------------------------------------------------------------------- page
 
+type Transport = std::sync::Arc<dyn tm_limits::http::Transport>;
+
+fn ip_page(tab: Tab) -> Option<Page> {
+    match tab {
+        Tab::Activity => Some(Page::Overview),
+        Tab::IpCheck => Some(Page::Tab),
+        Tab::Trends | Tab::Subscriptions => None,
+    }
+}
+
+fn connect() -> (Transport, tm_limits::http::ProxyInUse) {
+    let (transport, proxy) = ip_check::connect(demo_mode_requested());
+    (transport.into(), proxy)
+}
+
+/// The rest of run `id`: the lookup of `ip`, if wanted, and the human share,
+/// if it is due.
+async fn load_ip_details(
+    this: WeakEntity<TokenMonitor>,
+    transport: Transport,
+    id: u64,
+    ip: Option<std::net::IpAddr>,
+    cx: &mut AsyncApp,
+) {
+    if let Some(ip) = ip {
+        let transport = transport.clone();
+        let answer = cx.background_spawn(async move { ip_check::fetch_lookup(transport.as_ref(), ip) }).await;
+        let _ = this.update(cx, |this, cx| {
+            this.dashboard.ip_check.lookup_done(id, answer, now_ms());
+            cx.notify();
+        });
+    }
+    let radar = this.update(cx, |this, cx| {
+        cx.notify();
+        this.dashboard.ip_check.radar_wanted(id)
+    });
+    if let Ok(Some(asn)) = radar {
+        let answer = cx.background_spawn(async move { ip_check::fetch_radar(transport.as_ref(), asn) }).await;
+        let _ = this.update(cx, |this, cx| {
+            this.dashboard.ip_check.radar_done(id, answer);
+            cx.notify();
+        });
+    }
+}
+
 impl TokenMonitor {
+    /// Whether the page the check is for really shows.
     fn ip_check_visible(&self, window: &Window) -> bool {
         use crate::native::window_behavior::{is_minimized, is_shown};
         self.dashboard.open
-            && self.dashboard.tab == Tab::IpCheck
+            && self.dashboard.ip_check.page() == ip_page(self.dashboard.tab)
             && !self.settings_open
             && !self.screen_ui_suspended
             && !crate::floating_bubble::is_collapsed()
@@ -501,11 +657,17 @@ impl TokenMonitor {
             && !is_minimized(window)
     }
 
-    /// Runs the timer while the tab shows. It ends itself with the tab, or
-    /// when no further check is due (the interval is off).
-    fn poll_ip(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let interval = self.settings.dashboard.ip_check_interval_ms;
-        if self.dashboard.ip_check.poller.is_some() || self.dashboard.ip_check.due_in(interval, now_ms()).is_none() {
+    /// Runs the timer of the page drawn. It ends itself when no further check
+    /// is due (the tab's interval is off).
+    pub(super) fn poll_ip(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let state = &mut self.dashboard.ip_check;
+        if state.show(ip_page(self.dashboard.tab)) {
+            state.poller = None;
+        } else if state.poller.is_some() || state.checking() {
+            return;
+        }
+        // Without this, every frame of an idle page would start a timer.
+        if state.page().is_none() || !state.needs_timer(self.settings.dashboard.ip_check_interval_ms) {
             return;
         }
         let task = cx.spawn_in(window, async move |this, cx| {
@@ -519,62 +681,55 @@ impl TokenMonitor {
     /// Checks when due and shown. Returns how long to sleep, or `None` at
     /// the timer's end.
     fn ip_check_tick(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<Duration> {
-        let interval = self.settings.dashboard.ip_check_interval_ms;
-        let here = self.dashboard.open && self.dashboard.tab == Tab::IpCheck;
-        let due = self.dashboard.ip_check.due_in(interval, now_ms()).filter(|_| here);
-        let Some(due) = due else {
-            // This is that task: let it return instead of dropping it.
-            if let Some(task) = self.dashboard.ip_check.poller.take() {
-                task.detach();
-            }
-            return None;
-        };
-        if !self.ip_check_visible(window) {
+        if self.dashboard.ip_check.page().is_some() && !self.ip_check_visible(window) {
             return Some(HIDDEN_POLL);
         }
-        if due.is_zero() {
-            // A check still running keeps the next one waiting.
-            self.check_ip(false, cx);
-            return Some(Duration::from_millis(500));
+        match self.dashboard.ip_check.step(self.settings.dashboard.ip_check_interval_ms, now_ms()) {
+            Step::Check => self.check_ip(Trigger::Timer, cx),
+            Step::FetchDetails => self.fetch_ip_details(cx),
+            Step::Sleep(wait) => return Some(wait),
+            Step::End => {
+                // This is that task: let it return instead of dropping it.
+                if let Some(task) = self.dashboard.ip_check.poller.take() {
+                    task.detach();
+                }
+                return None;
+            }
         }
-        Some(due.clamp(Duration::from_millis(20), LONGEST_SLEEP))
+        Some(Duration::from_millis(500))
     }
 
-    /// One check: the address, then its details when they are due, each shown
-    /// as it comes.
-    pub(crate) fn check_ip(&mut self, manual: bool, cx: &mut Context<Self>) {
-        let Some(id) = self.dashboard.ip_check.begin(manual, now_ms()) else { return };
+    /// One check: the proxy, the address, then on the tab its details when
+    /// they are due, each shown as it comes.
+    pub(crate) fn check_ip(&mut self, trigger: Trigger, cx: &mut Context<Self>) {
+        let Some(id) = self.dashboard.ip_check.begin(trigger, now_ms()) else { return };
         cx.notify();
         let task = cx.spawn(async move |this, cx| {
-            let first = cx.background_spawn(async move {
-                let (transport, proxy) = ip_check::connect(demo_mode_requested());
-                let geo = ip_check::fetch_geo(transport.as_ref());
-                (std::sync::Arc::<dyn tm_limits::http::Transport>::from(transport), proxy, geo)
+            let (transport, proxy) = cx.background_spawn(async { connect() }).await;
+            let _ = this.update(cx, |this, cx| {
+                this.dashboard.ip_check.proxy_read(id, proxy);
+                cx.notify();
             });
-            let (transport, proxy, geo) = first.await;
+            let asked = transport.clone();
+            let geo = cx.background_spawn(async move { ip_check::fetch_geo(asked.as_ref()) }).await;
             let lookup = this.update(cx, |this, cx| {
                 cx.notify();
-                this.dashboard.ip_check.geo_done(id, proxy, geo, now_ms())
+                this.dashboard.ip_check.geo_done(id, geo, now_ms())
             });
-            if let Ok(Some(ip)) = lookup {
-                let transport = transport.clone();
-                let answer = cx.background_spawn(async move { ip_check::fetch_lookup(transport.as_ref(), ip) }).await;
-                let _ = this.update(cx, |this, cx| {
-                    this.dashboard.ip_check.lookup_done(id, answer, now_ms());
-                    cx.notify();
-                });
+            if let Ok(lookup) = lookup {
+                load_ip_details(this, transport, id, lookup, cx).await;
             }
-            let radar = this.update(cx, |this, cx| {
-                cx.notify();
-                this.dashboard.ip_check.radar_wanted(id)
-            });
-            if let Ok(Some(asn)) = radar {
-                let answer = cx.background_spawn(async move { ip_check::fetch_radar(transport.as_ref(), asn) }).await;
-                let _ = this.update(cx, |this, cx| {
-                    this.dashboard.ip_check.radar_done(id, answer);
-                    cx.notify();
-                });
-            }
+        });
+        self.dashboard.ip_check.task = Some(task);
+    }
+
+    /// The details alone: the overview has just checked the address.
+    fn fetch_ip_details(&mut self, cx: &mut Context<Self>) {
+        let Some((id, lookup)) = self.dashboard.ip_check.begin_details(now_ms()) else { return };
+        cx.notify();
+        let task = cx.spawn(async move |this, cx| {
+            let (transport, _) = cx.background_spawn(async { connect() }).await;
+            load_ip_details(this, transport, id, lookup, cx).await;
         });
         self.dashboard.ip_check.task = Some(task);
     }
@@ -747,7 +902,7 @@ impl TokenMonitor {
                     .text_color(theme::text())
                     .cursor_pointer()
                     .hover(|s| s.bg(alpha(theme::overlay_rgb(), 0.12)))
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.check_ip(true, cx)))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.check_ip(Trigger::Manual(Page::Tab), cx)))
                     .child(t("ipCheck.retry")),
             )
     }
@@ -983,8 +1138,7 @@ impl TokenMonitor {
         ]
     }
 
-    pub(crate) fn render_dashboard_ip_check(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        self.poll_ip(window, cx);
+    pub(crate) fn render_dashboard_ip_check(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let width = (self.viewport_width - 28.).max(100.);
         let state = &self.dashboard.ip_check;
         let geo_error = state.geo_error.as_ref().map(|e| self.render_ip_error("ipCheck.error.geo", e, cx));

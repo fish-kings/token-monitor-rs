@@ -39,6 +39,7 @@ use tm_core::usage::Period;
 use crate::app::TokenMonitor;
 use crate::assets::ui_icon;
 use crate::i18n::t;
+use crate::ip_check::{Page, Trigger};
 use crate::theme;
 
 pub use model::{Axis, Metric};
@@ -417,6 +418,7 @@ impl TokenMonitor {
             return;
         }
         self.dashboard.open = false;
+        self.dashboard.ip_check.show(None);
         self.dashboard.drawer = None;
         self.dashboard.settings_open = false;
         self.dashboard.device_menu_open = false;
@@ -517,6 +519,7 @@ impl TokenMonitor {
         self.dashboard.follow_stage_scroll();
         // Every panel of this frame reads one overview.
         self.begin_overview_frame();
+        self.poll_ip(window, cx);
         let header = self.render_dashboard_header(window, cx);
         let pane = match self.dashboard.tab {
             Tab::Activity => self.render_dashboard_overview(window, cx),
@@ -524,7 +527,7 @@ impl TokenMonitor {
             Tab::Subscriptions => {
                 self.render_dashboard_subscriptions(window, cx).unwrap_or_else(|| div().flex_1().into_any_element())
             }
-            Tab::IpCheck => self.render_dashboard_ip_check(window, cx),
+            Tab::IpCheck => self.render_dashboard_ip_check(cx),
         };
         let body = div()
             .id("dash-view")
@@ -634,8 +637,11 @@ impl TokenMonitor {
                     )
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         if this.dashboard.tab == Tab::IpCheck {
-                            this.check_ip(true, cx);
+                            this.check_ip(Trigger::Manual(Page::Tab), cx);
                             return;
+                        }
+                        if this.dashboard.tab == Tab::Activity {
+                            this.check_ip(Trigger::Manual(Page::Overview), cx);
                         }
                         this.refresh_now(cx);
                         this.refresh_limits();
