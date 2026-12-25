@@ -100,6 +100,8 @@ struct EndNode {
     cost: f64,
     unpriced: u64,
     sub: String,
+    /// The reasoning effort `sub` ends with.
+    effort: String,
     context: Option<tm_core::session_live::ContextReading>,
     project: String,
     /// `deviceId`: the only device its members ran on, as an index into
@@ -345,6 +347,7 @@ fn build_graph(o: &Overview, local_id: &str, rates: &BTreeMap<String, (f64, bool
                         .collect::<Vec<_>>()
                         .join(" · ")
                 },
+                effort: s.shown_effort().unwrap_or_default().to_string(),
                 context: s.context,
                 project: s.project_label.clone(),
                 owner: owners.first().copied().flatten().filter(|_| owners.len() == 1 && !ambiguous),
@@ -448,6 +451,7 @@ fn tools_graph(o: &Overview, devices: Vec<DeviceNode>) -> Graph {
             cost: m.cost,
             unpriced: m.unpriced,
             sub: String::new(),
+            effort: String::new(),
             context: None,
             project: String::new(),
             owner: None,
@@ -650,6 +654,57 @@ impl Graph {
                 .collect();
         }
         Some(tip)
+    }
+
+    /// A card's accessible name. Upstream's cards are `role="button"`
+    /// without an `aria-label`, so theirs is their text, with the client
+    /// marks' and the effort's own labels.
+    fn label(&self, col: usize, idx: usize, show_used: bool) -> String {
+        let parts = match col {
+            0 => {
+                let d = &self.devices[idx];
+                let active = d.active.to_string();
+                [
+                    d.name.clone(),
+                    d.accounting.value(compact(d.tokens as f64)),
+                    match d.rate.filter(|(speed, _)| *speed > 0.) {
+                        Some((speed, _)) => format!("{} tok/s", speed.round()),
+                        None => d.sub.clone(),
+                    },
+                    if d.active > 0 {
+                        crate::i18n::t_with("dashboard.fleet.activeAgents", &[("count", &active)]).to_string()
+                    } else {
+                        String::new()
+                    },
+                ]
+            }
+            1 => {
+                let h = &self.hubs[idx];
+                let marks: Vec<String> = h.marks.iter().map(|(id, _)| tm_core::catalog::client_label(id)).collect();
+                [
+                    if h.general { t("dashboard.topology.generalWorkspace").to_string() } else { h.name.clone() },
+                    compact(h.tokens as f64),
+                    marks.join(", "),
+                    cost(h.cost, h.unpriced),
+                ]
+            }
+            _ => {
+                let e = &self.ends[idx];
+                let sub = match e.sub.strip_suffix(&e.effort).filter(|_| !e.effort.is_empty()) {
+                    Some(model) => {
+                        let effort = crate::i18n::t_with("session.reasoningEffortLabel", &[("effort", &e.effort)]);
+                        format!("{model}{effort}")
+                    }
+                    None => e.sub.clone(),
+                };
+                let right = match &e.context {
+                    Some(c) => format!("{}%", context_percent(c, show_used)),
+                    None => cost(e.cost, e.unpriced),
+                };
+                [e.title.clone(), compact(e.tokens as f64), sub, right]
+            }
+        };
+        parts.into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join(" ")
     }
 
     /// `topologyLineage(graph, kind, id)` (dashboard.js:2492): the nodes
@@ -914,7 +969,8 @@ impl TokenMonitor {
                     && (window.last_input_was_keyboard() || self.dashboard.topology_key_focus.as_ref() == Some(*key))
             })
             .map(|(key, _)| key.clone());
-        self.follow_topology_key_focus(focus_ring.clone(), &graph, &l, narrow);
+        let tips = self.settings.dashboard.show_flow_tooltips;
+        self.dashboard.follow_topology_key_focus(focus_ring.clone(), &graph, &l, narrow, tips);
         let scroll: [f32; 3] = std::array::from_fn(|i| {
             (-f32::from(self.dashboard.topology_scroll[i].offset().y)).clamp(0., l.max_scroll(i))
         });
@@ -1110,6 +1166,8 @@ impl TokenMonitor {
                 div()
                     .id(SharedString::from(format!("topo-{key}")))
                     .test_support()
+                    .role(Role::Button)
+                    .aria_label(graph.label(col, idx, show_used))
                     .absolute()
                     .left(px(8.))
                     .top(px(content_top))
@@ -1208,7 +1266,7 @@ impl TokenMonitor {
                         ))
                     })
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.clear_topology_hover();
+                        this.dashboard.clear_topology_hover();
                         // Fleet: the card toggles the device scope; one device
                         // opens its drawer (`els.topology` click).
                         if fleet {
@@ -1285,7 +1343,7 @@ impl TokenMonitor {
             nodes[1].push(
                 shell
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.clear_topology_hover();
+                        this.dashboard.clear_topology_hover();
                         // Tools mode opens the tool's attribution drawer.
                         this.dashboard.drawer = Some(if tools_mode {
                             Drawer::Attribution { kind: super::model::Axis::Client, id: key.clone() }
@@ -1335,7 +1393,7 @@ impl TokenMonitor {
                     .child(
                         shell
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                this.clear_topology_hover();
+                                this.dashboard.clear_topology_hover();
                                 this.dashboard.drawer = Some(if tools_mode {
                                     Drawer::Attribution { kind: super::model::Axis::Model, id: key.clone() }
                                 } else {
@@ -1488,61 +1546,45 @@ impl TokenMonitor {
         if moved {
             // `if (activeHover?.kind === 'topo') hideTooltip()`: the focus
             // stays until the pointer is over another card or none.
-            self.hide_topology_tip();
+            self.dashboard.hide_topology_tip();
             cx.notify();
         }
-    }
-
-    /// `hideTooltip()` for the flow: the open tooltip and a pending one.
-    /// Returns whether one was open.
-    fn hide_topology_tip(&mut self) -> bool {
-        self.dashboard.topology_tip_timer = None;
-        let open = self.dashboard.hover.as_ref().is_some_and(|(_, tip)| tip.flow.is_some());
-        if open {
-            self.dashboard.hover = None;
-        }
-        open
-    }
-
-    /// A click on a card drops the focus and the tooltip.
-    fn clear_topology_hover(&mut self) {
-        self.dashboard.topology_focus = None;
-        self.hide_topology_tip();
     }
 
     /// `showTopologyTooltip` for the open tooltip: its content follows live
     /// refreshes, and its anchor the card. Closes it with its card or when
     /// `dashboardShowFlowTooltips` is off.
     fn refresh_topology_tip(&mut self, o: &Overview, graph: &Graph, l: &Layout, scroll: [f32; 3], narrow: bool) {
+        if !self.settings.dashboard.show_flow_tooltips {
+            self.dashboard.drop_topology_tips();
+        }
         // `clearTopologyFocus()` once the focused card is gone.
         if self.dashboard.topology_focus.as_ref().is_some_and(|key| graph.find(key).is_none()) {
-            self.clear_topology_hover();
+            self.dashboard.clear_topology_hover();
         }
         // The delay has passed (`setTimeout(…, 350)`).
         if let Some(key) = self.dashboard.topology_focus.clone()
             && self.dashboard.topology_tip_timer.as_ref().is_some_and(|(due, _)| *due <= std::time::Instant::now())
         {
-            self.open_topology_tip(key);
+            self.dashboard.open_topology_tip(key);
         }
         let Some(key) = self.dashboard.hover.as_ref().filter(|(_, tip)| tip.flow.is_some()).map(|(key, _)| key.clone())
         else {
             return;
         };
-        let tip = graph
-            .tip(o, &key, self.settings.home.context_shows_used())
-            .filter(|_| self.settings.dashboard.show_flow_tooltips)
-            .zip(graph.find(&key))
-            .map(|(mut tip, (col, idx))| {
+        let tip = graph.tip(o, &key, self.settings.home.context_shows_used()).zip(graph.find(&key)).map(
+            |(mut tip, (col, idx))| {
                 let ((x, w), (top, _)) = (l.cols[col], l.windows[col]);
                 let at = point(px(x), px(top + l.tops[col][idx] - scroll[col]));
                 tip.anchor =
                     Bounds::new(self.dashboard.topology_origin.get() + at, size(px(w), px(node_h(col, narrow))));
                 tip
-            });
+            },
+        );
         match (tip, self.dashboard.hover.as_mut()) {
             (Some(tip), Some((_, hover))) => hover.flow = Some(tip),
             _ => {
-                self.hide_topology_tip();
+                self.dashboard.hide_topology_tip();
             }
         }
     }
@@ -1551,14 +1593,14 @@ impl TokenMonitor {
     /// tooltip opens after 350ms, or at once when one was just open.
     fn enter_topology_node(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
         let warm = self.dashboard.topology_tip_warm_until.take().is_some_and(|t| t > std::time::Instant::now());
-        let warm = self.hide_topology_tip() || warm;
+        let warm = self.dashboard.hide_topology_tip() || warm;
         self.dashboard.topology_focus = Some(key.to_string());
         cx.notify();
         if !self.settings.dashboard.show_flow_tooltips {
             return;
         }
         if warm {
-            self.open_topology_tip(key.to_string());
+            self.dashboard.open_topology_tip(key.to_string());
             return;
         }
         // The frame after the delay opens it (`refresh_topology_tip`). The
@@ -1573,68 +1615,109 @@ impl TokenMonitor {
         self.dashboard.topology_tip_timer = Some((due, wake));
     }
 
-    /// Opens a card's tooltip; the next frame of the flow fills it in.
-    fn open_topology_tip(&mut self, key: String) {
-        self.dashboard.topology_tip_timer = None;
-        self.dashboard.hover = Some((key, Tip { flow: Some(FlowTip::default()), ..Tip::default() }));
-    }
-
-    /// `focusin` / `focusout` of the cards, read from the frame: a card that
-    /// keyboard focus reached shows its path and its tooltip at once.
-    fn follow_topology_key_focus(&mut self, now: Option<String>, graph: &Graph, l: &Layout, narrow: bool) {
-        if self.dashboard.topology_key_focus == now {
-            return;
-        }
-        let before = std::mem::replace(&mut self.dashboard.topology_key_focus, now.clone());
-        if before.is_some() && self.dashboard.topology_focus == before {
-            self.clear_topology_hover();
-        }
-        let Some(key) = now else { return };
-        self.hide_topology_tip();
-        self.dashboard.topology_focus = Some(key.clone());
-        self.reveal_topology_card(&key, graph, l, narrow);
-        if self.settings.dashboard.show_flow_tooltips {
-            self.open_topology_tip(key);
-        }
-    }
-
-    /// Scrolls the column, then the page, to a card that took keyboard focus
-    /// (Chromium's `CenterIfNeeded`).
-    fn reveal_topology_card(&mut self, key: &str, graph: &Graph, l: &Layout, narrow: bool) {
-        let Some((col, idx)) = graph.find(key) else { return };
-        let h = node_h(col, narrow);
-        let top = l.tops[col][idx];
-        let (window_top, view) = l.windows[col];
-        let at = -f32::from(self.dashboard.topology_scroll[col].offset().y);
-        let to = (at + reveal_delta(top - at, h, view)).clamp(0., l.max_scroll(col));
-        self.dashboard.topology_scroll[col].set_offset(point(px(0.), px(-to)));
-        self.dashboard.topology_scroll_seen[col].set(-to);
-
-        let stage = &self.dashboard.stage_scroll;
-        let y = f32::from(self.dashboard.topology_origin.get().y - stage.bounds().top()) + window_top + top - to;
-        let by = reveal_delta(y, h, f32::from(stage.bounds().size.height));
-        if by != 0. {
-            let offset = stage.offset();
-            let y = (offset.y - px(by)).clamp(-stage.max_offset().y, px(0.));
-            stage.set_offset(point(offset.x, y));
-            // The canvas reports its place again when it is laid out.
-            let mut origin = self.dashboard.topology_origin.get();
-            origin.y += y - offset.y;
-            self.dashboard.topology_origin.set(origin);
-        }
-    }
-
     /// `leaveTopologyNode`: only when no other card was entered.
     fn leave_topology_node(&mut self, key: &str, cx: &mut Context<Self>) {
         if self.dashboard.topology_focus.as_deref() != Some(key) {
             return;
         }
         self.dashboard.topology_focus = None;
-        if self.hide_topology_tip() {
+        if self.dashboard.hide_topology_tip() {
             self.dashboard.topology_tip_warm_until =
                 Some(std::time::Instant::now() + std::time::Duration::from_millis(500));
         }
         cx.notify();
+    }
+}
+
+impl super::DashboardState {
+    /// `hideTooltip()` for the flow: the open tooltip and a pending one.
+    /// Returns whether one was open.
+    fn hide_topology_tip(&mut self) -> bool {
+        self.topology_tip_timer = None;
+        let open = self.hover.as_ref().is_some_and(|(_, tip)| tip.flow.is_some());
+        if open {
+            self.hover = None;
+        }
+        open
+    }
+
+    /// A click on a card drops the focus and the tooltip.
+    fn clear_topology_hover(&mut self) {
+        self.topology_focus = None;
+        self.hide_topology_tip();
+    }
+
+    /// Opens a card's tooltip; the next frame of the flow fills it in.
+    fn open_topology_tip(&mut self, key: String) {
+        self.topology_tip_timer = None;
+        self.hover = Some((key, Tip { flow: Some(FlowTip::default()), ..Tip::default() }));
+    }
+
+    /// `focusin` / `focusout` of the cards, read from the frame: a card that
+    /// keyboard focus reached shows its path and its tooltip at once, unless
+    /// it had to scroll into view: that scroll hides the tooltip again.
+    /// `tips` is `dashboardShowFlowTooltips`.
+    fn follow_topology_key_focus(&mut self, now: Option<String>, graph: &Graph, l: &Layout, narrow: bool, tips: bool) {
+        if self.topology_key_focus == now {
+            return;
+        }
+        let before = std::mem::replace(&mut self.topology_key_focus, now.clone());
+        if before.is_some() && self.topology_focus == before {
+            self.clear_topology_hover();
+        }
+        let Some(key) = now else { return };
+        self.hide_topology_tip();
+        self.topology_tip_warm_until = None;
+        self.topology_focus = Some(key.clone());
+        let scrolled = self.reveal_topology_card(&key, graph, l, narrow);
+        if tips && !scrolled {
+            self.open_topology_tip(key);
+        }
+    }
+
+    /// `els.stage`'s `scroll` listener, read from the frame: a page that moved
+    /// hides any tooltip. Offsets past the end are not applied yet.
+    pub(super) fn follow_stage_scroll(&mut self) {
+        let y = self.stage_scroll.offset().y.clamp(-self.stage_scroll.max_offset().y, px(0.));
+        if (std::mem::replace(&mut self.stage_scroll_seen, y) - y).abs() >= px(0.01) {
+            self.hide_topology_tip();
+            self.hover = None;
+        }
+    }
+
+    /// `dashboardShowFlowTooltips` turned off: the path stays lit.
+    fn drop_topology_tips(&mut self) {
+        self.topology_tip_warm_until = None;
+        self.hide_topology_tip();
+    }
+
+    /// Scrolls the column, then the page, to a card that took keyboard focus
+    /// (Chromium's `CenterIfNeeded`). Returns whether either moved.
+    fn reveal_topology_card(&mut self, key: &str, graph: &Graph, l: &Layout, narrow: bool) -> bool {
+        let Some((col, idx)) = graph.find(key) else { return false };
+        let h = node_h(col, narrow);
+        let top = l.tops[col][idx];
+        let (window_top, view) = l.windows[col];
+        let at = (-f32::from(self.topology_scroll[col].offset().y)).clamp(0., l.max_scroll(col));
+        let to = (at + reveal_delta(top - at, h, view)).clamp(0., l.max_scroll(col));
+        self.topology_scroll[col].set_offset(point(px(0.), px(-to)));
+        self.topology_scroll_seen[col].set(-to);
+        let mut moved = (to - at).abs() >= 0.01;
+
+        let stage = &self.stage_scroll;
+        let y = f32::from(self.topology_origin.get().y - stage.bounds().top()) + window_top + top - to;
+        let by = reveal_delta(y, h, f32::from(stage.bounds().size.height));
+        if by != 0. {
+            let offset = stage.offset();
+            let y = (offset.y - px(by)).clamp(-stage.max_offset().y, px(0.));
+            moved |= (y - offset.y).abs() >= px(0.01);
+            stage.set_offset(point(offset.x, y));
+            // The canvas reports its place again when it is laid out.
+            let mut origin = self.topology_origin.get();
+            origin.y += y - offset.y;
+            self.topology_origin.set(origin);
+        }
+        moved
     }
 }
 
@@ -1980,6 +2063,81 @@ mod tests {
         assert_eq!(reveal_delta(-20., 50., 280.), -20.);
         assert_eq!(reveal_delta(260., 50., 280.), 30.);
         assert_eq!(reveal_delta(400., 50., 280.), 285.);
+    }
+
+    /// Which card's path is lit and which card's tooltip is open.
+    fn shown(d: &super::super::DashboardState) -> (Option<&str>, Option<&str>) {
+        (d.topology_focus.as_deref(), d.hover.as_ref().map(|(key, _)| key.as_str()))
+    }
+
+    #[::core::prelude::v1::test]
+    fn focus_that_scrolls_shows_no_tip() {
+        let mut g = graph();
+        g.hubs = (0..12).map(|i| HubNode { id: format!("h{i}"), ..Default::default() }).collect();
+        let l = layout(900., 1200., [2, 12, 3]);
+        let mut d = super::super::DashboardState::default();
+        let focus = |d: &mut super::super::DashboardState, key: Option<&str>, tips| {
+            d.follow_topology_key_focus(key.map(Into::into), &g, &l, false, tips)
+        };
+        // In view: at once.
+        focus(&mut d, Some("hub:h0"), true);
+        assert_eq!(shown(&d), (Some("hub:h0"), Some("hub:h0")));
+        // Below the column's window: it scrolls, the path stays lit.
+        focus(&mut d, Some("hub:h11"), true);
+        assert_eq!(f32::from(d.topology_scroll[1].offset().y), -l.max_scroll(1));
+        assert_eq!(shown(&d), (Some("hub:h11"), None));
+        // Its neighbour shows whole by now.
+        focus(&mut d, Some("hub:h10"), true);
+        assert_eq!(shown(&d), (Some("hub:h10"), Some("hub:h10")));
+        // An offset past the end is the end: showing the last card from
+        // there moves nothing.
+        focus(&mut d, None, true);
+        assert_eq!(shown(&d), (None, None));
+        d.topology_scroll[1].set_offset(point(px(0.), px(-l.max_scroll(1) - 40.)));
+        focus(&mut d, Some("hub:h11"), true);
+        assert_eq!(shown(&d), (Some("hub:h11"), Some("hub:h11")));
+        // The setting off: the path only.
+        focus(&mut d, Some("hub:h10"), false);
+        assert_eq!(shown(&d), (Some("hub:h10"), None));
+    }
+
+    #[::core::prelude::v1::test]
+    fn page_scroll_and_the_setting_close_the_tip() {
+        let mut d = super::super::DashboardState::default();
+        let pending = || Some((std::time::Instant::now(), Task::ready(())));
+        d.topology_focus = Some("hub:h0".into());
+        d.open_topology_tip("hub:h0".into());
+        d.topology_tip_timer = pending();
+        // A page that stayed, also one asked past its end, keeps it.
+        d.stage_scroll.set_offset(point(px(0.), px(-30.)));
+        d.follow_stage_scroll();
+        assert!(d.topology_tip_timer.is_some());
+        assert_eq!(shown(&d), (Some("hub:h0"), Some("hub:h0")));
+        // It moved since the last frame.
+        d.stage_scroll_seen = px(-30.);
+        d.follow_stage_scroll();
+        assert!(d.topology_tip_timer.is_none());
+        assert_eq!(shown(&d), (Some("hub:h0"), None));
+
+        d.open_topology_tip("hub:h0".into());
+        d.topology_tip_timer = pending();
+        d.topology_tip_warm_until = Some(std::time::Instant::now());
+        d.drop_topology_tips();
+        assert!(d.topology_tip_timer.is_none() && d.topology_tip_warm_until.is_none());
+        assert_eq!(shown(&d), (Some("hub:h0"), None));
+    }
+
+    #[::core::prelude::v1::test]
+    fn a_card_is_named_by_its_text() {
+        let mut g = graph();
+        (g.devices[0].tokens, g.devices[0].sub) = (1500, "app".into());
+        assert_eq!(g.label(0, 0, true), format!("d0 {} app", compact(1500.)));
+        g.hubs[0].marks = vec![("claude".into(), None), ("codex".into(), None)];
+        let marks = ["claude", "codex"].map(tm_core::catalog::client_label).join(", ");
+        assert_eq!(g.label(1, 0, true), format!("h0 {} {marks} {}", compact(1.), cost(0., 0)));
+        (g.ends[0].sub, g.ends[0].effort) = ("opus · high".into(), "high".into());
+        let effort = crate::i18n::t_with("session.reasoningEffortLabel", &[("effort", "high")]);
+        assert_eq!(g.label(2, 0, true), format!("e0 {} opus · {effort} {}", compact(1.), cost(0., 0)));
     }
 
     #[::core::prelude::v1::test]

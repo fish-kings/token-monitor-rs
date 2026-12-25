@@ -156,6 +156,8 @@ pub struct DashboardState {
     pub topology_key_focus: Option<String>,
     /// `.dash-stage`'s scroller.
     pub stage_scroll: ScrollHandle,
+    /// Its offset in the last frame.
+    pub stage_scroll_seen: Pixels,
     /// The pending flow tooltip: when its 350ms delay ends, and the wake-up
     /// for it. Dropped to cancel it.
     pub topology_tip_timer: Option<(std::time::Instant, Task<()>)>,
@@ -228,6 +230,7 @@ impl Default for DashboardState {
             topology_handles: Default::default(),
             topology_key_focus: None,
             stage_scroll: Default::default(),
+            stage_scroll_seen: px(0.),
             topology_tip_timer: None,
             topology_tip_warm_until: None,
             topology_latch: Default::default(),
@@ -443,6 +446,7 @@ impl TokenMonitor {
             self.dashboard.hover = None;
             self.dashboard.motion_started = Some(std::time::Instant::now());
         }
+        self.dashboard.follow_stage_scroll();
         // Every panel of this frame reads one overview.
         self.begin_overview_frame();
         let header = self.render_dashboard_header(window, cx);
