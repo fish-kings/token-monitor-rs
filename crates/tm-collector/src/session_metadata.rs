@@ -34,8 +34,8 @@ use tm_core::usage::{Period, normalize_latest_model};
 
 use crate::runtime::{CollectorHook, TickInfo, TickKind};
 use crate::session_activity::{
-    Roots, claude_session_files, codex_native_id, codex_session_file, is_safe_session_id, read_claude_session_state,
-    read_codex_session_state,
+    Roots, claude_session_files, claude_subagent_files, claude_subagent_parent, codex_native_id, codex_session_file,
+    is_safe_session_id, read_claude_session_state, read_codex_session_state,
 };
 
 pub mod antigravity;
@@ -493,13 +493,16 @@ fn resolve_claude(
         .map(|(_, id, _)| id.clone())
         .collect();
     if !missing.is_empty() {
-        for (id, path) in claude_session_files(ctx.roots, &missing) {
-            files.insert(id, path);
-        }
+        files.extend(claude_subagent_files(ctx.roots, &missing));
+        files.extend(claude_session_files(ctx.roots, &missing));
     }
     let mut out = HashMap::new();
     for (key, id, _) in sessions {
         let Some(path) = files.get(id) else { continue };
+        if let Some(parent) = claude_subagent_parent(ctx.roots, path) {
+            out.insert(key.clone(), claude_subagent_metadata(id, path, parent));
+            continue;
+        }
         let Some(state) = read_claude_session_state(path) else { continue };
         let base = file_session_metadata(id, path);
         out.insert(
@@ -552,6 +555,24 @@ fn resolve_claude(
         }
     }
     out
+}
+
+/// What a Claude subagent's `<id>.meta.json` says: its task, as a title, and
+/// `Some(true)` once it finished.
+pub(crate) fn claude_subagent_task(id: &str, path: &Path) -> (String, Option<bool>) {
+    let meta: serde_json::Value = std::fs::read_to_string(path.with_file_name(format!("{id}.meta.json")))
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default();
+    let description = meta.get("description").and_then(serde_json::Value::as_str).unwrap_or_default();
+    let finished = meta.get("finished") == Some(&serde_json::Value::Bool(true));
+    (crate::session_activity::clean_title(description), finished.then_some(true))
+}
+
+/// A Claude subagent with an accounting row of its own.
+fn claude_subagent_metadata(id: &str, path: &Path, parent: String) -> ResolvedMeta {
+    let (title, turn_ended) = claude_subagent_task(id, path);
+    ResolvedMeta { title, turn_ended, parent_session_id: parent, ..file_session_metadata(id, path) }
 }
 
 // ------------------------------------------------------------------- codex
@@ -815,6 +836,57 @@ mod tests {
         assert!(is_background_review("guardian_review", ""));
         assert!(is_background_review("", r#"{"other": "guardian"}"#));
         assert!(!is_background_review("user", r#"{"other": "guardian"}"#));
+    }
+
+    #[test]
+    fn claude_subagents_name_their_parent_and_task() {
+        let home = temp_dir("subagent");
+        let claude = home.join(".claude");
+        let project = claude.join("projects").join("-tmp-x");
+        let subagents = project.join("root/subagents");
+        let nested = subagents.join("workflows/wf_1");
+        std::fs::create_dir_all(&nested).unwrap();
+        let line = |v: serde_json::Value| format!("{v}\n");
+        std::fs::write(project.join("root.jsonl"), line(serde_json::json!({"type":"ai-title","aiTitle":"Main"})))
+            .unwrap();
+        let reply =
+            line(serde_json::json!({"type":"assistant","isSidechain":true,"cwd":"/tmp/x","message":{"model":"m"}}));
+        std::fs::write(subagents.join("agent-a1.jsonl"), &reply).unwrap();
+        std::fs::write(
+            subagents.join("agent-a1.meta.json"),
+            r#"{"description":"Package  the widget","finished":true}"#,
+        )
+        .unwrap();
+        std::fs::write(nested.join("agent-b2.jsonl"), &reply).unwrap();
+
+        let roots = Roots { codex_home: home.join(".codex"), claude_config: claude.clone(), t3_home: home.join(".t3") };
+        let hook = SessionMetadataHook::with_home(Some(roots), home.clone());
+        let now = chrono::Utc::now().timestamp_millis();
+        let mut summary = UsageSummary::default();
+        for id in ["root", "agent-a1", "agent-b2", "agent-gone"] {
+            let s = session("claude", id, now);
+            summary
+                .ranges
+                .entry(tm_core::PeriodKind::Week)
+                .or_default()
+                .sessions
+                .insert(format!("claude:{id}"), s.clone());
+            summary.month.sessions.insert(format!("claude:{id}"), s);
+        }
+        hook.apply(&mut summary, now, true);
+        let of = |id: &str| &summary.month.sessions[&format!("claude:{id}")];
+        assert_eq!(of("root").title, "Main");
+        assert_eq!(of("root").meta.parent_session_id, "");
+        assert_eq!(of("agent-a1").title, "Package the widget");
+        assert_eq!(of("agent-a1").meta.parent_session_id, "root");
+        assert_eq!(of("agent-a1").meta.turn_ended, Some(true));
+        assert_eq!(of("agent-b2").meta.parent_session_id, "root", "nested folders belong to the same session");
+        assert_eq!(of("agent-b2").title, "", "no .meta.json, no title");
+        assert_eq!(of("agent-b2").meta.turn_ended, None);
+        assert_eq!(of("agent-gone").meta.parent_session_id, "");
+        let week = &summary.ranges[&tm_core::PeriodKind::Week].sessions["claude:agent-a1"];
+        assert_eq!(week.meta.parent_session_id, "root", "past-day ranges fold too");
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]

@@ -25,8 +25,11 @@ use std::path::{Path, PathBuf};
 
 use chrono::{Datelike, Local, TimeZone};
 use serde_json::Value;
+use tm_core::usage::{Session, Totals};
 
-use crate::session_activity::{Roots, claude_session_files, codex_session_file, is_safe_session_id};
+use crate::session_activity::{
+    Roots, claude_session_files, claude_subagent_files, claude_subagents_of, codex_session_file, is_safe_session_id,
+};
 
 const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
 
@@ -113,6 +116,9 @@ pub struct SessionDetail {
     /// Codex's verified conversation id (the `session_meta` header).
     pub canonical_session_id: String,
     pub exchanges: Vec<Exchange>,
+    /// The subagents whose usage the scan counts inside this Claude session,
+    /// newest first. One with an accounting row of its own is not repeated.
+    pub subagents: Vec<Session>,
     pub token_data_unavailable: bool,
 }
 
@@ -690,7 +696,7 @@ pub fn resolve_session_file(roots: &Roots, home: &Path, client: &str, id: &str) 
     match client {
         "claude" => {
             let ids: HashSet<String> = [id.to_string()].into_iter().collect();
-            claude_session_files(roots, &ids).remove(id)
+            claude_session_files(roots, &ids).remove(id).or_else(|| claude_subagent_files(roots, &ids).remove(id))
         }
         "codex" => codex_session_file(roots, id).or_else(|| find_codex_by_name(&roots.codex_home, id)),
         "pi" => find_timestamped(&home.join(".pi/agent/sessions"), id),
@@ -746,6 +752,8 @@ pub struct DetailEnv<'a> {
     pub antigravity_roots: &'a [PathBuf],
     /// A Reasonix row's `reasonixSessionRef`.
     pub reasonix_ref: Option<&'a str>,
+    /// Ids of the Claude subagents with an accounting row of their own.
+    pub listed_subagents: &'a HashSet<String>,
 }
 
 /// `readSessionDetail`
@@ -757,7 +765,15 @@ pub fn read_session_detail(
     period: &DetailPeriod,
     session_cost: f64,
 ) -> SessionDetail {
-    let env = DetailEnv { roots, home, data_dir: None, price: None, antigravity_roots: &[], reasonix_ref: None };
+    let env = DetailEnv {
+        roots,
+        home,
+        data_dir: None,
+        price: None,
+        antigravity_roots: &[],
+        reasonix_ref: None,
+        listed_subagents: &HashSet::new(),
+    };
     read_session_detail_with(&env, client, session_id, period, session_cost)
 }
 
@@ -804,6 +820,7 @@ fn wsl_fallback(
             price: None,
             antigravity_roots: &[],
             reasonix_ref: None,
+            listed_subagents: env.listed_subagents,
         };
         let detail = read_one(&scoped, client, id, period, cost);
         if detail.found || detail.error.is_some() {
@@ -862,6 +879,7 @@ fn read_one(env: &DetailEnv<'_>, client: &str, id: &str, period: &DetailPeriod, 
         return SessionDetail::default();
     }
     match resolve_session_file(env.roots, env.home, client, id) {
+        Some(path) if client == "claude" => read_claude(&path, env.listed_subagents, period, session_cost),
         Some(path) => read_session_detail_file(&path, client, period, session_cost),
         None if client == "codebuddy" => read_codebuddy_extension(env.home, id, period, session_cost),
         None if client == "codex" => read_codex_dots(env, id, period).unwrap_or_default(),
@@ -1325,8 +1343,98 @@ pub fn read_session_detail_file(path: &Path, client: &str, period: &DetailPeriod
         error: None,
         canonical_session_id: canonical,
         exchanges,
+        subagents: Vec::new(),
         token_data_unavailable: false,
     }
+}
+
+/// A Claude session with the subagents counted inside it: the session's cost
+/// covers both, so it is split by tokens over the exchanges and them.
+fn read_claude(path: &Path, listed: &HashSet<String>, period: &DetailPeriod, session_cost: f64) -> SessionDetail {
+    let mut detail = read_session_detail_file(path, "claude", period, session_cost);
+    let files: Vec<(String, PathBuf)> =
+        claude_subagents_of(&path.with_extension("")).into_iter().filter(|(id, _)| !listed.contains(id)).collect();
+    if files.is_empty() || !detail.found {
+        return detail;
+    }
+    // A session can hold hundreds of megabytes of subagent transcripts.
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).min(4);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let mut subagents: Vec<Session> = std::thread::scope(|scope| {
+        let read = || {
+            let mut out = Vec::new();
+            while let Some((id, file)) = files.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                out.extend(read_claude_subagent(id, file, period));
+            }
+            out
+        };
+        let handles: Vec<_> = (0..workers).map(|_| scope.spawn(read)).collect();
+        handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
+    });
+    subagents.sort_by(|a, b| b.last_active_ms.cmp(&a.last_active_ms).then_with(|| a.session_id.cmp(&b.session_id)));
+    let main: u64 = detail.exchanges.iter().map(|e| e.tokens.total).sum();
+    let total = main + subagents.iter().map(|s| s.totals.tokens).sum::<u64>();
+    let share = |tokens: u64| if total > 0 { session_cost * tokens as f64 / total as f64 } else { 0.0 };
+    distribute_cost(&mut detail.exchanges, share(main));
+    for subagent in &mut subagents {
+        let cost = share(subagent.totals.tokens);
+        subagent.totals.cost_usd = cost;
+        subagent.models.values_mut().for_each(|m| m.cost_usd = cost);
+    }
+    detail.subagents = subagents;
+    detail
+}
+
+/// One subagent's usage in `period`; `None` without any.
+fn read_claude_subagent(id: &str, path: &Path, period: &DetailPeriod) -> Option<Session> {
+    let text = std::fs::read(path).ok()?;
+    // Only replies carry usage; most of a transcript is tool output.
+    let lines: Vec<Value> = String::from_utf8_lossy(&text)
+        .lines()
+        .filter(|line| line.contains("\"usage\""))
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect();
+    let now = now_day();
+    let mut tokens = Tokens::default();
+    let mut times: Vec<i64> = Vec::new();
+    let mut calls = 0;
+    for event in parse_claude(&lines) {
+        if let Event::Turn(turn) = event
+            && within_period(&turn.timestamp, period, now)
+        {
+            tokens.add(&turn.tokens);
+            times.extend(crate::session_metadata::common::iso_ms(&turn.timestamp));
+            calls += 1;
+        }
+    }
+    if tokens.total == 0 {
+        return None;
+    }
+    let totals = Totals {
+        tokens: tokens.total,
+        cache_read: tokens.cache_read,
+        cache_write: tokens.cache_write,
+        output: tokens.output,
+        ..Default::default()
+    };
+    let model = lines
+        .iter()
+        .rev()
+        .filter_map(|line| line.get("message")?.get("model")?.as_str())
+        .find(|model| !model.is_empty() && *model != "<synthetic>");
+    let (title, turn_ended) = crate::session_metadata::claude_subagent_task(id, path);
+    Some(Session {
+        client: "claude".into(),
+        session_id: id.into(),
+        title,
+        models: model.map(|m| (m.to_string(), totals.clone())).into_iter().collect(),
+        totals,
+        message_count: calls,
+        first_active_ms: times.iter().min().copied(),
+        last_active_ms: times.iter().max().copied(),
+        meta: tm_core::sessions::SessionMeta { turn_ended, ..Default::default() },
+        ..Default::default()
+    })
 }
 
 // ------------------------------------------------------------ presentation
@@ -1507,6 +1615,88 @@ mod tests {
         let by_tokens = exchange_rows(&detail, true);
         assert_eq!(by_tokens[0].title, "Fix the bug");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn claude_subagent_details_open_from_the_subagents_folder() {
+        let home = temp("claude-subagent");
+        let project = home.join(".claude/projects/-tmp-x");
+        write(&project, "root.jsonl", &[json!({"type":"user","uuid":"u0","message":{"content":"Main prompt"}})]);
+        write(
+            &project.join("root/subagents"),
+            "agent-a1.jsonl",
+            &[
+                json!({"type":"user","isSidechain":true,"uuid":"u1","timestamp":"2026-12-18T10:00:00Z","message":{"content":"Do the task"}}),
+                json!({"type":"assistant","isSidechain":true,"uuid":"a1","timestamp":"2026-12-18T10:00:05Z","message":{"id":"m1","usage":{"input_tokens":10,"output_tokens":5}}}),
+            ],
+        );
+        let roots =
+            Roots { codex_home: home.join(".codex"), claude_config: home.join(".claude"), t3_home: home.join(".t3") };
+        let read = |id: &str| read_session_detail(&roots, &home, "claude", id, &DetailPeriod::Total, 1.0);
+        let detail = read("agent-a1");
+        assert!(detail.found);
+        assert_eq!(detail.exchanges.len(), 1);
+        assert_eq!(detail.exchanges[0].prompt_preview, "Do the task");
+        assert_eq!(detail.exchanges[0].tokens.total, 15);
+        assert!(!read("agent-gone").found);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_claude_session_lists_the_subagents_counted_inside_it() {
+        let home = temp("claude-nested");
+        let project = home.join(".claude/projects/-tmp-x");
+        let reply = |uuid: &str, day: &str, tokens: u64| {
+            json!({"type":"assistant","uuid":uuid,"timestamp":format!("2026-12-{day}T10:00:00Z"),
+                "message":{"id":uuid,"model":"claude-opus-5-6","usage":{"input_tokens":tokens,"output_tokens":0}}})
+        };
+        write(&project, "root.jsonl", &[reply("m", "18", 100)]);
+        let folder = project.join("root/subagents");
+        write(&folder, "agent-old.jsonl", &[reply("o", "10", 700)]);
+        // A content-block split counts once; tool output is not usage.
+        write(
+            &folder,
+            "agent-in.jsonl",
+            &[reply("i", "18", 300), reply("i", "18", 300), json!({"type":"user","message":{"content":"x"}})],
+        );
+        write(&folder, "agent-own.jsonl", &[reply("w", "18", 900)]);
+        std::fs::write(folder.join("agent-in.meta.json"), r#"{"description":"Port the parser"}"#).unwrap();
+        #[cfg(unix)]
+        {
+            // Another session's subagent, linked here by a resume.
+            write(&project.join("other/subagents"), "agent-link.jsonl", &[reply("l", "18", 500)]);
+            std::os::unix::fs::symlink(
+                project.join("other/subagents/agent-link.jsonl"),
+                folder.join("agent-link.jsonl"),
+            )
+            .unwrap();
+        }
+
+        let roots =
+            Roots { codex_home: home.join(".codex"), claude_config: home.join(".claude"), t3_home: home.join(".t3") };
+        let listed: HashSet<String> = ["agent-own".to_string()].into();
+        let env = DetailEnv {
+            roots: &roots,
+            home: &home,
+            data_dir: None,
+            price: None,
+            antigravity_roots: &[],
+            reasonix_ref: None,
+            listed_subagents: &listed,
+        };
+        let days = DetailPeriod::Range("2026-12-17".into(), "2026-12-19".into());
+        let detail = read_session_detail_with(&env, "claude", "root", &days, 4.0);
+        let ids: Vec<&str> = detail.subagents.iter().map(|s| s.session_id.as_str()).collect();
+        assert_eq!(ids, ["agent-in"], "not one with its own row, nor one outside the period");
+        let nested = &detail.subagents[0];
+        assert_eq!((nested.title.as_str(), nested.totals.tokens, nested.message_count), ("Port the parser", 300, 1));
+        assert!(nested.models.contains_key("claude-opus-5-6"));
+        assert!((nested.totals.cost_usd - 3.0).abs() < 1e-9, "the session's cost covers its subagents");
+        assert!((detail.exchanges[0].cost - 1.0).abs() < 1e-9);
+        let all = read_session_detail_with(&env, "claude", "root", &DetailPeriod::Total, 4.0);
+        assert_eq!(all.subagents.len(), 2);
+        assert_eq!(all.subagents[0].session_id, "agent-in", "newest first");
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]

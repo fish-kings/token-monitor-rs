@@ -650,6 +650,32 @@ fn a_today_that_ends_becomes_a_retained_day() {
 }
 
 #[test]
+fn an_archived_subagent_keeps_its_own_parent_link() {
+    let child = |id: &str, t3: bool| {
+        let mut s = row(id, 40);
+        s.meta.parent_session_id = "root".into();
+        s.meta.t3_parent_link = t3;
+        s
+    };
+    let mut archive = SessionArchive::default();
+    full_tick(
+        &mut archive,
+        period(&[row("root", 100), child("kid", false), child("t3-kid", true)]),
+        // The day was captured before the link was known.
+        days(vec![(day(1), period(&[row("kid", 40)]))]),
+        &now(),
+    );
+    let archive = reload(&archive);
+    let shown = visible(&archive, UsageSummary::default(), &now());
+    let parent = |p: &Period, key: &str| p.sessions[key].meta.parent_session_id.clone();
+    assert_eq!(parent(&shown.all_time, "claude:kid"), "root");
+    assert_eq!(parent(&shown.all_time, "claude:root"), "");
+    assert_eq!(parent(&shown.all_time, "claude:t3-kid"), "", "T3 can revoke its links");
+    let (range, _) = last7(&archive, &[], &now());
+    assert_eq!(parent(&range, "claude:kid"), "root");
+}
+
+#[test]
 fn a_restored_range_row_takes_the_title_and_project_of_all_time() {
     let mut archive = SessionArchive::default();
     full_tick(

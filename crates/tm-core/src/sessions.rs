@@ -360,6 +360,18 @@ impl SessionRow {
         self.session_group.is_some() || self.detail_available()
     }
 
+    /// The main session a subagent group opens: its Details list the
+    /// subagents in a folder above the conversation. `None` keeps the group
+    /// page: several main rows, or a client whose transcripts cannot be read.
+    pub fn folder_main(&self) -> Option<&SessionRow> {
+        if !self.subagent_group {
+            return None;
+        }
+        let mut mains = self.group_rows.iter().filter(|r| r.group_role == Some("main"));
+        let main = mains.next()?;
+        (mains.next().is_none() && main.detail_available()).then_some(main)
+    }
+
     /// `sessionSubtitleForDisplay`: a row that shows the tool's icon drops the
     /// tool name the icon already says.
     pub fn display_subtitle(&self, keep_client: bool) -> String {
@@ -1830,6 +1842,8 @@ mod tests {
         assert_eq!(group.group_rows[0].group_role, Some("main"));
         assert_eq!(group.group_rows[1].key, "claude:kid");
         assert!(group.interactive());
+        assert_eq!(group.folder_main().map(|r| r.key.as_str()), Some("claude:root"));
+        assert_eq!(rows.iter().filter(|r| r.folder_main().is_some()).count(), 1);
         // The orphan stays a row of its own, labelled as a subagent.
         let lost = rows.iter().find(|r| r.key == "claude:lost").unwrap();
         assert!(lost.subagent);
@@ -1839,6 +1853,16 @@ mod tests {
         assert_eq!(filter_by_tool(rows.clone(), Some("claude")).len(), 2);
         let sub = tool_subtotal(&Period::default(), &rows, "claude");
         assert_eq!(sub.tokens, 750);
+    }
+
+    #[test]
+    fn a_group_without_readable_transcripts_keeps_its_page() {
+        let rows = list_rows(
+            &period(vec![session("zcode", "root", 500, NOW), child("zcode", "kid", "root", 200, NOW)]),
+            &ListOptions::new(clock(), SortOrder::Newest),
+        );
+        assert!(rows[0].subagent_group && rows[0].interactive());
+        assert_eq!(rows[0].folder_main(), None);
     }
 
     #[test]

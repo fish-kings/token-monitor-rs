@@ -35,6 +35,10 @@
 //! Sessions keep their `latestModel` / `reasoningEffort` settings; a
 //! metadata miss on an unchanged observation retains the saved values
 //! (`sessionWithRetainedSettings`).
+//!
+//! Unlike upstream, a row also keeps the parent link its own records gave it:
+//! a tool that cleans up old transcripts takes the link with them, and an
+//! archived subagent must still fold under its session.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -853,7 +857,8 @@ pub fn with_retained_settings(session: &Session, previous: Option<&Session>) -> 
 }
 
 /// The metadata an archive row keeps (`latestModel`, `reasoningEffort`,
-/// `sessionKind`); links and provenance are re-derived on every scan.
+/// `sessionKind`) and its own parent link; T3 links and provenance are
+/// re-derived on every scan.
 fn archived_meta(session: &Session) -> crate::sessions::SessionMeta {
     crate::sessions::SessionMeta {
         latest_model: session.meta.latest_model.clone(),
@@ -863,8 +868,15 @@ fn archived_meta(session: &Session) -> crate::sessions::SessionMeta {
             None
         },
         session_kind: session.meta.session_kind.clone(),
+        parent_session_id: own_parent(session).to_string(),
         ..Default::default()
     }
+}
+
+/// The parent link a session's own records gave it: same client, not T3's.
+fn own_parent(session: &Session) -> &str {
+    let meta = &session.meta;
+    if meta.t3_parent_link || !meta.parent_client.is_empty() { "" } else { &meta.parent_session_id }
 }
 
 /// Add one archived session to a period (`addArchivedSession`).
@@ -1009,6 +1021,7 @@ fn merge_session(target: &mut Session, source: &Session) {
         (&mut target.project_key, &source.project_key),
         (&mut target.project_label, &source.project_label),
         (&mut target.project_path, &source.project_path),
+        (&mut target.meta.parent_session_id, &source.meta.parent_session_id),
     ] {
         if field.is_empty() {
             field.clone_from(value);
@@ -1042,6 +1055,9 @@ fn session_for_range(entry: &Entry, start: &str, end: &str, now: &Stamp) -> Opti
     if let Some(all_time) = entry.period(PeriodKind::AllTime) {
         if !all_time.title.is_empty() {
             session.title.clone_from(&all_time.title);
+        }
+        if session.meta.parent_session_id.is_empty() {
+            session.meta.parent_session_id.clone_from(&all_time.meta.parent_session_id);
         }
         // All Time's project is authoritative, including no project.
         session.project_key.clone_from(&all_time.project_key);
@@ -1347,6 +1363,9 @@ pub fn session_to_json(session: &Session) -> Value {
     {
         obj.insert("reasoningEffort".into(), json!(effort));
     }
+    if !own_parent(session).is_empty() {
+        obj.insert("parentSessionId".into(), json!(own_parent(session)));
+    }
     out
 }
 
@@ -1449,6 +1468,7 @@ pub fn session_from_json(value: &Value, fallback_key: Option<&str>) -> Option<Se
                 .filter(|m| !m.is_empty()),
             reasoning_effort,
             session_kind: text(obj.get("sessionKind")),
+            parent_session_id: text(obj.get("parentSessionId")),
             ..Default::default()
         },
     })

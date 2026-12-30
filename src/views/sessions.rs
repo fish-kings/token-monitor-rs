@@ -23,7 +23,7 @@ use gpui_kit::*;
 use tm_collector::session_detail::{self as detail_api, DetailPeriod, ExchangeRow, SessionDetail, TurnRow};
 use tm_core::session_live::{ActivityState, ContextReading, LiveFactsMap};
 use tm_core::sessions::{self as rules, Clock, ListOptions, RowKind, SessionRow, SortOrder, TooltipEntry};
-use tm_core::usage::Session;
+use tm_core::usage::{Period, Session};
 use tm_core::{PeriodKind, catalog, format};
 
 use crate::app::{DataState, TokenMonitor};
@@ -48,12 +48,16 @@ pub struct OpenSession {
     pub period: PeriodKind,
     /// A group page (`renderSessionGroupDetail`).
     pub group: bool,
-    /// The group page a member's Details returns to (`returnTo`).
-    pub return_to: Option<String>,
+    /// The page a member's Details returns to (`returnTo`): its group page,
+    /// or the main session whose subagents folder it was opened from.
+    pub return_to: Option<Box<OpenSession>>,
     /// A group run's model/time heading (`request.title`).
     pub heading: Option<String>,
     /// Named-group members follow the session's own title.
     pub title_follows: bool,
+    /// A subagent counted inside the session it was opened from: the period
+    /// has no row for it.
+    pub nested: Option<Box<Session>>,
 }
 
 /// One Details transcript read (`state.openSession.detail`).
@@ -92,6 +96,9 @@ pub struct SessionsState {
     detail_by_tokens: bool,
     /// Expanded exchanges on the open Details page.
     expanded: HashSet<String>,
+    /// Whether the open main session's subagents folder is unfolded; it stays
+    /// so while one of its subagents is open.
+    folder_open: bool,
     /// `reasonixSessionList` (`app.js:3649`): native Reasonix rows.
     reasonix: Option<ReasonixList>,
 }
@@ -429,10 +436,22 @@ impl TokenMonitor {
 
     /// `openSessionDetail` → `readSessionDetailForPlatform` off the UI thread.
     fn load_session_detail(&mut self, key: &str, period: PeriodKind, cx: &mut Context<Self>) {
-        let session = self.current_period().sessions.get(key).cloned().or_else(|| {
-            let natives = self.reasonix_sessions()?;
-            Self::native_for_period(&natives, period)?.get(key).cloned()
-        });
+        let session = self
+            .current_period()
+            .sessions
+            .get(key)
+            .cloned()
+            .or_else(|| {
+                let natives = self.reasonix_sessions()?;
+                Self::native_for_period(&natives, period)?.get(key).cloned()
+            })
+            .or_else(|| self.sessions.open_session.as_ref()?.nested.as_deref().cloned());
+        let listed_subagents: HashSet<String> = [self.current_period(), &self.summary.all_time]
+            .into_iter()
+            .flat_map(|p| p.sessions.values())
+            .filter(|s| s.client == "claude" && s.session_id.starts_with("agent-"))
+            .map(|s| s.session_id.clone())
+            .collect();
         let reasonix_ref = session.as_ref().map(|s| s.meta.session_ref.clone()).filter(|r| !r.is_empty());
         let antigravity_roots: Vec<std::path::PathBuf> =
             tm_collector::scan_paths::normalize_custom_scan_paths(&self.settings.custom_scan_paths)
@@ -488,6 +507,7 @@ impl TokenMonitor {
                         price: Some(&price),
                         antigravity_roots: &antigravity_roots,
                         reasonix_ref: reasonix_ref.as_deref(),
+                        listed_subagents: &listed_subagents,
                     };
                     detail_api::read_session_detail_with(&env, &client, &id, &detail_period, cost)
                 }
@@ -513,28 +533,21 @@ impl TokenMonitor {
     }
 
     fn close_session_page(&mut self, cx: &mut Context<Self>) {
-        let return_to = self.sessions.open_session.as_ref().and_then(|o| o.return_to.clone());
-        let period = self.sessions.open_session.as_ref().map_or(self.period, |o| o.period);
         self.sessions.copied = None;
         self.sessions.detail = None;
-        self.sessions.open_session = return_to.map(|key| OpenSession {
-            key,
-            period,
-            group: true,
-            return_to: None,
-            heading: None,
-            title_follows: false,
-        });
+        self.sessions.expanded.clear();
+        self.sessions.open_session = self.sessions.open_session.take().and_then(|o| o.return_to).map(|page| *page);
         cx.notify();
     }
 
-    /// `.row.session-row` (and `.session-group-run` inside a group page).
+    /// `.row.session-row` (and `.session-group-run` inside a group page or a
+    /// subagents folder, with the page its Details return to).
     fn render_session_row(
         &self,
         index: usize,
         row: SessionRow,
         max: u64,
-        group: Option<(&str, bool)>,
+        group: Option<(&OpenSession, bool)>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let interactive = row.interactive();
@@ -728,7 +741,8 @@ impl TokenMonitor {
 
         let key = row.key.clone();
         let session_group = row.session_group.clone();
-        let parent = group.map(|(k, named)| (k.to_string(), named));
+        let folder_main = row.folder_main().map(|main| main.key.clone());
+        let parent = group.map(|(page, named)| (page.clone(), named));
         let row_name = row.name.clone();
         let detail_available = row.detail_available();
         let _ = now;
@@ -759,10 +773,27 @@ impl TokenMonitor {
                     )
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         let period = this.sessions.open_session.as_ref().map_or(this.period, |o| o.period);
-                        if let Some(group) = &session_group
+                        if parent.is_none() {
+                            this.sessions.folder_open = false;
+                        }
+                        // A session with subagents opens like any other; the
+                        // subagents are a folder on its page.
+                        if let Some(main) = &folder_main
                             && parent.is_none()
                         {
-                            let _ = group;
+                            let open = OpenSession {
+                                key: main.clone(),
+                                period,
+                                group: false,
+                                return_to: None,
+                                heading: None,
+                                title_follows: false,
+                                nested: None,
+                            };
+                            this.open_session_detail(open, cx);
+                            return;
+                        }
+                        if session_group.is_some() && parent.is_none() {
                             this.sessions.copied = None;
                             this.sessions.open_session = Some(OpenSession {
                                 key: key.clone(),
@@ -771,6 +802,7 @@ impl TokenMonitor {
                                 return_to: None,
                                 heading: None,
                                 title_follows: false,
+                                nested: None,
                             });
                             cx.notify();
                             return;
@@ -779,11 +811,19 @@ impl TokenMonitor {
                             return;
                         }
                         let (return_to, named) = match &parent {
-                            Some((k, named)) => (Some(k.clone()), *named),
+                            Some((page, named)) => (Some(Box::new(page.clone())), *named),
                             None => (None, false),
                         };
+                        let nested = this
+                            .sessions
+                            .detail
+                            .as_ref()
+                            .and_then(|load| load.detail.as_ref())
+                            .and_then(|d| d.subagents.iter().find(|s| key == format!("{}:{}", s.client, s.session_id)))
+                            .map(|s| Box::new(s.clone()));
                         this.open_session_detail(
                             OpenSession {
+                                nested,
                                 key: key.clone(),
                                 period,
                                 group: false,
@@ -1256,9 +1296,8 @@ impl TokenMonitor {
             );
             let max = rows.iter().map(|r| r.value).max().unwrap_or(0).max(1);
             let named = summary.subagent_group || summary.session_group.as_deref() == Some("cursor-grok-bot");
-            let group_key = summary.key.clone();
             let run = |this: &Self, i: usize, row: SessionRow, cx: &mut Context<Self>| {
-                this.render_session_row(i, group_run(row, &summary, named), max, Some((&group_key, named)), cx)
+                this.render_session_row(i, group_run(row, &summary, named), max, Some((open, named)), cx)
             };
             let heading = |text: String, first: bool| {
                 div()
@@ -1296,7 +1335,7 @@ impl TokenMonitor {
 
     fn sessions_open_session(&self) -> Option<(&OpenSession, Option<&Session>)> {
         let open = self.sessions.open_session.as_ref()?;
-        Some((open, self.current_period().sessions.get(&open.key)))
+        Some((open, self.current_period().sessions.get(&open.key).or(open.nested.as_deref())))
     }
 
     /// `renderSessionDetail`: the head, the session id and source, then the
@@ -1322,9 +1361,10 @@ impl TokenMonitor {
             _ if !self.settings.home.session_titles_enabled => String::new(),
             _ => session.map(|s| rules::title_for_display(&s.client, &s.title)).unwrap_or_default(),
         };
-        let back_label = match &open.return_to {
-            Some(group) => self
-                .session_group_row(group)
+        let back_label = match open.return_to.as_deref() {
+            Some(page) if !page.group => t("sessions.mainSession").to_string(),
+            Some(page) => self
+                .session_group_row(&page.key)
                 .map(|g| g.name)
                 .unwrap_or_else(|| t("sessions.backgroundReviews").to_string()),
             None => t("views.session").to_string(),
@@ -1438,6 +1478,11 @@ impl TokenMonitor {
             );
         }
 
+        let subagents = self.subagent_rows(&key, detail.as_ref().map_or(&[], |d| &d.subagents));
+        if !subagents.is_empty() {
+            body = body.child(self.render_subagent_folder(&open, subagents, cx));
+        }
+
         if loading || detail.is_none() {
             body = body.child(detail_ghosts());
         } else if let Some(error) = detail.as_ref().and_then(|d| d.error) {
@@ -1460,6 +1505,146 @@ impl TokenMonitor {
         }
 
         div().flex_1().min_h_0().flex().flex_col().gap(px(8.)).child(head).child(body).into_any_element()
+    }
+
+    /// The rows of the subagents folder on the Details of session `key`,
+    /// newest first: the subagents with a row of their own in this period, and
+    /// those the scan counts inside the session (`nested`).
+    fn subagent_rows(&self, key: &str, nested: &[Session]) -> Vec<SessionRow> {
+        let mut rows = Vec::new();
+        let (client, id) = key.split_once(':').unwrap_or_default();
+        let has_child =
+            |s: &Session| s.meta.parent_session_id == id && (s.client == client || s.meta.parent_client == client);
+        if self.current_period().sessions.values().any(has_child) {
+            let period = self.aliased_period().into_owned();
+            let group = rules::list_rows(&period, &self.session_list_options())
+                .into_iter()
+                .find(|row| row.folder_main().is_some_and(|main| main.key == key));
+            if let Some(group) = group {
+                let members = group.group_rows.iter().filter(|r| r.group_role == Some("subagent"));
+                rows.extend(members.map(|row| group_run(row.clone(), &group, true)));
+            }
+        }
+        if !nested.is_empty() {
+            let mut period = Period::default();
+            for session in nested {
+                let mut session = session.clone();
+                if !self.settings.home.session_titles_enabled {
+                    session.title.clear();
+                }
+                period.sessions.insert(format!("{}:{}", session.client, session.session_id), session);
+            }
+            let resolver = self.model_alias_resolver();
+            if resolver.is_active() {
+                tm_core::model_alias::project_period(&mut period, &resolver);
+            }
+            rows.extend(rules::list_rows(&period, &self.session_list_options()));
+        }
+        rows.sort_by_key(|row| std::cmp::Reverse(row.sort_time));
+        rows
+    }
+
+    /// The subagents of the open main session: one folder above its
+    /// conversation. A subagent opens its own Details and returns here.
+    fn render_subagent_folder(&self, open: &OpenSession, rows: Vec<SessionRow>, cx: &mut Context<Self>) -> AnyElement {
+        let count = rows.len();
+        let value: u64 = rows.iter().map(|r| r.value).sum();
+        let cost: f64 = rows.iter().map(|r| r.cost).sum();
+        let unpriced: u64 = rows.iter().map(|r| r.unpriced).sum();
+        let expanded = self.sessions.folder_open;
+        let max = rows.iter().map(|r| r.value).max().unwrap_or(0).max(1);
+        let latest = rows.first().map(|r| r.activity_time.clone()).unwrap_or_default();
+        div()
+            .id("session-subagents")
+            .flex()
+            .flex_col()
+            .flex_none()
+            .py(px(6.))
+            .border_b_1()
+            .border_dashed()
+            .border_color(theme::row_divider())
+            .child(
+                // Laid out like `.detail-ex-head`.
+                div()
+                    .id("session-subagents-head")
+                    .test_support()
+                    .flex()
+                    .items_start()
+                    .gap(px(8.))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.sessions.folder_open = !this.sessions.folder_open;
+                        cx.notify();
+                    }))
+                    .child(
+                        svg()
+                            .path(ui_icon("actions", "chevron-down"))
+                            .size(px(12.))
+                            .mt(px(2.))
+                            .flex_none()
+                            .text_color(theme::muted())
+                            .when(!expanded, |s| s.with_transformation(Transformation::rotate(percentage(0.75)))),
+                    )
+                    .child(
+                        svg()
+                            .path(ui_icon("views", "project-row"))
+                            .size(px(12.))
+                            .mt(px(2.))
+                            .flex_none()
+                            .text_color(theme::muted()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_color(theme::text())
+                                    .child(format!("{} · {count}", t("sessions.subagent"))),
+                            )
+                            .child(div().text_size(theme::ts(10.)).text_color(theme::muted()).child(latest)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_none()
+                            .items_end()
+                            .font_features(tabular_nums())
+                            .child(div().text_color(theme::text()).child(crate::shell::detail_tokens(value)))
+                            .child(
+                                div()
+                                    .text_size(theme::ts(10.))
+                                    .text_color(theme::muted())
+                                    .child(format::cost_label(cost, unpriced)),
+                            ),
+                    ),
+            )
+            .when(expanded, |el| {
+                let members: Vec<AnyElement> = rows
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, row)| self.render_session_row(i, row, max, Some((open, true)), cx))
+                    .collect();
+                el.child(
+                    // Laid out like `.detail-turns`.
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(7.))
+                        .mt(px(8.))
+                        .ml(px(5.))
+                        .pl(px(14.))
+                        .border_l_2()
+                        .border_color(alpha(theme::overlay_rgb(), 0.08))
+                        .children(members),
+                )
+            })
+            .into_any_element()
     }
 
     /// `exchangeNode`

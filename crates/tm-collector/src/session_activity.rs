@@ -1132,6 +1132,66 @@ pub fn claude_session_files(roots: &Roots, ids: &HashSet<String>) -> HashMap<Str
     found
 }
 
+/// The subagent transcripts of one Claude session, as `(agent id, path)`:
+/// `<session dir>/subagents/**/agent-*.jsonl`.
+///
+/// A resumed session links to the transcripts of the one it continues. Links
+/// are skipped: the scan counts that usage once, where the file really is.
+pub fn claude_subagents_of(session_dir: &Path) -> Vec<(String, PathBuf)> {
+    fn walk(dir: &Path, depth: usize, found: &mut Vec<(String, PathBuf)>) {
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        for entry in entries.flatten() {
+            let Ok(kind) = entry.file_type() else { continue };
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if kind.is_dir() {
+                if depth < 4 {
+                    walk(&entry.path(), depth + 1, found);
+                }
+            } else if kind.is_file()
+                && let Some(id) = name.strip_suffix(".jsonl")
+                && id.starts_with("agent-")
+            {
+                found.push((id.to_string(), entry.path()));
+            }
+        }
+    }
+    let mut found = Vec::new();
+    walk(&session_dir.join("subagents"), 0, &mut found);
+    found
+}
+
+/// Claude subagent transcripts by id, in any session.
+///
+/// Kept apart from [`claude_session_files`]: its callers read a main
+/// session's title and turn state, which a subagent transcript has none of.
+pub fn claude_subagent_files(roots: &Roots, ids: &HashSet<String>) -> HashMap<String, PathBuf> {
+    let mut found = HashMap::new();
+    if !ids.iter().any(|id| id.starts_with("agent-")) {
+        return found;
+    }
+    let probes = claude_probe_dirs();
+    let Ok(projects) = std::fs::read_dir(roots.claude_config.join("projects")) else { return found };
+    for project in projects.flatten() {
+        if is_claude_probe_project(&project.file_name().to_string_lossy(), &probes) {
+            continue;
+        }
+        let Ok(sessions) = std::fs::read_dir(project.path()) else { continue };
+        for session in sessions.flatten().filter(|s| s.file_type().is_ok_and(|t| t.is_dir())) {
+            found.extend(claude_subagents_of(&session.path()).into_iter().filter(|(id, _)| ids.contains(id)));
+        }
+    }
+    found
+}
+
+/// The session that started the subagent whose transcript is at `path`;
+/// `None` for a main session's transcript.
+pub fn claude_subagent_parent(roots: &Roots, path: &Path) -> Option<String> {
+    let relative = path.strip_prefix(roots.claude_config.join("projects")).ok()?;
+    let mut parts = relative.components().skip(1).map(|c| c.as_os_str().to_string_lossy());
+    let parent = parts.next()?;
+    (parts.next()? == "subagents").then(|| parent.into_owned())
+}
+
 /// `processStarts(pids)`: each live pid's start time (UTC ms) from `ps`.
 pub fn process_starts(pids: &[i64]) -> HashMap<i64, i64> {
     let mut out = HashMap::new();
