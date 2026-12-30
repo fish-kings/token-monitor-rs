@@ -243,8 +243,14 @@ impl TokenMonitor {
         if self.dashboard.settings_open {
             out.push(self.render_dashboard_settings(cx));
         }
+        if !matches!(self.dashboard.drawer, Some(Drawer::Session { .. })) {
+            self.dashboard.drawer_reads = Default::default();
+        }
         if self.dashboard.drawer.is_some() {
             out.push(self.render_drawer(window, cx));
+        } else {
+            // The next drawer opens at its top.
+            self.dashboard.drawer_scroll.set_offset(Point::default());
         }
         if let Some((key, mut tip)) = self.dashboard.hover.clone() {
             out.push(match tip.flow.take() {

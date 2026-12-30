@@ -19,6 +19,7 @@ pub mod graph;
 pub mod hooks;
 pub mod runtime;
 pub mod session_activity;
+pub mod session_context;
 pub mod session_detail;
 pub mod session_metadata;
 pub mod sources;

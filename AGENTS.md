@@ -84,7 +84,7 @@ cargo test --workspace
 
 - 不关闭用户自己打开的应用，只关闭自己启动的进程。
 - `cargo build --release` 只在给用户试用或打包时运行。
-- `target/` 增长很快。超过 60 GB 时告诉用户，确认没有编译或试用在进行后再运行 `cargo clean`。
+- `target/` 增长很快。超过 60 GB 时告诉用户，确认没有编译或试用在进行后，用 `cargo clean --profile dev` 只清调试缓存。不要直接运行 `cargo clean`，它会连 `target/package`、`target/public-package` 里打包好的 DMG 一起删掉。
 
 ## 文档提交
 

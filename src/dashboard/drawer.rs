@@ -1,6 +1,7 @@
 //! The drawer's body (`openDrawer` in `dashboard.js`): attribution
 //! (`renderAttributionDrawer`), usage (`renderUsageDrawer`: workspaces and
-//! machines), sessions (group members and their way back) and days, with the
+//! machines), sessions (group members and their way back; subagents in a
+//! folder under their main session, as on its page) and days, with the
 //! in-drawer switchers (related rows, related sessions, group members, the
 //! workspace axis) of the `els.drawerBody` click handlers.
 
@@ -10,6 +11,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 use tm_core::sessions::SessionRow;
 
+use super::context_window::{ContextWindow, pending_section};
 use super::model::{self, AnatomyInput, Axis};
 use super::overview::token_kind_color;
 use super::ui::{self, SegItem, SegSize};
@@ -19,6 +21,7 @@ use crate::app::TokenMonitor;
 use crate::i18n::{t, t_with};
 use crate::theme::{self, alpha, ts};
 use crate::ui::tabular_nums;
+use crate::views::sessions::merge_subagent_rows;
 
 /// What the drawer head and body show.
 pub(super) struct DrawerContent {
@@ -94,6 +97,286 @@ fn member_day_time(ms: i64) -> Option<(String, String)> {
         format!("{} {}, {}", at.format("%b"), at.day(), at.year())
     };
     Some((day, at.format("%H:%M").to_string()))
+}
+
+/// The key a session goes by in `Period.sessions`.
+fn session_key(s: &tm_core::usage::Session) -> String {
+    format!("{}:{}", s.client, s.session_id)
+}
+
+/// The list's row for `key`; a session that got subagents meanwhile is the
+/// main one of its group.
+fn top_row<'a>(sessions: &'a [SessionRow], key: &str) -> Option<&'a SessionRow> {
+    let main = |s: &&SessionRow| s.folder_main().is_some_and(|m| m.key == key);
+    sessions.iter().find(|s| s.key == key).or_else(|| sessions.iter().find(main))
+}
+
+/// The session whose transcript lists the subagents of a list row.
+fn main_session(top: &SessionRow) -> Option<&SessionRow> {
+    if top.group_rows.is_empty() { Some(top) } else { top.folder_main() }
+}
+
+/// The subagents of a list row, newest first: its group's, and those counted
+/// inside its main session (`nested`).
+fn subagents_of(top: &SessionRow, nested: Vec<SessionRow>) -> Vec<SessionRow> {
+    let listed = top.group_rows.iter().filter(|r| r.group_role == Some("subagent")).cloned().collect();
+    merge_subagent_rows(listed, nested)
+}
+
+/// What a group's members have in common, said once above them.
+struct Shared {
+    project: String,
+    model: String,
+    day: String,
+}
+
+/// The model and the day of a member.
+fn member_facts(row: &SessionRow) -> (String, Option<(String, String)>) {
+    let model =
+        if row.model_label.is_empty() { row.latest_model.clone().unwrap_or_default() } else { row.model_label.clone() };
+    (model, member_day_time(row.sort_time))
+}
+
+impl Shared {
+    fn of(project: &str, rows: &[SessionRow]) -> Self {
+        let facts: Vec<(String, String)> = rows
+            .iter()
+            .map(member_facts)
+            .map(|(model, at)| (model, at.map(|(day, _)| day).unwrap_or_default()))
+            .collect();
+        let common = |of: fn(&(String, String)) -> &String| match facts.first() {
+            Some(first) if facts.iter().all(|f| of(f) == of(first)) => of(first).clone(),
+            _ => String::new(),
+        };
+        Shared { project: project.to_string(), model: common(|f| &f.0), day: common(|f| &f.1) }
+    }
+
+    /// What `row` says beside its title: the day, project and model it does
+    /// not share.
+    fn differs(&self, row: &SessionRow, title: Option<&str>) -> Vec<String> {
+        let (model, at) = member_facts(row);
+        let day = at.map(|(day, _)| day).unwrap_or_default();
+        let mut out: Vec<String> = Vec::new();
+        for (label, shared) in [(day, &self.day), (row.project_label.clone(), &self.project), (model, &self.model)] {
+            if !label.is_empty() && label != *shared && Some(label.as_str()) != title && !out.contains(&label) {
+                out.push(label);
+            }
+        }
+        out
+    }
+
+    fn head(&self) -> Option<Div> {
+        (!self.model.is_empty() || !self.day.is_empty()).then(|| {
+            div()
+                .flex()
+                .justify_between()
+                .items_baseline()
+                .gap(px(10.))
+                .mb(px(14.))
+                .text_size(ts(12.))
+                .font_weight(FontWeight(560.))
+                .child(div().min_w_0().child(self.model.clone()))
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(ts(11.5))
+                        .font_weight(FontWeight::NORMAL)
+                        .text_color(theme::readable_muted())
+                        .child(self.day.clone()),
+                )
+        })
+    }
+}
+
+/// The widths of a member list's two number columns.
+#[derive(Clone, Copy)]
+struct Columns {
+    tokens: DefiniteLength,
+    cost: DefiniteLength,
+}
+
+impl Columns {
+    /// `.dash-member-columns`
+    fn head(self) -> Div {
+        div()
+            .flex()
+            .pb(px(9.))
+            .text_size(ts(11.5))
+            .text_color(theme::readable_muted())
+            .child(div().flex_1().child(t("dashboard.sessions.lastActivity")))
+            .child(self.tokens_cell(t("dashboard.heatmap.tokens").to_string()))
+            .child(self.cost_cell(t("dashboard.hero.cost").to_string()))
+    }
+
+    fn tokens_cell(self, text: String) -> Div {
+        div().w(self.tokens).flex_none().text_right().child(text)
+    }
+
+    fn cost_cell(self, text: String) -> Div {
+        div().w(self.cost).flex_none().text_right().text_color(theme::readable_muted()).child(text)
+    }
+}
+
+/// The way back to the row a member was opened from.
+fn back_button(top: Option<&SessionRow>, group: String, cx: &mut Context<TokenMonitor>) -> AnyElement {
+    let label = top
+        .and_then(|g| [&g.name, &g.project_label, &g.client_label].into_iter().find(|v| !v.is_empty()).cloned())
+        .unwrap_or_default();
+    div()
+        .id("dash-drawer-back")
+        .test_support()
+        .self_start()
+        .flex()
+        .items_center()
+        .gap(px(5.))
+        .max_w_full()
+        .px(px(10.))
+        .py(px(5.))
+        .rounded(px(8.))
+        .border_1()
+        .border_color(alpha(theme::line_rgb(), 0.12))
+        .bg(alpha(theme::overlay_rgb(), 0.045))
+        .text_size(ts(11.5))
+        .font_weight(FontWeight(550.))
+        .cursor_pointer()
+        .hover(|st| st.bg(alpha(theme::overlay_rgb(), 0.09)))
+        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            this.dashboard.drawer = Some(Drawer::session(group.clone()));
+            let offset = this.dashboard.drawer_group_scroll;
+            this.dashboard.drawer_scroll.set_offset(offset);
+            cx.notify();
+        }))
+        .child(div().truncate().child(format!("← {label}")))
+        .into_any_element()
+}
+
+/// The section a member list is.
+fn member_section() -> Div {
+    div().flex().flex_col().border_t_1().border_color(alpha(theme::line_rgb(), 0.12)).pt(px(16.))
+}
+
+/// One member: opens it, with a way back to `group`.
+fn member_row(
+    index: usize,
+    row: &SessionRow,
+    max: u64,
+    shared: &Shared,
+    columns: Columns,
+    group: &str,
+    cx: &mut Context<TokenMonitor>,
+) -> AnyElement {
+    let activity = member_facts(row).1.map(|(_, time)| time).unwrap_or_else(|| "—".into());
+    let title = (row.name != shared.project && !row.name.is_empty()).then(|| row.name.clone());
+    let meta = shared.differs(row, title.as_deref());
+    let group_key = group.to_string();
+    let member_key = row.key.clone();
+    div()
+        .id(("dash-drawer-member", index))
+        .test_support()
+        .flex()
+        .items_baseline()
+        .w_full()
+        .min_h(px(36.))
+        .py(px(6.))
+        .border_t_1()
+        .border_color(theme::row_divider())
+        .text_size(ts(12.))
+        .font_features(tabular_nums())
+        .cursor_pointer()
+        .hover(|st| st.bg(alpha(theme::overlay_rgb(), 0.05)))
+        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            this.dashboard.drawer_group_scroll = this.dashboard.drawer_scroll.offset();
+            let next = Drawer::Session { key: member_key.clone(), back: Some((group_key.clone(), index)) };
+            this.switch_drawer(next, cx);
+        }))
+        .child(
+            // `.dash-member-name`
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .children(title.map(|v| div().child(v)))
+                .when(!meta.is_empty(), |el| {
+                    el.child(div().text_size(ts(11.)).text_color(theme::readable_muted()).child(meta.join(" · ")))
+                })
+                .child(
+                    // `.dash-member-activity`
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(18.))
+                        .text_size(ts(11.))
+                        .text_color(theme::readable_muted())
+                        .child(activity)
+                        .child(
+                            div().flex_1().h(px(4.)).rounded_full().bg(alpha(theme::overlay_rgb(), 0.06)).child(
+                                div()
+                                    .h_full()
+                                    .rounded_full()
+                                    .w(relative(row.value as f32 / max as f32))
+                                    .bg(theme::accent()),
+                            ),
+                        ),
+                ),
+        )
+        .child(columns.tokens_cell(compact(row.value as f64)))
+        .child(columns.cost_cell(cost(row.cost, row.unpriced)))
+        .into_any_element()
+}
+
+/// The subagents folder's row: how many, when the last one was active, and
+/// what they used together.
+fn folder_head(rows: &[SessionRow], open: bool, columns: Columns) -> ui::IconButton {
+    let icon = |group: &str, name: &str| {
+        svg()
+            .path(crate::assets::ui_icon(group, name))
+            .size(px(12.))
+            .mt(px(3.))
+            .flex_none()
+            .text_color(theme::readable_muted())
+    };
+    let latest = rows.first().map(|r| r.activity_time.clone()).unwrap_or_default();
+    div()
+        .id("dash-drawer-subagents")
+        .test_support()
+        .flex()
+        .items_start()
+        .w_full()
+        .min_h(px(36.))
+        .py(px(6.))
+        .border_t_1()
+        .border_color(theme::row_divider())
+        .text_size(ts(12.))
+        .font_features(tabular_nums())
+        .cursor_pointer()
+        .hover(|st| st.bg(alpha(theme::overlay_rgb(), 0.05)))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_start()
+                .gap(px(7.))
+                .child(
+                    icon("actions", "chevron-down")
+                        .when(!open, |el| el.with_transformation(Transformation::rotate(percentage(0.75)))),
+                )
+                .child(icon("views", "project-row"))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .child(div().truncate().child(format!("{} · {}", t("sessions.subagent"), rows.len())))
+                        .child(div().text_size(ts(11.)).text_color(theme::readable_muted()).child(latest)),
+                ),
+        )
+        .child(columns.tokens_cell(compact(rows.iter().map(|r| r.value).sum::<u64>() as f64)))
+        .child(columns.cost_cell(cost(rows.iter().map(|r| r.cost).sum(), rows.iter().map(|r| r.unpriced).sum())))
 }
 
 /// The summed `Period.sessions` totals of `members`, when every member has
@@ -281,13 +564,31 @@ impl TokenMonitor {
         c: &mut DrawerContent,
         cx: &mut Context<Self>,
     ) {
-        let found = o
-            .sessions
-            .iter()
-            .find(|s| s.key == key)
-            .or_else(|| o.sessions.iter().flat_map(|s| s.group_rows.iter()).find(|m| m.key == key));
-        let Some(s) = found.cloned() else { return };
+        let listed = match back {
+            None => top_row(&o.sessions, key),
+            Some(_) => o.sessions.iter().find(|s| s.key == key),
+        };
+        let listed = listed.or_else(|| o.sessions.iter().flat_map(|s| &s.group_rows).find(|m| m.key == key));
+        // The row the drawer was opened from, and the main session its
+        // subagents belong to: the one whose transcript lists them.
+        let top = back.map_or(listed, |(from, _)| top_row(&o.sessions, from));
+        let main = top.and_then(main_session);
+        if let Some(main) = main
+            && let Some(session) = period.sessions.get(&main.key)
+            && self.drawer_session_local(main)
+        {
+            self.read_drawer_session(main, session, period, cx);
+        }
+        let nested = main.map(|main| self.nested_rows(main)).unwrap_or_default();
+        // `.dash-drawer-back`: return to the group at its scroll position.
+        if let Some((group_key, _)) = back {
+            c.sections.push(back_button(top, group_key.clone(), cx));
+        }
+        let Some(s) = listed.or_else(|| nested.iter().find(|r| r.key == key)).cloned() else { return };
+        let main_key = main.map_or("", |m| m.key.as_str());
+        self.dashboard.drawer_reads.keep(main_key, &s.key);
         let is_group = !s.group_rows.is_empty();
+        let subagents = if back.is_none() { subagents_of(&s, nested) } else { Vec::new() };
         let device = s
             .source_device
             .as_ref()
@@ -298,7 +599,10 @@ impl TokenMonitor {
         c.subtitle = [
             if s.background_review { String::new() } else { s.client_label.clone() },
             s.project_label.clone(),
-            if is_group { group_badge(&s) } else { String::new() },
+            match subagents.len() {
+                0 => group_badge(&s),
+                count => t_with("sessions.subagentCount", &[("count", &count.to_string())]).to_string(),
+            },
             device,
         ]
         .into_iter()
@@ -306,55 +610,37 @@ impl TokenMonitor {
         .collect::<Vec<_>>()
         .join(" · ");
         c.icon = Some(ui::client_mark(&s.client, 16., icons));
-        // `.dash-drawer-back`: return to the group at its scroll position.
-        if let Some((group_key, _)) = back {
-            let group = o.sessions.iter().find(|g| &g.key == group_key);
-            let label = group
-                .map(|g| {
-                    [&g.name, &g.project_label, &g.client_label]
-                        .into_iter()
-                        .find(|v| !v.is_empty())
-                        .cloned()
-                        .unwrap_or_default()
-                })
-                .unwrap_or_default();
-            let group_key = group_key.clone();
-            c.sections.push(
-                div()
-                    .id("dash-drawer-back")
-                    .test_support()
-                    .self_start()
-                    .flex()
-                    .items_center()
-                    .gap(px(5.))
-                    .max_w_full()
-                    .px(px(10.))
-                    .py(px(5.))
-                    .rounded(px(8.))
-                    .border_1()
-                    .border_color(alpha(theme::line_rgb(), 0.12))
-                    .bg(alpha(theme::overlay_rgb(), 0.045))
-                    .text_size(ts(11.5))
-                    .font_weight(FontWeight(550.))
-                    .cursor_pointer()
-                    .hover(|st| st.bg(alpha(theme::overlay_rgb(), 0.09)))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.dashboard.drawer = Some(Drawer::session(group_key.clone()));
-                        let top = this.dashboard.drawer_group_scroll;
-                        this.dashboard.drawer_scroll.set_offset(top);
-                        cx.notify();
-                    }))
-                    .child(div().truncate().child(format!("← {label}")))
-                    .into_any_element(),
-            );
+        // The session's own usage: a member's is in the period, or in the
+        // transcript of the main session it is counted inside.
+        let session = if is_group || !self.drawer_session_local(&s) {
+            None
+        } else {
+            let nested = self.dashboard.drawer_reads.subagents(main_key);
+            period.sessions.get(&s.key).or_else(|| nested.iter().find(|n| session_key(n) == s.key)).cloned()
+        };
+        if let Some(session) = &session {
+            self.read_drawer_session(&s, session, period, cx);
         }
+        // A session with subagents shows the main one's window; the other
+        // groups have none.
+        let window_key = if is_group { main_key } else { &s.key };
+        let reading = self.dashboard.drawer_reads.context_pending(window_key);
+        let window = (!is_group || s.subagent_group)
+            .then(|| {
+                let read = self.dashboard.drawer_reads.context(window_key);
+                ContextWindow::of(read, s.context.or(s.context_snapshot))
+            })
+            .flatten();
         c.sections.push(usage_summary(
             compact(s.value as f64),
             cost(s.cost, s.unpriced),
             vec![
                 (
                     t("dashboard.sessions.context").to_string(),
-                    s.context.as_ref().map(|r| format!("{}%", r.percent_used)),
+                    s.context.as_ref().map(|r| {
+                        let read = window.as_ref().and_then(ContextWindow::percent_used);
+                        format!("{}%", read.unwrap_or(r.percent_used))
+                    }),
                 ),
                 (
                     t("dashboard.sessions.cacheWarm").to_string(),
@@ -368,185 +654,102 @@ impl TokenMonitor {
             if let Some(anatomy) = members_anatomy(period, &s.group_rows, s.value) {
                 c.sections.push(composition(&anatomy));
             }
-            c.sections.push(self.group_members(&s, cx));
-            return;
-        }
-        // `loadSessionDrawerDetail`: local sessions only (`isRemoteSession`).
-        let local = self.local_device_id().unwrap_or_default();
-        let remote = match s.source_device.as_ref() {
-            Some(d) if d.ambiguous => true,
-            Some(d) if !d.device_id.is_empty() => local.is_empty() || d.device_id != local,
-            Some(_) => true,
-            None => self.sync.active(),
-        };
-        // Synced owners are not final until the period's session pages are
-        // read (`ownershipPending`); the detail waits for them.
-        let pending = self.synced_session_pages_pending(self.dashboard.period);
-        if !remote
-            && !pending
-            && let Some(detail) = period.sessions.get(&s.key)
-        {
-            let anatomy = model::compute_token_anatomy(Some(AnatomyInput::from_totals(&detail.totals)));
+        } else if let Some(session) = &session {
+            // `loadSessionDrawerDetail`: local sessions only.
+            let anatomy = model::compute_token_anatomy(Some(AnatomyInput::from_totals(&session.totals)));
             c.sections.push(composition(&anatomy));
+        }
+        c.sections.extend(match pending_section(&s.client).filter(|_| reading) {
+            None => window.map(|w| w.section()),
+            pending => pending,
+        });
+        if s.subagent_group || !subagents.is_empty() {
+            c.sections.push(self.subagent_tree(&s, subagents, cx));
+        } else if is_group {
+            c.sections.push(self.group_members(&s, cx));
         }
     }
 
+    /// The subagents counted inside `main`, as far as its transcript is read.
+    /// No period lists them, so they take what the scan knows of `main`.
+    fn nested_rows(&self, main: &SessionRow) -> Vec<SessionRow> {
+        let nested = self.dashboard.drawer_reads.subagents(&main.key);
+        self.nested_subagent_rows(nested, false)
+            .into_iter()
+            .map(|row| SessionRow {
+                subagent: true,
+                project_label: main.project_label.clone(),
+                source_device: main.source_device.clone(),
+                ..row
+            })
+            .collect()
+    }
+
     /// `drawerGroupMembers(session)`: one row per member (opens it, with a
-    /// way back), the main session first in a subagent group.
+    /// way back).
     fn group_members(&mut self, s: &SessionRow, cx: &mut Context<Self>) -> AnyElement {
         let rows = &s.group_rows;
         let max = rows.iter().map(|r| r.value).max().unwrap_or(1).max(1);
-        let model_of = |r: &SessionRow| {
-            if r.model_label.is_empty() { r.latest_model.clone().unwrap_or_default() } else { r.model_label.clone() }
-        };
-        let common_model =
-            if rows.iter().all(|r| model_of(r) == model_of(&rows[0])) { model_of(&rows[0]) } else { String::new() };
-        let stamps: Vec<Option<(String, String)>> = rows.iter().map(|r| member_day_time(r.sort_time)).collect();
-        let days: Vec<String> = stamps.iter().map(|d| d.as_ref().map(|d| d.0.clone()).unwrap_or_default()).collect();
-        let common_day = if days.iter().all(|d| d == &days[0]) { days[0].clone() } else { String::new() };
-        let accent = theme::accent();
-        let mut main: Vec<AnyElement> = Vec::new();
-        let mut members: Vec<AnyElement> = Vec::new();
-        for (index, row) in rows.iter().enumerate() {
-            let activity = stamps[index].as_ref().map(|d| d.1.clone()).unwrap_or_else(|| "—".into());
-            let title = (row.name != s.project_label && !row.name.is_empty()).then(|| row.name.clone());
-            let mut meta: Vec<String> = Vec::new();
-            for label in [
-                if common_day.is_empty() { days[index].clone() } else { String::new() },
-                if row.project_label != s.project_label { row.project_label.clone() } else { String::new() },
-                if common_model.is_empty() { model_of(row) } else { String::new() },
-            ] {
-                if !label.is_empty() && Some(&label) != title.as_ref() && !meta.contains(&label) {
-                    meta.push(label);
-                }
-            }
-            let group_key = s.key.clone();
-            let member_key = row.key.clone();
-            let el = div()
-                .id(("dash-drawer-member", index))
-                .test_support()
-                .flex()
-                .items_baseline()
-                .w_full()
-                .min_h(px(36.))
-                .py(px(6.))
-                .border_t_1()
-                .border_color(theme::row_divider())
-                .text_size(ts(12.))
-                .font_features(tabular_nums())
-                .cursor_pointer()
-                .hover(|st| st.bg(alpha(theme::overlay_rgb(), 0.05)))
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    this.dashboard.drawer_group_scroll = this.dashboard.drawer_scroll.offset();
-                    let next = Drawer::Session { key: member_key.clone(), back: Some((group_key.clone(), index)) };
-                    this.switch_drawer(next, cx);
-                }))
-                .child(
-                    // `.dash-member-name`
+        let shared = Shared::of(&s.project_label, &s.group_rows);
+        let columns = Columns { tokens: relative(0.2), cost: relative(0.24) };
+        member_section()
+            .children(shared.head())
+            .child(columns.head())
+            .children(rows.iter().enumerate().map(|(i, row)| member_row(i, row, max, &shared, columns, &s.key, cx)))
+            .into_any_element()
+    }
+
+    /// A session with subagents: the main session, then a folder of them,
+    /// folded until it is clicked. Without a main row the drawer itself is
+    /// the main session.
+    fn subagent_tree(&mut self, s: &SessionRow, subagents: Vec<SessionRow>, cx: &mut Context<Self>) -> AnyElement {
+        // Without a group the folder's rows are the whole table.
+        let rows = if s.group_rows.is_empty() { &subagents } else { &s.group_rows };
+        let shared = Shared::of(&s.project_label, rows);
+        // The folder indents its rows, so the columns keep a fixed width.
+        let columns = Columns { tokens: ts(75.).into(), cost: ts(90.).into() };
+        let mains: Vec<&SessionRow> = s.group_rows.iter().filter(|r| r.group_role == Some("main")).collect();
+        let first = mains.len();
+        let max = s.group_rows.iter().map(|r| r.value).max().unwrap_or(1).max(1);
+        let main_rows: Vec<AnyElement> = mains
+            .into_iter()
+            .enumerate()
+            .map(|(i, row)| member_row(i, row, max, &shared, columns, &s.key, cx))
+            .collect();
+        let folder = (!subagents.is_empty()).then(|| {
+            let folder_key = main_session(s).map_or(&s.key, |m| &m.key).clone();
+            let open = self.dashboard.drawer_reads.folder_open(&folder_key);
+            let max = subagents.iter().map(|r| r.value).max().unwrap_or(1).max(1);
+            let head =
+                folder_head(&subagents, open, columns).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.dashboard.drawer_reads.toggle_folder(&folder_key);
+                    cx.notify();
+                }));
+            div().flex().flex_col().child(head).when(open, |el| {
+                el.child(
+                    // Laid out like the folder on the session's own page.
                     div()
-                        .flex_1()
-                        .min_w_0()
                         .flex()
                         .flex_col()
-                        .gap(px(4.))
-                        .children(title.map(|v| div().child(v)))
-                        .when(!meta.is_empty(), |el| {
-                            el.child(
-                                div().text_size(ts(11.)).text_color(theme::readable_muted()).child(meta.join(" · ")),
-                            )
-                        })
-                        .child(
-                            // `.dash-member-activity`
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(18.))
-                                .text_size(ts(11.))
-                                .text_color(theme::readable_muted())
-                                .child(activity)
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .h(px(4.))
-                                        .rounded_full()
-                                        .bg(alpha(theme::overlay_rgb(), 0.06))
-                                        .child(
-                                            div()
-                                                .h_full()
-                                                .rounded_full()
-                                                .w(relative(row.value as f32 / max as f32))
-                                                .bg(accent),
-                                        ),
-                                ),
-                        ),
-                )
-                .child(div().w(relative(0.2)).flex_none().text_right().child(compact(row.value as f64)))
-                .child(
-                    div()
-                        .w(relative(0.24))
-                        .flex_none()
-                        .text_right()
-                        .text_color(theme::readable_muted())
-                        .child(cost(row.cost, row.unpriced)),
-                )
-                .into_any_element();
-            if s.subagent_group && row.group_role == Some("main") {
-                main.push(el);
-            } else {
-                members.push(el);
-            }
-        }
-        let heading = (s.subagent_group && !members.is_empty()).then(|| {
-            [
-                t("sessions.subagent").to_string(),
-                if s.subagent_count > 0 { s.subagent_count.to_string() } else { String::new() },
-            ]
-            .into_iter()
-            .filter(|p| !p.is_empty())
-            .collect::<Vec<_>>()
-            .join(" · ")
-        });
-        div()
-            .flex()
-            .flex_col()
-            .border_t_1()
-            .border_color(alpha(theme::line_rgb(), 0.12))
-            .pt(px(16.))
-            .when(!common_model.is_empty() || !common_day.is_empty(), |el| {
-                el.child(
-                    div()
-                        .flex()
-                        .justify_between()
-                        .items_baseline()
-                        .gap(px(10.))
-                        .mb(px(14.))
-                        .text_size(ts(12.))
-                        .font_weight(FontWeight(560.))
-                        .child(div().min_w_0().child(common_model.clone()))
-                        .child(
-                            div()
-                                .flex_none()
-                                .text_size(ts(11.5))
-                                .font_weight(FontWeight::NORMAL)
-                                .text_color(theme::readable_muted())
-                                .child(common_day.clone()),
+                        .mb(px(6.))
+                        .ml(px(5.))
+                        .pl(px(14.))
+                        .border_l_2()
+                        .border_color(alpha(theme::overlay_rgb(), 0.08))
+                        .children(
+                            subagents
+                                .iter()
+                                .enumerate()
+                                .map(|(i, row)| member_row(first + i, row, max, &shared, columns, &s.key, cx)),
                         ),
                 )
             })
-            .child(
-                // `.dash-member-columns`
-                div()
-                    .flex()
-                    .pb(px(9.))
-                    .text_size(ts(11.5))
-                    .text_color(theme::readable_muted())
-                    .child(div().flex_1().child(t("dashboard.sessions.lastActivity")))
-                    .child(div().w(relative(0.2)).flex_none().text_right().child(t("dashboard.heatmap.tokens")))
-                    .child(div().w(relative(0.24)).flex_none().text_right().child(t("dashboard.hero.cost"))),
-            )
-            .children(main)
-            .children(heading.map(|h| section_title(h).mt(px(14.))))
-            .children(members)
+        });
+        member_section()
+            .children(shared.head())
+            .child(columns.head())
+            .children(main_rows)
+            .children(folder)
             .into_any_element()
     }
 
@@ -1007,16 +1210,46 @@ fn usage_summary(tokens: String, cost_text: String, details: Vec<(String, Option
         .into_any_element()
 }
 
+/// One part of a whole: its bar segment and its legend line.
+pub(super) struct CompositionItem {
+    pub label: SharedString,
+    pub color: Rgba,
+    /// The edge of a part too pale to stand out.
+    pub outline: Option<Rgba>,
+    /// `None` while it is still read.
+    pub tokens: Option<u64>,
+    pub share: String,
+}
+
 /// `drawerTokenComposition(segments)`
 fn composition(anatomy: &model::Anatomy) -> AnyElement {
     if anatomy.segments.is_empty() {
         return div().into_any_element();
     }
-    let total: f32 = anatomy.segments.iter().map(|s| s.tokens as f32).sum::<f32>().max(1.);
+    let items = anatomy
+        .segments
+        .iter()
+        .map(|s| CompositionItem {
+            label: t(s.label_key),
+            color: token_kind_color(s.key),
+            outline: None,
+            tokens: Some(s.tokens),
+            share: format!("{:.1}%", s.share * 100.),
+        })
+        .collect();
+    composition_section(section_title(t("dashboard.anatomy.title").to_string()), items)
+}
+
+/// `head`, one bar of every item and a legend line each. A part keeps a
+/// visible sliver of the bar however small it is.
+pub(super) fn composition_section(head: Div, items: Vec<CompositionItem>) -> AnyElement {
+    let total: f32 = items.iter().filter_map(|s| s.tokens).map(|n| n as f32).sum::<f32>().max(1.);
+    let pending = items.iter().all(|s| s.tokens.is_none());
+    let outlined = |el: Div, line: Option<Rgba>| el.when_some(line, |el, line| el.border_1().border_color(line));
     div()
         .flex()
         .flex_col()
-        .child(section_title(t("dashboard.anatomy.title").to_string()))
+        .child(head)
         .child(
             div()
                 .flex()
@@ -1027,17 +1260,19 @@ fn composition(anatomy: &model::Anatomy) -> AnyElement {
                 .gap(px(2.))
                 .rounded_full()
                 .overflow_hidden()
-                .children(anatomy.segments.iter().map(|s| {
-                    div()
+                .when(pending, |el| el.bg(alpha(theme::line_rgb(), 0.08)))
+                .children(items.iter().filter_map(|s| Some((s, s.tokens.filter(|n| *n > 0)?))).map(|(s, tokens)| {
+                    let segment = div()
                         .h_full()
                         .min_w(px(3.))
                         .rounded(px(2.))
-                        .flex_basis(relative(s.tokens as f32 / total))
+                        .flex_basis(relative(tokens as f32 / total))
                         .flex_grow(1.)
-                        .bg(token_kind_color(s.key))
+                        .bg(s.color);
+                    outlined(segment, s.outline)
                 })),
         )
-        .children(anatomy.segments.iter().map(|s| {
+        .children(items.into_iter().map(|s| {
             div()
                 .flex()
                 .items_center()
@@ -1050,12 +1285,15 @@ fn composition(anatomy: &model::Anatomy) -> AnyElement {
                         .flex()
                         .items_center()
                         .gap(px(8.))
-                        .child(ui::swatch(token_kind_color(s.key)))
-                        .child(t(s.label_key)),
+                        .child(outlined(ui::swatch(s.color), s.outline))
+                        .child(s.label),
                 )
-                .child(
-                    div().font_features(tabular_nums()).font_weight(FontWeight(530.)).child(compact(s.tokens as f64)),
-                )
+                .child(match s.tokens {
+                    Some(n) => {
+                        div().font_features(tabular_nums()).font_weight(FontWeight(530.)).child(compact(n as f64))
+                    }
+                    None => ui::ghost_bar(34., 8.),
+                })
                 .child(
                     div()
                         .w(px(45.))
@@ -1063,14 +1301,14 @@ fn composition(anatomy: &model::Anatomy) -> AnyElement {
                         .text_size(ts(11.5))
                         .font_features(tabular_nums())
                         .text_color(theme::readable_muted())
-                        .child(format!("{:.1}%", s.share * 100.)),
+                        .child(s.share),
                 )
         }))
         .into_any_element()
 }
 
 /// `.dash-drawer-section-title`
-fn section_title(text: String) -> Div {
+pub(super) fn section_title(text: String) -> Div {
     div()
         .text_size(ts(10.5))
         .font_weight(FontWeight::BOLD)
@@ -1116,6 +1354,70 @@ mod tests {
         assert!(members_anatomy(&period, [&a], 120).is_none());
         let missing = row("b", "claude", 5, &[]);
         assert!(members_anatomy(&period, [&a, &missing], 105).is_none());
+    }
+
+    fn session(id: &str, parent: &str, tokens: u64, at: i64) -> tm_core::usage::Session {
+        tm_core::usage::Session {
+            client: "claude".into(),
+            session_id: id.into(),
+            totals: tm_core::usage::Totals { tokens, cost_usd: tokens as f64, ..Default::default() },
+            last_active_ms: Some(at),
+            meta: tm_core::sessions::SessionMeta { parent_session_id: parent.into(), ..Default::default() },
+            ..Default::default()
+        }
+    }
+
+    fn list(sessions: &[tm_core::usage::Session]) -> Vec<SessionRow> {
+        use tm_core::sessions::{Clock, ListOptions, SortOrder, list_rows};
+        let sessions = sessions.iter().map(|s| (session_key(s), s.clone())).collect();
+        let period = tm_core::usage::Period { sessions, ..Default::default() };
+        list_rows(&period, &ListOptions::new(Clock { now_ms: 100, utc_offset_secs: 0 }, SortOrder::Newest))
+    }
+
+    fn keys(rows: &[SessionRow]) -> Vec<&str> {
+        rows.iter().map(|r| r.key.as_str()).collect()
+    }
+
+    #[::core::prelude::v1::test]
+    fn the_folder_holds_both_kinds_of_subagents_once() {
+        let rows = list(&[session("main", "", 100, 9), session("agent-1", "main", 20, 5), session("other", "", 1, 1)]);
+        let top = top_row(&rows, "claude:main").expect("the group its main session leads");
+        assert!(top.subagent_group);
+        assert_eq!(main_session(top).map(|m| m.key.as_str()), Some("claude:main"));
+        assert_eq!(keys(&subagents_of(top, Vec::new())), ["claude:agent-1"]);
+        // `agent-1` got a row of its own after the transcript was read.
+        let nested = list(&[session("agent-1", "", 20, 5), session("agent-2", "", 30, 7)]);
+        let subagents = subagents_of(top, nested);
+        assert_eq!(keys(&subagents), ["claude:agent-2", "claude:agent-1"], "newest first");
+        // What the drawer says on top is the list's row, whatever is inside.
+        assert_eq!((top.value, top.cost), (120, 120.));
+    }
+
+    #[::core::prelude::v1::test]
+    fn a_session_without_a_group_has_a_folder_too() {
+        let rows = list(&[session("main", "", 100, 9)]);
+        let top = top_row(&rows, "claude:main").unwrap();
+        assert!(!top.subagent_group);
+        assert_eq!(main_session(top).map(|m| m.key.as_str()), Some("claude:main"));
+        assert!(subagents_of(top, Vec::new()).is_empty());
+        let subagents = subagents_of(top, list(&[session("agent-2", "", 30, 7)]));
+        assert_eq!(keys(&subagents), ["claude:agent-2"]);
+        assert_eq!(top.value, 100, "the subagent is counted inside the session");
+    }
+
+    #[::core::prelude::v1::test]
+    fn members_say_what_they_do_not_share() {
+        let mut group = row("g", "claude", 30, &[]);
+        let member = |model: &str| SessionRow { model_label: model.into(), ..row("a", "claude", 1, &[]) };
+        group.project_label = "p".into();
+        group.group_rows = vec![member("m1"), member("m1")];
+        let shared = Shared::of(&group.project_label, &group.group_rows);
+        assert_eq!((shared.model.as_str(), shared.day.as_str()), ("m1", ""));
+        assert!(shared.differs(&member("m1"), None).is_empty());
+        assert_eq!(shared.differs(&SessionRow { project_label: "q".into(), ..member("m2") }, None), ["q", "m2"]);
+        assert_eq!(shared.differs(&member("m2"), Some("m2")), Vec::<String>::new(), "the title says it");
+        group.group_rows = vec![member("m1"), member("m2")];
+        assert_eq!(Shared::of(&group.project_label, &group.group_rows).model, "");
     }
 
     #[::core::prelude::v1::test]

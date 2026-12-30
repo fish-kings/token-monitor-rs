@@ -14,16 +14,19 @@
 //! `settings.home` (the Main inspector's Sessions rows, M11).
 
 use std::collections::HashSet;
+use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
+use tm_collector::session_context::{ContextPart, SessionContext, read_session_context};
 use tm_collector::session_detail::{self as detail_api, DetailPeriod, ExchangeRow, SessionDetail, TurnRow};
 use tm_core::session_live::{ActivityState, ContextReading, LiveFactsMap};
 use tm_core::sessions::{self as rules, Clock, ListOptions, RowKind, SessionRow, SortOrder, TooltipEntry};
-use tm_core::usage::{Period, Session};
+use tm_core::usage::{Period, Session, Totals};
 use tm_core::{PeriodKind, catalog, format};
 
 use crate::app::{DataState, TokenMonitor};
@@ -67,6 +70,70 @@ struct DetailLoad {
     loading: bool,
     detail: Option<SessionDetail>,
     _task: Option<Task<()>>,
+}
+
+/// One transcript read (`readSessionDetailForPlatform`), for Session Details
+/// and the Dashboard's session drawer.
+pub(crate) struct TranscriptRequest {
+    /// The accounting entry, when there is one.
+    session: Option<Session>,
+    client: String,
+    id: String,
+    period: DetailPeriod,
+    listed_subagents: HashSet<String>,
+    antigravity_roots: Vec<PathBuf>,
+    /// `None`: demo data, which names no transcripts.
+    tokscale: Option<Arc<tm_collector::Tokscale>>,
+    roots: Option<tm_collector::session_activity::Roots>,
+    home: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+}
+
+impl TranscriptRequest {
+    /// The conversation, and the subagents counted inside a Claude session.
+    /// Reads the transcripts: never on the UI thread.
+    pub(crate) fn read_detail(&self) -> SessionDetail {
+        if self.tokscale.is_none() {
+            return self.session.as_ref().map(demo_detail).unwrap_or_default();
+        }
+        let cost = self.session.as_ref().map_or(0.0, |s| s.totals.cost_usd);
+        self.with_env(|env| detail_api::read_session_detail_with(env, &self.client, &self.id, &self.period, cost))
+            .unwrap_or_default()
+    }
+
+    /// What fills the session's context window; `None` without a record of
+    /// it. Reads the transcript: never on the UI thread.
+    pub(crate) fn read_context(&self) -> Option<SessionContext> {
+        if self.tokscale.is_none() {
+            return self.session.as_ref().and_then(demo_context);
+        }
+        self.with_env(|env| read_session_context(env, &self.client, &self.id)).flatten()
+    }
+
+    fn with_env<R>(&self, read: impl FnOnce(&detail_api::DetailEnv<'_>) -> R) -> Option<R> {
+        // Codex Dots requests are priced per model from the catalog.
+        let cancel = tm_collector::subprocess::CancelToken::new();
+        let price = |model: &str| {
+            let tokscale = self.tokscale.as_ref()?;
+            let p = tm_collector::pricing::lookup_model_pricing(tokscale, model, &cancel).ok()??;
+            Some(tm_collector::codex_dots::Rates {
+                input: p.input_cost_per_token,
+                cache_read: p.cache_read_input_token_cost,
+                cache_write: p.cache_creation_input_token_cost,
+                output: p.output_cost_per_token,
+            })
+        };
+        let reasonix_ref = self.session.as_ref().map(|s| s.meta.session_ref.as_str()).filter(|r| !r.is_empty());
+        Some(read(&detail_api::DetailEnv {
+            roots: self.roots.as_ref()?,
+            home: self.home.as_deref()?,
+            data_dir: self.data_dir.as_deref(),
+            price: Some(&price),
+            antigravity_roots: &self.antigravity_roots,
+            reasonix_ref,
+            listed_subagents: &self.listed_subagents,
+        }))
+    }
 }
 
 #[derive(Default)]
@@ -434,10 +501,58 @@ impl TokenMonitor {
         cx.notify();
     }
 
+    /// What reading the transcript of `key` takes, gathered here so the read
+    /// can run off the UI thread. `data` is the accounting `kind` shows and
+    /// `session` the session's entry in it.
+    pub(crate) fn transcript_request(
+        &self,
+        key: &str,
+        kind: PeriodKind,
+        data: &Period,
+        session: Option<Session>,
+    ) -> TranscriptRequest {
+        let (client, id) = match &session {
+            Some(s) => (s.client.clone(), s.session_id.clone()),
+            None => {
+                let (c, id) = key.split_once(':').unwrap_or(("", key));
+                (c.to_string(), id.to_string())
+            }
+        };
+        TranscriptRequest {
+            client,
+            id,
+            period: match kind {
+                PeriodKind::Today => DetailPeriod::Today,
+                PeriodKind::Month => DetailPeriod::Month,
+                PeriodKind::AllTime => DetailPeriod::Total,
+                range => match self.summary.range_windows.get(&range) {
+                    Some((start, end)) => DetailPeriod::Range(start.clone(), end.clone()),
+                    None => DetailPeriod::Total,
+                },
+            },
+            listed_subagents: [data, &self.summary.all_time]
+                .into_iter()
+                .flat_map(|p| p.sessions.values())
+                .filter(|s| s.client == "claude" && s.session_id.starts_with("agent-"))
+                .map(|s| s.session_id.clone())
+                .collect(),
+            antigravity_roots: tm_collector::scan_paths::normalize_custom_scan_paths(&self.settings.custom_scan_paths)
+                .into_iter()
+                .filter(|(client, _)| client == "antigravity")
+                .flat_map(|(_, dirs)| dirs.into_iter().map(PathBuf::from))
+                .collect(),
+            tokscale: self.tokscale.clone(),
+            roots: tm_collector::session_activity::Roots::from_env(),
+            home: std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from),
+            data_dir: crate::settings::shared_data_dir(),
+            session,
+        }
+    }
+
     /// `openSessionDetail` → `readSessionDetailForPlatform` off the UI thread.
     fn load_session_detail(&mut self, key: &str, period: PeriodKind, cx: &mut Context<Self>) {
-        let session = self
-            .current_period()
+        let data = self.current_period();
+        let session = data
             .sessions
             .get(key)
             .cloned()
@@ -446,74 +561,8 @@ impl TokenMonitor {
                 Self::native_for_period(&natives, period)?.get(key).cloned()
             })
             .or_else(|| self.sessions.open_session.as_ref()?.nested.as_deref().cloned());
-        let listed_subagents: HashSet<String> = [self.current_period(), &self.summary.all_time]
-            .into_iter()
-            .flat_map(|p| p.sessions.values())
-            .filter(|s| s.client == "claude" && s.session_id.starts_with("agent-"))
-            .map(|s| s.session_id.clone())
-            .collect();
-        let reasonix_ref = session.as_ref().map(|s| s.meta.session_ref.clone()).filter(|r| !r.is_empty());
-        let antigravity_roots: Vec<std::path::PathBuf> =
-            tm_collector::scan_paths::normalize_custom_scan_paths(&self.settings.custom_scan_paths)
-                .into_iter()
-                .filter(|(client, _)| client == "antigravity")
-                .flat_map(|(_, dirs)| dirs.into_iter().map(std::path::PathBuf::from))
-                .collect();
-        let (client, id) = match &session {
-            Some(s) => (s.client.clone(), s.session_id.clone()),
-            None => {
-                let (c, id) = key.split_once(':').unwrap_or(("", key));
-                (c.to_string(), id.to_string())
-            }
-        };
-        let cost = session.as_ref().map_or(0.0, |s| s.totals.cost_usd);
-        let detail_period = match period {
-            PeriodKind::Today => DetailPeriod::Today,
-            PeriodKind::Month => DetailPeriod::Month,
-            PeriodKind::AllTime => DetailPeriod::Total,
-            range => match self.summary.range_windows.get(&range) {
-                Some((start, end)) => DetailPeriod::Range(start.clone(), end.clone()),
-                None => DetailPeriod::Total,
-            },
-        };
-        let demo = self.tokscale.is_none();
-        let tokscale = self.tokscale.clone();
-        let roots = tm_collector::session_activity::Roots::from_env();
-        let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(std::path::PathBuf::from);
-        let data_dir = crate::settings::shared_data_dir();
-        let task = cx.background_executor().spawn(async move {
-            if demo {
-                // Demo data names no transcripts: a fixed demo conversation.
-                return session.map(|s| demo_detail(&s)).unwrap_or_default();
-            }
-            match (roots, home) {
-                (Some(roots), Some(home)) => {
-                    // Codex Dots requests are priced per model from the catalog.
-                    let cancel = tm_collector::subprocess::CancelToken::new();
-                    let price = |model: &str| {
-                        let tokscale = tokscale.as_ref()?;
-                        let p = tm_collector::pricing::lookup_model_pricing(tokscale, model, &cancel).ok()??;
-                        Some(tm_collector::codex_dots::Rates {
-                            input: p.input_cost_per_token,
-                            cache_read: p.cache_read_input_token_cost,
-                            cache_write: p.cache_creation_input_token_cost,
-                            output: p.output_cost_per_token,
-                        })
-                    };
-                    let env = detail_api::DetailEnv {
-                        roots: &roots,
-                        home: &home,
-                        data_dir: data_dir.as_deref(),
-                        price: Some(&price),
-                        antigravity_roots: &antigravity_roots,
-                        reasonix_ref: reasonix_ref.as_deref(),
-                        listed_subagents: &listed_subagents,
-                    };
-                    detail_api::read_session_detail_with(&env, &client, &id, &detail_period, cost)
-                }
-                _ => SessionDetail::default(),
-            }
-        });
+        let request = self.transcript_request(key, period, data, session);
+        let task = cx.background_executor().spawn(async move { request.read_detail() });
         let key_owned = key.to_string();
         let wait = cx.spawn(async move |this, cx| {
             let detail = task.await;
@@ -1525,23 +1574,30 @@ impl TokenMonitor {
                 rows.extend(members.map(|row| group_run(row.clone(), &group, true)));
             }
         }
-        if !nested.is_empty() {
-            let mut period = Period::default();
-            for session in nested {
-                let mut session = session.clone();
-                if !self.settings.home.session_titles_enabled {
-                    session.title.clear();
-                }
-                period.sessions.insert(format!("{}:{}", session.client, session.session_id), session);
+        merge_subagent_rows(rows, self.nested_subagent_rows(nested, true))
+    }
+
+    /// The rows of the subagents counted inside a session
+    /// (`SessionDetail::subagents`), which no period lists.
+    pub(crate) fn nested_subagent_rows(&self, nested: &[Session], aliased: bool) -> Vec<SessionRow> {
+        if nested.is_empty() {
+            return Vec::new();
+        }
+        let mut period = Period::default();
+        for session in nested {
+            let mut session = session.clone();
+            if !self.settings.home.session_titles_enabled {
+                session.title.clear();
             }
+            period.sessions.insert(format!("{}:{}", session.client, session.session_id), session);
+        }
+        if aliased {
             let resolver = self.model_alias_resolver();
             if resolver.is_active() {
                 tm_core::model_alias::project_period(&mut period, &resolver);
             }
-            rows.extend(rules::list_rows(&period, &self.session_list_options()));
         }
-        rows.sort_by_key(|row| std::cmp::Reverse(row.sort_time));
-        rows
+        rules::list_rows(&period, &self.session_list_options())
     }
 
     /// The subagents of the open main session: one folder above its
@@ -1754,6 +1810,16 @@ impl TokenMonitor {
     }
 }
 
+/// The subagents of one session, newest first: those with a row of their own
+/// and those counted inside it. One the accounting has since listed is not
+/// repeated.
+pub(crate) fn merge_subagent_rows(mut listed: Vec<SessionRow>, nested: Vec<SessionRow>) -> Vec<SessionRow> {
+    let keys: HashSet<String> = listed.iter().map(|r| r.key.clone()).collect();
+    listed.extend(nested.into_iter().filter(|r| !keys.contains(&r.key)));
+    listed.sort_by_key(|row| std::cmp::Reverse(row.sort_time));
+    listed
+}
+
 /// `sessionGroupRunNode`'s member presentation.
 fn group_run(row: SessionRow, summary: &SessionRow, named: bool) -> SessionRow {
     let title = if named {
@@ -1948,7 +2014,88 @@ fn demo_detail(session: &Session) -> SessionDetail {
             turns,
         });
     }
-    SessionDetail { found: true, exchanges, ..Default::default() }
+    SessionDetail { found: true, exchanges, subagents: demo_subagents(session), ..Default::default() }
+}
+
+/// `(session, subagent id, task, model, share of the session's tokens,
+/// minutes before its last activity)`: demo subagents counted inside their
+/// session.
+const DEMO_SUBAGENTS: [(&str, &str, &str, &str, f64, i64); 3] = [
+    ("migrate-checkout-server-actions", "agent-3d92c0aa", "Find cart hydration warnings", "claude-sonnet-5", 0.015, 6),
+    (
+        "refactor-billing-calendar",
+        "agent-c41b7e90",
+        "List every caller of the calendar state",
+        "claude-sonnet-5",
+        0.08,
+        4,
+    ),
+    ("refactor-billing-calendar", "agent-19fe5d37", "Check time zone edge cases", "claude-haiku-5", 0.03, 11),
+];
+
+fn demo_subagents(session: &Session) -> Vec<Session> {
+    DEMO_SUBAGENTS
+        .iter()
+        .filter(|row| session.client == "claude" && row.0 == session.session_id)
+        .map(|&(_, id, task, model, share, before)| {
+            let part = |v: u64| (v as f64 * share).round() as u64;
+            let totals = Totals {
+                tokens: part(session.totals.tokens),
+                cache_read: part(session.totals.cache_read),
+                cache_write: part(session.totals.cache_write),
+                output: part(session.totals.output),
+                cost_usd: session.totals.cost_usd * share,
+                ..Default::default()
+            };
+            Session {
+                client: session.client.clone(),
+                session_id: id.into(),
+                title: task.into(),
+                models: [(model.to_string(), totals.clone())].into(),
+                totals,
+                message_count: 12,
+                last_active_ms: session.last_active_ms.map(|ms| ms - before * 60_000),
+                ..Default::default()
+            }
+        })
+        .collect()
+}
+
+/// A demo context window: split for Claude and Codex, whose transcripts allow
+/// it; the total alone for two tools; nothing for the rest.
+fn demo_context(session: &Session) -> Option<SessionContext> {
+    use ContextPart::*;
+    let split = |window: u64, parts: &[(ContextPart, u64)]| SessionContext {
+        window,
+        used: parts.iter().map(|p| p.1).sum(),
+        parts: parts.to_vec(),
+        estimated: true,
+    };
+    let total = |window, used| SessionContext { window, used, ..Default::default() };
+    match session.client.as_str() {
+        "claude" if session.session_id.starts_with("agent-") => Some(split(
+            200_000,
+            &[(SystemPrompt, 3_100), (Tools, 4_200), (Files, 1_900), (ToolResults, 38_400), (Conversation, 12_700)],
+        )),
+        "claude" => Some(split(
+            1_000_000,
+            &[
+                (SystemPrompt, 7_600),
+                (Tools, 5_800),
+                (Skills, 482),
+                (Files, 7_200),
+                (ToolResults, 160_000),
+                (Conversation, 61_200),
+            ],
+        )),
+        "codex" => Some(split(
+            400_000,
+            &[(SystemPrompt, 9_400), (Tools, 6_100), (Files, 3_300), (ToolResults, 118_000), (Conversation, 42_600)],
+        )),
+        "antigravity" => Some(total(1_048_576, 214_300)),
+        "opencode" => Some(total(128_000, 91_700)),
+        _ => None,
+    }
 }
 
 /// `updateRow`'s `.row-cost`: an unpriced remainder reads `+ ?`.

@@ -146,7 +146,7 @@ fn regex_lite_turn_context() -> &'static regex::Regex {
     })
 }
 
-fn codex_context(info: &Value) -> Option<(u64, u64)> {
+pub(crate) fn codex_context(info: &Value) -> Option<(u64, u64)> {
     let usage = info.get("last_token_usage").or_else(|| info.get("lastTokenUsage"));
     let tokens = usage
         .and_then(|u| u.get("total_tokens").or_else(|| u.get("totalTokens")))
@@ -423,7 +423,7 @@ pub fn codex_native_id(path: &Path) -> Option<String> {
 // ------------------------------------------------------------------ claude
 
 #[derive(Debug, Clone, Default)]
-struct ClaudeIndex {
+pub(crate) struct ClaudeIndex {
     stop_reason: String,
     user_since_stop: bool,
     local_command_caveat: bool,
@@ -432,7 +432,7 @@ struct ClaudeIndex {
     head: Vec<u8>,
     tail: Vec<u8>,
     context_observed: bool,
-    context_tokens: u64,
+    pub(crate) context_tokens: u64,
     context_window: u64,
     prompt_cache: Option<Option<(i64, u32)>>,
     previous_message: String,
@@ -472,7 +472,7 @@ pub fn claude_context_window(model: &str) -> u64 {
     if native.is_match(&value) || provider.is_match(&value) { 1_000_000 } else { 200_000 }
 }
 
-fn token_count(v: Option<&Value>) -> Option<u64> {
+pub(crate) fn token_count(v: Option<&Value>) -> Option<u64> {
     match v? {
         Value::Number(n) => n.as_u64(),
         Value::String(s) if !s.trim().is_empty() => s.trim().parse::<u64>().ok(),
@@ -481,7 +481,7 @@ fn token_count(v: Option<&Value>) -> Option<u64> {
 }
 
 /// `currentContextUsage`: the last serving iteration.
-fn current_usage(usage: &Value) -> &Value {
+pub(crate) fn current_usage(usage: &Value) -> &Value {
     if let Some(iterations) = usage.get("iterations").and_then(Value::as_array) {
         for it in iterations.iter().rev() {
             let t = it.get("type").and_then(Value::as_str);
@@ -493,7 +493,7 @@ fn current_usage(usage: &Value) -> &Value {
     usage
 }
 
-fn claude_apply_context(index: &mut ClaudeIndex, model: &str, usage: &Value) {
+pub(crate) fn claude_apply_context(index: &mut ClaudeIndex, model: &str, usage: &Value) {
     if !usage.is_object() {
         return;
     }

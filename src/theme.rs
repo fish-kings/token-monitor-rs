@@ -212,6 +212,40 @@ pub fn chart_bar() -> Rgba {
     rgb(chart_bar_rgb())
 }
 
+// ---------------------------------------------------------------- context window
+
+/// What fills a session's context window (rewrite only), in the order the bar
+/// shows it: neighbours stay apart for colour-blind readers too, on the dark
+/// glass and on white.
+fn context_part(dark: u32, light: u32) -> Rgba {
+    rgb(if is_light() { light } else { dark })
+}
+pub fn context_system_prompt() -> Rgba {
+    context_part(0x9477dd, 0x7049c4)
+}
+pub fn context_tools() -> Rgba {
+    context_part(0x35c9c2, 0x1f9c96)
+}
+pub fn context_skills() -> Rgba {
+    context_part(0x6e819e, 0x4f668c)
+}
+pub fn context_files() -> Rgba {
+    context_part(0x6fc97b, 0x1d7d34)
+}
+pub fn context_tool_results() -> Rgba {
+    context_part(0xd66919, 0xe28247)
+}
+pub fn context_conversation() -> Rgba {
+    context_part(0x52a9fe, 0x1f7dcf)
+}
+/// The free space, with [`context_free_line`] around it.
+pub fn context_free() -> Rgba {
+    alpha(overlay_rgb(), if is_light() { 0.08 } else { 0.2 })
+}
+pub fn context_free_line() -> Rgba {
+    alpha(line_rgb(), if is_light() { 0.24 } else { 0.34 })
+}
+
 // ---------------------------------------------------------------- motion
 
 /// `reduceMotion` (`system` | `on` | `off`), set from the settings.

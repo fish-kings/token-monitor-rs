@@ -13,7 +13,9 @@
 //! [`TokenMonitor::render_dashboard_subscriptions`]; the Live Velocity
 //! card reads [`TokenMonitor::dashboard_live_rate`] (M8d live rate).
 
+mod context_window;
 mod drawer;
+mod drawer_reads;
 mod flow_tip;
 mod ip_check;
 pub mod model;
@@ -85,9 +87,9 @@ pub const RANGES: [&str; 5] = ["7", "30", "90", "365", "all"];
 pub enum Drawer {
     /// A tool or model attribution row.
     Attribution { kind: Axis, id: String },
-    /// A session row (its `Period.sessions` key). `back` is the group it
-    /// was opened from and the member's index (`returnToGroup`,
-    /// `memberIndex`).
+    /// A session row (its `Period.sessions` key, or a subagent's counted
+    /// inside the session it was opened from). `back` is the row it was
+    /// opened from and the member's index (`returnToGroup`, `memberIndex`).
     Session { key: String, back: Option<(String, usize)> },
     /// A workspace row and its breakdown axis (`workspaceAxis`).
     Workspace { key: String, axis: Axis },
@@ -208,6 +210,8 @@ pub struct DashboardState {
     /// (`groupScrollTop`).
     pub drawer_scroll: ScrollHandle,
     pub drawer_group_scroll: Point<Pixels>,
+    /// What the session drawer read from transcripts.
+    pub drawer_reads: drawer_reads::DrawerReads,
     /// `renderedFixedCalendar`: the range period and local day last drawn.
     pub rendered_calendar: Option<(PeriodKind, String)>,
     /// The IP check tab's results and its timer.
@@ -268,6 +272,7 @@ impl Default for DashboardState {
             quota_handle_focus: Default::default(),
             drawer_scroll: ScrollHandle::new(),
             drawer_group_scroll: Point::default(),
+            drawer_reads: Default::default(),
             rendered_calendar: None,
             ip_check: Default::default(),
         }
@@ -420,6 +425,7 @@ impl TokenMonitor {
         self.dashboard.open = false;
         self.dashboard.ip_check.show(None);
         self.dashboard.drawer = None;
+        self.dashboard.drawer_reads = Default::default();
         self.dashboard.settings_open = false;
         self.dashboard.device_menu_open = false;
         self.dashboard.hover = None;
