@@ -28,6 +28,7 @@ use std::path::Path;
 use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
 
+use crate::claude_window::{ClaudeWindow, claude_window};
 use crate::session_activity::{
     ClaudeIndex, claude_apply_context, codex_context, current_usage, is_safe_session_id, read_claude_session_state,
     read_codex_session_state, token_count,
@@ -73,6 +74,9 @@ const PARTS: [ContextPart; 6] = [SystemPrompt, Tools, Skills, Files, ToolResults
 pub struct SessionContext {
     /// The window size; 0 = unknown.
     pub window: u64,
+    /// The model's own window, for a tool that measures against a smaller one
+    /// (Claude Code compacts earlier); 0 = no such difference.
+    pub model_window: u64,
     /// Tokens in the window, as the tool recorded them.
     pub used: u64,
     /// The parts above 0 in [`ContextPart`] order; they add up to `used`.
@@ -94,7 +98,7 @@ impl SessionContext {
 
     fn split(used: u64, window: u64, sizes: Option<Sizes>) -> Self {
         let parts = sizes.map(|s| s.rounded_to(used)).unwrap_or_default();
-        Self { window, used, estimated: !parts.is_empty(), parts }
+        Self { window, used, estimated: !parts.is_empty(), parts, ..Default::default() }
     }
 }
 
@@ -134,7 +138,7 @@ fn read_wsl(_: &DetailEnv<'_>, _: &str, _: &str) -> Option<SessionContext> {
 
 fn read_native(env: &DetailEnv<'_>, client: &str, id: &str) -> Option<SessionContext> {
     match client {
-        "claude" => read_claude(&resolve_session_file(env.roots, env.home, client, id)?),
+        "claude" => read_claude(&env.roots.claude_config, &resolve_session_file(env.roots, env.home, client, id)?),
         "codex" => match resolve_session_file(env.roots, env.home, client, id) {
             Some(path) => read_codex(&path),
             None => read_codex_dots(env, id),
@@ -617,9 +621,10 @@ struct Transcript {
     last_message: Option<u64>,
 }
 
-fn read_claude(path: &Path) -> Option<SessionContext> {
-    let (used, window) = read_claude_session_state(path)?.context.filter(|(used, _)| *used > 0)?;
-    Some(SessionContext::split(used, window, claude_parts(path)))
+fn read_claude(config: &Path, path: &Path) -> Option<SessionContext> {
+    let context = read_claude_session_state(path)?.context.filter(|c| c.used > 0)?;
+    let ClaudeWindow { window, model } = claude_window(config, path, &context);
+    Some(SessionContext { model_window: model, ..SessionContext::split(context.used, window, claude_parts(path)) })
 }
 
 fn claude_parts(path: &Path) -> Option<Sizes> {
@@ -918,7 +923,7 @@ fn read_assistant(record: &Value, node: &mut Node) {
     if let Some(usage) = message.get("usage") {
         let mut index = ClaudeIndex::default();
         claude_apply_context(&mut index, text_of(message, "model"), usage);
-        reply.used = index.context_tokens;
+        reply.used = index.context.used;
         // Until the reply is complete the count is a placeholder.
         if message.get("stop_reason").is_some_and(Value::is_string) {
             let usage = current_usage(usage);
@@ -1506,6 +1511,33 @@ mod tests {
     }
 
     #[test]
+    fn a_claude_window_is_the_one_claude_code_compacts_at() {
+        let home = Home::new("claude-window");
+        let mut last = reply("r2", "a4", 21_000, 700, "");
+        last["version"] = json!("2.1.358");
+        let mut records = opening(true);
+        records.push(last);
+        let context = home.claude("s1", &records);
+        assert_eq!((context.used, context.window, context.model_window), (21_000, 400_000, 1_000_000));
+        assert_eq!(context.free(), Some(379_000));
+        // The session list reads the same window.
+        let roots = Roots {
+            codex_home: home.0.join(".codex"),
+            claude_config: home.0.join(".claude"),
+            t3_home: home.0.join(".t3"),
+        };
+        let now_ms = 1_800_000_000_000;
+        let query = crate::session_activity::SessionQuery {
+            key: "claude:s1".into(),
+            client: "claude".into(),
+            session_id: "s1".into(),
+            last_used_ms: now_ms - 1000,
+        };
+        let facts = crate::session_activity::read_live_facts(&roots, &[query], now_ms);
+        assert_eq!((facts["claude:s1"].context_tokens, facts["claude:s1"].context_window), (21_000, 400_000));
+    }
+
+    #[test]
     fn a_claude_session_is_split_by_what_was_sent() {
         let home = Home::new("claude");
         let mut records = opening(true);
@@ -1839,7 +1871,7 @@ mod tests {
             &[header("o1"), reply("m1", 8000, "stop"), reply("m1", 0, "error")],
         );
         let context = home.read("omp", "o1").unwrap();
-        assert_eq!(context, SessionContext { window: 200_000, used: 9500, parts: vec![], estimated: false });
+        assert_eq!(context, SessionContext { window: 200_000, used: 9500, ..Default::default() });
         // No window on record, or a compaction since the last reply.
         home.write_lines(&format!("{folder}/x_o2.jsonl"), &[header("o2"), reply("m0", 8000, "stop")]);
         home.write_lines(

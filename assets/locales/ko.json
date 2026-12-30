@@ -64,6 +64,7 @@
   "dashboard.range.7": "7일",
   "dashboard.range.90": "90일",
   "dashboard.range.all": "전체",
+  "dashboard.rsContext.autoCompactNote": "자동 압축 창을 기준으로 계산하며, 모델 한도는 {limit}입니다.",
   "dashboard.rsContext.conversation": "대화",
   "dashboard.rsContext.estimated": "추정",
   "dashboard.rsContext.estimatedNote": "총 사용량은 도구의 기록이며, 각 항목은 내용 길이로 추정한 값입니다.",

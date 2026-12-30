@@ -64,6 +64,7 @@
   "dashboard.range.7": "7 天",
   "dashboard.range.90": "90 天",
   "dashboard.range.all": "全部",
+  "dashboard.rsContext.autoCompactNote": "按自動壓縮視窗計算，模型上限 {limit}。",
   "dashboard.rsContext.conversation": "會話內容",
   "dashboard.rsContext.estimated": "估算",
   "dashboard.rsContext.estimatedNote": "總佔用來自工具的記錄，各分類按內容長度估算。",

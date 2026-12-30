@@ -9,6 +9,7 @@
 
 pub mod anchor;
 mod claude_replies;
+pub mod claude_window;
 pub mod client_archive;
 pub mod client_health;
 pub mod codex_dots;

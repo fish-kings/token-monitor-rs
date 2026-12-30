@@ -30,6 +30,8 @@ use tm_core::session_live::{
     normalize_reasoning_effort,
 };
 
+use crate::claude_window::{ClaudeContext, claude_window};
+
 const TAIL_READ_BUDGETS: [u64; 2] = [256 * 1024, 1024 * 1024];
 const TURN_READ_MAX_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_METADATA_LINE_BYTES: usize = 64 * 1024;
@@ -432,8 +434,7 @@ pub(crate) struct ClaudeIndex {
     head: Vec<u8>,
     tail: Vec<u8>,
     context_observed: bool,
-    pub(crate) context_tokens: u64,
-    context_window: u64,
+    pub(crate) context: ClaudeContext,
     prompt_cache: Option<Option<(i64, u32)>>,
     previous_message: String,
     /// `customTitle` / `aiTitle` (`readSessionTitle`).
@@ -446,30 +447,6 @@ pub(crate) struct ClaudeIndex {
     identity: String,
     size: u64,
     mtime: f64,
-}
-
-/// `claudeContextWindow(model)`
-pub fn claude_context_window(model: &str) -> u64 {
-    let value = model.to_lowercase();
-    if value.is_empty() {
-        return 0;
-    }
-    if value.contains("[1m]") {
-        return 1_000_000;
-    }
-    static RE: std::sync::OnceLock<(regex::Regex, regex::Regex)> = std::sync::OnceLock::new();
-    let (native, provider) = RE.get_or_init(|| {
-        let end = r"(?:$|[-@:\[])";
-        (
-            regex::Regex::new(&format!(
-                r"^claude-(?:opus-(?:5{end}|4-(?:7|8){end})|sonnet-5{end}|fable-5(?:[.-]1)?{end}|mythos-(?:5(?:[.-]1)?{end}|preview{end}))"
-            ))
-            .expect("claude 1m regex"),
-            regex::Regex::new(&format!(r"^(?:(?:global|us|eu|apac|au|jp)\.)?anthropic\.claude-sonnet-5{end}"))
-                .expect("claude provider regex"),
-        )
-    });
-    if native.is_match(&value) || provider.is_match(&value) { 1_000_000 } else { 200_000 }
 }
 
 pub(crate) fn token_count(v: Option<&Value>) -> Option<u64> {
@@ -509,14 +486,17 @@ pub(crate) fn claude_apply_context(index: &mut ClaudeIndex, model: &str, usage: 
         return;
     }
     index.context_observed = true;
-    index.context_tokens = total;
-    index.context_window = claude_context_window(model);
+    let context = &mut index.context;
+    context.peak = if context.model == model { context.peak.max(total) } else { total };
+    context.used = total;
+    context.model = model.to_string();
 }
 
 fn clear_context(index: &mut ClaudeIndex) {
     index.context_observed = true;
-    index.context_tokens = 0;
-    index.context_window = 0;
+    index.context.used = 0;
+    index.context.peak = 0;
+    index.context.model.clear();
 }
 
 /// `applyPromptCacheEntry(state, entry, 'claude')`
@@ -655,6 +635,14 @@ fn claude_apply_line(index: &mut ClaudeIndex, line: &[u8]) {
     }
     let Ok(entry) = serde_json::from_slice::<Value>(line) else { return };
     apply_prompt_cache(index, &entry);
+    if let Some(version) = entry.get("version").and_then(Value::as_str) {
+        index.context.version = version.to_string();
+    }
+    if index.context.cwd.is_empty()
+        && let Some(cwd) = entry.get("cwd").and_then(Value::as_str)
+    {
+        index.context.cwd = cwd.to_string();
+    }
     let kind = entry.get("type").and_then(Value::as_str).unwrap_or("");
     let local_command = index.local_command_caveat;
     if kind == "user" || kind == "assistant" {
@@ -912,7 +900,8 @@ fn claude_cache() -> &'static Mutex<HashMap<PathBuf, ClaudeIndex>> {
 pub struct ClaudeState {
     /// `readSessionTurnEnded` before the subagent / window checks.
     pub turn_ended: Option<bool>,
-    pub context: Option<(u64, u64)>,
+    /// What [`claude_window`] needs; the settings add the rest.
+    pub context: Option<ClaudeContext>,
     pub prompt_cache: Option<(i64, u32)>,
     pub mtime_ms: f64,
     /// `customTitle || aiTitle`
@@ -974,7 +963,7 @@ pub fn read_claude_session_state(path: &Path) -> Option<ClaudeState> {
     };
     Some(ClaudeState {
         turn_ended: (!index.stop_reason.is_empty()).then(|| index.stop_reason != "tool_use" && !index.user_since_stop),
-        context: index.context_observed.then_some((index.context_tokens, index.context_window)),
+        context: index.context_observed.then(|| index.context.clone()),
         prompt_cache: index.prompt_cache.flatten(),
         mtime_ms: mtime,
         title: if index.custom_title.is_empty() { index.ai_title.clone() } else { index.custom_title.clone() },
@@ -1063,7 +1052,7 @@ pub fn is_claude_probe_cwd(cwd: &str, probe_dirs: &[PathBuf]) -> bool {
 
 /// Claude Code's project directory name for a cwd (every character outside
 /// `[A-Za-z0-9]` becomes `-`).
-fn claude_project_dir_name(path: &str) -> String {
+pub(crate) fn claude_project_dir_name(path: &str) -> String {
     path.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect()
 }
 
@@ -1534,9 +1523,9 @@ pub fn read_live_facts(roots: &Roots, sessions: &[SessionQuery], now_ms: i64) ->
                     facts.turn_ended = state.turn_ended.map(|ended| {
                         ended && (past_window || !subagent_working_after(path, &s.session_id, state.mtime_ms))
                     });
-                    if let Some((tokens, window)) = state.context {
-                        facts.context_tokens = tokens;
-                        facts.context_window = window;
+                    if let Some(context) = state.context {
+                        facts.context_tokens = context.used;
+                        facts.context_window = claude_window(&roots.claude_config, path, &context).window;
                     }
                     facts.prompt_cache = state.prompt_cache;
                 }
@@ -1659,7 +1648,8 @@ mod tests {
         std::fs::write(&path, &text).unwrap();
         let s = read_claude_session_state(&path).unwrap();
         assert_eq!(s.turn_ended, Some(true));
-        assert_eq!(s.context, Some((100, 200_000)));
+        let context = s.context.unwrap();
+        assert_eq!((context.used, context.model.as_str()), (100, "claude-opus-4-1"));
         text += &line(serde_json::json!({"type":"user","message":{"content":"next please"}}));
         std::thread::sleep(std::time::Duration::from_millis(5));
         std::fs::write(&path, &text).unwrap();
@@ -1680,11 +1670,7 @@ mod tests {
     }
 
     #[test]
-    fn claude_windows_and_registry_states() {
-        assert_eq!(claude_context_window("claude-opus-4-8"), 1_000_000);
-        assert_eq!(claude_context_window("claude-sonnet-4-5"), 200_000);
-        assert_eq!(claude_context_window("x[1m]"), 1_000_000);
-        assert_eq!(claude_context_window(""), 0);
+    fn claude_registry_states() {
         assert_eq!(registry_state(&serde_json::json!({"tempo":"blocked"})), Some(ObservedState::Waiting));
         assert_eq!(registry_state(&serde_json::json!({"status":"busy"})), Some(ObservedState::Running));
         assert_eq!(registry_state(&serde_json::json!({"entrypoint":"claude-desktop","status":"busy"})), None);

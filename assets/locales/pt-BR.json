@@ -64,6 +64,7 @@
   "dashboard.range.7": "7 dias",
   "dashboard.range.90": "90 dias",
   "dashboard.range.all": "Tudo",
+  "dashboard.rsContext.autoCompactNote": "Calculado sobre a janela de compactação automática; o limite do modelo é {limit}.",
   "dashboard.rsContext.conversation": "Conversa",
   "dashboard.rsContext.estimated": "Estimado",
   "dashboard.rsContext.estimatedNote": "O total vem dos registros da ferramenta; cada categoria é estimada pelo tamanho do conteúdo.",

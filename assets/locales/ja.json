@@ -64,6 +64,7 @@
   "dashboard.range.7": "7日",
   "dashboard.range.90": "90日",
   "dashboard.range.all": "全期間",
+  "dashboard.rsContext.autoCompactNote": "自動圧縮ウィンドウを基準に計算しています。モデルの上限は {limit} です。",
   "dashboard.rsContext.conversation": "会話",
   "dashboard.rsContext.estimated": "推定",
   "dashboard.rsContext.estimatedNote": "合計はツールの記録による値で、各分類は内容の長さから推定しています。",

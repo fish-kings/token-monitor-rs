@@ -11,11 +11,11 @@ use tm_core::session_live::{ContextReading, LiveFacts, context_row};
 use super::compact;
 use super::drawer::{CompositionItem, composition_section, section_title};
 use super::ui;
-use crate::i18n::t;
+use crate::i18n::{t, t_with};
 use crate::theme::{self, alpha, ts};
 use crate::ui::tabular_nums;
 use crate::views::limits::nodes::Entry;
-use crate::views::limits::render::with_tooltip;
+use crate::views::limits::render::{info_node, with_tooltip};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Fill {
@@ -77,6 +77,8 @@ const PARTS: [ContextPart; 6] = [
 pub(super) struct ContextWindow {
     /// 0: unknown.
     window: u64,
+    /// The model's own window, where `window` is a smaller one.
+    model_window: Option<u64>,
     used: u64,
     estimated: bool,
     fills: Vec<(Fill, u64)>,
@@ -87,7 +89,12 @@ impl ContextWindow {
     pub(super) fn of(read: Option<&SessionContext>, row: Option<ContextReading>) -> Option<Self> {
         let total =
             row.map(|r| SessionContext { window: r.context_window, used: r.context_tokens, ..Default::default() });
-        let context = read.or(total.as_ref()).filter(|c| c.used > 0)?;
+        let mut context = read.or(total.as_ref()).filter(|c| c.used > 0)?.clone();
+        // The row follows the tool's settings on every refresh, the transcript
+        // is read again only when it grew.
+        if let Some(row) = row.filter(|r| context.model_window > 0 && r.context_tokens == context.used) {
+            context.window = row.context_window;
+        }
         let tokens = |part| context.parts.iter().filter(|(p, _)| *p == part).map(|(_, n)| n).sum();
         let mut fills: Vec<(Fill, u64)> = match context.parts.is_empty() {
             true => vec![(Fill::Used, context.used)],
@@ -96,6 +103,7 @@ impl ContextWindow {
         fills.extend(context.free().map(|free| (Fill::Free, free)));
         Some(Self {
             window: context.window,
+            model_window: Some(context.model_window).filter(|model| *model > context.window),
             used: context.used,
             estimated: context.estimated && !context.parts.is_empty(),
             fills,
@@ -122,11 +130,19 @@ impl ContextWindow {
         if let Some(percent) = self.percent_used() {
             total = format!("{total} / {} · {percent}%", compact(self.window as f64));
         }
+        let note = self.model_window.and_then(|model| {
+            let note = t_with("dashboard.rsContext.autoCompactNote", &[("limit", &compact(model as f64))]);
+            info_node("dash-drawer-context-window-note", vec![Entry::full(note)])
+        });
         let total = div()
+            .flex()
+            .items_center()
+            .gap(px(4.))
             .text_size(ts(11.5))
             .font_features(tabular_nums())
             .text_color(theme::readable_muted())
             .child(total)
+            .children(note.map(|note| div().id("dash-drawer-context-window").test_support().child(note)))
             .into_any_element();
         let items = self
             .fills
@@ -191,7 +207,7 @@ mod tests {
     use super::*;
 
     fn read(window: u64, parts: &[(ContextPart, u64)]) -> SessionContext {
-        SessionContext { window, used: 50_000, parts: parts.to_vec(), estimated: true }
+        SessionContext { window, used: 50_000, parts: parts.to_vec(), estimated: true, ..Default::default() }
     }
 
     #[::core::prelude::v1::test]
@@ -242,6 +258,29 @@ mod tests {
         // The transcript is the newer reading.
         assert_eq!(ContextWindow::of(Some(&read(200_000, &[])), row).unwrap().used, 50_000);
         assert_eq!(ContextWindow::of(None, None), None);
+    }
+
+    #[::core::prelude::v1::test]
+    fn a_window_below_the_models_names_both() {
+        let read = SessionContext { model_window: 1_000_000, ..read(400_000, &[]) };
+        let w = ContextWindow::of(Some(&read), None).unwrap();
+        assert_eq!((w.window, w.model_window, w.percent_used()), (400_000, Some(1_000_000), Some(12)));
+        assert_eq!(w.fills, [(Fill::Used, 50_000), (Fill::Free, 350_000)]);
+        // A changed setting reaches the row first.
+        let row = |used, window| {
+            context_row(&LiveFacts { context_tokens: used, context_window: window, ..Default::default() })
+        };
+        let w = ContextWindow::of(Some(&read), row(50_000, 1_000_000)).unwrap();
+        assert_eq!((w.window, w.model_window), (1_000_000, None), "nothing to explain");
+        // A row that is ahead of the transcript has another request.
+        assert_eq!(ContextWindow::of(Some(&read), row(60_000, 200_000)).unwrap().window, 400_000);
+    }
+
+    #[::core::prelude::v1::test]
+    fn other_tools_keep_the_window_of_their_records() {
+        let row = context_row(&LiveFacts { context_tokens: 50_000, context_window: 100_000, ..Default::default() });
+        let w = ContextWindow::of(Some(&read(200_000, &[])), row).unwrap();
+        assert_eq!((w.window, w.model_window), (200_000, None));
     }
 
     #[::core::prelude::v1::test]

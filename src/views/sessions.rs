@@ -2070,15 +2070,18 @@ fn demo_context(session: &Session) -> Option<SessionContext> {
         used: parts.iter().map(|p| p.1).sum(),
         parts: parts.to_vec(),
         estimated: true,
+        ..Default::default()
     };
+    // Claude Code compacts before the model's window is full.
+    let compacted = |context: SessionContext| SessionContext { model_window: 1_000_000, ..context };
     let total = |window, used| SessionContext { window, used, ..Default::default() };
     match session.client.as_str() {
         "claude" if session.session_id.starts_with("agent-") => Some(split(
             200_000,
             &[(SystemPrompt, 3_100), (Tools, 4_200), (Files, 1_900), (ToolResults, 38_400), (Conversation, 12_700)],
         )),
-        "claude" => Some(split(
-            1_000_000,
+        "claude" => Some(compacted(split(
+            400_000,
             &[
                 (SystemPrompt, 7_600),
                 (Tools, 5_800),
@@ -2087,7 +2090,7 @@ fn demo_context(session: &Session) -> Option<SessionContext> {
                 (ToolResults, 160_000),
                 (Conversation, 61_200),
             ],
-        )),
+        ))),
         "codex" => Some(split(
             400_000,
             &[(SystemPrompt, 9_400), (Tools, 6_100), (Files, 3_300), (ToolResults, 118_000), (Conversation, 42_600)],
