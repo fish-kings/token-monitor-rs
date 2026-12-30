@@ -116,11 +116,49 @@ fn main_session(top: &SessionRow) -> Option<&SessionRow> {
     if top.group_rows.is_empty() { Some(top) } else { top.folder_main() }
 }
 
-/// The subagents of a list row, newest first: its group's, and those counted
-/// inside its main session (`nested`).
-fn subagents_of(top: &SessionRow, nested: Vec<SessionRow>) -> Vec<SessionRow> {
-    let listed = top.group_rows.iter().filter(|r| r.group_role == Some("subagent")).cloned().collect();
-    merge_subagent_rows(listed, nested)
+/// A session with subagents, row by row. The rows add up to the total above
+/// them, so what is counted inside the main session is taken out of its row.
+#[derive(Default)]
+struct Tree {
+    /// What the main session used itself; a group can have several.
+    mains: Vec<SessionRow>,
+    /// Newest first.
+    subagents: Vec<SessionRow>,
+}
+
+impl Tree {
+    /// The tree of `s`: the list row `top`, or the main session in its group.
+    /// `nested` are the subagents counted inside that main session. Without
+    /// any subagents a single session has no rows.
+    fn of(s: &SessionRow, top: &SessionRow, mut nested: Vec<SessionRow>) -> Self {
+        // One the accounting has since listed is no longer inside.
+        nested.retain(|n| top.group_rows.iter().all(|r| r.key != n.key));
+        let role = |role: &'static str| s.group_rows.iter().filter(move |r| r.group_role == Some(role));
+        let mains = if !s.group_rows.is_empty() {
+            let holder = s.folder_main().map(|m| &m.key);
+            role("main").map(|r| if Some(&r.key) == holder { without(r, &nested) } else { r.clone() }).collect()
+        } else if nested.is_empty() {
+            Vec::new()
+        } else {
+            vec![SessionRow { name: t("sessions.mainSession").to_string(), ..without(s, &nested) }]
+        };
+        Tree { mains, subagents: merge_subagent_rows(role("subagent").cloned().collect(), nested) }
+    }
+
+    fn rows(&self) -> impl Iterator<Item = &SessionRow> {
+        self.mains.iter().chain(&self.subagents)
+    }
+}
+
+/// `row` less what `nested` used inside it. A running session's transcript
+/// can be ahead of the last scan, so nothing goes below zero.
+fn without(row: &SessionRow, nested: &[SessionRow]) -> SessionRow {
+    SessionRow {
+        value: row.value.saturating_sub(nested.iter().map(|n| n.value).sum()),
+        cost: (row.cost - nested.iter().map(|n| n.cost).sum::<f64>()).max(0.),
+        unpriced: row.unpriced.saturating_sub(nested.iter().map(|n| n.unpriced).sum()),
+        ..row.clone()
+    }
 }
 
 /// What a group's members have in common, said once above them.
@@ -138,9 +176,9 @@ fn member_facts(row: &SessionRow) -> (String, Option<(String, String)>) {
 }
 
 impl Shared {
-    fn of(project: &str, rows: &[SessionRow]) -> Self {
+    fn of<'a>(project: &str, rows: impl IntoIterator<Item = &'a SessionRow>) -> Self {
         let facts: Vec<(String, String)> = rows
-            .iter()
+            .into_iter()
             .map(member_facts)
             .map(|(model, at)| (model, at.map(|(day, _)| day).unwrap_or_default()))
             .collect();
@@ -217,11 +255,13 @@ impl Columns {
     }
 }
 
-/// The way back to the row a member was opened from.
+/// The way back to the row a member was opened from. A main session with its
+/// own rows is itself a member: from there it goes on to the group.
 fn back_button(top: Option<&SessionRow>, group: String, cx: &mut Context<TokenMonitor>) -> AnyElement {
     let label = top
         .and_then(|g| [&g.name, &g.project_label, &g.client_label].into_iter().find(|v| !v.is_empty()).cloned())
         .unwrap_or_default();
+    let next = top.and_then(|top| Some((top.key.clone(), top.group_rows.iter().position(|r| r.key == group)?)));
     div()
         .id("dash-drawer-back")
         .test_support()
@@ -241,7 +281,7 @@ fn back_button(top: Option<&SessionRow>, group: String, cx: &mut Context<TokenMo
         .cursor_pointer()
         .hover(|st| st.bg(alpha(theme::overlay_rgb(), 0.09)))
         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-            this.dashboard.drawer = Some(Drawer::session(group.clone()));
+            this.dashboard.drawer = Some(Drawer::Session { key: group.clone(), back: next.clone() });
             let offset = this.dashboard.drawer_group_scroll;
             this.dashboard.drawer_scroll.set_offset(offset);
             cx.notify();
@@ -255,7 +295,8 @@ fn member_section() -> Div {
     div().flex().flex_col().border_t_1().border_color(alpha(theme::line_rgb(), 0.12)).pt(px(16.))
 }
 
-/// One member: opens it, with a way back to `group`.
+/// One member: opens it, with a way back to `group`. The row of `group`
+/// itself opens nothing: the drawer shows it already.
 fn member_row(
     index: usize,
     row: &SessionRow,
@@ -282,13 +323,15 @@ fn member_row(
         .border_color(theme::row_divider())
         .text_size(ts(12.))
         .font_features(tabular_nums())
-        .cursor_pointer()
-        .hover(|st| st.bg(alpha(theme::overlay_rgb(), 0.05)))
-        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-            this.dashboard.drawer_group_scroll = this.dashboard.drawer_scroll.offset();
-            let next = Drawer::Session { key: member_key.clone(), back: Some((group_key.clone(), index)) };
-            this.switch_drawer(next, cx);
-        }))
+        .when(row.key != group, |el| {
+            el.cursor_pointer().hover(|st| st.bg(alpha(theme::overlay_rgb(), 0.05))).on_click(cx.listener(
+                move |this, _: &ClickEvent, _, cx| {
+                    this.dashboard.drawer_group_scroll = this.dashboard.drawer_scroll.offset();
+                    let next = Drawer::Session { key: member_key.clone(), back: Some((group_key.clone(), index)) };
+                    this.switch_drawer(next, cx);
+                },
+            ))
+        })
         .child(
             // `.dash-member-name`
             div()
@@ -588,7 +631,10 @@ impl TokenMonitor {
         let main_key = main.map_or("", |m| m.key.as_str());
         self.dashboard.drawer_reads.keep(main_key, &s.key);
         let is_group = !s.group_rows.is_empty();
-        let subagents = if back.is_none() { subagents_of(&s, nested) } else { Vec::new() };
+        let tree = top
+            .filter(|_| back.is_none() || s.key == main_key)
+            .map(|top| Tree::of(&s, top, nested))
+            .unwrap_or_default();
         let device = s
             .source_device
             .as_ref()
@@ -599,7 +645,7 @@ impl TokenMonitor {
         c.subtitle = [
             if s.background_review { String::new() } else { s.client_label.clone() },
             s.project_label.clone(),
-            match subagents.len() {
+            match tree.subagents.len() {
                 0 => group_badge(&s),
                 count => t_with("sessions.subagentCount", &[("count", &count.to_string())]).to_string(),
             },
@@ -663,8 +709,8 @@ impl TokenMonitor {
             None => window.map(|w| w.section()),
             pending => pending,
         });
-        if s.subagent_group || !subagents.is_empty() {
-            c.sections.push(self.subagent_tree(&s, subagents, cx));
+        if s.subagent_group || !tree.subagents.is_empty() {
+            c.sections.push(self.subagent_tree(&s, tree, cx));
         } else if is_group {
             c.sections.push(self.group_members(&s, cx));
         }
@@ -700,22 +746,20 @@ impl TokenMonitor {
     }
 
     /// A session with subagents: the main session, then a folder of them,
-    /// folded until it is clicked. Without a main row the drawer itself is
-    /// the main session.
-    fn subagent_tree(&mut self, s: &SessionRow, subagents: Vec<SessionRow>, cx: &mut Context<Self>) -> AnyElement {
-        // Without a group the folder's rows are the whole table.
-        let rows = if s.group_rows.is_empty() { &subagents } else { &s.group_rows };
-        let shared = Shared::of(&s.project_label, rows);
+    /// folded until it is clicked.
+    fn subagent_tree(&mut self, s: &SessionRow, tree: Tree, cx: &mut Context<Self>) -> AnyElement {
+        let shared = if s.group_rows.is_empty() {
+            Shared::of(&s.project_label, tree.rows())
+        } else {
+            Shared::of(&s.project_label, &s.group_rows)
+        };
         // The folder indents its rows, so the columns keep a fixed width.
         let columns = Columns { tokens: ts(75.).into(), cost: ts(90.).into() };
-        let mains: Vec<&SessionRow> = s.group_rows.iter().filter(|r| r.group_role == Some("main")).collect();
+        let max = tree.rows().map(|r| r.value).max().unwrap_or(1).max(1);
+        let Tree { mains, subagents } = tree;
         let first = mains.len();
-        let max = s.group_rows.iter().map(|r| r.value).max().unwrap_or(1).max(1);
-        let main_rows: Vec<AnyElement> = mains
-            .into_iter()
-            .enumerate()
-            .map(|(i, row)| member_row(i, row, max, &shared, columns, &s.key, cx))
-            .collect();
+        let main_rows: Vec<AnyElement> =
+            mains.iter().enumerate().map(|(i, row)| member_row(i, row, max, &shared, columns, &s.key, cx)).collect();
         let folder = (!subagents.is_empty()).then(|| {
             let folder_key = main_session(s).map_or(&s.key, |m| &m.key).clone();
             let open = self.dashboard.drawer_reads.folder_open(&folder_key);
@@ -1378,31 +1422,95 @@ mod tests {
         rows.iter().map(|r| r.key.as_str()).collect()
     }
 
-    #[::core::prelude::v1::test]
-    fn the_folder_holds_both_kinds_of_subagents_once() {
-        let rows = list(&[session("main", "", 100, 9), session("agent-1", "main", 20, 5), session("other", "", 1, 1)]);
-        let top = top_row(&rows, "claude:main").expect("the group its main session leads");
-        assert!(top.subagent_group);
-        assert_eq!(main_session(top).map(|m| m.key.as_str()), Some("claude:main"));
-        assert_eq!(keys(&subagents_of(top, Vec::new())), ["claude:agent-1"]);
-        // `agent-1` got a row of its own after the transcript was read.
-        let nested = list(&[session("agent-1", "", 20, 5), session("agent-2", "", 30, 7)]);
-        let subagents = subagents_of(top, nested);
-        assert_eq!(keys(&subagents), ["claude:agent-2", "claude:agent-1"], "newest first");
-        // What the drawer says on top is the list's row, whatever is inside.
-        assert_eq!((top.value, top.cost), (120, 120.));
+    fn total(rows: &[SessionRow]) -> (u64, f64) {
+        (rows.iter().map(|r| r.value).sum(), rows.iter().map(|r| r.cost).sum())
+    }
+
+    /// The rows of the tree add up to what the drawer says on top.
+    fn assert_adds_up(s: &SessionRow, tree: &Tree) {
+        let (mains, folder) = (total(&tree.mains), total(&tree.subagents));
+        assert_eq!(mains.0 + folder.0, s.value);
+        assert!((mains.1 + folder.1 - s.cost).abs() < 1e-9, "{} + {} != {}", mains.1, folder.1, s.cost);
     }
 
     #[::core::prelude::v1::test]
-    fn a_session_without_a_group_has_a_folder_too() {
+    fn a_group_takes_what_is_counted_inside_out_of_its_main_row() {
+        let rows = list(&[session("main", "", 100, 9), session("agent-1", "main", 20, 5), session("other", "", 1, 1)]);
+        let top = top_row(&rows, "claude:main").expect("the group its main session leads");
+        assert!(top.subagent_group);
+        assert_eq!((top.value, top.cost), (120, 120.));
+        assert_eq!(main_session(top).map(|m| m.key.as_str()), Some("claude:main"));
+        // Nothing is counted inside the main session: its row is the list's.
+        let tree = Tree::of(top, top, Vec::new());
+        assert_eq!(keys(&tree.subagents), ["claude:agent-1"]);
+        assert_eq!(tree.mains, top.group_rows[..1]);
+        assert_adds_up(top, &tree);
+        // `agent-1` got a row of its own after the transcript was read.
+        let nested = list(&[session("agent-1", "", 20, 5), session("agent-2", "", 30, 7)]);
+        let tree = Tree::of(top, top, nested.clone());
+        assert_eq!(keys(&tree.subagents), ["claude:agent-2", "claude:agent-1"], "newest first, each once");
+        assert_eq!(keys(&tree.mains), ["claude:main"]);
+        assert_eq!(total(&tree.mains), (70, 70.), "less `agent-2`, not `agent-1`");
+        assert_adds_up(top, &tree);
+        // The main session's own page says the same of what is inside it.
+        let main = main_session(top).unwrap();
+        let page = Tree::of(main, top, nested);
+        assert_eq!(keys(&page.subagents), ["claude:agent-2"]);
+        assert_eq!(total(&page.mains), total(&tree.mains));
+        assert_adds_up(main, &page);
+    }
+
+    #[::core::prelude::v1::test]
+    fn a_session_without_a_group_has_a_main_row_and_a_folder_too() {
         let rows = list(&[session("main", "", 100, 9)]);
         let top = top_row(&rows, "claude:main").unwrap();
         assert!(!top.subagent_group);
         assert_eq!(main_session(top).map(|m| m.key.as_str()), Some("claude:main"));
-        assert!(subagents_of(top, Vec::new()).is_empty());
-        let subagents = subagents_of(top, list(&[session("agent-2", "", 30, 7)]));
-        assert_eq!(keys(&subagents), ["claude:agent-2"]);
-        assert_eq!(top.value, 100, "the subagent is counted inside the session");
+        let none = Tree::of(top, top, Vec::new());
+        assert_eq!(none.rows().count(), 0, "no subagents, or not read yet");
+        let tree = Tree::of(top, top, list(&[session("agent-2", "", 30, 7), session("agent-3", "", 25, 8)]));
+        assert_eq!(keys(&tree.subagents), ["claude:agent-3", "claude:agent-2"]);
+        assert_eq!(keys(&tree.mains), [top.key.as_str()], "the row of the drawer itself");
+        assert_eq!(tree.mains[0].name, t("sessions.mainSession").to_string());
+        assert_eq!(total(&tree.mains), (45, 45.));
+        assert_eq!(tree.mains[0].sort_time, top.sort_time);
+        assert_adds_up(top, &tree);
+    }
+
+    #[::core::prelude::v1::test]
+    fn a_main_row_never_goes_below_zero() {
+        // The transcript is ahead of the list's total.
+        let rows = list(&[session("main", "", 100, 9)]);
+        let tree = Tree::of(&rows[0], &rows[0], list(&[session("agent-2", "", 130, 7)]));
+        assert_eq!(total(&tree.mains), (0, 0.));
+        assert_eq!(total(&tree.subagents), (130, 130.));
+        // An unpriced session stays unpriced: its cost reads as a dash.
+        let mut main = session("main", "", 100, 9);
+        (main.totals.cost_usd, main.totals.unpriced) = (0., 100);
+        let mut agent = session("agent-2", "", 30, 7);
+        agent.totals.cost_usd = 0.;
+        let rows = list(&[main]);
+        let tree = Tree::of(&rows[0], &rows[0], list(&[agent]));
+        let row = &tree.mains[0];
+        assert_eq!((row.value, cost(row.cost, row.unpriced)), (70, cost(rows[0].cost, rows[0].unpriced)));
+        assert_eq!(cost(row.cost, row.unpriced), "—");
+    }
+
+    #[::core::prelude::v1::test]
+    fn tools_that_list_every_subagent_keep_their_main_rows() {
+        for client in ["opencode", "omp", "codex"] {
+            let of = |s| tm_core::usage::Session { client: client.into(), ..s };
+            let rows = list(&[of(session("main", "", 100, 9)), of(session("kid", "main", 20, 5))]);
+            let tree = Tree::of(&rows[0], &rows[0], Vec::new());
+            assert_eq!((tree.mains.as_slice(), tree.subagents.as_slice()), rows[0].group_rows.split_at(1), "{client}");
+            assert_adds_up(&rows[0], &tree);
+        }
+        // Other groups have members, not a tree.
+        let mut reviews = row("session-group:reviews", "codex", 30, &[]);
+        reviews.background_review = true;
+        reviews.group_rows = vec![row("a", "codex", 10, &[]), row("b", "codex", 20, &[])];
+        assert_eq!(Tree::of(&reviews, &reviews, Vec::new()).rows().count(), 0);
+        assert!(main_session(&reviews).is_none());
     }
 
     #[::core::prelude::v1::test]
