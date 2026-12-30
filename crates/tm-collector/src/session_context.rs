@@ -12,13 +12,23 @@
 //!    too, so only the rest of each difference is shared out by text length
 //!    ([`Rates`]). An estimate never spreads beyond its own difference.
 //! 3. The first request is shared out the same way. When the tool definitions
-//!    are not on record they get what the recorded text does not explain.
+//!    are not on record they get what the recorded text does not explain; when
+//!    the system prompt is not either, both share it in a usual ratio.
 //!
-//! The parts add up to the stated total, and are marked as estimated.
+//! The parts add up to the stated total, and are marked as estimated. Records
+//! that do not fit the total give no parts, only the total.
 //!
-//! Claude and Codex transcripts hold enough for this. For the other tools the
-//! system prompt and the tool definitions are not recorded, so only the total
-//! is given, and only where the tool itself records the window size.
+//! | Tool | On record | Read by |
+//! |---|---|---|
+//! | Claude | prompt and definitions in newer versions | here |
+//! | Codex | prompt and definitions | here |
+//! | OpenCode | since version 2: skills, instruction files, tool catalog | [`opencode`] |
+//! | OMP | the prompt, in subagents only | [`omp`] |
+//! | WorkBuddy | the notes sent with a prompt | [`workbuddy`] |
+//!
+//! Antigravity, CatPaw, DSH and Grok give the total only, and only where the
+//! tool itself records the window size.
+//! (Antigravity's `gen_metadata` holds a breakdown of its own, not read yet.)
 
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -34,8 +44,11 @@ use crate::session_activity::{
     read_codex_session_state, token_count,
 };
 use crate::session_detail::{DetailEnv, resolve_session_file};
-use crate::session_metadata::common::{env_nonempty, normalize_context, open_ro, row_f64, row_text, table_columns};
-use crate::session_metadata::{Ctx, ResolvedMeta, antigravity, dsh, opencode, providers};
+use crate::session_metadata::{Ctx, ResolvedMeta, antigravity, dsh, providers};
+
+mod omp;
+mod opencode;
+mod workbuddy;
 
 /// The same record limit as `session_detail`. A larger record is not kept in
 /// memory; its size still shows in the next request's total.
@@ -46,6 +59,9 @@ const LONG_LINE_HEAD_BYTES: usize = 4096;
 const IMAGE_TOKENS: f64 = 1200.0;
 /// A tool loaded by name whose definition is not on record.
 const LOADED_TOOL_TOKENS: f64 = 900.0;
+/// Content whose size cannot be told. A window that starts with it does not fit
+/// its total, so it gets no parts.
+const UNREADABLE: f64 = f64::INFINITY;
 /// How system prompt and tool definitions share their common rest when
 /// neither is on record (5–17 % in sessions that record both).
 const SYSTEM_SHARE: f64 = 0.12;
@@ -56,7 +72,7 @@ pub enum ContextPart {
     SystemPrompt,
     /// Tool definitions, MCP instructions and the list of agent types.
     Tools,
-    /// The list of skills.
+    /// The list of skills; for OpenCode, OMP and WorkBuddy also loaded ones.
     Skills,
     /// Instruction files (CLAUDE.md, AGENTS.md, memory) and attached files.
     Files,
@@ -143,9 +159,15 @@ fn read_native(env: &DetailEnv<'_>, client: &str, id: &str) -> Option<SessionCon
             Some(path) => read_codex(&path),
             None => read_codex_dots(env, id),
         },
-        "omp" => read_omp(env.home, &resolve_session_file(env.roots, env.home, client, id)?),
-        "opencode" => read_opencode(env.home, id),
-        "antigravity" | "catpaw" | "dsh" | "grok" | "workbuddy" => read_recorded(env, client, id),
+        "omp" => omp::read(env.home, &resolve_session_file(env.roots, env.home, client, id)?),
+        "opencode" => opencode::read(env.home, id),
+        "workbuddy" => {
+            let total = read_recorded(env, client, id)?;
+            let parts = resolve_session_file(env.roots, env.home, client, id)
+                .and_then(|path| workbuddy::parts(&path, total.used));
+            Some(SessionContext::split(total.used, total.window, parts))
+        }
+        "antigravity" | "catpaw" | "dsh" | "grok" => read_recorded(env, client, id),
         _ => None,
     }
 }
@@ -231,6 +253,24 @@ const CLAUDE_RATES: Rates = Rates { word: 1.4, letter: 0.43, digit: 0.8, mark: 0
 const OPENAI_RATES: Rates = Rates { word: 1.0, letter: 0.25, digit: 0.4, mark: 0.5, line: 0.6, cjk: 0.75, other: 0.8 };
 
 impl Rates {
+    /// For a tool that works with any provider's models.
+    fn of_model(model: &str) -> &'static Rates {
+        if model.to_ascii_lowercase().contains("claude") { &CLAUDE_RATES } else { &OPENAI_RATES }
+    }
+
+    /// Text of one part in which a `<tag>` marks off sections of another.
+    fn sections(&self, text: &str, rest: ContextPart, tags: &[(&str, ContextPart)]) -> Sizes {
+        let mut sizes = Sizes::of(rest, self.text(text));
+        for (tag, part) in tags {
+            let Some(start) = text.find(&format!("<{tag}>")) else { continue };
+            let Some(length) = text[start..].find(&format!("</{tag}>")) else { continue };
+            let section = self.text(&text[start..start + length]);
+            sizes.add(rest, -section);
+            sizes.add(*part, section);
+        }
+        sizes
+    }
+
     fn text(&self, text: &str) -> f64 {
         let mut tokens = 0.0;
         let mut letters = 0usize;
@@ -303,6 +343,8 @@ struct Request {
     /// The reply's size by its text, and results it carries itself.
     written: f64,
     results: f64,
+    /// Old tool results the tool took out of the window before this request.
+    cleared: f64,
 }
 
 /// The window's content while the requests are replayed.
@@ -315,7 +357,7 @@ struct Window {
 impl Window {
     /// The first request of a window. `None` when the recorded text does not
     /// fit its total, so no split would be right.
-    fn open(request: &Request, rate: f64) -> Option<Window> {
+    fn open(request: &Request, rate: f64, system_share: f64) -> Option<Window> {
         let mut parts = request.added;
         parts.add(SystemPrompt, request.system.unwrap_or(0.0));
         parts.add(Tools, request.tools.unwrap_or(0.0));
@@ -333,15 +375,16 @@ impl Window {
             (Some(_), _) => parts.add(Tools, rest),
             (None, Some(_)) => parts.add(SystemPrompt, rest),
             (None, None) => {
-                parts.add(SystemPrompt, rest * SYSTEM_SHARE);
-                parts.add(Tools, rest * (1.0 - SYSTEM_SHARE));
+                parts.add(SystemPrompt, rest * system_share);
+                parts.add(Tools, rest * (1.0 - system_share));
             }
         }
         Some(Window { parts, thinking: 0.0 })
     }
 
-    fn advance(&mut self, previous: &Request, request: &Request, rate: f64) {
+    fn advance(&mut self, previous: &Request, request: &Request, rate: f64, system_share: f64) {
         let mut added = request.added;
+        self.parts.add(ToolResults, -request.cleared * rate);
         let before = self.parts.sum();
         if request.used < before {
             // A tool can restart the window without writing a boundary.
@@ -350,7 +393,7 @@ impl Window {
             let restarted = base + added.sum();
             let continued = before + previous.output.unwrap_or(previous.written) + added.sum();
             if (request.used - restarted).abs() < (request.used - continued).abs()
-                && let Some(window) = Window::open(request, rate)
+                && let Some(window) = Window::open(request, rate, system_share)
             {
                 *self = window;
                 return;
@@ -411,10 +454,14 @@ impl Window {
 
 /// Replays the requests of one window; the content at the last of them.
 fn replay(requests: &[Request]) -> Option<Sizes> {
-    let rate = measured_rate(requests);
-    let mut window = Window::open(requests.first()?, rate)?;
+    replay_at(requests, measured_rate(requests), SYSTEM_SHARE)
+}
+
+/// `system_share` is the system prompt's part of what is not on record.
+fn replay_at(requests: &[Request], rate: f64, system_share: f64) -> Option<Sizes> {
+    let mut window = Window::open(requests.first()?, rate, system_share)?;
     for pair in requests.windows(2) {
-        window.advance(&pair[0], &pair[1], rate);
+        window.advance(&pair[0], &pair[1], rate, system_share);
     }
     Some(window.parts)
 }
@@ -432,6 +479,31 @@ fn measured_rate(requests: &[Request]) -> f64 {
         }
     }
     if estimated < 2000.0 { 1.0 } else { recorded / estimated }
+}
+
+/// Whether thinking is sent again depends on the tool, the provider and the
+/// model. Takes it out of the replies when the totals grow as if it is not.
+fn drop_unsent_thinking(requests: &mut [Request]) {
+    // What the text leaves unexplained of all the growth.
+    let unexplained = |dropped: bool| {
+        let pairs: Vec<(f64, f64)> = requests
+            .windows(2)
+            .filter_map(|pair| {
+                let thinking = pair[0].thinking.filter(|t| *t > 0.0)?;
+                let sent = pair[0].output? - if dropped { thinking } else { 0.0 };
+                Some((pair[1].used - pair[0].used - sent, pair[1].added.sum() + pair[0].results))
+            })
+            .collect();
+        let (grown, text) = pairs.iter().fold((0.0, 0.0), |sum, pair| (sum.0 + pair.0, sum.1 + pair.1));
+        let rate = if text > 0.0 { (grown / text).clamp(0.4, 3.0) } else { 1.0 };
+        pairs.iter().map(|(grown, text)| (grown - text * rate).abs()).sum::<f64>()
+    };
+    if unexplained(true) < unexplained(false) {
+        for request in requests {
+            let thinking = request.thinking.replace(0.0).unwrap_or(0.0);
+            request.output = request.output.map(|output| (output - thinking).max(0.0));
+        }
+    }
 }
 
 // ----------------------------------------------------------------- records
@@ -1198,178 +1270,6 @@ fn read_recorded(env: &DetailEnv<'_>, client: &str, id: &str) -> Option<SessionC
     SessionContext::total_only(found.remove(&key)?.context?)
 }
 
-/// OpenCode: the last reply's tokens, and the model's limit from OpenCode's
-/// own configuration or model list.
-fn read_opencode(home: &Path, id: &str) -> Option<SessionContext> {
-    if id.is_empty() {
-        return None;
-    }
-    let (compacted, provider, model, used) = opencode::db_paths(home).iter().find_map(|db| {
-        let conn = open_ro(db)?;
-        let has = |table: &str, columns: &[&str]| {
-            let known = table_columns(&conn, table);
-            columns.iter().all(|c| known.contains(*c))
-        };
-        // Newest first: replies, and the compactions that end their window.
-        let current = has("session_message", &["session_id", "type", "seq", "data"]).then_some(
-            "SELECT type = 'compaction', json_extract(data,'$.model.providerID'), json_extract(data,'$.model.id'), {tokens}
-             FROM session_message WHERE session_id = ? AND type IN ('assistant','compaction') AND json_valid(data)
-             ORDER BY seq DESC",
-        );
-        let legacy = has("message", &["id", "session_id", "time_created", "data"]).then_some(
-            "SELECT COALESCE(json_extract(data,'$.summary'), 0) = 1, json_extract(data,'$.providerID'), json_extract(data,'$.modelID'), {tokens}
-             FROM message WHERE session_id = ? AND json_valid(data) AND json_extract(data,'$.role') = 'assistant'
-             ORDER BY time_created DESC, id DESC",
-        );
-        let tokens = ["input", "output", "reasoning", "cache.read", "cache.write"]
-            .map(|field| format!("json_extract(data,'$.tokens.{field}')"))
-            .join(", ");
-        [current, legacy].into_iter().flatten().find_map(|sql| {
-            let mut stmt = conn.prepare(&sql.replace("{tokens}", &tokens)).ok()?;
-            let rows = stmt.query_map([id], |r| {
-                let used: f64 = (3..8).map(|i| row_f64(r, i).unwrap_or(0.0).max(0.0)).sum();
-                Ok((row_f64(r, 0) == Some(1.0), row_text(r, 1), row_text(r, 2), used))
-            });
-            rows.ok()?.flatten().find(|(compacted, _, _, used)| *compacted || *used > 0.0)
-        })
-    })?;
-    if compacted {
-        return None; // nothing says how much the summary left
-    }
-    SessionContext::total_only(normalize_context(used, opencode_window(home, &provider, &model)? as f64)?)
-}
-
-fn opencode_window(home: &Path, provider: &str, model: &str) -> Option<u64> {
-    let dir = |variable: &str, default: &str| {
-        env_nonempty(variable).map_or_else(|| home.join(default), std::path::PathBuf::from).join("opencode")
-    };
-    let limit = ["limit", "context"];
-    let config = dir("XDG_CONFIG_HOME", ".config").join("opencode.json");
-    let models = dir("XDG_CACHE_HOME", ".cache").join("models.json");
-    let configured = ["provider", provider, "models", model].into_iter().chain(limit).collect::<Vec<_>>();
-    let listed = [provider, "models", model].into_iter().chain(limit).collect::<Vec<_>>();
-    json_number_at(&config, &configured).or_else(|| json_number_at(&models, &listed))
-}
-
-/// One number from a large JSON file, without building the rest of it.
-fn json_number_at(path: &Path, keys: &[&str]) -> Option<u64> {
-    struct At<'a>(&'a [&'a str]);
-    impl<'de> DeserializeSeed<'de> for At<'_> {
-        type Value = Option<u64>;
-        fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
-            if self.0.is_empty() {
-                let value = <Value as serde::Deserialize>::deserialize(deserializer)?;
-                return Ok(value.as_u64().filter(|n| *n > 0));
-            }
-            deserializer.deserialize_map(self)
-        }
-    }
-    impl<'de> Visitor<'de> for At<'_> {
-        type Value = Option<u64>;
-        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("an object")
-        }
-        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-            let mut found = None;
-            while let Some(key) = map.next_key::<String>()? {
-                if key == self.0[0] {
-                    found = map.next_value_seed(At(&self.0[1..]))?;
-                } else {
-                    map.next_value::<IgnoredAny>()?;
-                }
-            }
-            Ok(found)
-        }
-    }
-    let bytes = std::fs::read(path).ok()?;
-    At(keys).deserialize(&mut serde_json::Deserializer::from_slice(&bytes)).ok()?
-}
-
-/// OMP: the last reply's total, and the model's window from OMP's own
-/// configuration or model list.
-fn read_omp(home: &Path, path: &Path) -> Option<SessionContext> {
-    let mut last = None;
-    each_line(path, |line, whole| {
-        let Some(record) = whole.then(|| parse(line)).flatten() else { return };
-        match text_of(&record, "type") {
-            "compaction" | "reset_boundary" => last = None,
-            "message" => {
-                let Some(message) = record.get("message").filter(|m| text_of(m, "role") == "assistant") else { return };
-                let usage = message.get("usage");
-                let used: u64 = ["input", "output", "cacheRead", "cacheWrite"]
-                    .iter()
-                    .filter_map(|key| token_count(usage.and_then(|u| u.get(*key))))
-                    .sum();
-                // A failed request leaves the window as it was.
-                if used > 0 && !matches!(text_of(message, "stopReason"), "error" | "aborted") {
-                    last =
-                        Some((used, text_of(message, "provider").to_string(), text_of(message, "model").to_string()));
-                }
-            }
-            _ => {}
-        }
-    })?;
-    let (used, provider, model) = last?;
-    SessionContext::total_only((used, omp_window(home, &provider, &model)?))
-}
-
-fn omp_window(home: &Path, provider: &str, model: &str) -> Option<u64> {
-    let agent = home.join(".omp/agent");
-    let configured = std::fs::read_to_string(agent.join("models.yml")).ok();
-    if let Some(window) = configured.and_then(|text| omp_configured_window(&text, provider, model)) {
-        return Some(window);
-    }
-    let conn = open_ro(&agent.join("models.db"))?;
-    let mut stmt = conn.prepare("SELECT models FROM model_cache").ok()?;
-    let lists = stmt.query_map([], |r| Ok(row_text(r, 0))).ok()?;
-    lists.flatten().find_map(|list| {
-        let models: Vec<Value> = serde_json::from_str(&list).ok()?;
-        let entry = models.iter().find(|m| text_of(m, "id") == model && text_of(m, "provider") == provider)?;
-        token_count(entry.get("contextWindow")).filter(|n| *n > 0)
-    })
-}
-
-/// `providers.<provider>.models[id = model].contextWindow` from `models.yml`.
-/// Reads the block layout OMP documents; any other layout finds nothing.
-fn omp_configured_window(text: &str, provider: &str, model: &str) -> Option<u64> {
-    let clean = |value: &str| value.trim().trim_matches(['"', '\'']).to_string();
-    let (mut in_providers, mut provider_indent) = (false, None);
-    let (mut current_provider, mut id, mut window) = (String::new(), String::new(), None);
-    for line in text.lines() {
-        let line = line.split(" #").next().unwrap_or("").trim_end();
-        let body = line.trim_start();
-        if body.is_empty() || body.starts_with('#') {
-            continue;
-        }
-        let indent = line.len() - body.len();
-        let item = body.strip_prefix("- ");
-        let Some((key, value)) = item.unwrap_or(body).split_once(':') else { continue };
-        let key = clean(key);
-        if indent == 0 {
-            in_providers = key == "providers";
-        } else if in_providers && item.is_none() && indent <= *provider_indent.get_or_insert(indent) {
-            current_provider = key;
-            (id, window) = (String::new(), None);
-            continue;
-        }
-        if !in_providers || current_provider != provider {
-            continue;
-        }
-        if item.is_some() {
-            (id, window) = (String::new(), None);
-        }
-        match key.as_str() {
-            "id" => id = clean(value),
-            "contextWindow" => window = clean(value).replace('_', "").parse::<u64>().ok().filter(|n| *n > 0),
-            _ => {}
-        }
-        if id == model && window.is_some() {
-            return window;
-        }
-    }
-    None
-}
-
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -1380,23 +1280,23 @@ mod tests {
     use crate::session_activity::Roots;
 
     /// A home directory of its own, removed at the end.
-    struct Home(PathBuf);
+    pub(super) struct Home(pub(super) PathBuf);
 
     impl Home {
-        fn new(name: &str) -> Self {
+        pub(super) fn new(name: &str) -> Self {
             let dir = std::env::temp_dir().join(format!("tm-context-{name}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
             Self(dir)
         }
 
-        fn write(&self, path: &str, text: &str) {
+        pub(super) fn write(&self, path: &str, text: &str) {
             let path = self.0.join(path);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, text).unwrap();
         }
 
-        fn write_lines(&self, path: &str, records: &[Value]) {
+        pub(super) fn write_lines(&self, path: &str, records: &[Value]) {
             self.write(path, &records.iter().map(|r| format!("{r}\n")).collect::<String>());
         }
 
@@ -1406,7 +1306,7 @@ mod tests {
             self.read("claude", id).unwrap()
         }
 
-        fn read(&self, client: &str, id: &str) -> Option<SessionContext> {
+        pub(super) fn read(&self, client: &str, id: &str) -> Option<SessionContext> {
             let roots = Roots {
                 codex_home: self.0.join(".codex"),
                 claude_config: self.0.join(".claude"),
@@ -1437,12 +1337,12 @@ mod tests {
         }
     }
 
-    fn part(context: &SessionContext, part: ContextPart) -> u64 {
+    pub(super) fn part(context: &SessionContext, part: ContextPart) -> u64 {
         context.parts.iter().find(|(p, _)| *p == part).map_or(0, |(_, n)| *n)
     }
 
     #[track_caller]
-    fn assert_near(actual: u64, expected: u64, tolerance: f64) {
+    pub(super) fn assert_near(actual: u64, expected: u64, tolerance: f64) {
         let off = (actual as f64 - expected as f64).abs();
         assert!(off <= expected as f64 * tolerance, "{actual} is not within {tolerance} of {expected}");
     }
@@ -1450,6 +1350,11 @@ mod tests {
     /// About `tokens` tokens of made-up prose, by Claude's rates.
     fn prose(tokens: usize) -> String {
         "alpha ".repeat((tokens as f64 / CLAUDE_RATES.word) as usize)
+    }
+
+    /// `tokens` tokens of made-up prose, by OpenAI's rates.
+    pub(super) fn words(tokens: usize) -> String {
+        "alpha ".repeat(tokens)
     }
 
     fn linked(id: &str, parent: &str, mut record: Value) -> Value {
@@ -1786,7 +1691,6 @@ mod tests {
     #[test]
     fn a_codex_rollout_is_split_and_includes_the_last_reply() {
         let home = Home::new("codex");
-        let words = |tokens: usize| "alpha ".repeat(tokens);
         let id = "rollout-2026-12-18T10-00-00-0000";
         let path = format!(".codex/sessions/2026/12/18/{id}.jsonl");
         let call = |id: &str| item(json!({"type":"function_call","name":"exec","call_id":id,"arguments":"{}"}));
@@ -1854,68 +1758,45 @@ mod tests {
     }
 
     #[test]
-    fn tools_without_recorded_prompts_give_the_total_only() {
-        let home = Home::new("totals");
-        let reply = |model: &str, input: u64, stop: &str| {
-            json!({"type":"message","message":{"role":"assistant","provider":"local","model":model,"stopReason":stop,
-                "usage":{"input":input,"output":500,"cacheRead":1000,"cacheWrite":0}}})
-        };
-        let folder = ".omp/agent/sessions/-srv";
-        let header = |id: &str| json!({"type":"session","id":id});
-        home.write(
-            ".omp/agent/models.yml",
-            "providers:\n  other:\n    models:\n      - id: m1\n        contextWindow: 5\n  local:\n    baseUrl: http://127.0.0.1:1\n    models:\n      - id: m0\n      - id: \"m1\" # main\n        name: M\n        contextWindow: 200000\n",
-        );
-        home.write_lines(
-            &format!("{folder}/x_o1.jsonl"),
-            &[header("o1"), reply("m1", 8000, "stop"), reply("m1", 0, "error")],
-        );
-        let context = home.read("omp", "o1").unwrap();
-        assert_eq!(context, SessionContext { window: 200_000, used: 9500, ..Default::default() });
-        // No window on record, or a compaction since the last reply.
-        home.write_lines(&format!("{folder}/x_o2.jsonl"), &[header("o2"), reply("m0", 8000, "stop")]);
-        home.write_lines(
-            &format!("{folder}/x_o3.jsonl"),
-            &[header("o3"), reply("m1", 8000, "stop"), json!({"type":"compaction"})],
-        );
-        assert_eq!((home.read("omp", "o2"), home.read("omp", "o3")), (None, None));
-
+    fn a_tool_or_session_without_records_gives_nothing() {
+        let home = Home::new("nothing");
         assert_eq!(home.read("kimi", "k1"), None);
         assert_eq!(home.read("workbuddy", "w1"), None);
+        assert_eq!(home.read("opencode", ""), None);
         assert_eq!(home.read("codex", "rollout-2026-01-01T00-00-00-0"), None);
         assert_eq!(SessionContext { used: 5, ..Default::default() }.free(), None);
         assert_eq!(SessionContext { used: 5, window: 3, ..Default::default() }.free(), Some(0));
     }
 
-    #[test]
-    fn opencode_reads_the_last_reply_and_the_models_limit() {
-        // Set on the host, these would point the reader elsewhere.
-        if ["OPENCODE_DB", "XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME"]
-            .iter()
-            .any(|k| env_nonempty(k).is_some())
-        {
-            return;
+    fn sent(used: f64, output: f64, thinking: f64, results: f64) -> Request {
+        Request {
+            used,
+            added: Sizes::of(ToolResults, results),
+            output: Some(output),
+            thinking: Some(thinking),
+            ..Default::default()
         }
-        let home = Home::new("opencode");
-        home.write(
-            ".cache/opencode/models.json",
-            r#"{"p":{"models":{"m":{"id":"m","limit":{"context":128000}}}},"q":1}"#,
-        );
-        home.write(".local/share/opencode/keep", "");
-        let conn = rusqlite::Connection::open(home.0.join(".local/share/opencode/opencode.db")).unwrap();
-        conn.execute_batch(
-            r#"CREATE TABLE message (id TEXT, session_id TEXT, data TEXT, time_created INTEGER);
-               INSERT INTO message VALUES ('m1','s1','{"role":"assistant","providerID":"p","modelID":"m","tokens":{"input":900,"output":50,"reasoning":20,"cache":{"read":3000,"write":30}}}',1);
-               INSERT INTO message VALUES ('m2','s1','{"role":"assistant","providerID":"p","modelID":"m","tokens":{"input":0,"output":0}}',2);
-               INSERT INTO message VALUES ('m1','s2','{"role":"assistant","providerID":"p","modelID":"gone","tokens":{"input":900}}',1);
-               INSERT INTO message VALUES ('m1','s3','{"role":"assistant","providerID":"p","modelID":"m","tokens":{"input":900}}',1);
-               INSERT INTO message VALUES ('m2','s3','{"role":"assistant","summary":true,"providerID":"p","modelID":"m","tokens":{"input":900}}',2);"#,
-        )
-        .unwrap();
-        let context = home.read("opencode", "s1").unwrap();
-        assert_eq!((context.used, context.window, context.parts.len()), (4000, 128_000, 0));
-        assert_eq!(home.read("opencode", "s2"), None, "no window on record");
-        assert_eq!(home.read("opencode", "s3"), None, "compacted");
+    }
+
+    #[test]
+    fn thinking_counts_only_where_it_is_sent_again() {
+        let mut kept = vec![sent(1000.0, 300.0, 200.0, 0.0), sent(1800.0, 0.0, 0.0, 500.0)];
+        drop_unsent_thinking(&mut kept);
+        assert_eq!((kept[0].output, kept[0].thinking), (Some(300.0), Some(200.0)));
+
+        let turns = [(0.0, 1000.0), (500.0, 1600.0), (900.0, 2600.0), (100.0, 2800.0)];
+        let mut dropped: Vec<Request> = turns.iter().map(|(added, used)| sent(*used, 400.0, 300.0, *added)).collect();
+        drop_unsent_thinking(&mut dropped);
+        assert!(dropped.iter().all(|r| (r.output, r.thinking) == (Some(100.0), Some(0.0))));
+    }
+
+    #[test]
+    fn sections_of_a_prompt_go_to_their_part() {
+        let text = format!("{}<skills>{}</skills>{}<open>", words(100), words(40), words(10));
+        let sizes = OPENAI_RATES.sections(&text, SystemPrompt, &[("skills", Skills), ("open", Files), ("none", Files)]);
+        assert_near(sizes.get(Skills) as u64, 40, 0.1);
+        assert_near(sizes.sum() as u64, OPENAI_RATES.text(&text) as u64, 0.02);
+        assert_eq!(sizes.get(Files), 0.0);
     }
 
     #[test]

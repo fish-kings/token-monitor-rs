@@ -2095,8 +2095,19 @@ fn demo_context(session: &Session) -> Option<SessionContext> {
             400_000,
             &[(SystemPrompt, 9_400), (Tools, 6_100), (Files, 3_300), (ToolResults, 118_000), (Conversation, 42_600)],
         )),
+        "opencode" => Some(split(
+            128_000,
+            &[
+                (SystemPrompt, 1_900),
+                (Tools, 5_000),
+                (Skills, 2_100),
+                (Files, 1_500),
+                (ToolResults, 62_400),
+                (Conversation, 18_800),
+            ],
+        )),
+        // One with the total only.
         "antigravity" => Some(total(1_048_576, 214_300)),
-        "opencode" => Some(total(128_000, 91_700)),
         _ => None,
     }
 }
