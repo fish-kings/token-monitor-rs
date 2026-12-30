@@ -27,6 +27,7 @@ use chrono::{Datelike, Local, TimeZone};
 use serde_json::Value;
 use tm_core::usage::{Session, Totals};
 
+use crate::claude_replies::{self, Replies, reply_key};
 use crate::session_activity::{
     Roots, claude_session_files, claude_subagent_files, claude_subagents_of, codex_session_file, is_safe_session_id,
 };
@@ -59,6 +60,29 @@ impl Tokens {
             reasoning: t.reasoning,
             total: t.total,
         }
+    }
+
+    /// A Claude reply's `usage`. `iterations` repeats these counters and is
+    /// not read, as in the scan.
+    pub(crate) fn claude(usage: &Value) -> Self {
+        Tokens::new(
+            num(usage.get("input_tokens")),
+            num(usage.get("output_tokens")),
+            num(usage.get("cache_read_input_tokens")),
+            num(usage.get("cache_creation_input_tokens")),
+            0,
+        )
+    }
+
+    /// Raises each counter to the other record's where that one is higher.
+    pub(crate) fn raise_to(&mut self, other: &Tokens) {
+        *self = Tokens::new(
+            self.input.max(other.input),
+            self.output.max(other.output),
+            self.cache_read.max(other.cache_read),
+            self.cache_write.max(other.cache_write),
+            self.reasoning.max(other.reasoning),
+        );
     }
 
     fn add(&mut self, other: &Tokens) {
@@ -212,19 +236,51 @@ fn ts(obj: &Value) -> String {
     obj.get("timestamp").and_then(Value::as_str).unwrap_or("").to_string()
 }
 
+/// One Claude transcript's events, and where each reply is among them.
+#[derive(Default)]
+struct ClaudeTranscript {
+    events: Vec<Event>,
+    /// `claude_replies::reply_key` to the index of its turn in `events`.
+    replies: HashMap<String, usize>,
+}
+
+impl ClaudeTranscript {
+    fn usage(&self) -> Replies {
+        let turn = |index: &usize| match &self.events[*index] {
+            Event::Turn(turn) => turn.tokens,
+            Event::Prompt { .. } => Tokens::default(),
+        };
+        self.replies.iter().map(|(key, index)| (key.clone(), turn(index))).collect()
+    }
+
+    /// Leaves each reply's usage only in the transcript it is counted in.
+    fn settle(&mut self, path: &Path, counted: &HashMap<&str, (&Path, Tokens)>) {
+        for (key, index) in &self.replies {
+            if let Some((owner, tokens)) = counted.get(key.as_str())
+                && let Event::Turn(turn) = &mut self.events[*index]
+            {
+                turn.tokens = if *owner == path { *tokens } else { Tokens::default() };
+            }
+        }
+    }
+}
+
 /// `parseClaudeTranscriptLines`: resume replays (repeated `uuid`) and
-/// content-block splits (repeated `message.id`) count once.
-fn parse_claude(lines: &[Value]) -> Vec<Event> {
+/// content-block splits (one reply over several records) count once.
+///
+/// Unlike upstream, a reply's usage is the highest of its records, not the
+/// first: the first is written before the output is complete.
+fn parse_claude(lines: &[Value]) -> ClaudeTranscript {
     let mut events: Vec<Event> = Vec::new();
     let mut seen = HashSet::new();
-    let mut by_message: HashMap<String, usize> = HashMap::new();
+    let mut replies: HashMap<String, usize> = HashMap::new();
     for obj in lines {
         if let Some(uuid) = obj.get("uuid").and_then(Value::as_str).filter(|u| !u.is_empty())
-            && !seen.insert(uuid.to_string())
+            && !seen.insert(uuid)
         {
             continue;
         }
-        let message = obj.get("message").cloned().unwrap_or(Value::Null);
+        let message = obj.get("message").unwrap_or(&Value::Null);
         let kind = obj.get("type").and_then(Value::as_str).unwrap_or("");
         if kind == "assistant"
             && let Some(u) = message.get("usage").filter(|u| !u.is_null())
@@ -237,26 +293,25 @@ fn parse_claude(lines: &[Value]) -> Vec<Event> {
                 .filter(|p| p.get("type").and_then(Value::as_str) == Some("tool_use"))
                 .filter_map(|p| p.get("name").and_then(Value::as_str).map(str::to_string))
                 .collect();
-            let id = message.get("id").and_then(Value::as_str).filter(|i| !i.is_empty()).map(str::to_string);
-            if let Some(id) = &id
-                && let Some(&index) = by_message.get(id)
+            let tokens = Tokens::claude(u);
+            let key = message
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+                .map(|id| reply_key(id, obj.get("requestId").and_then(Value::as_str)));
+            if let Some(key) = &key
+                && let Some(&index) = replies.get(key)
             {
                 if let Event::Turn(turn) = &mut events[index] {
-                    let mut all = turn.tools.clone();
+                    turn.tokens.raise_to(&tokens);
+                    let mut all = std::mem::take(&mut turn.tools);
                     all.extend(tools);
                     turn.tools = uniq(all);
                 }
                 continue;
             }
-            let tokens = Tokens::new(
-                num(u.get("input_tokens")),
-                num(u.get("output_tokens")),
-                num(u.get("cache_read_input_tokens")),
-                num(u.get("cache_creation_input_tokens")),
-                0,
-            );
-            if let Some(id) = id {
-                by_message.insert(id, events.len());
+            if let Some(key) = key {
+                replies.insert(key, events.len());
             }
             events.push(Event::Turn(Turn {
                 timestamp: ts(obj),
@@ -271,7 +326,7 @@ fn parse_claude(lines: &[Value]) -> Vec<Event> {
             events.push(Event::Prompt { timestamp: ts(obj), text });
         }
     }
-    events
+    ClaudeTranscript { events, replies }
 }
 
 /// `codexPromptText`: the request after the IDE context block.
@@ -885,7 +940,7 @@ fn read_one(env: &DetailEnv<'_>, client: &str, id: &str, period: &DetailPeriod, 
         return SessionDetail::default();
     }
     match resolve_session_file(env.roots, env.home, client, id) {
-        Some(path) if client == "claude" => read_claude(&path, env.listed_subagents, period, session_cost),
+        Some(path) if client == "claude" => read_claude(env, &path, period, session_cost),
         Some(path) => read_session_detail_file(&path, client, period, session_cost),
         None if client == "codebuddy" => read_codebuddy_extension(env.home, id, period, session_cost),
         None if client == "codex" => read_codex_dots(env, id, period).unwrap_or_default(),
@@ -1326,19 +1381,24 @@ fn read_codex_dots(env: &DetailEnv<'_>, id: &str, period: &DetailPeriod) -> Opti
     Some(detail)
 }
 
-/// [`read_session_detail`] for a resolved transcript.
+/// The detail of a transcript `read_lines` failed on.
+fn unreadable(error: &'static str) -> SessionDetail {
+    SessionDetail { error: (error != "not-found").then_some(error), ..Default::default() }
+}
+
+/// [`read_session_detail`] for a resolved transcript, on its own: replies a
+/// Claude transcript shares with another one still count here.
 pub fn read_session_detail_file(path: &Path, client: &str, period: &DetailPeriod, session_cost: f64) -> SessionDetail {
     let lines = match read_lines(path) {
         Ok(lines) => lines,
-        Err("not-found") => return SessionDetail::default(),
-        Err(error) => return SessionDetail { error: Some(error), ..Default::default() },
+        Err(error) => return unreadable(error),
     };
     let pi = matches!(client, "pi" | "omp" | "senpi");
     let (events, canonical) = match client {
         "codex" => parse_codex(&lines),
         "codebuddy" | "workbuddy" => (parse_codebuddy(&lines), String::new()),
         _ if pi => (parse_pi(&lines), String::new()),
-        _ => (parse_claude(&lines), String::new()),
+        _ => (parse_claude(&lines).events, String::new()),
     };
     let mut exchanges = filter_by_period(group_events(events), period, now_day());
     let reported: f64 = if pi { exchanges.iter().flat_map(|e| &e.turns).map(|t| t.cost).sum() } else { 0.0 };
@@ -1361,91 +1421,121 @@ pub fn read_session_detail_file(path: &Path, client: &str, period: &DetailPeriod
 
 /// A Claude session with the subagents counted inside it: the session's cost
 /// covers both, so it is split by tokens over the exchanges and them.
-fn read_claude(path: &Path, listed: &HashSet<String>, period: &DetailPeriod, session_cost: f64) -> SessionDetail {
-    let mut detail = read_session_detail_file(path, "claude", period, session_cost);
-    let files: Vec<(String, PathBuf)> =
-        claude_subagents_of(&path.with_extension("")).into_iter().filter(|(id, _)| !listed.contains(id)).collect();
-    if files.is_empty() || !detail.found {
-        return detail;
-    }
+///
+/// A reply that the scan counts in another transcript keeps its turn, with no
+/// tokens (see [`crate::claude_replies`]).
+fn read_claude(env: &DetailEnv<'_>, path: &Path, period: &DetailPeriod, session_cost: f64) -> SessionDetail {
+    let files: Vec<(String, PathBuf)> = claude_subagents_of(&path.with_extension(""))
+        .into_iter()
+        .filter(|(id, _)| !env.listed_subagents.contains(id))
+        .collect();
     // A session can hold hundreds of megabytes of subagent transcripts.
-    let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).min(4);
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let mut subagents: Vec<Session> = std::thread::scope(|scope| {
-        let read = || {
-            let mut out = Vec::new();
-            while let Some((id, file)) = files.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
-                out.extend(read_claude_subagent(id, file, period));
-            }
-            out
-        };
-        let handles: Vec<_> = (0..workers).map(|_| scope.spawn(read)).collect();
-        handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
+    let (main, subagents, candidates) = std::thread::scope(|scope| {
+        let main = scope.spawn(|| read_lines(path).map(|lines| parse_claude(&lines)));
+        let candidates = scope.spawn(|| {
+            let shown: Vec<PathBuf> = files.iter().map(|(_, file)| file.clone()).collect();
+            claude_replies::candidates(env.roots, path, &shown)
+        });
+        let subagents = claude_replies::parallel(&files, |(id, file)| ClaudeSubagent::read(id, file));
+        (main.join().unwrap_or(Err("read-failed")), subagents, candidates.join().unwrap_or_default())
     });
+    let mut main = match main {
+        Ok(main) => main,
+        Err(error) => return unreadable(error),
+    };
+    let shown: Vec<(&Path, Replies)> = subagents
+        .iter()
+        .map(|subagent| (subagent.path, subagent.transcript.usage()))
+        .chain([(path, main.usage())])
+        .collect();
+    let counted = claude_replies::settle(&shown, &candidates);
+    main.settle(path, &counted);
+    let mut subagents: Vec<Session> = subagents.into_iter().filter_map(|s| s.session(period, &counted)).collect();
     subagents.sort_by(|a, b| b.last_active_ms.cmp(&a.last_active_ms).then_with(|| a.session_id.cmp(&b.session_id)));
-    let main: u64 = detail.exchanges.iter().map(|e| e.tokens.total).sum();
+    let mut exchanges = filter_by_period(group_events(main.events), period, now_day());
+    let main: u64 = exchanges.iter().map(|e| e.tokens.total).sum();
     let total = main + subagents.iter().map(|s| s.totals.tokens).sum::<u64>();
     let share = |tokens: u64| if total > 0 { session_cost * tokens as f64 / total as f64 } else { 0.0 };
-    distribute_cost(&mut detail.exchanges, share(main));
+    distribute_cost(&mut exchanges, share(main));
     for subagent in &mut subagents {
         let cost = share(subagent.totals.tokens);
         subagent.totals.cost_usd = cost;
         subagent.models.values_mut().for_each(|m| m.cost_usd = cost);
     }
-    detail.subagents = subagents;
-    detail
+    SessionDetail { found: true, exchanges, subagents, ..Default::default() }
 }
 
-/// One subagent's usage in `period`; `None` without any.
-fn read_claude_subagent(id: &str, path: &Path, period: &DetailPeriod) -> Option<Session> {
-    let text = std::fs::read(path).ok()?;
-    // Only replies carry usage; most of a transcript is tool output.
-    let lines: Vec<Value> = String::from_utf8_lossy(&text)
-        .lines()
-        .filter(|line| line.contains("\"usage\""))
-        .filter_map(|line| serde_json::from_str(line).ok())
-        .collect();
-    let now = now_day();
-    let mut tokens = Tokens::default();
-    let mut times: Vec<i64> = Vec::new();
-    let mut calls = 0;
-    for event in parse_claude(&lines) {
-        if let Event::Turn(turn) = event
-            && within_period(&turn.timestamp, period, now)
-        {
+/// A subagent's transcript, as far as its row needs it.
+struct ClaudeSubagent<'a> {
+    id: &'a str,
+    path: &'a Path,
+    transcript: ClaudeTranscript,
+    model: Option<String>,
+}
+
+impl<'a> ClaudeSubagent<'a> {
+    fn read(id: &'a str, path: &'a Path) -> Option<Self> {
+        let text = std::fs::read(path).ok()?;
+        // Only replies carry usage; most of a transcript is tool output.
+        let lines: Vec<Value> = String::from_utf8_lossy(&text)
+            .lines()
+            .filter(|line| line.contains("\"usage\""))
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect();
+        let model = lines
+            .iter()
+            .rev()
+            .filter_map(|line| line.get("message")?.get("model")?.as_str())
+            .find(|model| !model.is_empty() && *model != "<synthetic>")
+            .map(str::to_string);
+        Some(ClaudeSubagent { id, path, transcript: parse_claude(&lines), model })
+    }
+
+    fn turns(&self, period: &DetailPeriod) -> impl Iterator<Item = &Turn> {
+        let now = now_day();
+        self.transcript.events.iter().filter_map(move |event| match event {
+            Event::Turn(turn) if within_period(&turn.timestamp, period, now) => Some(turn),
+            _ => None,
+        })
+    }
+
+    /// Its row in `period`; `None` without any usage. One whose replies are
+    /// all counted elsewhere still has a row.
+    fn session(mut self, period: &DetailPeriod, counted: &HashMap<&str, (&Path, Tokens)>) -> Option<Session> {
+        let used = self.turns(period).any(|turn| turn.tokens.total > 0);
+        self.transcript.settle(self.path, counted);
+        let mut tokens = Tokens::default();
+        let mut times: Vec<i64> = Vec::new();
+        let mut calls = 0;
+        for turn in self.turns(period) {
             tokens.add(&turn.tokens);
             times.extend(crate::session_metadata::common::iso_ms(&turn.timestamp));
             calls += 1;
         }
+        if !used && tokens.total == 0 {
+            return None;
+        }
+        let totals = Totals {
+            tokens: tokens.total,
+            cache_read: tokens.cache_read,
+            cache_write: tokens.cache_write,
+            output: tokens.output,
+            ..Default::default()
+        };
+        let (title, turn_ended) = crate::session_metadata::claude_subagent_task(self.id, self.path);
+        Some(Session {
+            client: "claude".into(),
+            session_id: self.id.into(),
+            title,
+            models: self.model.map(|m| (m, totals.clone())).into_iter().collect(),
+            totals,
+            message_count: calls,
+            first_active_ms: times.iter().min().copied(),
+            last_active_ms: times.iter().max().copied(),
+            meta: tm_core::sessions::SessionMeta { turn_ended, ..Default::default() },
+            ..Default::default()
+        })
     }
-    if tokens.total == 0 {
-        return None;
-    }
-    let totals = Totals {
-        tokens: tokens.total,
-        cache_read: tokens.cache_read,
-        cache_write: tokens.cache_write,
-        output: tokens.output,
-        ..Default::default()
-    };
-    let model = lines
-        .iter()
-        .rev()
-        .filter_map(|line| line.get("message")?.get("model")?.as_str())
-        .find(|model| !model.is_empty() && *model != "<synthetic>");
-    let (title, turn_ended) = crate::session_metadata::claude_subagent_task(id, path);
-    Some(Session {
-        client: "claude".into(),
-        session_id: id.into(),
-        title,
-        models: model.map(|m| (m.to_string(), totals.clone())).into_iter().collect(),
-        totals,
-        message_count: calls,
-        first_active_ms: times.iter().min().copied(),
-        last_active_ms: times.iter().max().copied(),
-        meta: tm_core::sessions::SessionMeta { turn_ended, ..Default::default() },
-        ..Default::default()
-    })
 }
 
 // ------------------------------------------------------------ presentation
@@ -1707,6 +1797,167 @@ mod tests {
         let all = read_session_detail_with(&env, "claude", "root", &DetailPeriod::Total, 4.0);
         assert_eq!(all.subagents.len(), 2);
         assert_eq!(all.subagents[0].session_id, "agent-in", "newest first");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    fn claude_roots(home: &Path) -> Roots {
+        Roots { codex_home: home.join(".codex"), claude_config: home.join(".claude"), t3_home: home.join(".t3") }
+    }
+
+    fn asked(day: u32, minute: u32, text: &str) -> Value {
+        json!({"type":"user","timestamp":format!("2025-03-{day:02}T04:{minute:02}:00Z"),"message":{"content":text}})
+    }
+
+    /// One record of a reply: input, output, cache read, cache write.
+    fn said(id: &str, day: u32, minute: u32, usage: [u64; 4]) -> Value {
+        let [input, output, read, write] = usage;
+        json!({"type":"assistant","requestId":format!("req-{id}"),
+            "timestamp":format!("2025-03-{day:02}T04:{minute:02}:00Z"),
+            "message":{"id":id,"model":"claude-opus-5-6","content":[{"type":"tool_use","name":format!("Tool-{id}")}],
+                "usage":{"input_tokens":input,"output_tokens":output,
+                    "cache_read_input_tokens":read,"cache_creation_input_tokens":write}}})
+    }
+
+    fn turn_totals(detail: &SessionDetail) -> Vec<Vec<u64>> {
+        detail.exchanges.iter().map(|ex| ex.turns.iter().map(|t| t.tokens.total).collect()).collect()
+    }
+
+    #[test]
+    fn a_claude_reply_counts_the_highest_usage_of_its_records() {
+        let dir = temp("claude-records");
+        let mut last = said("a", 1, 3, [2, 40, 100, 5]);
+        last["message"]["content"][0]["name"] = json!("Edit");
+        let path = write(
+            &dir,
+            "s.jsonl",
+            &[
+                asked(1, 0, "Go"),
+                said("a", 1, 1, [2, 1, 100, 0]),
+                said("a", 1, 2, [2, 90, 100, 5]),
+                said("b", 1, 2, [1, 1, 0, 0]),
+                last,
+            ],
+        );
+        let detail = read_session_detail_file(&path, "claude", &DetailPeriod::Total, 1.0);
+        assert_eq!(turn_totals(&detail), [[197, 2]]);
+        let turn = &detail.exchanges[0].turns[0];
+        assert_eq!(turn.tokens, Tokens::new(2, 90, 100, 5, 0));
+        assert_eq!(turn.tools, ["Tool-a", "Edit"]);
+        assert_eq!(turn.timestamp, "2025-03-01T04:01:00Z", "the first record's time");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `m-origin` was forked twice, and `z-late` is a copy with nothing new.
+    #[test]
+    fn claude_forks_count_a_shared_reply_in_the_first_transcript_only() {
+        let home = temp("claude-forks");
+        let project = home.join(".claude/projects/-tmp-x");
+        let origin = [
+            asked(1, 0, "First"),
+            said("r1", 1, 1, [0, 10, 0, 0]),
+            asked(2, 0, "Second"),
+            said("r2", 2, 1, [0, 20, 0, 0]),
+            said("r3", 2, 2, [0, 30, 0, 0]),
+        ];
+        write(
+            &project,
+            "m-origin.jsonl",
+            &[&origin[..], &[asked(3, 0, "Stay"), said("r4", 3, 1, [0, 40, 0, 0])]].concat(),
+        );
+        // Forked from the middle. The copy of r2 has its usage in `iterations` only.
+        let mut hollow = said("r2", 2, 1, [0; 4]);
+        hollow["message"]["usage"]["iterations"] = json!([{"type":"message","input_tokens":0,"output_tokens":20}]);
+        write(
+            &project,
+            "a-fork.jsonl",
+            &[asked(2, 0, "Second"), hollow, origin[4].clone(), asked(4, 0, "Leave"), said("f1", 4, 1, [0, 500, 0, 0])],
+        );
+        write(&project, "z-late.jsonl", &origin);
+        // Running at the same time, with nothing in common.
+        write(&project, "b-other.jsonl", &[said("o1", 1, 0, [0, 7, 0, 0]), said("o2", 4, 1, [0, 7, 0, 0])]);
+
+        let roots = claude_roots(&home);
+        let read = |id: &str, period: &DetailPeriod| read_session_detail(&roots, &home, "claude", id, period, 8.0);
+        let fork = read("a-fork", &DetailPeriod::Total);
+        assert_eq!(turn_totals(&fork), [vec![20, 30], vec![500]], "first by path; r2 as its original has it");
+
+        let kept = read("m-origin", &DetailPeriod::Total);
+        assert_eq!(turn_totals(&kept), [vec![10], vec![0, 0], vec![40]]);
+        let shared = &kept.exchanges[1];
+        assert_eq!((shared.prompt_preview.as_str(), shared.turn_count), ("Second", 2));
+        assert_eq!(shared.tools, ["Tool-r2", "Tool-r3"]);
+        assert!(shared.tokens_available && !kept.token_data_unavailable);
+        let costs: Vec<f64> = kept.exchanges.iter().map(|e| e.cost).collect();
+        assert!((costs[0] - 1.6).abs() < 1e-9 && costs[1] == 0.0 && (costs[2] - 6.4).abs() < 1e-9, "{costs:?}");
+
+        let late = read("z-late", &DetailPeriod::Total);
+        assert!(late.found && late.error.is_none());
+        assert_eq!(turn_totals(&late), [vec![0], vec![0, 0]], "all of it is counted elsewhere");
+        assert_eq!(exchange_rows(&late, false).len(), 2);
+        assert!(late.exchanges.iter().all(|e| e.cost == 0.0));
+
+        let day = DetailPeriod::Range("2025-03-02".into(), "2025-03-02".into());
+        assert_eq!(turn_totals(&read("m-origin", &day)), [[0, 0]], "still listed in the period");
+        assert_eq!(turn_totals(&read("a-fork", &day)), [[20, 30]]);
+        assert_eq!(turn_totals(&read("b-other", &DetailPeriod::Total)), [[7, 7]]);
+
+        // A transcript that has changed is read again.
+        std::fs::remove_file(project.join("a-fork.jsonl")).unwrap();
+        assert_eq!(turn_totals(&read("m-origin", &DetailPeriod::Total)), [vec![10], vec![20, 30], vec![40]]);
+        write(&project, "0-new.jsonl", &origin[..2]);
+        assert_eq!(turn_totals(&read("m-origin", &DetailPeriod::Total))[0], [0]);
+        write(&project, "0-new.jsonl", &origin[..4]);
+        assert_eq!(turn_totals(&read("m-origin", &DetailPeriod::Total)), [vec![0], vec![0, 30], vec![40]]);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_reply_a_claude_subagent_starts_with_is_counted_there() {
+        let home = temp("claude-replay");
+        let project = home.join(".claude/projects/-tmp-x");
+        write(
+            &project,
+            "root.jsonl",
+            &[
+                asked(1, 0, "Go"),
+                said("m1", 1, 1, [0, 100, 0, 0]),
+                said("m2", 1, 5, [0, 200, 0, 0]),
+                said("m3", 1, 9, [0, 400, 0, 0]),
+            ],
+        );
+        let folder = project.join("root/subagents");
+        write(&folder, "agent-in.jsonl", &[said("m2", 1, 6, [0, 200, 0, 0]), said("s1", 1, 7, [0, 50, 0, 0])]);
+        write(&folder, "agent-own.jsonl", &[said("m3", 1, 9, [0, 400, 0, 0]), said("s2", 1, 10, [0, 30, 0, 0])]);
+        // A fork took the rest of this one's replies.
+        write(&folder, "agent-taken.jsonl", &[said("s3", 1, 11, [0, 60, 0, 0])]);
+        write(
+            &home.join(".claude/projects/-tmp-a/x/subagents"),
+            "agent-first.jsonl",
+            &[said("s3", 1, 11, [0, 60, 0, 0])],
+        );
+
+        let roots = claude_roots(&home);
+        let listed: HashSet<String> = ["agent-own".to_string()].into();
+        let env = DetailEnv {
+            roots: &roots,
+            home: &home,
+            data_dir: None,
+            price: None,
+            antigravity_roots: &[],
+            reasonix_ref: None,
+            listed_subagents: &listed,
+        };
+        let detail = read_session_detail_with(&env, "claude", "root", &DetailPeriod::Total, 3.5);
+        assert_eq!(turn_totals(&detail), [[100, 0, 0]], "one counted in the folder, one in its own row");
+        let nested: Vec<(&str, u64, u64)> = detail
+            .subagents
+            .iter()
+            .map(|s| (s.session_id.as_str(), s.totals.tokens, (s.totals.cost_usd * 100.0).round() as u64))
+            .collect();
+        assert_eq!(nested, [("agent-taken", 0, 0), ("agent-in", 250, 250)]);
+        assert!((detail.exchanges[0].cost - 1.0).abs() < 1e-9);
+        let own = read_session_detail_with(&env, "claude", "agent-own", &DetailPeriod::Total, 1.0);
+        assert_eq!(turn_totals(&own), [[400, 30]]);
         let _ = std::fs::remove_dir_all(&home);
     }
 
