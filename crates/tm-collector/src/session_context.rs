@@ -2,8 +2,9 @@
 //! skills, files, tool results and conversation. Upstream has no such view.
 //!
 //! The window size and the occupied total are the tool's own numbers, read by
-//! the same code as the context percentage ([`crate::session_activity`]). No
-//! tool records a split, so the parts are worked out from the transcript:
+//! the same code as the context percentage ([`crate::session_activity`]). Only
+//! Antigravity records a split, which is taken over as it is. For the others
+//! the parts are worked out from the transcript:
 //!
 //! 1. Follow the conversation back from its last request to where the window
 //!    starts (the first message, or the last compaction).
@@ -25,10 +26,10 @@
 //! | OpenCode | since version 2: skills, instruction files, tool catalog | [`opencode`] |
 //! | OMP | the prompt, in subagents only | [`omp`] |
 //! | WorkBuddy | the notes sent with a prompt | [`workbuddy`] |
+//! | Antigravity | the size of every category, by its own count | [`antigravity`] |
 //!
-//! Antigravity, CatPaw, DSH and Grok give the total only, and only where the
-//! tool itself records the window size.
-//! (Antigravity's `gen_metadata` holds a breakdown of its own, not read yet.)
+//! CatPaw, DSH and Grok give the total only, and only where the tool itself
+//! records the window size.
 
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -44,8 +45,9 @@ use crate::session_activity::{
     read_codex_session_state, token_count,
 };
 use crate::session_detail::{DetailEnv, resolve_session_file};
-use crate::session_metadata::{Ctx, ResolvedMeta, antigravity, dsh, providers};
+use crate::session_metadata::{Ctx, ResolvedMeta, dsh, providers};
 
+mod antigravity;
 mod omp;
 mod opencode;
 mod workbuddy;
@@ -99,7 +101,7 @@ pub struct SessionContext {
     /// The parts above 0 in [`ContextPart`] order; they add up to `used`.
     /// Empty when this tool's records cannot be split.
     pub parts: Vec<(ContextPart, u64)>,
-    /// Whether the parts rest on estimates.
+    /// Whether the parts are estimated here, not the tool's own numbers.
     pub estimated: bool,
 }
 
@@ -168,7 +170,8 @@ fn read_native(env: &DetailEnv<'_>, client: &str, id: &str) -> Option<SessionCon
                 .and_then(|path| workbuddy::parts(&path, total.used));
             Some(SessionContext::split(total.used, total.window, parts))
         }
-        "antigravity" | "catpaw" | "dsh" | "grok" => read_recorded(env, client, id),
+        "antigravity" => antigravity::read(env, id),
+        "catpaw" | "dsh" | "grok" => read_recorded(env, client, id),
         _ => None,
     }
 }
@@ -1284,7 +1287,7 @@ fn read_recorded(env: &DetailEnv<'_>, client: &str, id: &str) -> Option<SessionC
     let ctx = Ctx { roots: env.roots, home: env.home, now_ms, last_used: &last_used, previous: &previous };
     let session = [(key.clone(), id.to_string(), now_ms)];
     let mut found = match client {
-        "antigravity" => antigravity::resolve(&ctx, &session),
+        "antigravity" => crate::session_metadata::antigravity::resolve(&ctx, &session),
         "catpaw" => providers::resolve_catpaw(&ctx, &session),
         "dsh" => dsh::resolve(&ctx, &session),
         "grok" => providers::resolve_grok(&ctx, &session),
@@ -1350,7 +1353,8 @@ mod tests {
             assert!(context.parts.is_empty() || sum == context.used, "parts {sum}, used {}", context.used);
             assert!(context.parts.iter().all(|(_, n)| *n > 0));
             assert!(context.parts.is_sorted_by_key(|(part, _)| *part as usize));
-            assert_eq!(context.estimated, !context.parts.is_empty());
+            // Antigravity records the parts itself.
+            assert!(client == "antigravity" || context.estimated != context.parts.is_empty());
             Some(context)
         }
     }

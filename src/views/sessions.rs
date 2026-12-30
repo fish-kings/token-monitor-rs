@@ -2061,8 +2061,8 @@ fn demo_subagents(session: &Session) -> Vec<Session> {
         .collect()
 }
 
-/// A demo context window: split for Claude and Codex, whose transcripts allow
-/// it; the total alone for two tools; nothing for the rest.
+/// A demo context window: split for the tools whose records allow it, the
+/// total alone for one tool, nothing for the rest.
 fn demo_context(session: &Session) -> Option<SessionContext> {
     use ContextPart::*;
     let split = |window: u64, parts: &[(ContextPart, u64)]| SessionContext {
@@ -2106,8 +2106,23 @@ fn demo_context(session: &Session) -> Option<SessionContext> {
                 (Conversation, 18_800),
             ],
         )),
+        // Its categories are on record, not estimated.
+        "antigravity" => Some(SessionContext {
+            estimated: false,
+            ..split(
+                512_000,
+                &[
+                    (SystemPrompt, 5_400),
+                    (Tools, 13_900),
+                    (Skills, 3_500),
+                    (Files, 2_600),
+                    (ToolResults, 131_200),
+                    (Conversation, 57_700),
+                ],
+            )
+        }),
         // One with the total only.
-        "antigravity" => Some(total(1_048_576, 214_300)),
+        "grok" => Some(total(256_000, 96_300)),
         _ => None,
     }
 }

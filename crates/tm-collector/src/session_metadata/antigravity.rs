@@ -636,12 +636,12 @@ pub fn resolve(ctx: &Ctx<'_>, sessions: &[Due]) -> HashMap<String, ResolvedMeta>
 
 // ------------------------------------------------------------------ detail
 
-const MAX_RECORD_BYTES: i64 = 16 * 1024 * 1024;
+pub(crate) const MAX_RECORD_BYTES: i64 = 16 * 1024 * 1024;
 const MAX_TEXT_LENGTH: usize = 8192;
 
 /// A decoded protobuf field.
 #[derive(Debug, Clone)]
-enum Field {
+pub(crate) enum Field {
     Int(u64),
     Bytes(Vec<u8>),
 }
@@ -664,58 +664,102 @@ fn read_varint(bytes: &[u8], mut at: usize) -> Option<(u64, usize)> {
     None
 }
 
-/// `protoFields`: the first value of each field number (empty on a
-/// malformed message).
-fn proto_fields(bytes: Option<&[u8]>) -> HashMap<u64, Field> {
-    let mut fields = HashMap::new();
-    let Some(bytes) = bytes else { return fields };
+/// A field's value where it is in the message.
+enum Raw<'a> {
+    Int(u64),
+    Bytes(&'a [u8]),
+}
+
+/// Calls `each` with every integer and length-delimited field in order;
+/// `false` on a malformed message.
+fn walk_fields<'a>(bytes: &'a [u8], mut each: impl FnMut(u64, Raw<'a>)) -> bool {
     let mut at = 0;
     while at < bytes.len() {
-        let Some((tag, next)) = read_varint(bytes, at) else { return HashMap::new() };
+        let Some((tag, next)) = read_varint(bytes, at) else { return false };
         at = next;
         let number = tag / 8;
         if !(1..=0x1fff_ffff).contains(&number) {
-            return HashMap::new();
+            return false;
         }
         match tag % 8 {
             0 => {
-                let Some((v, next)) = read_varint(bytes, at) else { return HashMap::new() };
+                let Some((v, next)) = read_varint(bytes, at) else { return false };
                 at = next;
-                fields.entry(number).or_insert(Field::Int(v));
+                each(number, Raw::Int(v));
             }
             2 => {
-                let Some((len, next)) = read_varint(bytes, at) else { return HashMap::new() };
+                let Some((len, next)) = read_varint(bytes, at) else { return false };
                 at = next;
                 let len = len as usize;
                 if len > bytes.len() - at {
-                    return HashMap::new();
+                    return false;
                 }
-                fields.entry(number).or_insert_with(|| Field::Bytes(bytes[at..at + len].to_vec()));
+                each(number, Raw::Bytes(&bytes[at..at + len]));
                 at += len;
             }
             1 => at += 8,
             5 => at += 4,
-            _ => return HashMap::new(),
+            _ => return false,
         }
     }
-    if at == bytes.len() { fields } else { HashMap::new() }
+    at == bytes.len()
 }
 
-fn msg(fields: &HashMap<u64, Field>, n: u64) -> HashMap<u64, Field> {
+/// `protoFields`: the first value of each field number (empty on a
+/// malformed message).
+pub(crate) fn proto_fields(bytes: Option<&[u8]>) -> HashMap<u64, Field> {
+    let mut fields = HashMap::new();
+    let whole = walk_fields(bytes.unwrap_or_default(), |number, value| {
+        fields.entry(number).or_insert_with(|| match value {
+            Raw::Int(v) => Field::Int(v),
+            Raw::Bytes(b) => Field::Bytes(b.to_vec()),
+        });
+    });
+    if whole { fields } else { HashMap::new() }
+}
+
+/// Every value of a repeated message field (none on a malformed message).
+pub(crate) fn repeated(bytes: &[u8], n: u64) -> Vec<&[u8]> {
+    let mut values = Vec::new();
+    let whole = walk_fields(bytes, |number, value| match value {
+        Raw::Bytes(b) if number == n => values.push(b),
+        _ => {}
+    });
+    if whole { values } else { Vec::new() }
+}
+
+/// The values of a repeated integer field, packed or not.
+pub(crate) fn repeated_ints(bytes: &[u8], n: u64) -> Vec<u64> {
+    let mut values = Vec::new();
+    walk_fields(bytes, |number, value| match value {
+        _ if number != n => {}
+        Raw::Int(v) => values.push(v),
+        Raw::Bytes(packed) => {
+            let mut at = 0;
+            while let Some((v, next)) = read_varint(packed, at) {
+                values.push(v);
+                at = next;
+            }
+        }
+    });
+    values
+}
+
+pub(crate) fn msg(fields: &HashMap<u64, Field>, n: u64) -> HashMap<u64, Field> {
     match fields.get(&n) {
         Some(Field::Bytes(b)) => proto_fields(Some(b)),
         _ => HashMap::new(),
     }
 }
 
-fn text(fields: &HashMap<u64, Field>, n: u64) -> String {
+pub(crate) fn text(fields: &HashMap<u64, Field>, n: u64) -> String {
     match fields.get(&n) {
         Some(Field::Bytes(b)) => String::from_utf8_lossy(b).trim().to_string(),
         _ => String::new(),
     }
 }
 
-fn int(fields: &HashMap<u64, Field>, n: u64) -> Option<u64> {
+pub(crate) fn int(fields: &HashMap<u64, Field>, n: u64) -> Option<u64> {
     match fields.get(&n) {
         Some(Field::Int(v)) if *v <= (1u64 << 53) => Some(*v),
         _ => None,
@@ -803,7 +847,7 @@ pub enum AgEvent {
 /// `resolveConversationDb` (`sessionDetail.js:28`): `<uuid>.db` (canonical,
 /// exactly named) in the CLI, data, extension and ACP conversation roots,
 /// then a bounded walk of the custom Antigravity scan roots.
-fn conversation_db(home: &Path, t3_home: &Path, id: &str, custom_roots: &[PathBuf]) -> Option<PathBuf> {
+pub(crate) fn conversation_db(home: &Path, t3_home: &Path, id: &str, custom_roots: &[PathBuf]) -> Option<PathBuf> {
     let uuid = regex::Regex::new(r"(?i)^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$").expect("regex");
     if !uuid.is_match(id) {
         return None;
@@ -1014,7 +1058,7 @@ pub fn read_session_events(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn varint(mut v: u64, out: &mut Vec<u8>) {
@@ -1028,11 +1072,11 @@ mod tests {
             out.push(b | 128);
         }
     }
-    fn field_int(n: u64, v: u64, out: &mut Vec<u8>) {
+    pub(crate) fn field_int(n: u64, v: u64, out: &mut Vec<u8>) {
         varint(n * 8, out);
         varint(v, out);
     }
-    fn field_bytes(n: u64, b: &[u8], out: &mut Vec<u8>) {
+    pub(crate) fn field_bytes(n: u64, b: &[u8], out: &mut Vec<u8>) {
         varint(n * 8 + 2, out);
         varint(b.len() as u64, out);
         out.extend_from_slice(b);
@@ -1052,6 +1096,10 @@ mod tests {
         let g = parse_generation(&root).unwrap();
         assert_eq!(g.tokens, [100, 20, 50, 0, 0]);
         assert_eq!(g.step, Some(7));
+        assert_eq!(repeated(&root, 1), [&model[..]]);
+        assert!(repeated(&root[..root.len() - 1], 1).is_empty(), "malformed");
+        field_bytes(2, &[8, 200, 1], &mut root);
+        assert_eq!(repeated_ints(&root, 2), [7, 8, 200]);
         assert_eq!(read_turn("CASCADE_RUN_STATUS_RUNNING", None, ""), Some((false, 0)));
         assert_eq!(read_turn("CASCADE_RUN_STATUS_IDLE", Some(0.0), "2026-01-01 00:00:00").map(|t| t.0), Some(true));
         assert_eq!(

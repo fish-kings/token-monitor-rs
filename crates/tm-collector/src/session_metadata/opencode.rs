@@ -459,9 +459,27 @@ fn migrated_usage(conn: &Connection, session: &str) -> HashMap<Option<String>, V
     supplements
 }
 
-/// `readSessionEventsCurrent`
+/// The tools a reply used, for the replies whose content is in `session_part`
+/// (newer ones since version 2.6); empty without the table.
+fn part_tools(conn: &Connection, session: &str) -> HashMap<String, Vec<String>> {
+    let mut tools: HashMap<String, Vec<String>> = HashMap::new();
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT message_id, json_extract(data,'$.name') FROM session_part
+         WHERE session_id = ? AND type = 'tool' AND json_valid(data) ORDER BY message_id, ordinal",
+    ) && let Ok(rows) = stmt.query_map([session], |r| Ok((row_text(r, 0), row_text(r, 1))))
+    {
+        for (message, tool) in rows.flatten().filter(|(_, tool)| !tool.is_empty()) {
+            tools.entry(message).or_default().push(tool);
+        }
+    }
+    tools
+}
+
+/// `readSessionEventsCurrent`, and the tools in `session_part`, which upstream
+/// does not read.
 fn events_current(conn: &Connection, session: &str) -> Option<Vec<Message>> {
     let supplements = migrated_usage(conn, session);
+    let mut part_tools = part_tools(conn, session);
     let sql = format!(
         "SELECT id, CAST(COALESCE(json_extract(data,'$.time.created'), time_created) AS INTEGER) AS createdMs,
                 type AS role, json_type(data) AS payloadType,
@@ -502,9 +520,13 @@ fn events_current(conn: &Connection, session: &str) -> Option<Vec<Message>> {
         return None;
     }
     let mut messages: Vec<Message> = supplements.get(&None).cloned().unwrap_or_default();
-    for (row, payload, has_usage) in rows {
+    for (mut row, payload, has_usage) in rows {
         if !matches!(payload.as_str(), "object" | "array") {
             continue;
+        }
+        // OpenCode, too, puts these before the content in the message itself.
+        if let Some(tools) = part_tools.remove(&row.id).filter(|_| row.role == "assistant") {
+            row.tools.splice(0..0, tools);
         }
         let id = row.id.clone();
         let role = row.role.clone();
@@ -679,6 +701,80 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         rusqlite::Connection::open(dir.join("opencode.db")).unwrap().execute_batch(schema).unwrap();
         Some(home)
+    }
+
+    const MESSAGES: &str = "CREATE TABLE session_v2 (id TEXT, title TEXT);
+        CREATE TABLE session_message (id TEXT, session_id TEXT, type TEXT, seq INTEGER, time_created INTEGER, data TEXT);
+        INSERT INTO session_v2 VALUES ('s1', 'Refactor');";
+    const PARTS: &str = "CREATE TABLE session_part (message_id TEXT, session_id TEXT, ordinal INTEGER, type TEXT,
+        call_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT);";
+
+    /// A prompt and three replies of `s1`: the tools of `r1` are in its
+    /// content, `r2` has none there, `r3` has some.
+    fn replies() -> String {
+        let reply = |id: &str, seq: i64, tools: &[&str]| {
+            let content: Vec<String> =
+                tools.iter().map(|name| format!(r#"{{"type":"tool","id":"c","name":"{name}"}}"#)).collect();
+            format!(
+                r#"INSERT INTO session_message VALUES ('{id}', 's1', 'assistant', {seq}, {seq}000,
+                   '{{"finish":"stop","cost":0.25,"tokens":{{"input":10,"output":5,"reasoning":2,"cache":{{"read":3,"write":1}}}},"content":[{{"type":"text","text":"ok"}}{}{}]}}');"#,
+                if content.is_empty() { "" } else { "," },
+                content.join(",")
+            )
+        };
+        [
+            r#"INSERT INTO session_message VALUES ('u1', 's1', 'user', 1, 1000, '{"text":"do it"}');"#.to_string(),
+            reply("r1", 2, &["bash", "read", "bash"]),
+            reply("r2", 3, &[]),
+            reply("r3", 4, &["edit", "read"]),
+        ]
+        .concat()
+    }
+
+    /// The tools of each reply, after checking that prompt, tokens and cost
+    /// are those of [`replies`].
+    fn tools_of_replies(home: &Path) -> Vec<Vec<String>> {
+        let (found, events, cost) = read_session_events(home, "s1");
+        assert_eq!((found, events.len(), cost), (true, 4, 0.75));
+        assert_eq!(events[0], OpenCodeEvent::Prompt { timestamp_ms: 1000, text: "do it".into() });
+        let turns = events.into_iter().skip(1).map(|event| match event {
+            OpenCodeEvent::Turn { tokens, tools, cost, kind: None, .. } => {
+                assert_eq!((tokens, cost), ([10, 5, 2, 3, 1], 0.25));
+                tools
+            }
+            other => panic!("{other:?}"),
+        });
+        turns.collect()
+    }
+
+    #[test]
+    fn replies_name_their_tools_without_a_table_of_parts() {
+        let Some(home) = home_with("parts-none", &format!("{MESSAGES}{}", replies())) else { return };
+        assert_eq!(tools_of_replies(&home), [vec!["bash", "read"], vec![], vec!["edit", "read"]]);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn tools_in_the_table_of_parts_count_too() {
+        let parts = r#"
+            INSERT INTO session_part VALUES ('r2', 's1', 3, 'tool', 'c4', 0, 0, '{"type":"tool","name":"shell"}');
+            INSERT INTO session_part VALUES ('r2', 's1', 2, 'tool', 'c3', 0, 0, '{"type":"tool","name":"grep"}');
+            INSERT INTO session_part VALUES ('r2', 's1', 1, 'tool', 'c2', 0, 0, '{"type":"tool","name":"shell"}');
+            INSERT INTO session_part VALUES ('r2', 's1', 0, 'text', NULL, 0, 0, '{"type":"text","text":"ok","name":"no"}');
+            INSERT INTO session_part VALUES ('r2', 's1', 4, 'tool', 'c5', 0, 0, '{"type":"tool"}');
+            INSERT INTO session_part VALUES ('r2', 's1', 5, 'tool', 'c6', 0, 0, '{"type":"tool","name":"cut');
+            INSERT INTO session_part VALUES ('r3', 's1', 0, 'tool', 'c7', 0, 0, '{"type":"tool","name":"read"}');
+            INSERT INTO session_part VALUES ('r3', 's1', 1, 'tool', 'c8', 0, 0, '{"type":"tool","name":"glob"}');
+            INSERT INTO session_part VALUES ('u1', 's1', 0, 'tool', 'c9', 0, 0, '{"type":"tool","name":"no"}');
+            INSERT INTO session_part VALUES ('gone', 's1', 0, 'tool', 'c0', 0, 0, '{"type":"tool","name":"no"}');
+            INSERT INTO session_part VALUES ('r9', 's2', 0, 'tool', 'c0', 0, 0, '{"type":"tool","name":"no"}');"#;
+        let Some(home) = home_with("parts", &format!("{MESSAGES}{PARTS}{}{parts}", replies())) else { return };
+        assert_eq!(
+            tools_of_replies(&home),
+            [vec!["bash", "read"], vec!["shell", "grep"], vec!["read", "glob", "edit"]],
+            "in their order, each once, with those in the reply itself last"
+        );
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     fn parents(home: &Path, ids: &[&str]) -> Vec<String> {

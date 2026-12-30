@@ -1,5 +1,5 @@
 //! OpenCode: the total is the last reply's tokens, the window size the model's
-//! limit from OpenCode's own configuration or model list.
+//! limit from OpenCode's own global configuration or model list.
 //!
 //! OpenCode 2 keeps a session in `session_message`, with the content of newer
 //! replies in `session_part`. Its window starts at the last completed
@@ -530,16 +530,66 @@ fn window_size(home: &Path, provider: &str, model: &str) -> Option<u64> {
     let dir = |variable: &str, default: &str| {
         env_nonempty(variable).map_or_else(|| home.join(default), std::path::PathBuf::from).join("opencode")
     };
-    let limit = ["limit", "context"];
-    let config = dir("XDG_CONFIG_HOME", ".config").join("opencode.json");
-    let models = dir("XDG_CACHE_HOME", ".cache").join("models.json");
-    let configured = ["provider", provider, "models", model].into_iter().chain(limit).collect::<Vec<_>>();
-    let listed = [provider, "models", model].into_iter().chain(limit).collect::<Vec<_>>();
-    json_number_at(&config, &configured).or_else(|| json_number_at(&models, &listed))
+    let limit = [provider, "models", model, "limit", "context"];
+    let config = dir("XDG_CONFIG_HOME", ".config");
+    // OpenCode reads both files, and what the .jsonc one states applies last.
+    let configured = ["opencode.jsonc", "opencode.json"].iter().find_map(|file| {
+        let text = plain_json(&std::fs::read(config.join(file)).ok()?);
+        // Version 2 calls it `providers` and prefers that to the older name.
+        ["providers", "provider"].iter().find_map(|key| json_number_at(&text, &[&[*key], &limit[..]].concat()))
+    });
+    configured.or_else(|| {
+        let models = std::fs::read(dir("XDG_CACHE_HOME", ".cache").join("models.json")).ok()?;
+        json_number_at(&models, &limit)
+    })
 }
 
-/// One number from a large JSON file, without building the rest of it.
-fn json_number_at(path: &Path, keys: &[&str]) -> Option<u64> {
+/// JSON without the comments and trailing commas a configuration may have.
+fn plain_json(text: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(text.len());
+    // Where the last comma is, while only comments and space followed it.
+    let mut comma = None;
+    let mut at = 0;
+    while let Some(&byte) = text.get(at) {
+        let rest = &text[at..];
+        let length = if rest.starts_with(b"//") {
+            rest.iter().position(|b| matches!(b, b'\n' | b'\r')).unwrap_or(rest.len())
+        } else if rest.starts_with(b"/*") {
+            rest[2..].windows(2).position(|end| end == b"*/").map_or(rest.len(), |end| end + 4)
+        } else {
+            0
+        };
+        if length > 0 {
+            out.push(b' ');
+            at += length;
+            continue;
+        }
+        let mut end = 1;
+        match byte {
+            b'"' => {
+                comma = None;
+                while rest.get(end).is_some_and(|b| *b != b'"') {
+                    end += if rest[end] == b'\\' { 2 } else { 1 };
+                }
+                end = rest.len().min(end + 1);
+            }
+            b',' => comma = Some(out.len()),
+            b'}' | b']' => {
+                if let Some(comma) = comma.take() {
+                    out[comma] = b' ';
+                }
+            }
+            _ if byte.is_ascii_whitespace() => {}
+            _ => comma = None,
+        }
+        out.extend(&rest[..end]);
+        at += end;
+    }
+    out
+}
+
+/// One number from a large JSON text, without building the rest of it.
+fn json_number_at(text: &[u8], keys: &[&str]) -> Option<u64> {
     struct At<'a>(&'a [&'a str]);
     impl<'de> DeserializeSeed<'de> for At<'_> {
         type Value = Option<u64>;
@@ -568,8 +618,7 @@ fn json_number_at(path: &Path, keys: &[&str]) -> Option<u64> {
             Ok(found)
         }
     }
-    let bytes = std::fs::read(path).ok()?;
-    At(keys).deserialize(&mut serde_json::Deserializer::from_slice(&bytes)).ok()?
+    At(keys).deserialize(&mut serde_json::Deserializer::from_slice(text)).ok()?
 }
 
 #[cfg(test)]
@@ -666,6 +715,69 @@ mod tests {
         assert_eq!((context.used, context.window, context.parts.len()), (4000, 128_000, 0));
         assert_eq!(home.read("opencode", "s2"), None, "no window on record");
         assert_eq!(home.read("opencode", "s3"), None, "compacted");
+    }
+
+    #[test]
+    fn comments_and_trailing_commas_leave_plain_json() {
+        let plain = |text: &str| {
+            let plain = String::from_utf8(plain_json(text.as_bytes())).unwrap();
+            serde_json::from_str::<Value>(&plain).ok()
+        };
+        let text = r#"// first
+            {/* a, "b": */ "url": "https://x//y", // "url": 1,
+             "quote": "\"//, /* ]", "slash": "\\", /* { */ "数据": ["/*", 1, /**/ 2 , // last
+             ], "deep": {"a": {"b": 1,},}/***/,
+            } // end"#;
+        let expected =
+            json!({"url":"https://x//y","quote":"\"//, /* ]","slash":"\\","数据":["/*",1,2],"deep":{"a":{"b":1}}});
+        assert_eq!(plain(text), Some(expected.clone()));
+        assert_eq!(plain(&expected.to_string()), Some(expected));
+        assert_eq!(plain("{\"a\":1,//\r\"b\":2}"), Some(json!({"a":1,"b":2})));
+        for broken in ["", "{\"a\":1,,}", "{\"a\":1/**/2}", "{\"a", "{\"a\\", "{\"a\":1 /* }", "{\"a\":1 / }", "/"] {
+            assert_eq!(plain(broken), None, "{broken}");
+        }
+    }
+
+    #[test]
+    fn the_window_comes_from_either_configuration_file() {
+        let Some((home, _conn)) = store("configuration", OLD) else { return };
+        let window = |json: Option<&str>, jsonc: Option<&str>| {
+            for (file, text) in [("opencode.json", json), ("opencode.jsonc", jsonc)] {
+                let file = format!(".config/opencode/{file}");
+                match text {
+                    Some(text) => home.write(&file, text),
+                    None => drop(std::fs::remove_file(home.0.join(&file))),
+                }
+            }
+            window_size(&home.0, "p", "m")
+        };
+        let set = |key: &str, tokens: u64| {
+            format!(
+                r#"{{ // mine
+                    "{key}": {{"p": {{"options": {{"baseURL": "https://x//y"}}, "models": {{"m": {{"limit": {{"context": {tokens}, /* k */}},}}}}}}}},
+                }}"#
+            )
+        };
+        let (old, new) = (set("provider", 1000), set("provider", 2000));
+        assert_eq!(window(None, None), Some(128_000), "the model list");
+        assert_eq!(window(Some(&old), None), Some(1000), "comments are fine in either");
+        assert_eq!(window(None, Some(&new)), Some(2000));
+        assert_eq!(window(Some(&old), Some(&new)), Some(2000), "the .jsonc one applies last");
+        assert_eq!(window(Some(&old), Some(r#"{"$schema": "https://x"}"#)), Some(1000), "it does not say");
+        let output_only = r#"{"provider":{"p":{"models":{"m":{"limit":{"output":9}}}}}}"#;
+        assert_eq!(window(Some(&old), Some(output_only)), Some(1000));
+
+        // The name since version 2.
+        let providers = set("providers", 3000);
+        assert_eq!(window(None, Some(&providers)), Some(3000));
+        let both = r#"{"provider":{"p":{"models":{"m":{"limit":{"context":1}}}}},"providers":{"p":{"models":{"m":{"limit":{"context":2}}}}}}"#;
+        assert_eq!(window(Some(both), None), Some(2));
+
+        // A damaged file says nothing.
+        let cut = &new[..new.len() - 60];
+        assert_eq!(window(None, Some(cut)), Some(128_000));
+        assert_eq!(window(Some(&old), Some(cut)), Some(1000));
+        assert_eq!(window(Some("[]"), Some("")), Some(128_000));
     }
 
     #[test]
