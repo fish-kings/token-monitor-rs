@@ -4,6 +4,9 @@
 //! current (`session_v2` / `session_message`) and legacy (`session` /
 //! `message` / `part`) schemas, including migrated legacy usage
 //! (`readMigratedUsage`).
+//!
+//! A session the task tool started names the session it works for in
+//! `parent_id`; the scan does not report it.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -177,9 +180,19 @@ fn message_activity(conn: &Connection, shape: &Shape, ids: &[String]) -> (HashMa
 pub struct OpenCodeMeta {
     pub title: String,
     pub directory: String,
+    /// The session a subagent works for; empty for one the user started.
+    pub parent_id: String,
     pub started_ms: Option<i64>,
     pub last_used_ms: Option<i64>,
     pub turn_ended: Option<bool>,
+}
+
+/// The parent of a subagent session. OpenCode leaves `parent_id` null in a
+/// fork the user made and names its origin in `fork_session_id`; a parent
+/// that is only that origin is not one either.
+fn subagent_parent(id: &str, parent: &str, forked_from: &str) -> String {
+    let parent = parent.trim();
+    if parent == id || parent == forked_from.trim() { String::new() } else { parent.to_string() }
 }
 
 /// `readSessionMeta`, cached per database fingerprint.
@@ -220,19 +233,23 @@ pub fn read_session_meta(home: &Path, ids: &[String]) -> HashMap<String, OpenCod
             let title = if c.contains("title") { "COALESCE(title,'')" } else { "''" };
             let directory = if c.contains("directory") { "COALESCE(directory,'')" } else { "''" };
             let created = if c.contains("time_created") { "time_created" } else { "NULL" };
+            let parent = if c.contains("parent_id") { "parent_id" } else { "NULL" };
+            let fork = if c.contains("fork_session_id") { "fork_session_id" } else { "NULL" };
             let (last, ended) = message_activity(&conn, &shape, &missing);
             let sql = format!(
-                "SELECT id, {title}, {directory}, {created} FROM {} WHERE id IN ({})",
+                "SELECT id, {title}, {directory}, {created}, {parent}, {fork} FROM {} WHERE id IN ({})",
                 shape.session_table,
                 placeholders(missing.len())
             );
             let Ok(mut stmt) = conn.prepare(&sql) else { continue };
             let Ok(rows) = stmt.query_map(rusqlite::params_from_iter(missing.iter()), |r| {
-                Ok((row_text(r, 0), row_text(r, 1), row_text(r, 2), row_f64(r, 3)))
+                let id = row_text(r, 0);
+                let parent = subagent_parent(&id, &row_text(r, 4), &row_text(r, 5));
+                Ok((id, row_text(r, 1), row_text(r, 2), row_f64(r, 3), parent))
             }) else {
                 continue;
             };
-            for (id, title, dir, created) in rows.flatten() {
+            for (id, title, dir, created, parent_id) in rows.flatten() {
                 if found.contains_key(&id) {
                     continue;
                 }
@@ -243,6 +260,7 @@ pub fn read_session_meta(home: &Path, ids: &[String]) -> HashMap<String, OpenCod
                     OpenCodeMeta {
                         title,
                         directory: dir,
+                        parent_id,
                         started_ms: started,
                         last_used_ms: last_used,
                         turn_ended: ended.get(&id).copied(),
@@ -275,6 +293,7 @@ pub fn resolve(ctx: &Ctx<'_>, sessions: &[Due]) -> HashMap<String, ResolvedMeta>
         let meta = ResolvedMeta {
             title: m.title.trim().to_string(),
             project_path: m.directory.clone(),
+            parent_session_id: m.parent_id.clone(),
             started_ms: m.started_ms,
             last_used_ms: m.last_used_ms.or(m.started_ms),
             turn_ended: m.turn_ended,
@@ -284,6 +303,7 @@ pub fn resolve(ctx: &Ctx<'_>, sessions: &[Due]) -> HashMap<String, ResolvedMeta>
             || meta.last_used_ms.is_some()
             || !meta.project_path.is_empty()
             || !meta.title.is_empty()
+            || !meta.parent_session_id.is_empty()
         {
             out.insert(key.clone(), meta);
         }
@@ -644,6 +664,124 @@ mod tests {
         assert!(
             matches!(&events[1], OpenCodeEvent::Turn { tokens, tools, .. } if tokens == &[10, 5, 0, 3, 0] && tools == &vec!["bash".to_string()])
         );
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// A home whose `opencode.db` holds `schema`; `None` when the host points
+    /// OpenCode's data elsewhere.
+    fn home_with(name: &str, schema: &str) -> Option<PathBuf> {
+        if ["XDG_DATA_HOME", "OPENCODE_DB"].iter().any(|k| std::env::var_os(k).is_some()) {
+            return None;
+        }
+        let home = std::env::temp_dir().join(format!("tm-oc-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let dir = home.join(".local/share/opencode");
+        std::fs::create_dir_all(&dir).unwrap();
+        rusqlite::Connection::open(dir.join("opencode.db")).unwrap().execute_batch(schema).unwrap();
+        Some(home)
+    }
+
+    fn parents(home: &Path, ids: &[&str]) -> Vec<String> {
+        let ids: Vec<String> = ids.iter().map(|id| id.to_string()).collect();
+        let metas = read_session_meta(home, &ids);
+        ids.iter().map(|id| metas[id].parent_id.clone()).collect()
+    }
+
+    #[test]
+    fn subagents_name_their_parent_in_the_current_schema() {
+        let Some(home) = home_with(
+            "parent-v2",
+            r#"CREATE TABLE session_v2 (id TEXT, title TEXT, directory TEXT, time_created INTEGER, parent_id TEXT, fork_session_id TEXT);
+               CREATE TABLE session (id TEXT, title TEXT, directory TEXT, time_created INTEGER, parent_id TEXT);
+               INSERT INTO session_v2 VALUES ('root', 'Main', '/srv/x', 1000, NULL, NULL);
+               INSERT INTO session_v2 VALUES ('kid', 'Explore', '/srv/x', 2000, 'root', NULL);
+               INSERT INTO session_v2 VALUES ('grandkid', 'Search', '/srv/x', 3000, 'kid', NULL);
+               INSERT INTO session_v2 VALUES ('fork', 'Main (fork #1)', '/srv/x', 4000, NULL, 'root');
+               INSERT INTO session_v2 VALUES ('linked-fork', 'Main (fork #2)', '/srv/x', 5000, 'root', 'root');
+               INSERT INTO session_v2 VALUES ('self', 'Loop', '/srv/x', 6000, 'self', NULL);
+               INSERT INTO session_v2 VALUES ('blank', 'Blank', '/srv/x', 7000, ' ', '');
+               INSERT INTO session VALUES ('old-kid', 'Not migrated', '/srv/x', 500, 'root');"#,
+        ) else {
+            return;
+        };
+        assert_eq!(
+            parents(&home, &["root", "kid", "grandkid", "fork", "linked-fork", "self", "blank", "old-kid"]),
+            ["", "root", "kid", "", "", "", "", "root"]
+        );
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn subagents_name_their_parent_in_the_legacy_schema() {
+        let Some(home) = home_with(
+            "parent-v1",
+            r#"CREATE TABLE session (id TEXT, title TEXT, directory TEXT, time_created INTEGER, parent_id TEXT);
+               INSERT INTO session VALUES ('root', 'Main', '/srv/x', 1000, NULL);
+               INSERT INTO session VALUES ('kid', 'Explore', '/srv/x', 2000, 'root');
+               INSERT INTO session VALUES ('self', 'Loop', '/srv/x', 3000, 'self');"#,
+        ) else {
+            return;
+        };
+        assert_eq!(parents(&home, &["root", "kid", "self"]), ["", "root", ""]);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_schema_without_parents_still_reads() {
+        let Some(home) = home_with(
+            "parent-none",
+            r#"CREATE TABLE session_v2 (id TEXT, title TEXT);
+               INSERT INTO session_v2 VALUES ('s1', 'Refactor');"#,
+        ) else {
+            return;
+        };
+        let metas = read_session_meta(&home, &["s1".to_string()]);
+        assert_eq!((metas["s1"].title.as_str(), metas["s1"].parent_id.as_str()), ("Refactor", ""));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn nested_subagents_fold_under_the_topmost_session() {
+        use tm_core::sessions::{Clock, ListOptions, SortOrder, list_rows};
+        use tm_core::usage::{Period, Session, Totals};
+        let Some(home) = home_with(
+            "parent-rows",
+            r#"CREATE TABLE session_v2 (id TEXT, title TEXT, directory TEXT, time_created INTEGER, parent_id TEXT, fork_session_id TEXT);
+               INSERT INTO session_v2 VALUES ('root', 'Main', '/srv/x', 1000, NULL, NULL);
+               INSERT INTO session_v2 VALUES ('kid', 'Explore', '/srv/x', 2000, 'root', NULL);
+               INSERT INTO session_v2 VALUES ('grandkid', 'Search', '/srv/x', 3000, 'kid', NULL);
+               INSERT INTO session_v2 VALUES ('fork', 'Main (fork #1)', '/srv/x', 4000, NULL, 'root');"#,
+        ) else {
+            return;
+        };
+        let mut period = Period::default();
+        for id in ["root", "kid", "grandkid", "fork"] {
+            let session = Session {
+                client: "opencode".into(),
+                session_id: id.into(),
+                totals: Totals { tokens: 10, ..Default::default() },
+                ..Default::default()
+            };
+            period.sessions.insert(format!("opencode:{id}"), session);
+        }
+        let mut summary = tm_core::UsageSummary { all_time: period, ..Default::default() };
+        let roots = crate::session_activity::Roots {
+            codex_home: home.join(".codex"),
+            claude_config: home.join(".claude"),
+            t3_home: home.join(".t3"),
+        };
+        crate::session_metadata::SessionMetadataHook::with_home(Some(roots), home.clone()).apply(
+            &mut summary,
+            10_000,
+            true,
+        );
+        let clock = Clock { now_ms: 10_000, utc_offset_secs: 0 };
+        let rows = list_rows(&summary.all_time, &ListOptions::new(clock, SortOrder::Newest));
+        assert_eq!(rows.len(), 2, "the main session and the user's fork of it");
+        let folder = rows.iter().find(|r| r.subagent_group).unwrap();
+        assert_eq!(folder.folder_main().map(|r| r.key.as_str()), Some("opencode:root"));
+        assert_eq!((folder.subagent_count, folder.value), (2, 30));
+        assert!(rows.iter().any(|r| r.key == "opencode:fork" && !r.subagent));
         let _ = std::fs::remove_dir_all(&home);
     }
 }

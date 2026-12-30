@@ -700,7 +700,13 @@ pub fn resolve_session_file(roots: &Roots, home: &Path, client: &str, id: &str) 
         }
         "codex" => codex_session_file(roots, id).or_else(|| find_codex_by_name(&roots.codex_home, id)),
         "pi" => find_timestamped(&home.join(".pi/agent/sessions"), id),
-        "omp" => find_timestamped(&home.join(".omp/agent/sessions"), id),
+        "omp" => {
+            let root = home.join(".omp/agent/sessions");
+            find_timestamped(&root, id).or_else(|| {
+                let ids = [id.to_string()].into_iter().collect();
+                crate::archive::find_omp_session_files(&root, &ids).remove(id)
+            })
+        }
         "senpi" => find_timestamped(&home.join(".senpi/agent/sessions"), id),
         "codebuddy" => {
             let ids: HashSet<String> = [id.to_string()].into_iter().collect();
@@ -1042,6 +1048,11 @@ fn read_cursor_chat(home: &Path, id: &str, period: &DetailPeriod) -> Option<Sess
 }
 
 /// `readOpenCodeSessionDetail`: OpenCode's real per-message costs.
+///
+/// OpenCode records reasoning beside `output`, not inside it. The scan adds
+/// the two up, so they are added here too and the page agrees with the
+/// session list; upstream's `mapTokens` leaves reasoning out of both `output`
+/// and the total.
 fn read_opencode(home: &Path, id: &str, period: &DetailPeriod) -> SessionDetail {
     use crate::session_metadata::opencode::{OpenCodeEvent, read_session_events};
     let (found, events, _) = read_session_events(home, id);
@@ -1063,7 +1074,7 @@ fn read_opencode(home: &Path, id: &str, period: &DetailPeriod) -> SessionDetail 
             } => Event::Turn(Turn {
                 kind,
                 timestamp: iso_from_ms(timestamp_ms),
-                tokens: Tokens::new(input, output, cache_read, cache_write, reasoning),
+                tokens: Tokens::new(input, output + reasoning, cache_read, cache_write, reasoning),
                 tokens_available: true,
                 tools,
                 cost,
@@ -1750,6 +1761,47 @@ mod tests {
     }
 
     #[test]
+    fn omp_subagents_open_by_the_id_in_their_header() {
+        let home = temp("omp-subagent");
+        let project = home.join(".omp/agent/sessions/-tmp-x");
+        let transcript = |id: &str, prompt: &str, input: u64| {
+            [
+                json!({"type":"title","title":"Any"}),
+                json!({"type":"session","id":id,"cwd":"/tmp/x","timestamp":"2026-12-18T10:00:00Z"}),
+                json!({"type":"message","timestamp":"2026-12-18T10:00:01Z","message":{"role":"user","content":[{"type":"text","text":prompt}]}}),
+                json!({"type":"message","timestamp":"2026-12-18T10:00:05Z","message":{"role":"assistant","usage":{"input":input,"output":5},"content":[{"type":"toolCall","name":"read"}]}}),
+            ]
+        };
+        let main = write(&project, "2026-12-18T10-00-00-000Z_main-1.jsonl", &transcript("main-1", "Main prompt", 100));
+        let folder = main.with_extension("");
+        let task = write(&folder, "PortParser.jsonl", &transcript("sub-1", "Port the parser", 10));
+        write(&folder, "ReviewParser.jsonl", &transcript("sub-2", "Review the parser", 20));
+        let nested = write(&folder.join("PortParser"), "Lexer.jsonl", &transcript("sub-3", "Only the lexer", 30));
+
+        let roots =
+            Roots { codex_home: home.join(".codex"), claude_config: home.join(".claude"), t3_home: home.join(".t3") };
+        let file = |id: &str| resolve_session_file(&roots, &home, "omp", id);
+        assert_eq!(file("main-1"), Some(main), "a main session is found by its file name");
+        assert_eq!(file("sub-1"), Some(task));
+        assert_eq!(file("sub-3"), Some(nested));
+        assert_eq!(file("gone"), None);
+
+        let read = |id: &str| read_session_detail(&roots, &home, "omp", id, &DetailPeriod::Total, 1.0);
+        for (id, prompt, tokens) in
+            [("main-1", "Main prompt", 105), ("sub-1", "Port the parser", 15), ("sub-2", "Review the parser", 25)]
+        {
+            let detail = read(id);
+            assert!(detail.found, "{id}");
+            assert_eq!(detail.exchanges.len(), 1);
+            assert_eq!(detail.exchanges[0].prompt_preview, prompt);
+            assert_eq!(detail.exchanges[0].tokens.total, tokens);
+            assert_eq!(detail.exchanges[0].tools, ["read"]);
+        }
+        assert!(!read("gone").found);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
     fn codebuddy_turns_group_by_message_id() {
         let dir = temp("buddy");
         let path = write(
@@ -1788,6 +1840,102 @@ mod tests {
         assert_eq!(events.len(), 2);
         assert_eq!(events[0], Event::Prompt { timestamp: iso_from_ms(3000), text: "[image] child prompt".into() });
         assert!(matches!(&events[1], Event::Turn(t) if t.tokens.total == 10 && t.tools == vec!["edit".to_string()]));
+    }
+
+    /// Session `s1` read from an `opencode.db` holding `schema`; `None` when
+    /// the host points OpenCode's data elsewhere.
+    fn opencode_detail(name: &str, schema: &str) -> Option<SessionDetail> {
+        if ["XDG_DATA_HOME", "OPENCODE_DB"].iter().any(|k| std::env::var_os(k).is_some()) {
+            return None;
+        }
+        let home = temp(name);
+        let data = home.join(".local/share/opencode");
+        std::fs::create_dir_all(&data).unwrap();
+        rusqlite::Connection::open(data.join("opencode.db")).unwrap().execute_batch(schema).unwrap();
+        let roots =
+            Roots { codex_home: home.join(".codex"), claude_config: home.join(".claude"), t3_home: home.join(".t3") };
+        // The scan's cost is not used: OpenCode reports its own.
+        let detail = read_session_detail(&roots, &home, "opencode", "s1", &DetailPeriod::Total, 99.0);
+        let _ = std::fs::remove_dir_all(&home);
+        assert!(detail.found);
+        Some(detail)
+    }
+
+    /// Output, reasoning and total.
+    fn split(t: &Tokens) -> [u64; 3] {
+        assert_eq!(t.total, t.input + t.output + t.cache_read + t.cache_write);
+        [t.output, t.reasoning, t.total]
+    }
+
+    fn turn_splits(ex: &Exchange) -> Vec<[u64; 3]> {
+        ex.turns.iter().map(|t| split(&t.tokens)).collect()
+    }
+
+    #[test]
+    fn opencode_reasoning_counts_as_output_in_the_current_schema() {
+        let Some(d) = opencode_detail(
+            "opencode-v2",
+            r#"CREATE TABLE session_v2 (id TEXT);
+               CREATE TABLE session_message (id TEXT, session_id TEXT, type TEXT, seq INTEGER, data TEXT, time_created INTEGER);
+               CREATE TABLE message (id TEXT, session_id TEXT, data TEXT, time_created INTEGER);
+               CREATE TABLE part (id TEXT, message_id TEXT, session_id TEXT, data TEXT, time_created INTEGER);
+               INSERT INTO session_v2 VALUES ('s1');
+               INSERT INTO session_message VALUES
+                 ('u1', 's1', 'user', 1, '{"text":"first"}', 1000),
+                 ('a1', 's1', 'assistant', 2, '{"cost":0.5,"tokens":{"input":100,"output":8,"reasoning":34,"cache":{"read":20,"write":3}}}', 2000),
+                 ('c1', 's1', 'compaction', 3, '{}', 4000),
+                 ('c2', 's1', 'compaction', 4, '{"cost":0.125,"tokens":{"input":7,"output":2,"reasoning":5,"cache":{"read":0,"write":0}}}', 6000),
+                 ('u2', 's1', 'user', 5, '{"text":"second"}', 7000),
+                 ('a2', 's1', 'assistant', 6, '{"cost":0.25,"tokens":{"input":10,"output":4,"reasoning":0,"cache":{"read":1,"write":0}}}', 8000);
+               INSERT INTO message VALUES
+                 ('a1', 's1', '{"role":"assistant"}', 2000),
+                 ('task', 's1', '{"role":"user"}', 2500),
+                 ('sub', 's1', '{"role":"assistant","parentID":"task","cost":1,"tokens":{"input":30,"output":6,"reasoning":9,"cache":{"read":0,"write":0}}}', 3000),
+                 ('sum', 's1', '{"role":"assistant","parentID":"c1","summary":true,"cost":2,"tokens":{"input":40,"output":1,"reasoning":11,"cache":{"read":0,"write":0}}}', 5000);
+               INSERT INTO part VALUES
+                 ('p1', 'task', 's1', '{"type":"subtask"}', 2500),
+                 ('p2', 'sub', 's1', '{"type":"tool","tool":"task"}', 3000);"#,
+        ) else {
+            return;
+        };
+        assert_eq!(d.exchanges.len(), 2);
+        let first = &d.exchanges[0];
+        assert_eq!(
+            turn_splits(first),
+            [[42, 34, 165], [15, 9, 45], [12, 11, 52], [7, 5, 14]],
+            "the reply, the migrated subtask, the migrated summary, the compaction"
+        );
+        assert_eq!(split(&first.tokens), [76, 59, 276]);
+        assert_eq!(first.cost, 3.625, "OpenCode's own cost");
+        let second = &d.exchanges[1];
+        assert_eq!(turn_splits(second), [[4, 0, 15]], "nothing to add without reasoning");
+        assert_eq!((split(&second.tokens), second.cost), ([4, 0, 15], 0.25));
+    }
+
+    #[test]
+    fn opencode_reasoning_counts_as_output_in_the_legacy_schema() {
+        let schema = |reasoning: &str| {
+            format!(
+                r#"CREATE TABLE session (id TEXT);
+                   CREATE TABLE message (id TEXT, session_id TEXT, data TEXT, time_created INTEGER);
+                   CREATE TABLE part (id TEXT, message_id TEXT, session_id TEXT, data TEXT, time_created INTEGER);
+                   INSERT INTO session VALUES ('s1');
+                   INSERT INTO message VALUES
+                     ('m1', 's1', '{{"role":"user"}}', 1000),
+                     ('m2', 's1', '{{"role":"assistant","cost":0.5,"tokens":{{"input":100,"output":8{reasoning},"cache":{{"read":20,"write":3}}}}}}', 2000),
+                     ('m3', 's1', '{{"role":"assistant","cost":0.25,"tokens":{{"input":10,"output":4,"cache":{{"read":1,"write":0}}}}}}', 3000);"#
+            )
+        };
+        let Some(d) = opencode_detail("opencode-v1", &schema(r#","reasoning":34"#)) else { return };
+        assert_eq!(d.exchanges.len(), 1);
+        assert_eq!(turn_splits(&d.exchanges[0]), [[42, 34, 165], [4, 0, 15]]);
+        assert_eq!(split(&d.exchanges[0].tokens), [46, 34, 180]);
+        assert_eq!(d.exchanges[0].cost, 0.75);
+
+        let plain = opencode_detail("opencode-v1-plain", &schema("")).unwrap();
+        assert_eq!(turn_splits(&plain.exchanges[0]), [[8, 0, 131], [4, 0, 15]], "unchanged without reasoning");
+        assert_eq!(split(&plain.exchanges[0].tokens), [12, 0, 146]);
+        assert_eq!(plain.exchanges[0].cost, 0.75);
     }
 
     #[test]

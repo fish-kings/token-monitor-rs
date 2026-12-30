@@ -4,7 +4,7 @@
 //! Antigravity, CatPaw, Claude (transcript + Desktop / Cowork sidebar
 //! titles), CodeBuddy (CLI + VS Code extension store), Codex, Cursor, Devin,
 //! Droid, DSH, Grok, Kimi, OpenCode, WorkBuddy and ZCode, plus T3 Code
-//! titles and parent threads ([`t3`]).
+//! titles and parent threads ([`t3`]). An OMP subagent is titled by its task.
 //!
 //! Every collected session is decorated with what its own records say beyond
 //! the accounting row: title, project path, activity bounds, latest model,
@@ -23,7 +23,7 @@
 // Per-file caches keyed by fingerprint use nested tuple maps.
 #![allow(clippy::type_complexity)]
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -120,6 +120,7 @@ struct Cached {
 struct State {
     cache: HashMap<String, Cached>,
     claude_files: HashMap<String, PathBuf>,
+    omp_files: HashMap<String, PathBuf>,
 }
 
 /// The collector hook that folds session metadata into every period.
@@ -189,6 +190,7 @@ impl SessionMetadataHook {
                     found
                 }
                 "kimi" => providers::resolve_kimi(&ctx, &sessions),
+                "omp" => resolve_omp(&ctx, &mut state.omp_files, &sessions),
                 "opencode" => opencode::resolve(&ctx, &sessions),
                 "zcode" => providers::resolve_zcode(&ctx, &sessions),
                 _ => HashMap::new(),
@@ -391,7 +393,8 @@ pub fn apply_to_period(period: &mut Period, metadata: &HashMap<&str, &ResolvedMe
         {
             session.meta.parent_session_id.clone_from(&meta.parent_session_id);
         }
-        if !meta.title.is_empty() {
+        // An OMP task name only stands in for a title the scan did not give.
+        if !meta.title.is_empty() && (session.client != "omp" || session.title.is_empty()) {
             session.title.clone_from(&meta.title);
         }
         if session.client == "codex" && !meta.native_session_id.is_empty() {
@@ -573,6 +576,34 @@ pub(crate) fn claude_subagent_task(id: &str, path: &Path) -> (String, Option<boo
 fn claude_subagent_metadata(id: &str, path: &Path, parent: String) -> ResolvedMeta {
     let (title, turn_ended) = claude_subagent_task(id, path);
     ResolvedMeta { title, turn_ended, parent_session_id: parent, ..file_session_metadata(id, path) }
+}
+
+// --------------------------------------------------------------------- omp
+
+/// OMP subagents: `<project>/<main session>/<task>.jsonl` (nested ones a
+/// folder deeper) names the task, which nothing else does. The scan covers
+/// the rest, main sessions included.
+fn resolve_omp(ctx: &Ctx<'_>, files: &mut HashMap<String, PathBuf>, sessions: &[Due]) -> HashMap<String, ResolvedMeta> {
+    let root = ctx.home.join(".omp/agent/sessions");
+    let missing: BTreeSet<String> = sessions
+        .iter()
+        .filter(|(_, id, _)| !files.get(id).is_some_and(|p| p.is_file()))
+        .map(|(_, id, _)| id.clone())
+        .collect();
+    if !missing.is_empty() {
+        files.extend(crate::archive::find_omp_session_files(&root, &missing));
+    }
+    let mut out = HashMap::new();
+    for (key, id, _) in sessions {
+        let Some(path) = files.get(id) else { continue };
+        let subagent = path.strip_prefix(&root).is_ok_and(|p| p.components().count() > 2);
+        let task = path.file_stem().map(|s| s.to_string_lossy()).unwrap_or_default();
+        if subagent && !task.is_empty() {
+            let title = crate::session_activity::clean_title(&task);
+            out.insert(key.clone(), ResolvedMeta { title, title_only: true, ..Default::default() });
+        }
+    }
+    out
 }
 
 // ------------------------------------------------------------------- codex
@@ -886,6 +917,45 @@ mod tests {
         assert_eq!(of("agent-gone").meta.parent_session_id, "");
         let week = &summary.ranges[&tm_core::PeriodKind::Week].sessions["claude:agent-a1"];
         assert_eq!(week.meta.parent_session_id, "root", "past-day ranges fold too");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn omp_subagents_are_titled_by_their_task() {
+        let home = temp_dir("omp-task");
+        let project = home.join(".omp/agent/sessions/-tmp-x");
+        let folder = project.join("2026-12-18T10-00-00-000Z_main-1");
+        std::fs::create_dir_all(folder.join("PortParser")).unwrap();
+        let write = |path: PathBuf, id: &str| {
+            let lines = [serde_json::json!({"type":"title","title":""}), serde_json::json!({"type":"session","id":id})];
+            std::fs::write(path, lines.iter().map(|l| format!("{l}\n")).collect::<String>()).unwrap();
+        };
+        write(project.join("2026-12-18T10-00-00-000Z_main-1.jsonl"), "main-1");
+        write(folder.join("PortParser.jsonl"), "sub-1");
+        write(folder.join("PortParser/Lexer.jsonl"), "sub-2");
+        write(folder.join("ReviewParser.jsonl"), "sub-3");
+
+        let roots =
+            Roots { codex_home: home.join(".codex"), claude_config: home.join(".claude"), t3_home: home.join(".t3") };
+        let hook = SessionMetadataHook::with_home(Some(roots), home.clone());
+        let now = chrono::Utc::now().timestamp_millis();
+        let mut summary = UsageSummary::default();
+        for id in ["main-1", "sub-1", "sub-2", "sub-3", "gone"] {
+            let mut s = session("omp", id, now);
+            s.meta.turn_ended = Some(true);
+            if id == "sub-3" {
+                s.title = "Titled by the scan".into();
+            }
+            summary.month.sessions.insert(format!("omp:{id}"), s);
+        }
+        hook.apply(&mut summary, now, true);
+        let of = |id: &str| &summary.month.sessions[&format!("omp:{id}")];
+        assert_eq!(of("main-1").title, "", "a main session's file name is not a title");
+        assert_eq!(of("sub-1").title, "PortParser");
+        assert_eq!(of("sub-2").title, "Lexer", "nested subagents too");
+        assert_eq!(of("sub-3").title, "Titled by the scan");
+        assert_eq!(of("gone").title, "");
+        assert_eq!(of("sub-1").meta.turn_ended, Some(true), "a title says nothing about activity");
         let _ = std::fs::remove_dir_all(&home);
     }
 

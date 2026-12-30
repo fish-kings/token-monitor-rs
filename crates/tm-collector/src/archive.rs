@@ -230,8 +230,10 @@ fn is_safe_session_id(id: &str) -> bool {
     !id.is_empty() && id != "." && id != ".." && !id.contains(['\0', '/', '\\'])
 }
 
-/// `findTimestampedSessionFiles` + `findOmpSubagentSessionFiles`.
-fn find_omp_session_files(
+/// `findTimestampedSessionFiles` + `findOmpSubagentSessionFiles`: a main
+/// session is named by its id, a subagent by its task (the id is in its
+/// header).
+pub(crate) fn find_omp_session_files(
     root: &Path,
     ids: &std::collections::BTreeSet<String>,
 ) -> std::collections::BTreeMap<String, PathBuf> {
@@ -250,12 +252,13 @@ fn find_omp_session_files(
         }
     }
     walk(root, 0, &mut |path, name, _| {
-        for id in &wanted {
-            let file = format!("{id}.jsonl");
-            if !found.contains_key(*id) && (name == file || name.ends_with(&format!("_{file}"))) {
-                found.insert((*id).clone(), path.to_path_buf());
-                break;
-            }
+        // `<id>.jsonl` or `<stamp>_<id>.jsonl`.
+        if let Some(stem) = name.strip_suffix(".jsonl")
+            && let Some(id) = std::iter::once(stem)
+                .chain(stem.match_indices('_').map(|(i, _)| &stem[i + 1..]))
+                .find(|id| is_safe_session_id(id) && ids.contains(*id) && !found.contains_key(*id))
+        {
+            found.insert(id.to_string(), path.to_path_buf());
         }
         found.len() < wanted.len()
     });
