@@ -72,7 +72,8 @@ pub enum ContextPart {
     SystemPrompt,
     /// Tool definitions, MCP instructions and the list of agent types.
     Tools,
-    /// The list of skills; for OpenCode, OMP and WorkBuddy also loaded ones.
+    /// The list of skills, and the ones loaded into the conversation. What
+    /// Codex reads of a skill with a command counts as a tool result.
     Skills,
     /// Instruction files (CLAUDE.md, AGENTS.md, memory) and attached files.
     Files,
@@ -685,6 +686,8 @@ struct Transcript {
     prompts: Vec<Prompt>,
     /// Definitions of tools loaded on demand, by name.
     definitions: HashMap<u64, f64>,
+    /// Calls of the `Skill` tool.
+    skill_calls: HashSet<u64>,
     /// Attachments state what was sent (newer Claude Code versions).
     states_sent: bool,
     /// The session and the record a forked agent continues from.
@@ -754,9 +757,9 @@ impl Transcript {
         let mut node =
             Node { id: id_of(record.get("uuid")), parent: id_of(record.get("parentUuid")), ..Default::default() };
         match text_of(record, "type") {
-            "user" => read_user(record, &mut node),
+            "user" => read_user(record, &self.skill_calls, &mut node),
             "assistant" => {
-                read_assistant(record, &mut node);
+                read_assistant(record, &mut self.skill_calls, &mut node);
                 if let Some(reply) = node.reply
                     && self.last_message.replace(reply.message) != Some(reply.message)
                 {
@@ -946,18 +949,32 @@ fn is_side_record(line: &[u8]) -> bool {
     !kinds.iter().any(|kind| rest.starts_with(kind))
 }
 
-fn read_user(record: &Value, node: &mut Node) {
+/// How Claude Code opens the instructions of a skill it loads from a folder.
+const SKILL_OPENING: &str = "Base directory for this skill";
+
+/// Whether a record that Claude Code wrote itself holds a skill's
+/// instructions. For a skill the user typed as `/name` this is the only sign.
+/// Built-in skills lack the opening, and look the same as other commands.
+fn opens_as_skill(record: &Value, content: &Value) -> bool {
+    let first = || content.as_array()?.iter().find_map(|block| block.get("text")?.as_str());
+    record.get("isMeta").and_then(Value::as_bool) == Some(true)
+        && content.as_str().or_else(first).is_some_and(|text| text.trim_start().starts_with(SKILL_OPENING))
+}
+
+fn read_user(record: &Value, skill_calls: &HashSet<u64>, node: &mut Node) {
     let Some(content) = record.get("message").and_then(|m| m.get("content")) else { return };
-    // Text a tool call brought in, such as a skill's instructions.
-    let from_tool = record.get("sourceToolUseID").is_some_and(Value::is_string);
+    let is_skill = |call: Option<&Value>| id_of(call).is_some_and(|id| skill_calls.contains(&id));
+    // The call that brought the text in, if one did.
+    let source = record.get("sourceToolUseID");
+    let written = if is_skill(source) || opens_as_skill(record, content) {
+        Skills
+    } else if source.is_some_and(Value::is_string) {
+        ToolResults
+    } else {
+        Conversation
+    };
     let mut text = |text: &str| {
-        let part = if text.trim_start().starts_with("<system-reminder>") {
-            SystemPrompt
-        } else if from_tool {
-            ToolResults
-        } else {
-            Conversation
-        };
+        let part = if text.trim_start().starts_with("<system-reminder>") { SystemPrompt } else { written };
         node.sizes.add(part, CLAUDE_RATES.text(text));
     };
     if let Some(content) = content.as_str() {
@@ -972,8 +989,10 @@ fn read_user(record: &Value, node: &mut Node) {
         match text_of(block, "type") {
             "text" => {}
             "tool_result" => {
-                node.answers.extend(id_of(block.get("tool_use_id")));
-                node.sizes.add(ToolResults, block.get("content").map_or(0.0, |c| CLAUDE_RATES.content(c)));
+                let call = block.get("tool_use_id");
+                node.answers.extend(id_of(call));
+                let part = if is_skill(call) { Skills } else { ToolResults };
+                node.sizes.add(part, block.get("content").map_or(0.0, |c| CLAUDE_RATES.content(c)));
                 let loaded = list_of(block, "content").iter().filter(|b| text_of(b, "type") == "tool_reference");
                 node.loads.extend(loaded.map(|b| hash(text_of(b, "tool_name"))));
             }
@@ -982,7 +1001,7 @@ fn read_user(record: &Value, node: &mut Node) {
     }
 }
 
-fn read_assistant(record: &Value, node: &mut Node) {
+fn read_assistant(record: &Value, skill_calls: &mut HashSet<u64>, node: &mut Node) {
     let Some(message) = record.get("message") else { return };
     let mut reply = Reply {
         message: id_of(message.get("id")).or(node.id).unwrap_or_default(),
@@ -1012,7 +1031,11 @@ fn read_assistant(record: &Value, node: &mut Node) {
                 reply.results += block.get("content").map_or(0.0, |c| CLAUDE_RATES.content(c));
             }
             kind if kind.ends_with("tool_use") => {
-                node.calls.extend(id_of(block.get("id")));
+                let call = id_of(block.get("id"));
+                node.calls.extend(call);
+                if text_of(block, "name") == "Skill" {
+                    skill_calls.extend(call);
+                }
                 reply.written += block.get("input").map_or(0.0, |input| CLAUDE_RATES.json(input));
             }
             _ => {}
@@ -1023,7 +1046,8 @@ fn read_assistant(record: &Value, node: &mut Node) {
 
 fn attachment_part(kind: &str) -> ContextPart {
     match kind {
-        "skill_listing" => Skills,
+        // After a compaction the loaded skills are sent once more.
+        "skill_listing" | "invoked_skills" => Skills,
         "deferred_tools_delta" | "agent_listing_delta" | "mcp_instructions_delta" => Tools,
         "instructions"
         | "nested_memory"
@@ -1038,7 +1062,7 @@ fn attachment_part(kind: &str) -> ContextPart {
         | "plan_file_reference"
         | "selected_lines_in_ide"
         | "mcp_resource" => Files,
-        "queued_command" | "teammate_mailbox" | "invoked_skills" => Conversation,
+        "queued_command" | "teammate_mailbox" => Conversation,
         _ => SystemPrompt,
     }
 }
@@ -1523,6 +1547,107 @@ mod tests {
         // Compacted, and nothing sent since: no reading, as in the session list.
         home.write_lines(".claude/projects/-srv-app/s2.jsonl", &compacted);
         assert_eq!(home.read("claude", "s2"), None);
+    }
+
+    /// A reply that loads a skill, the call's result, and the skill's text.
+    fn skill_call(parent: &str, used: u64, text: &str) -> [Value; 3] {
+        let mut call = reply("k1", parent, used, 100, "sk1");
+        call["message"]["content"][0]["name"] = json!("Skill");
+        let mut body = user("k3", "k2", text);
+        body["isMeta"] = json!(true);
+        body["sourceToolUseID"] = json!("sk1");
+        [call, result("k2", "k1", "sk1", &prose(200)), body]
+    }
+
+    #[test]
+    fn a_loaded_skill_counts_as_skills() {
+        let home = Home::new("skill");
+        let mut records = opening(true);
+        // Of a built-in skill, whose text has no opening line.
+        records.extend(skill_call("a4", 16_700, &prose(5000)));
+        records.push(reply("r2", "k3", 22_000, 100, ""));
+        let context = home.claude("called", &records);
+        assert_near(part(&context, Skills), 3000 + 200 + 5000, 0.03);
+        assert_eq!(part(&context, ToolResults), 0);
+        assert_near(part(&context, Conversation), 800, 0.03);
+        assert_near(part(&context, Tools), 10_000, 0.03);
+        assert_near(part(&context, Files), 1000, 0.03);
+        assert_near(part(&context, SystemPrompt), 2000, 0.03);
+
+        // Text that another tool brought in stays with its results.
+        records[7]["message"]["content"][0]["name"] = json!("Read");
+        let context = home.claude("other", &records);
+        assert_near(part(&context, ToolResults), 5200, 0.03);
+        assert_near(part(&context, Skills), 3000, 0.03);
+    }
+
+    #[test]
+    fn a_skill_the_user_typed_is_told_by_its_opening() {
+        let home = Home::new("typed-skill");
+        let session = |id: &str, text: &str, meta: bool| {
+            let mut records = opening(true);
+            let mut body = user("u3", "u2", "");
+            body["message"]["content"] = json!([{"type":"text","text":text}]);
+            if meta {
+                body["isMeta"] = json!(true);
+            }
+            records.extend([
+                user("u2", "a4", "<command-message>review</command-message>"),
+                body,
+                reply("r2", "u3", 21_700, 100, ""),
+            ]);
+            let context = home.claude(id, &records);
+            assert_near(part(&context, Tools), 10_000, 0.03);
+            assert_eq!(part(&context, ToolResults), 0);
+            (part(&context, Skills), part(&context, Conversation))
+        };
+        let skill = format!("{SKILL_OPENING}: /srv/review\n\n{}", prose(5000));
+        let (skills, conversation) = session("skill", &skill, true);
+        assert_near(skills, 8000, 0.03);
+        assert_near(conversation, 700, 0.05);
+        // The user's own words, and what a plain command expands to.
+        for (id, text, meta) in [("own", skill.as_str(), false), ("command", &prose(5000), true)] {
+            let (skills, conversation) = session(id, text, meta);
+            assert_near(skills, 3000, 0.03);
+            assert_near(conversation, 5700, 0.03);
+        }
+    }
+
+    #[test]
+    fn loaded_skills_stay_skills_after_a_compaction_and_in_a_fork() {
+        let home = Home::new("kept-skill");
+        let mut records = opening(true);
+        records.extend(skill_call("a4", 16_700, &prose(5000)));
+        records.push(reply("r2", "k3", 22_000, 100, ""));
+        home.claude("main", &records);
+        home.write_lines(
+            ".claude/projects/-srv-app/main/subagents/agent-1.jsonl",
+            &[
+                json!({"type":"fork-context-ref","parentSessionId":"main","parentLastUuid":"k3"}),
+                user("f1", "", &prose(1000)),
+                reply("f2", "f1", 23_000, 10, ""),
+            ],
+        );
+        let fork = home.read("claude", "agent-1").unwrap();
+        assert_near(part(&fork, Skills), 8200, 0.03);
+        assert_eq!(part(&fork, ToolResults), 0);
+
+        // The window restarts with the summary, the messages kept as they
+        // were, and the skills sent once more.
+        let boundary = json!({"type":"system","subtype":"compact_boundary",
+            "compactMetadata":{"preservedMessages":{"allUuids":["k1","k2"]}}});
+        records.extend([
+            linked("b1", "", boundary),
+            user("u2", "b1", &prose(1500)),
+            attachment("a5", "u2", "invoked_skills", &prose(4000)),
+            prompt("a6", "a5", &prose(2000), None),
+            reply("r3", "a6", 17_800, 100, ""),
+        ]);
+        let context = home.claude("compacted", &records);
+        assert_near(part(&context, Skills), 4200, 0.03);
+        assert_near(part(&context, Conversation), 1500, 0.03);
+        assert_near(part(&context, Tools), 10_000, 0.03);
+        assert_eq!(part(&context, ToolResults), 0);
     }
 
     #[test]
