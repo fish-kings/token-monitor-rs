@@ -14,12 +14,15 @@ use tm_core::sessions::{Clock, ListOptions, SessionRow, SortOrder};
 use tm_core::usage::{Period, Totals};
 
 use super::model::{self, Anatomy, AnatomyInput, Axis, Metric, UsageRow};
+use super::session_dates::{self, StartDate};
 use super::ui::{self, SegItem, SegSize};
 use super::{Drawer, compact, cost};
 use crate::app::{DataState, TokenMonitor};
 use crate::i18n::{t, t_with};
 use crate::theme::{self, alpha, ts};
 use crate::ui::tabular_nums;
+use crate::views::limits::nodes::Entry;
+use crate::views::limits::render::with_tooltip;
 
 /// `accountingStatus`
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -169,6 +172,8 @@ pub struct Overview {
     pub tools: Vec<UsageRow>,
     pub models: Vec<UsageRow>,
     pub sessions: Vec<SessionRow>,
+    /// The start dates of `sessions` that share a title, by row key.
+    pub start_dates: BTreeMap<String, StartDate>,
     /// `sessionSummary`: conversations when the list is complete.
     pub conversations: Option<usize>,
     pub workspaces: Vec<Workspace>,
@@ -361,6 +366,11 @@ impl TokenMonitor {
             }
         };
         let sessions = rows_of(selected);
+        // The start in All Time, which no period changes.
+        let all_time = [Some(&self.summary.all_time), self.synced_period(PeriodKind::AllTime), aggregate];
+        let start_dates = session_dates::start_dates(&sessions, |key| {
+            all_time.iter().flatten().find_map(|p| p.sessions.get(key)?.first_active_ms)
+        });
         // `summarizeSessionRows`
         let mut by_client: BTreeMap<String, usize> = BTreeMap::new();
         let mut conversations = 0usize;
@@ -490,6 +500,7 @@ impl TokenMonitor {
             models,
             conversations: complete.then_some(conversations),
             sessions,
+            start_dates,
             workspaces,
             machines,
             fleet_mode,
@@ -838,6 +849,7 @@ impl TokenMonitor {
                                 let key = s.key.clone();
                                 self.render_dash_session_row(
                                     s,
+                                    o.start_dates.get(&s.key),
                                     i,
                                     o.fleet_mode && self.dashboard.device == "all",
                                     icons,
@@ -876,7 +888,14 @@ impl TokenMonitor {
     }
 
     /// `renderSessionRowsHtml` row.
-    fn render_dash_session_row(&self, s: &SessionRow, index: usize, show_device: bool, icons: bool) -> ui::IconButton {
+    fn render_dash_session_row(
+        &self,
+        s: &SessionRow,
+        started: Option<&StartDate>,
+        index: usize,
+        show_device: bool,
+        icons: bool,
+    ) -> ui::IconButton {
         let mut meta: Vec<String> = Vec::new();
         if show_device && let Some(d) = s.source_device.as_ref() {
             meta.push(d.name.clone());
@@ -910,7 +929,7 @@ impl TokenMonitor {
                     .children(state_glyph(s.activity_state)),
             )
             .child(
-                work_body().child(work_title(s.name.clone())).child(
+                work_body().child(work_title(s.name.clone()).children(started.map(|d| start_date(index, d)))).child(
                     work_sub()
                         .child(div().min_w_0().truncate().child(meta.join(" · ")))
                         .children(group_badge.map(badge))
@@ -1286,6 +1305,21 @@ fn work_title(text: impl Into<SharedString>) -> Div {
         .text_size(ts(12.))
         .font_weight(FontWeight::MEDIUM)
         .child(div().min_w_0().truncate().child(text.into()))
+}
+
+/// The start of a session whose title repeats, after the title.
+fn start_date(index: usize, started: &StartDate) -> impl IntoElement + use<> {
+    let note = t_with("dashboard.sessions.rsStartedAt", &[("time", &session_dates::full_date(started.at))]);
+    let date = div()
+        .id(SharedString::from(format!("dash-session-date-{index}")))
+        .flex_none()
+        .whitespace_nowrap()
+        .text_size(ts(10.5))
+        .font_weight(FontWeight::NORMAL)
+        .text_color(theme::readable_muted())
+        .font_features(tabular_nums())
+        .child(started.label.clone());
+    with_tooltip(date, vec![Entry::full(note)], None, false).test_support()
 }
 
 /// `.dash-session-sub`

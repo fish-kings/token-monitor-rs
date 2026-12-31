@@ -79,6 +79,7 @@
   "dashboard.sessions.cacheWarm": "提示缓存",
   "dashboard.sessions.context": "上下文",
   "dashboard.sessions.lastActivity": "最后活动",
+  "dashboard.sessions.rsStartedAt": "开始于 {time}",
   "dashboard.settings.backdrop": "背景",
   "dashboard.settings.backdropSolid": "纯色",
   "dashboard.settings.flowMode": "实时流向动画",

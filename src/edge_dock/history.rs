@@ -184,7 +184,7 @@ fn amount(value: f64, entry: &WindowHistory) -> String {
 }
 
 /// `{ month: 'numeric', day: 'numeric' }`.
-fn month_day(at: i64) -> String {
+pub(crate) fn month_day(at: i64) -> String {
     use chrono::{Datelike, TimeZone};
     let d = chrono::Local.timestamp_millis_opt(at).single().unwrap_or_default();
     match resolved_language() {

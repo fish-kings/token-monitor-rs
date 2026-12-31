@@ -79,6 +79,7 @@
   "dashboard.sessions.cacheWarm": "Caché de prompt",
   "dashboard.sessions.context": "Contexto",
   "dashboard.sessions.lastActivity": "Última actividad",
+  "dashboard.sessions.rsStartedAt": "Inicio: {time}",
   "dashboard.settings.backdrop": "Fondo",
   "dashboard.settings.backdropSolid": "Color sólido",
   "dashboard.settings.flowMode": "Animación de flujo en vivo",

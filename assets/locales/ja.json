@@ -79,6 +79,7 @@
   "dashboard.sessions.cacheWarm": "プロンプトキャッシュ",
   "dashboard.sessions.context": "コンテキスト",
   "dashboard.sessions.lastActivity": "最終アクティビティ",
+  "dashboard.sessions.rsStartedAt": "開始: {time}",
   "dashboard.settings.backdrop": "背景",
   "dashboard.settings.backdropSolid": "単色",
   "dashboard.settings.flowMode": "ライブフローアニメーション",

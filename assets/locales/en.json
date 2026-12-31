@@ -79,6 +79,7 @@
   "dashboard.sessions.cacheWarm": "Prompt cache",
   "dashboard.sessions.context": "Context",
   "dashboard.sessions.lastActivity": "Last active",
+  "dashboard.sessions.rsStartedAt": "Started {time}",
   "dashboard.settings.backdrop": "Background",
   "dashboard.settings.backdropSolid": "Solid color",
   "dashboard.settings.flowMode": "Live Flow animation",

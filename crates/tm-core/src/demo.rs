@@ -181,6 +181,20 @@ const SESSIONS: &[DemoSession] = &[
         132,
         DAY_MINUTES + 75,
     ),
+    // Today's session of the same title goes on with this one.
+    (
+        "claude",
+        "refactor-billing-calendar-1",
+        "Refactor billing calendar state",
+        "billing",
+        "claude-sonnet-5",
+        52_640_000,
+        57.80,
+        31,
+        91,
+        74,
+        DAY_MINUTES + 260,
+    ),
     (
         "codex",
         "rollout-2026-12-16T09-41-55-0199a8e1-2b3c-7d4e-8f50-61728394a5b6",

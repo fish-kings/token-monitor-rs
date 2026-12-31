@@ -22,6 +22,7 @@ pub mod model;
 mod motion;
 mod overview;
 mod panel;
+mod session_dates;
 pub mod settings;
 mod skyline;
 pub(crate) mod subscriptions;

@@ -79,6 +79,7 @@
   "dashboard.sessions.cacheWarm": "프롬프트 캐시",
   "dashboard.sessions.context": "컨텍스트",
   "dashboard.sessions.lastActivity": "최근 활동",
+  "dashboard.sessions.rsStartedAt": "시작: {time}",
   "dashboard.settings.backdrop": "배경",
   "dashboard.settings.backdropSolid": "단색",
   "dashboard.settings.flowMode": "실시간 흐름 애니메이션",
