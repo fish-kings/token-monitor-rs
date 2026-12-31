@@ -334,6 +334,8 @@ pub struct NotchState {
     epoch: Instant,
     screens_read_at: f64,
     full_screen_read_at: f64,
+    /// `fullScreenDisplayId`: the display `full_screen_read_at` is about.
+    full_screen_display: Option<String>,
     /// The progressive blur window and its mask state (`paintBlur`).
     blur: Option<super::blur::BlurWindow>,
     blur_key: String,
@@ -388,6 +390,7 @@ impl NotchState {
             epoch: Instant::now(),
             screens_read_at: 0.0,
             full_screen_read_at: f64::NEG_INFINITY,
+            full_screen_display: None,
             painted: None,
             swipe_monitor: None,
             native_wave: None,
@@ -445,9 +448,12 @@ impl NotchState {
             }
         }
         if self.ctrl.settings.hide_summary_in_full_screen {
-            if now - self.full_screen_read_at >= FULL_SCREEN_POLL_MS {
+            // Another display is asked at once, not after the old one's answer expires.
+            let display = self.ctrl.layout().map(|l| l.display.id);
+            if display != self.full_screen_display || now - self.full_screen_read_at >= FULL_SCREEN_POLL_MS {
                 self.full_screen_read_at = now;
-                let full = self.ctrl.layout().is_some_and(|l| dock_native::is_full_screen(&l.display.id));
+                let full = display.as_deref().is_some_and(dock_native::is_full_screen);
+                self.full_screen_display = display;
                 self.ctrl.set_full_screen(full, now);
             }
         } else {
@@ -483,8 +489,9 @@ impl NotchState {
         self.apply();
         self.paint_blur();
         self.sync_native_wave();
+        // An unanswered measurement needs a draw even when no frame moved.
         let paint = (self.ctrl.frame().cloned(), self.ctrl.expanded(), self.ctrl.summary_visible());
-        if self.painted.as_ref() != Some(&paint) {
+        if self.painted.as_ref() != Some(&paint) || self.ctrl.measurement_pending() {
             self.painted = Some(paint);
             cx.notify();
         }
@@ -517,7 +524,7 @@ impl NotchState {
             && !self.ctrl.moving()
             && self.ctrl.frame().is_none_or(|f| f.progress <= 0.0)
             && !self.ctrl.shell_hidden()
-            && !self.ctrl.awaiting_measurement()
+            && self.ctrl.summary_measured()
             && !self.ctrl.settings_reduced_motion()
             && self.ctrl.summary_visible()
     }
@@ -551,8 +558,9 @@ impl NotchState {
             self.blur_failed = false;
         }
         let enabled = cfg!(target_os = "macos") && self.ctrl.settings.progressive_blur && !self.reduce_transparency;
-        let progress = self.ctrl.frame().map_or(0.0, |f| f.progress);
-        let opacity = (progress.clamp(0.0, 1.0) * 100.0).round() / 100.0;
+        // Never without the shell it belongs to.
+        let progress = if self.native.is_some() { self.ctrl.blur_progress() } else { 0.0 };
+        let opacity = (progress * 100.0).round() / 100.0;
         let layout = self.ctrl.layout();
         let Some(layout) = layout.filter(|_| enabled && !self.blur_failed) else {
             self.blur = None;
@@ -638,7 +646,7 @@ impl NotchState {
     fn apply(&mut self) {
         let Some(native) = &self.native else { return };
         let Some(bounds) = self.ctrl.viewport() else { return };
-        let hidden = self.ctrl.shell_hidden() || self.ctrl.awaiting_measurement();
+        let hidden = self.ctrl.window_hidden();
         let next = (bounds, if hidden { 0.0 } else { 1.0 }, self.ctrl.capturing() && !hidden);
         let prev = self.applied;
         if prev == Some(next) {

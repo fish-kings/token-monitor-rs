@@ -4,6 +4,8 @@
 //! Limits, Sessions and Breakdown pages. Lengths are CSS pixels scaled by
 //! the notch size (`--notch-zoom`).
 
+use std::borrow::Cow;
+
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
@@ -65,7 +67,6 @@ pub struct NotchView {
     state: Entity<NotchState>,
     /// The shell's native material (vibrancy or shaped Liquid Glass).
     material: super::material::NotchMaterial,
-    reported: Option<Slots>,
     rolls: std::cell::RefCell<Rolls>,
     wave_bars: Vec<super::native::WaveBar>,
     _observe: Subscription,
@@ -77,7 +78,6 @@ impl NotchView {
         NotchView {
             state,
             material: Default::default(),
-            reported: None,
             rolls: Default::default(),
             wave_bars: Vec::new(),
             _observe: observe,
@@ -214,11 +214,7 @@ fn paint_hardware_shade(window: &mut Window, bounds: Bounds<Pixels>, cmds: &[Cmd
 
 /// `markNode`: a provider / client brand mark, or a dot without one.
 fn mark(id: &str, size: f32, ink: Ink) -> AnyElement {
-    let icon = tm_core::catalog::client(id).map(|v| v.icon).or_else(|| {
-        let p = crate::views::limits::provider_icon(id);
-        (p != "token-monitor").then_some(p)
-    });
-    match icon {
+    match mark_icon(id) {
         Some(icon) => svg()
             .path(crate::assets::brand_icon(icon))
             .size(px(size))
@@ -226,12 +222,22 @@ fn mark(id: &str, size: f32, ink: Ink) -> AnyElement {
             .text_color(ink.text)
             .into_any_element(),
         None => div()
-            .size(px(size * 0.6))
+            .size(px(size * DOT_SHARE))
             .flex_none()
             .rounded_full()
             .bg(crate::views::limits::provider_color(id))
             .into_any_element(),
     }
+}
+
+/// The dot standing in for a missing mark, as a share of the mark's size.
+const DOT_SHARE: f32 = 0.6;
+
+fn mark_icon(id: &str) -> Option<&'static str> {
+    tm_core::catalog::client(id).map(|v| v.icon).or_else(|| {
+        let p = crate::views::limits::provider_icon(id);
+        (p != "token-monitor").then_some(p)
+    })
 }
 
 /// `clientColor`
@@ -295,118 +301,23 @@ fn rate_text(value: f64) -> String {
 
 impl NotchView {
     /// Measure the summary's ears and report them (`reportNotchSlots`).
-    fn measure(
+    fn measure<'a>(
         &mut self,
-        summary: &Summary,
+        summary: &'a Summary,
         layout: &Layout,
         window: &Window,
         cx: &mut Context<Self>,
-    ) -> (Vec<usize>, Vec<usize>) {
-        let display = theme::display_font();
-        let ui = theme::ui_font();
-        let ring = false;
-        let widths: Vec<(f32, f32)> = summary
-            .items
-            .iter()
-            .map(|item| match item {
-                SummaryItem::Icon { provider, .. } if provider == "app" || provider == "?" => {
-                    let w = text_width(window, "Σ", display.clone(), FontWeight(650.), 18.);
-                    (w, w)
-                }
-                SummaryItem::Icon { .. } => (if ring { 28. } else { 17. }, 17.),
-                SummaryItem::Text { text, unit, font_style, .. } => {
-                    let (family, weight) = summary_font(font_style, FontWeight::MEDIUM);
-                    let w = if styled_run(font_style) {
-                        styled_width(text, font_style, 12., 500)
-                    } else {
-                        text_width(window, text, family, weight, 12.)
-                    };
-                    let u = unit.map_or(0., |u| {
-                        3. + text_width(window, &t(&format!("notch.{u}")), ui.clone(), FontWeight::MEDIUM, 10.)
-                    });
-                    let ellipsis = text_width(window, "…", display.clone(), FontWeight::MEDIUM, 12.);
-                    (w + u, ellipsis + u)
-                }
-                SummaryItem::Bars { icon, .. } => {
-                    let layout = crate::native::tray_image::bars_layout(20, true);
-                    let w = layout.bars_width as f32 + if icon.is_some() { 17. + 6. } else { 0. };
-                    (w, w)
-                }
-                SummaryItem::Stack { icon, font_style, rows, .. } => {
-                    let (family, weight) = summary_font(font_style, FontWeight::SEMIBOLD);
-                    let text = rows
-                        .iter()
-                        .map(|(t, _)| {
-                            if styled_run(font_style) {
-                                styled_width(t, font_style, 9., 600)
-                            } else {
-                                text_width(window, t, family.clone(), weight, 9.)
-                            }
-                        })
-                        .fold(1.0f32, f32::max);
-                    let w = text + if icon.is_some() { 17. + STACK_ICON_GAP } else { 0. };
-                    (w, w)
-                }
-                SummaryItem::Spacer { dot, size } => {
-                    let w = spacer_width(*dot, size);
-                    (w, w)
-                }
-                SummaryItem::Activity { running, waiting, .. } => {
-                    let w = if *running == 1 && *waiting == 0 {
-                        5. * 3. + 4. * 2.5
-                    } else {
-                        text_width(window, &running.to_string(), display.clone(), FontWeight::SEMIBOLD, 12. * 1.3)
-                    };
-                    (w, w)
-                }
-            })
-            .collect();
-        let alloc = allocate_summary(&summary.items, layout.geometry.gap_width > 0.0);
-        let zoom = layout.summary_zoom as f32;
-        let compact = layout.geometry.gap_width == 0.0;
-        let budget = layout.summary_budget as f32;
-        let gap = 6.;
-        let group = |indices: &[usize]| -> Vec<FitItem> {
-            if summary.session_only && indices.len() > 1 && indices.iter().all(|i| !summary.items[*i].is_reading()) {
-                let w = (21. + (indices.len() - 1) as f32 * 12.) * zoom;
-                return vec![FitItem { width: w as f64, minimum: w as f64, spacer: false }];
-            }
-            indices
-                .iter()
-                .map(|i| FitItem {
-                    width: (widths[*i].0 * zoom) as f64,
-                    minimum: (widths[*i].1 * zoom) as f64,
-                    spacer: matches!(summary.items[*i], SummaryItem::Spacer { .. }),
-                })
-                .collect()
+    ) -> (Ear<'a>, Ear<'a>) {
+        let device = window.scale_factor();
+        let metrics = Metrics {
+            zoom: layout.summary_zoom as f32,
+            // GPUI snaps lengths to device pixels (halves down) and rounds
+            // every text's width up.
+            snap: &|v| ((v * device - 0.5).ceil() / device).max(0.),
+            text: &|text, family, weight, size| text_width(window, text, family, weight, size).ceil(),
         };
-        let fit = |indices: &[usize], budget: f32, optional: bool| {
-            let items = group(indices);
-            let primary = alloc.primary.and_then(|p| indices.iter().position(|i| *i == p));
-            let f =
-                fit_summary_items(&items, budget as f64, (gap * zoom) as f64, (12. * zoom) as f64, primary, optional);
-            let width: f64 = f.visible.iter().map(|i| f.widths[*i]).sum::<f64>()
-                + f.visible.len().saturating_sub(1) as f64 * (gap * zoom) as f64;
-            let visible: Vec<usize> = if items.len() == indices.len() {
-                f.visible.iter().map(|i| indices[*i]).collect()
-            } else if f.visible.is_empty() {
-                Vec::new()
-            } else {
-                indices.to_vec()
-            };
-            (width, f.minimum, visible)
-        };
-        let primary_right =
-            if compact { fit(&alloc.right, f32::INFINITY, alloc.optional_right).1.min(budget as f64) } else { 0.0 };
-        let left_budget =
-            if compact { (budget as f64 - primary_right - (12. * zoom) as f64).max(0.0) as f32 } else { budget };
-        let (left_w, _, left) = fit(&alloc.left, left_budget, false);
-        let right_budget =
-            if compact { (budget as f64 - left_w - (12. * zoom) as f64).max(0.0) as f32 } else { budget };
-        let (right_w, _, right) = fit(&alloc.right, right_budget, alloc.optional_right);
-        let slots = Slots { left: left_w.ceil(), right: right_w.ceil(), icon_inset: 0.0 };
-        if self.reported != Some(slots) {
-            self.reported = Some(slots);
+        let (left, right, slots) = metrics.ears(summary, layout.geometry.gap_width > 0.0, layout.summary_budget);
+        if self.state.read(cx).ctrl.wants_slots(slots) {
             let state = self.state.clone();
             cx.defer(move |cx| state.update(cx, |s, cx| s.report_slots(slots, cx)));
         }
@@ -424,6 +335,7 @@ impl Render for NotchView {
         let settings = st.ctrl.settings.clone();
         let expanded = st.ctrl.expanded();
         let summary_visible = st.ctrl.summary_visible();
+        let summary_measured = st.ctrl.summary_measured();
         let refreshing = st.refreshing(cx);
         if st.ctrl.moving() {
             // `startNotchAnimation`: the next spring step lands right before
@@ -524,8 +436,11 @@ impl Render for NotchView {
             let state = self.state.clone();
             cx.defer(move |cx| state.update(cx, |s, _| s.set_wave_bars(bars)));
         }
-        if let (Some(summary), Some((left, right))) = (data.summary.as_ref().filter(|_| summary_visible), measured) {
-            let animate = !expanded && self.reported.is_some();
+        // The first summary is measured before it shows.
+        if let (Some(summary), Some((left, right))) =
+            (data.summary.as_ref().filter(|_| summary_visible && summary_measured), measured)
+        {
+            let animate = !expanded;
             root = root.child(render_summary(
                 summary, &left, &right, &layout, &frame, ink, notched, &roller, animate, reduced,
             ));
@@ -605,8 +520,13 @@ fn text_font(style: &str, size: f32, default_weight: u16) -> crate::native::tray
 
 /// The styled run's logical width (`measureTrayText`).
 fn styled_width(text: &str, style: &str, size: f32, default_weight: u16) -> f32 {
-    crate::native::tray_compose::measure(text, &text_font(style, size, default_weight)) + 2.0
+    // As `text_pixmap` sizes it: whole backing pixels and one of padding a side.
+    let font = text_font(style, size * RUN_RATIO, default_weight);
+    (crate::native::tray_compose::measure(text, &font).ceil() + 2.0) / RUN_RATIO
 }
+
+/// Backing pixels per point of a rasterized run.
+const RUN_RATIO: f32 = 2.0;
 
 /// A rasterized run and its logical size.
 type StyledRun = (std::sync::Arc<Image>, f32, f32);
@@ -617,7 +537,6 @@ thread_local! {
 
 /// The styled run as an image (2× backing), cached by content.
 fn styled_run_element(text: &str, style: &str, size: f32, default_weight: u16, color: Rgba) -> AnyElement {
-    const RATIO: f32 = 2.0;
     let c =
         ((color.r * 255.0).round() as u8, (color.g * 255.0).round() as u8, (color.b * 255.0).round() as u8, color.a);
     let key = format!("{text}|{style}|{size}|{default_weight}|{c:?}");
@@ -630,12 +549,12 @@ fn styled_run_element(text: &str, style: &str, size: f32, default_weight: u16, c
             return Some(e.clone());
         }
         let font = text_font(style, size, default_weight);
-        let pixmap = crate::native::tray_compose::text_pixmap(text, &font, c, RATIO, size * 1.3)?;
+        let pixmap = crate::native::tray_compose::text_pixmap(text, &font, c, RUN_RATIO, size * 1.3)?;
         let png = crate::native::tray_image::png(&pixmap)?;
         let e = (
             std::sync::Arc::new(Image::from_bytes(ImageFormat::Png, png)),
-            pixmap.width() as f32 / RATIO,
-            pixmap.height() as f32 / RATIO,
+            pixmap.width() as f32 / RUN_RATIO,
+            pixmap.height() as f32 / RUN_RATIO,
         );
         runs.insert(key, e.clone());
         Some(e)
@@ -659,6 +578,282 @@ fn spacer_width(dot: bool, size: &str) -> f32 {
     (20.0f32 * ratio).round().max(2.0)
 }
 
+/// The gap between an ear's items (`.notch-slot-content`).
+const ITEM_GAP: f32 = 6.;
+/// The mark beside a reading, and the bars' distance from theirs.
+const MARK: f32 = 17.;
+const BARS_ICON_GAP: f32 = 6.;
+/// `.notch-session-icons`: 21px discs, each 9px over the previous one.
+const SESSION_DISC: f32 = 21.;
+const SESSION_OVERLAP: f32 = 9.;
+/// `.notch-overflow`: the `⋯` after an ear that dropped items.
+const OVERFLOW: f32 = 12.;
+/// `.notch-reading-unit`: its size and its distance from the reading.
+const UNIT_SIZE: f32 = 10.;
+const UNIT_GAP: f32 = 3.;
+
+/// What a live-activity item shows, left to right. Measuring and drawing both
+/// follow this list, so an ear reserves exactly what it draws.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ActivityPart {
+    /// `.notch-wave`: one session at work.
+    Wave,
+    /// `.notch-waiting-dot`
+    Dot,
+    /// `.notch-activity-count` and its font size.
+    Count(usize, f32),
+    /// `.notch-reading-unit`
+    Unit,
+    /// `.notch-activity-waiting`
+    Waiting,
+    /// `.notch-waiting-badge`
+    Badge(usize),
+}
+
+/// The parts of an activity item and the gap between them: the count stands
+/// alone beside the session marks (`notchSessionActivity`) and takes its unit
+/// everywhere else, on every shell.
+fn activity_parts(running: usize, waiting: usize, session_only: bool) -> (f32, Vec<ActivityPart>) {
+    use ActivityPart::*;
+    let some = |part: ActivityPart, count: usize| (count > 0).then_some(part);
+    if running == 1 && waiting == 0 {
+        (0., vec![Wave])
+    } else if session_only {
+        let parts = [some(Count(running, 12. * 1.3), running), some(Badge(waiting), waiting)];
+        (6., parts.into_iter().flatten().collect())
+    } else if running == 0 {
+        (4., some(Dot, waiting).into_iter().chain([Waiting]).collect())
+    } else {
+        (4., some(Dot, waiting).into_iter().chain([Count(running, 12.), Unit]).collect())
+    }
+}
+
+impl ActivityPart {
+    /// The lengths it takes besides its text.
+    fn lengths(self) -> &'static [f32] {
+        match self {
+            ActivityPart::Wave => &[3., 2.5, 3., 2.5, 3., 2.5, 3., 2.5, 3.],
+            ActivityPart::Dot => &[6.],
+            ActivityPart::Count(..) | ActivityPart::Waiting => &[],
+            ActivityPart::Unit => &[UNIT_GAP],
+            ActivityPart::Badge(_) => &[4., 11., 3., 4.],
+        }
+    }
+
+    /// Its text, face, weight and size.
+    fn text(self) -> Option<(SharedString, SharedString, FontWeight, f32)> {
+        let display = theme::display_font();
+        match self {
+            ActivityPart::Wave | ActivityPart::Dot => None,
+            ActivityPart::Count(n, size) => Some((n.to_string().into(), display, FontWeight::SEMIBOLD, size)),
+            ActivityPart::Unit => Some((t("notch.runningUnit"), theme::ui_font(), FontWeight::MEDIUM, UNIT_SIZE)),
+            ActivityPart::Waiting => Some((t("notch.waiting"), display, FontWeight::MEDIUM, 12.)),
+            ActivityPart::Badge(n) => Some((n.to_string().into(), display, FontWeight::SEMIBOLD, 12.)),
+        }
+    }
+}
+
+/// One ear after fitting (`fitNotchSlot`): its items by summary index, a
+/// reading that had to shrink already cut to its ellipsis, and whether the
+/// `⋯` marker closes it.
+#[derive(Debug, Default)]
+struct Ear<'a> {
+    items: Vec<(usize, Cow<'a, SummaryItem>)>,
+    overflow: bool,
+}
+
+/// The drawn width of a text: `(text, face, weight, size)`.
+type TextWidth<'a> = dyn Fn(&str, SharedString, FontWeight, f32) -> f32 + 'a;
+
+/// Widths of the summary's items as [`summary_part`] draws them at rest.
+struct Metrics<'m> {
+    zoom: f32,
+    /// A drawn length on the device's pixel grid.
+    snap: &'m dyn Fn(f32) -> f32,
+    text: &'m TextWidth<'m>,
+}
+
+impl Metrics<'_> {
+    fn len(&self, v: f32) -> f32 {
+        (self.snap)(v * self.zoom)
+    }
+
+    fn text(&self, text: &str, family: SharedString, weight: FontWeight, size: f32) -> f32 {
+        if text.is_empty() { 0. } else { (self.text)(text, family, weight, size * self.zoom) }
+    }
+
+    /// A reading's run in its typeface.
+    fn run(&self, text: &str, style: &str, size: f32, default: FontWeight) -> f32 {
+        if styled_run(style) {
+            return (self.snap)(styled_width(text, style, size * self.zoom, default.0 as u16));
+        }
+        let (family, weight) = summary_font(style, default);
+        self.text(text, family, weight, size)
+    }
+
+    fn mark(&self, id: &str) -> f32 {
+        self.len(if mark_icon(id).is_some() { MARK } else { MARK * DOT_SHARE })
+    }
+
+    fn unit(&self, unit: Option<&str>) -> f32 {
+        unit.map_or(0., |u| {
+            let label = t(&format!("notch.{u}"));
+            self.len(UNIT_GAP) + self.text(&label, theme::ui_font(), FontWeight::MEDIUM, UNIT_SIZE)
+        })
+    }
+
+    /// A field's mark and the gap after it.
+    fn field_mark(&self, icon: Option<&String>, gap: f32) -> f32 {
+        icon.map_or(0., |id| self.mark(id) + self.len(gap))
+    }
+
+    /// An item's width, and the least it can shrink to: readings give way to
+    /// their ellipsis, marks and bars keep their size.
+    fn item(&self, item: &SummaryItem, session_only: bool) -> (f32, f32) {
+        let fixed = |w: f32| (w, w);
+        match item {
+            SummaryItem::Icon { provider, .. } if app_glyph(provider).is_some() => {
+                fixed(self.text(app_glyph(provider).unwrap_or_default(), theme::display_font(), FontWeight(650.), 18.))
+            }
+            SummaryItem::Icon { provider, .. } => fixed(self.mark(provider)),
+            SummaryItem::Text { text, unit, font_style, .. } => {
+                let run = |text: &str| self.run(text, font_style, 12., FontWeight::MEDIUM);
+                let (width, unit) = (run(text), self.unit(*unit));
+                (width + unit, width.min(run("…")) + unit)
+            }
+            SummaryItem::Bars { icon, .. } => {
+                let bars = crate::native::tray_image::bars_layout(20, true).bars_width as f32;
+                fixed(self.field_mark(icon.as_ref(), BARS_ICON_GAP) + self.len(bars))
+            }
+            SummaryItem::Stack { icon, font_style, rows, .. } => {
+                let run = |text: &str| self.run(text, font_style, 9., FontWeight::SEMIBOLD);
+                let mark = self.field_mark(icon.as_ref(), STACK_ICON_GAP);
+                let width = rows.iter().map(|(text, _)| run(text)).fold(1., f32::max);
+                (mark + width, mark + width.min(run("…")))
+            }
+            SummaryItem::Spacer { dot, size } => fixed(self.len(spacer_width(*dot, size))),
+            SummaryItem::Activity { running, waiting, .. } => {
+                let (gap, parts) = activity_parts(*running, *waiting, session_only);
+                let gaps = parts.len().saturating_sub(1) as f32 * self.len(gap);
+                let part = |part: &ActivityPart| {
+                    let text =
+                        part.text().map_or(0., |(text, family, weight, size)| self.text(&text, family, weight, size));
+                    part.lengths().iter().map(|v| self.len(*v)).sum::<f32>() + text
+                };
+                fixed(parts.iter().map(part).sum::<f32>() + gaps)
+            }
+        }
+    }
+
+    /// `item` cut to `width`, its text ending in an ellipsis. The cut text
+    /// stands still: a clipped reading neither rolls nor counts.
+    fn shrunk(&self, item: &SummaryItem, width: f32) -> SummaryItem {
+        let mut item = item.clone();
+        match &mut item {
+            SummaryItem::Text { text, unit, font_style, measure, .. } => {
+                let run = |text: &str| self.run(text, font_style, 12., FontWeight::MEDIUM);
+                *text = ellipsized(text, width - self.unit(*unit), &run);
+                *measure = None;
+            }
+            SummaryItem::Stack { icon, font_style, rows, .. } => {
+                let run = |text: &str| self.run(text, font_style, 9., FontWeight::SEMIBOLD);
+                let width = width - self.field_mark(icon.as_ref(), STACK_ICON_GAP);
+                for (text, _) in rows {
+                    *text = ellipsized(text, width, &run);
+                }
+            }
+            _ => {}
+        }
+        item
+    }
+
+    /// Fit both ears into `budget` and measure them (`reportNotchSlots`).
+    fn ears<'a>(&self, summary: &'a Summary, camera_gap: bool, budget: f64) -> (Ear<'a>, Ear<'a>, Slots) {
+        let alloc = allocate_summary(&summary.items, camera_gap);
+        let (gap, marker) = (f64::from(self.len(ITEM_GAP)), f64::from(self.len(OVERFLOW)));
+        let fit = |indices: &[usize], budget: f64, optional: bool| {
+            // The session marks are one measured group.
+            let group =
+                summary.session_only && indices.len() > 1 && indices.iter().all(|i| !summary.items[*i].is_reading());
+            let items: Vec<FitItem> = if group {
+                let disc = self.len(SESSION_DISC);
+                let width = disc + (indices.len() - 1) as f32 * (disc - self.len(SESSION_OVERLAP));
+                vec![FitItem { width: width.into(), minimum: width.into(), spacer: false }]
+            } else {
+                let item = |i: &usize| {
+                    let item = &summary.items[*i];
+                    let (width, minimum) = self.item(item, summary.session_only);
+                    let spacer = matches!(item, SummaryItem::Spacer { .. });
+                    FitItem { width: width.into(), minimum: minimum.into(), spacer }
+                };
+                indices.iter().map(item).collect()
+            };
+            let primary = alloc.primary.and_then(|p| indices.iter().position(|i| *i == p));
+            let f = fit_summary_items(&items, budget, gap, marker, primary, optional);
+            let shown = f.visible.len() + usize::from(f.overflow);
+            let width = f.visible.iter().map(|i| f.widths[*i]).sum::<f64>()
+                + if f.overflow { marker } else { 0. }
+                + shown.saturating_sub(1) as f64 * gap;
+            let visible: Vec<_> = if group && !f.visible.is_empty() {
+                indices.iter().map(|i| (*i, Cow::Borrowed(&summary.items[*i]))).collect()
+            } else {
+                let item = |at: &usize| {
+                    let item = &summary.items[indices[*at]];
+                    let cut = f.widths[*at] < items[*at].width;
+                    let item =
+                        if cut { Cow::Owned(self.shrunk(item, f.widths[*at] as f32)) } else { Cow::Borrowed(item) };
+                    (indices[*at], item)
+                };
+                f.visible.iter().map(item).collect()
+            };
+            (width, f.minimum, Ear { items: visible, overflow: f.overflow })
+        };
+        // Without a camera both ears share one budget, 12px apart.
+        let apart = 12. * f64::from(self.zoom);
+        let left_budget = if camera_gap {
+            budget
+        } else {
+            let primary_right = fit(&alloc.right, f64::INFINITY, alloc.optional_right).1.min(budget);
+            (budget - primary_right - apart).max(0.)
+        };
+        let (left_width, _, left) = fit(&alloc.left, left_budget, false);
+        let right_budget = if camera_gap { budget } else { (budget - left_width - apart).max(0.) };
+        let (right_width, _, right) = fit(&alloc.right, right_budget, alloc.optional_right);
+        (left, right, Slots { left: left_width.ceil(), right: right_width.ceil(), icon_inset: 0.0 })
+    }
+}
+
+/// The text mark of the app (`.notch-app-mark`) or of an unknown tool.
+fn app_glyph(provider: &str) -> Option<&'static str> {
+    match provider {
+        "app" => Some("Σ"),
+        "?" => Some("?"),
+        _ => None,
+    }
+}
+
+/// The longest start of `text` that fits `width` with an ellipsis.
+fn ellipsized(text: &str, width: f32, measure: &dyn Fn(&str) -> f32) -> String {
+    if measure(text) <= width {
+        return text.to_string();
+    }
+    let cut = |end: usize| format!("{}…", text[..end].trim_end());
+    let ends: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
+    let fitting = ends.partition_point(|end| measure(&cut(*end)) <= width);
+    cut(ends.get(fitting.saturating_sub(1)).copied().unwrap_or(0))
+}
+
+/// `.notch-reading-unit`
+fn unit_label(label: SharedString, scale: f32, ink: Ink, notched: bool) -> Div {
+    div()
+        .ml(px(UNIT_GAP * scale))
+        .text_size(px(UNIT_SIZE * scale))
+        .font_family(theme::ui_font())
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(if notched { rgba(0xffffffad) } else { ink.muted })
+        .child(label)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn summary_part(
     item: &SummaryItem,
@@ -675,17 +870,17 @@ fn summary_part(
 ) -> AnyElement {
     match item {
         SummaryItem::Icon { provider, limit } => {
-            if provider == "app" || provider == "?" {
+            if let Some(glyph) = app_glyph(provider) {
                 div()
                     .text_size(px(18. * scale))
                     .font_weight(FontWeight(650.))
                     .line_height(px(18. * scale))
                     .font_family(theme::display_font())
-                    .child(if provider == "app" { "Σ" } else { "?" })
+                    .child(glyph)
                     .into_any_element()
             } else {
                 let _ = (limit, automatic_alert);
-                mark(provider, 17. * scale, ink)
+                mark(provider, MARK * scale, ink)
             }
         }
         SummaryItem::Text { text, unit, alert, available, measure, font_style } => div()
@@ -717,24 +912,15 @@ fn summary_part(
                         .into_any_element()
                 }
             })
-            .when_some(*unit, |el, u| {
-                el.child(
-                    div()
-                        .ml(px(3. * scale))
-                        .text_size(px(10. * scale))
-                        .font_family(theme::ui_font())
-                        .text_color(if notched { rgba(0xffffffad) } else { ink.muted })
-                        .child(t(&format!("notch.{u}"))),
-                )
-            })
+            .when_some(*unit, |el, u| el.child(unit_label(t(&format!("notch.{u}")), scale, ink, notched)))
             .into_any_element(),
         SummaryItem::Bars { icon, rows } => {
             let l = crate::native::tray_image::bars_layout(20, true);
             div()
                 .flex()
                 .items_center()
-                .gap(px(6. * scale))
-                .when_some(icon.as_ref(), |el, p| el.child(mark(p, 17. * scale, ink)))
+                .gap(px(BARS_ICON_GAP * scale))
+                .when_some(icon.as_ref(), |el, p| el.child(mark(p, MARK * scale, ink)))
                 .child(div().flex().flex_col().gap(px(l.bar_gap as f32 * scale)).children(rows.iter().map(|p| {
                     div()
                         .w(px(l.bars_width as f32 * scale))
@@ -753,7 +939,7 @@ fn summary_part(
                 .flex()
                 .items_center()
                 .gap(px(STACK_ICON_GAP * scale))
-                .when_some(icon.as_ref(), |el, p| el.child(mark(p, 17. * scale, ink)))
+                .when_some(icon.as_ref(), |el, p| el.child(mark(p, MARK * scale, ink)))
                 .child(
                     div()
                         .flex()
@@ -785,56 +971,29 @@ fn summary_part(
             .into_any_element(),
         SummaryItem::Activity { running, waiting, provider } => {
             let accent = client_color(provider);
-            if *running == 1 && *waiting == 0 {
+            let (gap, parts) = activity_parts(*running, *waiting, session_only);
+            if parts == [ActivityPart::Wave] {
                 return summary_wave(scale, accent, !reduced).into_any_element();
             }
-            if !session_only && *running == 0 {
-                // `.notch-activity-waiting`
-                return div()
-                    .flex()
-                    .items_center()
-                    .gap(px(4. * scale))
-                    .when(*waiting > 0, |el| el.child(waiting_dot(scale)))
-                    .child(
-                        div()
-                            .text_size(px(12. * scale))
-                            .font_family(theme::display_font())
-                            .text_color(theme::yellow())
-                            .child(t("notch.waiting")),
-                    )
-                    .into_any_element();
-            }
-            let count = div()
-                .font_family(theme::display_font())
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_size(px(12. * if session_only { 1.3 } else { 1.0 } * scale))
-                .line_height(px(16. * scale))
-                .text_color(if session_only && !multi { accent } else { ink.text })
-                .child(running.to_string());
-            if session_only {
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6. * scale))
-                    .when(*running > 0, |el| el.child(count))
-                    .when(*waiting > 0, |el| el.child(waiting_badge(*waiting, scale)))
-                    .into_any_element()
-            } else {
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(4. * scale))
-                    .when(*waiting > 0, |el| el.child(waiting_dot(scale)))
-                    .child(count)
-                    .child(
-                        div()
-                            .ml(px(3. * scale))
-                            .text_size(px(10. * scale))
-                            .text_color(ink.muted)
-                            .child(t("notch.runningUnit")),
-                    )
-                    .into_any_element()
-            }
+            let label = |part: ActivityPart| {
+                let (text, family, weight, size) = part.text().unwrap_or_default();
+                div().font_family(family).font_weight(weight).text_size(px(size * scale)).child(text)
+            };
+            let count_color = if session_only && !multi { accent } else { ink.text };
+            div()
+                .flex()
+                .items_center()
+                .gap(px(gap * scale))
+                .whitespace_nowrap()
+                .children(parts.into_iter().map(|part| match part {
+                    ActivityPart::Wave => summary_wave(scale, accent, !reduced),
+                    ActivityPart::Dot => waiting_dot(scale),
+                    ActivityPart::Count(..) => label(part).line_height(px(16. * scale)).text_color(count_color),
+                    ActivityPart::Unit => unit_label(t("notch.runningUnit"), scale, ink, notched),
+                    ActivityPart::Waiting => label(part).text_color(theme::yellow()),
+                    ActivityPart::Badge(count) => waiting_badge(count, scale),
+                }))
+                .into_any_element()
         }
     }
 }
@@ -857,6 +1016,7 @@ fn waiting_badge(count: usize, scale: f32) -> Div {
         .rounded(px(5. * scale))
         .bg(Rgba { a: 0.14, ..color })
         .text_color(color)
+        .font_family(theme::display_font())
         .font_weight(FontWeight::SEMIBOLD)
         .text_size(px(12. * scale))
         .line_height(px(12. * scale))
@@ -898,8 +1058,8 @@ const SUMMARY_ENTER_SHIFT: f32 = 3.0;
 #[allow(clippy::too_many_arguments)]
 fn render_summary(
     summary: &Summary,
-    left: &[usize],
-    right: &[usize],
+    left: &Ear,
+    right: &Ear,
     layout: &Layout,
     frame: &Frame,
     ink: Ink,
@@ -913,50 +1073,52 @@ fn render_summary(
     let height = frame.summary_height as f32;
     let multi = summary.items.iter().filter(|i| matches!(i, SummaryItem::Icon { .. })).count() > 1;
     let alert = summary.automatic == Some("alert");
-    let part = |i: &usize| {
+    let part = |(i, item): &(usize, Cow<SummaryItem>)| {
         let key = format!(
             "summary:{i}:{}",
-            match &summary.items[*i] {
+            match item.as_ref() {
                 SummaryItem::Text { measure: Some(m), unit, .. } => format!("{}:{unit:?}", m.kind),
                 _ => String::new(),
             }
         );
-        summary_part(
-            &summary.items[*i],
-            scale,
-            ink,
-            notched,
-            summary.session_only,
-            multi,
-            alert,
-            roll,
-            key,
-            animate,
-            reduced,
-        )
+        summary_part(item, scale, ink, notched, summary.session_only, multi, alert, roll, key, animate, reduced)
     };
-    let left_content: AnyElement = if summary.session_only && left.len() > 1 {
+    // `.notch-overflow`
+    let more = |ear: &Ear| {
+        ear.overflow.then(|| {
+            div()
+                .w(px(OVERFLOW * scale))
+                .flex_none()
+                .flex()
+                .justify_center()
+                .font_family(theme::display_font())
+                .text_size(px(12. * scale))
+                .child("⋯")
+        })
+    };
+    let slot = || div().flex().flex_none().items_center().gap(px(ITEM_GAP * scale));
+    let left_content: AnyElement = if summary.session_only && left.items.len() > 1 {
         // `.notch-session-icons`: overlapping 21px discs.
         div()
             .flex()
             .items_center()
-            .children(left.iter().enumerate().map(|(order, i)| {
+            .children(left.items.iter().enumerate().map(|(order, i)| {
                 div()
-                    .size(px(21. * scale))
+                    .size(px(SESSION_DISC * scale))
                     .flex_none()
                     .rounded_full()
                     .bg(if notched { rgba(0x000000ff) } else { theme::glass() })
                     .flex()
                     .items_center()
                     .justify_center()
-                    .when(order > 0, |el| el.ml(px(-9. * scale)))
+                    .when(order > 0, |el| el.ml(px(-SESSION_OVERLAP * scale)))
                     .child(part(i))
             }))
             .into_any_element()
     } else {
-        div().flex().items_center().gap(px(6. * scale)).children(left.iter().map(part)).into_any_element()
+        slot().children(left.items.iter().map(part)).children(more(left)).into_any_element()
     };
-    let right_content = div().flex().items_center().gap(px(6. * scale)).children(right.iter().map(part));
+    let right_content = slot().children(right.items.iter().map(part)).children(more(right));
     let opacity = (1.0 - frame.progress.clamp(0.0, 1.0)) as f32;
     // `.notch-summary { transform: translate3d(0, calc(-1 * var(--notch-progress)
     // * var(--edge-dock-card-enter-shift)), 0) }` with the 3px shift.
@@ -2633,5 +2795,151 @@ mod motion_tests {
         let cmds = [Cmd::M(2.0, 0.0), Cmd::L(10.0, 0.0), Cmd::C(12.0, 1.0, 12.0, 8.0, 6.0, 9.0), Cmd::Z];
         assert_eq!(command_bounds(&cmds), Some((2.0, 0.0, 12.0, 9.0)));
         assert_eq!(command_bounds(&[]), None);
+    }
+}
+
+#[cfg(test)]
+mod summary_tests {
+    use super::*;
+    use crate::notch::geometry::{Geometry, NotchDisplay, notch_bounds};
+
+    /// Monospaced stand-in: half an em per letter, a whole one per CJK glyph,
+    /// rounded up as GPUI does.
+    fn text(text: &str, _: SharedString, _: FontWeight, size: f32) -> f32 {
+        let em: f32 = text.chars().map(|c| if c as u32 >= 0x1100 && c != '…' { 1. } else { 0.5 }).sum();
+        (em * size).ceil()
+    }
+
+    fn metrics(zoom: f32) -> Metrics<'static> {
+        Metrics { zoom, snap: &|v| v, text: &text }
+    }
+
+    fn activity(running: usize, waiting: usize) -> SummaryItem {
+        SummaryItem::Activity { running, waiting, provider: "claude".into() }
+    }
+
+    fn icon(id: &str) -> SummaryItem {
+        SummaryItem::Icon { provider: id.into(), limit: false }
+    }
+
+    fn reading(text: &str, unit: Option<&'static str>) -> SummaryItem {
+        SummaryItem::Text {
+            text: text.into(),
+            unit,
+            alert: false,
+            available: true,
+            measure: Some(super::super::data::Measure { value: 1., kind: "tokens" }),
+            font_style: "normal",
+        }
+    }
+
+    // renderer.js notchSummary / notchSessionActivity: the unit follows the
+    // count unless the session marks carry it, with or without a camera.
+    #[::core::prelude::v1::test]
+    fn activity_shows_the_unit_except_beside_session_marks() {
+        use ActivityPart::*;
+        for session_only in [false, true] {
+            assert_eq!(activity_parts(1, 0, session_only).1, [Wave], "one session is only the wave");
+        }
+        assert_eq!(activity_parts(4, 0, false), (4., vec![Count(4, 12.), Unit]));
+        assert_eq!(activity_parts(1, 2, false).1, [Dot, Count(1, 12.), Unit]);
+        assert_eq!(activity_parts(0, 2, false).1, [Dot, Waiting]);
+        assert_eq!(activity_parts(4, 0, true), (6., vec![Count(4, 12. * 1.3)]));
+        assert_eq!(activity_parts(4, 2, true).1, [Count(4, 12. * 1.3), Badge(2)]);
+        assert_eq!(activity_parts(0, 2, true).1, [Badge(2)]);
+    }
+
+    #[::core::prelude::v1::test]
+    fn activity_width_counts_every_part() {
+        let m = metrics(1.);
+        let unit = text(&t("notch.runningUnit"), theme::ui_font(), FontWeight::MEDIUM, 10.);
+        let waiting = text(&t("notch.waiting"), theme::display_font(), FontWeight::MEDIUM, 12.);
+        let width = |running, wait, session_only| m.item(&activity(running, wait), session_only).0;
+        assert_eq!(width(1, 0, false), 25.);
+        assert_eq!(width(4, 0, false), 6. + 4. + 3. + unit);
+        assert_eq!(width(12, 3, false), 6. + 4. + 12. + 4. + 3. + unit);
+        assert_eq!(width(0, 3, false), 6. + 4. + waiting);
+        assert_eq!(width(4, 0, true), 8., "1.3em, no unit");
+        assert_eq!(width(4, 2, true), 8. + 6. + (4. + 11. + 3. + 6. + 4.));
+        assert!(metrics(1.2).item(&activity(4, 0), false).0 > width(4, 0, false));
+    }
+
+    // The reported overlap: three marks and "4 running" on a display without
+    // a camera housing. The capsule holds both ears, 12px apart.
+    #[::core::prelude::v1::test]
+    fn the_capsule_holds_the_marks_the_count_and_its_unit() {
+        let summary = Summary {
+            items: vec![icon("claude"), icon("codex"), icon("antigravity"), activity(4, 0)],
+            session_only: false,
+            automatic: Some("activity"),
+        };
+        let m = metrics(1.);
+        let (left, right, slots) = m.ears(&summary, false, 1904.);
+        assert_eq!((left.items.len(), right.items.len()), (3, 1));
+        assert_eq!(slots.left, 3. * 17. + 2. * 6.);
+        assert_eq!(slots.right, f64::from(m.item(&summary.items[3], false).0));
+        let display = NotchDisplay {
+            id: "3".into(),
+            bounds: crate::edge_dock::geometry::Rect::new(0., 0., 1920., 1080.),
+            work_area: None,
+            scale_factor: 1.,
+        };
+        let geometry = Geometry { notched: false, center_x: 960., y: 6., gap_width: 0., height: 32. };
+        let closed = notch_bounds(&display, &geometry, false, 200., Some(slots), 1., None);
+        assert!(closed.width >= 8. + slots.left + 12. + slots.right + 8.);
+        // Beside the camera each ear has its own budget.
+        assert_eq!(m.ears(&summary, true, 640.).2, slots);
+    }
+
+    #[::core::prelude::v1::test]
+    fn items_are_measured_as_drawn() {
+        let m = metrics(1.);
+        assert_eq!(m.item(&icon("claude"), false), (17., 17.));
+        assert_eq!(m.item(&icon("no-such-tool"), false).0, MARK * DOT_SHARE, "a dot stands in");
+        assert_eq!(m.item(&icon("?"), false).0, 9.);
+        assert_eq!(m.item(&SummaryItem::Spacer { dot: true, size: "regular" }, false).0, 5.);
+        let bars = |icon: Option<&str>| SummaryItem::Bars { icon: icon.map(str::to_string), rows: vec![50.] };
+        assert_eq!(m.item(&bars(Some("claude")), false).0 - m.item(&bars(None), false).0, 23.);
+        let unit = text(&t("notch.left"), theme::ui_font(), FontWeight::MEDIUM, 10.);
+        assert_eq!(m.item(&reading("92%", Some("left")), false), (18. + 3. + unit, 6. + 3. + unit));
+        let stack = SummaryItem::Stack {
+            icon: Some("claude".into()),
+            font_style: "normal",
+            left: true,
+            rows: vec![("92%".into(), true), ("1234567".into(), true)],
+        };
+        assert_eq!(m.item(&stack, false), (17. + 2. + 32., 17. + 2. + 5.));
+    }
+
+    // renderer.js fitNotchSlot: the first reading shrinks to an ellipsis, later
+    // ones are dropped behind a `⋯` when it fits.
+    #[::core::prelude::v1::test]
+    fn a_narrow_ear_cuts_the_reading_and_marks_dropped_items() {
+        let m = metrics(1.);
+        let summary = |items| Summary { items, session_only: false, automatic: None };
+        let long = summary(vec![reading("A long custom reading", Some("left"))]);
+        let (_, right, slots) = m.ears(&long, false, 80.);
+        assert!(slots.right <= 80.);
+        let SummaryItem::Text { text, measure, .. } = right.items[0].1.as_ref() else { panic!("text") };
+        assert!(text.starts_with("A l") && text.ends_with('…') && measure.is_none(), "{text}");
+        assert!(m.item(right.items[0].1.as_ref(), false).0 <= 80., "the cut text fits what was reserved");
+
+        let many = summary(vec![reading("12345", None), reading("12345", None), reading("12345", None)]);
+        let (_, right, slots) = m.ears(&many, false, 90.);
+        assert_eq!(right.items.len(), 2);
+        assert!(!right.overflow, "no room for the marker: {slots:?}");
+        let (_, right, slots) = m.ears(&many, false, 100.);
+        assert_eq!((right.items.len(), right.overflow, slots.right), (2, true, 30. + 6. + 30. + 6. + 12.));
+        let (_, right, _) = m.ears(&many, false, 200.);
+        assert_eq!((right.items.len(), right.overflow), (3, false));
+    }
+
+    #[::core::prelude::v1::test]
+    fn an_ellipsis_keeps_the_longest_start_that_fits() {
+        let width = |s: &str| s.chars().count() as f32;
+        assert_eq!(ellipsized("运行中的会话", 4., &width), "运行中…");
+        assert_eq!(ellipsized("short", 5., &width), "short");
+        assert_eq!(ellipsized("one two", 5., &width), "one…", "no space before the ellipsis");
+        assert_eq!(ellipsized("abc", 1., &width), "…");
     }
 }

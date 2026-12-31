@@ -82,6 +82,10 @@ struct Motion {
 /// The flattened shell per painted frame (`hitCommands` / `hitPolygons`).
 type HitCache = (Vec<Cmd>, Vec<Vec<(f64, f64)>>);
 
+/// What a summary measurement depends on (`measurementKey`): the summary's
+/// revision, the zoom, the display and its geometry.
+type MeasurementKey = (u64, f64, String, Geometry);
+
 /// Side effects the window performs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Effect {
@@ -93,7 +97,18 @@ pub struct NotchController {
     screens: Screens,
     has_summary: bool,
     slots: Slots,
+    /// `summaryMeasured`: whether any summary was measured yet. Later
+    /// measurements replace the widths without clearing this.
     summary_measured: bool,
+    /// Counts the summary's content changes.
+    summary_revision: u64,
+    /// `summaryMeasurement`: what the last request was for, and whether the
+    /// view still owes it an answer.
+    measurement_key: Option<MeasurementKey>,
+    measurement_pending: bool,
+    /// Whether the window was ever let on screen (`win.isVisible()`): from
+    /// then on a measurement never hides it.
+    revealed: bool,
     expanded: bool,
     peeked: bool,
     hover_ticked: bool,
@@ -177,6 +192,12 @@ impl ScrollGesture {
     }
 }
 
+/// `topNotch:size` accepts finite widths up to 10000.
+fn sanitize_slots(slots: Slots) -> Slots {
+    let width = |v: f64| if v.is_finite() { v.clamp(0.0, 10000.0) } else { 0.0 };
+    Slots { left: width(slots.left), right: width(slots.right), icon_inset: width(slots.icon_inset) }
+}
+
 impl NotchController {
     pub fn new(settings: NotchSettings, screens: Screens) -> Self {
         NotchController {
@@ -185,6 +206,10 @@ impl NotchController {
             has_summary: false,
             slots: Slots::DEFAULT,
             summary_measured: false,
+            summary_revision: 0,
+            measurement_key: None,
+            measurement_pending: false,
+            revealed: false,
             expanded: false,
             peeked: false,
             hover_ticked: false,
@@ -242,10 +267,51 @@ impl NotchController {
         self.has_summary && (!(self.full_screen || self.summary_dismissed) || self.expanded)
     }
 
-    /// Whether the summary waits for its first measurement (the window stays
-    /// hidden until then, as upstream's measured reveal).
-    pub fn awaiting_measurement(&self) -> bool {
-        self.summary_visible() && !self.summary_measured
+    /// `summaryMeasured`
+    pub fn summary_measured(&self) -> bool {
+        self.summary_measured
+    }
+
+    /// Whether the window waits for the first measurement: it appears only
+    /// once the summary's width is known (`visibility()`), and never hides
+    /// for a measurement again.
+    fn awaiting_measurement(&self) -> bool {
+        self.summary_visible() && !self.summary_measured && !self.revealed
+    }
+
+    /// Whether the window shows nothing: a hidden shell, or one still
+    /// waiting to appear for the first time.
+    pub fn window_hidden(&self) -> bool {
+        self.shell_hidden() || self.awaiting_measurement()
+    }
+
+    /// The progressive blur's strength (`paintBlur(current, progress)`): the
+    /// open progress, and nothing without a visible shell above it.
+    pub fn blur_progress(&self) -> f64 {
+        if self.window_hidden() { 0.0 } else { self.progress.clamp(0.0, 1.0) }
+    }
+
+    /// Whether the view owes a measurement, so it has to draw once more.
+    pub fn measurement_pending(&self) -> bool {
+        self.measurement_pending
+    }
+
+    /// Whether the view reports `slots`: they moved, or a request waits for
+    /// its answer, which may well be the widths already in use.
+    pub fn wants_slots(&self, slots: Slots) -> bool {
+        self.measurement_pending || sanitize_slots(slots) != self.slots
+    }
+
+    /// `summaryMeasurement`: a new summary, zoom, display or geometry is
+    /// measured again.
+    fn request_measurement(&mut self, current: &Layout) {
+        let key = self
+            .summary_visible()
+            .then(|| (self.summary_revision, self.zoom(), current.display.id.clone(), current.geometry));
+        if self.measurement_key != key {
+            self.measurement_pending = key.is_some();
+            self.measurement_key = key;
+        }
     }
 
     /// `layout()`
@@ -304,14 +370,10 @@ impl NotchController {
         if self.settings == settings {
             return;
         }
-        let zoom_changed = settings.zoom() != self.settings.zoom();
         self.settings = settings;
         // Turning swipes off, or the mode they need, brings a hidden summary back.
         if self.summary_dismissed && !self.vertical_swipes_enabled() {
             self.summary_dismissed = false;
-        }
-        if zoom_changed {
-            self.summary_measured = false;
         }
         self.refresh_layout(now);
     }
@@ -331,23 +393,22 @@ impl NotchController {
         }
         self.has_summary = has_summary;
         if changed {
-            self.summary_measured = false;
+            self.summary_revision += 1;
         }
         self.refresh_layout(now);
     }
 
     /// `topNotch:size` with measured slots.
     pub fn set_slots(&mut self, slots: Slots, now: f64) {
-        let sanitize = |v: f64| if v.is_finite() { v.clamp(0.0, 10000.0) } else { 0.0 };
-        let slots =
-            Slots { left: sanitize(slots.left), right: sanitize(slots.right), icon_inset: sanitize(slots.icon_inset) };
+        let slots = sanitize_slots(slots);
         let first = !self.summary_measured;
         self.summary_measured = true;
+        self.measurement_pending = false;
         if slots == self.slots && !first {
             return;
         }
         self.slots = slots;
-        if first {
+        if first && !self.expanded {
             // The first measurement lands directly (`settleSummary`).
             self.motion = None;
             self.viewport = None;
@@ -481,6 +542,13 @@ impl NotchController {
     /// `refreshLayout()`
     fn refresh_layout(&mut self, now: f64) {
         let Some(current) = self.layout() else { return };
+        self.request_measurement(&current);
+        self.revealed |= !self.awaiting_measurement();
+        // The first summary keeps the quiet shell until its widths return.
+        // An open panel never waits for them.
+        if self.summary_visible() && !self.summary_measured && self.frame.is_some() && !self.expanded {
+            return;
+        }
         if self.layout_key.as_ref() == Some(&current) {
             return;
         }
@@ -1123,5 +1191,199 @@ mod tests {
         settle(&mut c, 0.0);
         assert_eq!(c.viewport(), Some(canvas));
         assert!(!c.shell_hidden());
+    }
+
+    /// The built-in display (2x, camera housing) and an external one (1x,
+    /// none); `main` is where the notch lives without a pinned display.
+    fn two_screens(main: &str) -> Screens {
+        let mut s = screens();
+        s.displays.push(NotchDisplay {
+            id: "3".into(),
+            bounds: Rect::new(1470.0, 0.0, 1920.0, 1080.0),
+            work_area: Some(Rect::new(1470.0, 25.0, 1920.0, 1055.0)),
+            scale_factor: 1.0,
+        });
+        s.native.push(NativeScreen {
+            display_id: "3".into(),
+            frame: NsRect { x: 1470.0, y: -124.0, width: 1920.0, height: 1080.0 },
+            ..Default::default()
+        });
+        s.main_display_id = Some(main.into());
+        s
+    }
+
+    const SLOTS: Slots = Slots { left: 17.0, right: 30.0, icon_inset: 0.0 };
+
+    /// One draw of the view: it measures a visible summary and reports the
+    /// widths when the controller wants them. Whether it reported.
+    fn draw(c: &mut NotchController, slots: Slots, now: f64) -> bool {
+        let report = c.summary_visible() && c.wants_slots(slots);
+        if report {
+            c.set_slots(slots, now);
+        }
+        report
+    }
+
+    /// A controller on `main` whose first summary is measured.
+    fn shown_on(main: &str) -> NotchController {
+        let settings =
+            NotchSettings { enabled: true, hover_action: "open".into(), hover_delay: 200, ..Default::default() };
+        let mut c = NotchController::new(settings, two_screens(main));
+        c.set_summary(true, true, 0.0);
+        assert!(draw(&mut c, SLOTS, 0.0));
+        c
+    }
+
+    fn open_by_hover(c: &mut NotchController, now: f64) -> f64 {
+        let l = c.layout().unwrap();
+        let center = Point { x: l.geometry.center_x, y: l.geometry.y + 5.0 };
+        c.poll(center, Some(false), now);
+        c.poll(center, Some(false), now + 210.0);
+        assert!(c.expanded());
+        settle(c, now + 210.0)
+    }
+
+    // controller.js visibility(): the window waits for the first widths only.
+    #[::core::prelude::v1::test]
+    fn the_first_measurement_reveals_the_window() {
+        for main in ["1", "3"] {
+            let settings = NotchSettings { enabled: true, ..Default::default() };
+            let mut c = NotchController::new(settings, two_screens(main));
+            c.set_summary(true, true, 0.0);
+            assert!(c.window_hidden() && c.measurement_pending());
+            // The default widths are an answer too.
+            assert!(draw(&mut c, Slots::DEFAULT, 1.0));
+            assert!(!c.window_hidden() && !c.measurement_pending() && !c.moving());
+        }
+    }
+
+    // The reported bug: a new summary of the same width (92% to 91%) was
+    // never answered and left the window hidden, with only the blur opening.
+    #[::core::prelude::v1::test]
+    fn a_summary_of_the_same_width_stays_visible_and_is_answered() {
+        for main in ["1", "3"] {
+            let mut c = shown_on(main);
+            let frame = c.frame().cloned();
+            c.set_summary(true, true, 100.0);
+            assert!(!c.window_hidden(), "measuring again never hides the shell");
+            assert!(c.measurement_pending());
+            assert!(draw(&mut c, SLOTS, 101.0), "the same widths are reported");
+            assert!(!c.measurement_pending() && !c.moving());
+            assert_eq!(c.frame().cloned(), frame);
+            assert!(!draw(&mut c, SLOTS, 102.0), "and only once");
+            open_by_hover(&mut c, 200.0);
+            assert!(!c.window_hidden());
+            assert_eq!(c.blur_progress(), 1.0);
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn a_wider_summary_springs_the_visible_shell() {
+        let mut c = shown_on("3");
+        let before = c.layout().unwrap().closed.width;
+        c.set_summary(true, true, 100.0);
+        assert!(draw(&mut c, Slots { right: 60.0, ..SLOTS }, 101.0));
+        assert!(c.moving() && !c.window_hidden());
+        settle(&mut c, 101.0);
+        assert_eq!(c.layout().unwrap().closed.width, before + 30.0);
+        assert!(!c.window_hidden() && c.blur_progress() == 0.0);
+    }
+
+    #[::core::prelude::v1::test]
+    fn a_zoom_change_measures_again() {
+        let mut c = shown_on("3");
+        let settings = NotchSettings { size: "custom".into(), custom_scale: 1.3, ..c.settings.clone() };
+        assert_ne!(settings.zoom(), c.settings.zoom());
+        c.set_settings(settings, 100.0);
+        assert!(c.measurement_pending() && !c.window_hidden());
+        assert!(draw(&mut c, SLOTS, 101.0));
+        assert!(!c.measurement_pending() && !c.window_hidden());
+    }
+
+    // Following the main screen from the camera housing to a plain display and
+    // back: other geometry, scale and outline, the same widths.
+    #[::core::prelude::v1::test]
+    fn another_display_measures_again_and_opens() {
+        let mut c = shown_on("1");
+        let mut now = 100.0;
+        for main in ["3", "1", "3", "1"] {
+            c.set_screens(two_screens(main), now);
+            assert_eq!(c.layout().unwrap().display.id, main);
+            assert_eq!(c.viewport(), Some(c.layout().unwrap().canvas), "the window moves at once");
+            assert!(c.measurement_pending() && !c.window_hidden());
+            assert!(draw(&mut c, SLOTS, now + 1.0));
+            assert!(!c.measurement_pending() && !c.window_hidden());
+            now = open_by_hover(&mut c, now + 10.0);
+            assert!(!c.window_hidden() && c.blur_progress() == 1.0);
+            c.set_expanded(false, now);
+            now = settle(&mut c, now) + 10.0;
+            assert!(!c.window_hidden() && c.blur_progress() == 0.0);
+        }
+        // Nothing changed: nothing is measured.
+        c.set_screens(two_screens("1"), now);
+        c.set_summary(true, false, now);
+        assert!(!c.measurement_pending() && !draw(&mut c, SLOTS, now));
+    }
+
+    #[::core::prelude::v1::test]
+    fn an_open_panel_is_not_disturbed_by_a_new_summary() {
+        let mut c = shown_on("3");
+        let mut now = open_by_hover(&mut c, 0.0);
+        for right in [30.0, 44.0] {
+            c.set_summary(true, true, now);
+            assert!(c.expanded() && !c.window_hidden() && c.blur_progress() == 1.0);
+            assert!(draw(&mut c, Slots { right, ..SLOTS }, now + 1.0));
+            assert!(c.expanded() && !c.window_hidden());
+            assert_eq!(c.frame().unwrap().progress, 1.0);
+            now = settle(&mut c, now + 1.0);
+        }
+    }
+
+    // A full-screen app hides the summary; the readings change meanwhile and
+    // hovering brings the panel up with the same widths as before.
+    #[::core::prelude::v1::test]
+    fn a_summary_changed_in_full_screen_does_not_hide_the_opened_panel() {
+        let mut c = shown_on("3");
+        c.set_full_screen(true, 10.0);
+        assert!(c.window_hidden() && !c.measurement_pending());
+        c.set_summary(true, true, 20.0);
+        assert!(!c.measurement_pending(), "nothing to measure while it is hidden");
+        open_by_hover(&mut c, 1000.0);
+        assert!(!c.window_hidden() && c.blur_progress() == 1.0);
+        assert!(draw(&mut c, SLOTS, 2000.0));
+        assert!(!c.window_hidden());
+    }
+
+    // "Sessions" shows nothing until a tool works: the first summary appears
+    // on a window that has long been up.
+    #[::core::prelude::v1::test]
+    fn the_first_summary_keeps_the_quiet_shell_until_measured() {
+        for main in ["1", "3"] {
+            let settings = NotchSettings { enabled: true, ..Default::default() };
+            let mut c = NotchController::new(settings, two_screens(main));
+            c.set_summary(false, true, 0.0);
+            assert_eq!(c.window_hidden(), main == "3", "only the camera housing shows without a summary");
+            let quiet = c.frame().cloned();
+            c.set_summary(true, true, 100.0);
+            assert!(!c.summary_measured() && c.measurement_pending());
+            assert_eq!(c.frame().cloned(), quiet);
+            assert!(draw(&mut c, SLOTS, 101.0));
+            assert!(!c.window_hidden() && !c.moving());
+            assert_ne!(c.frame().cloned(), quiet);
+        }
+    }
+
+    // The blur belongs to the shell: it never shows on its own.
+    #[::core::prelude::v1::test]
+    fn no_blur_without_a_visible_shell() {
+        let settings =
+            NotchSettings { enabled: true, hover_action: "open".into(), hover_delay: 200, ..Default::default() };
+        let mut c = NotchController::new(settings, two_screens("3"));
+        c.set_summary(true, true, 0.0);
+        open_by_hover(&mut c, 0.0);
+        assert_eq!(c.frame().unwrap().progress, 1.0);
+        assert!(c.window_hidden() && c.blur_progress() == 0.0, "still waiting for the first widths");
+        assert!(draw(&mut c, SLOTS, 2000.0));
+        assert!(c.expanded() && !c.window_hidden() && c.blur_progress() == 1.0);
     }
 }
