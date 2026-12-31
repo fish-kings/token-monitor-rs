@@ -21,6 +21,7 @@ use serde_json::Value;
 use super::common::{
     clean_title_ellipsis, db_stamp, env_nonempty, find_session_files, normalize_context, open_ro, row_f64,
 };
+use super::latest_model::model_name;
 use super::{Ctx, Due, ResolvedMeta, file_session_metadata};
 
 const MAX_LINE_BYTES: usize = 64 * 1024;
@@ -174,6 +175,19 @@ pub fn usage_tokens(entry: &Value) -> Option<BuddyTokens> {
     .flatten()
     .find(|u| u.is_object());
     buddy_usage_tokens(usage)
+}
+
+/// The model of a reply, named by the record that states its usage. What
+/// CodeBuddy does on its own (`NON_PROMPT_FLAGS`) is no reply.
+pub(super) fn reply_model(entry: &Value) -> Option<&str> {
+    let kind = entry.get("type").and_then(Value::as_str)?;
+    let message = kind == "message" && entry.get("role").and_then(Value::as_str) == Some("assistant");
+    let data = entry.get("providerData").filter(|_| message || kind == "function_call")?;
+    if NON_PROMPT_FLAGS.iter().any(|flag| data.get(*flag) == Some(&Value::Bool(true))) {
+        return None;
+    }
+    usage_tokens(entry)?;
+    model_name(data.get("model")).or_else(|| model_name(data.get("requestModelId")))
 }
 
 #[derive(Debug, Clone, Default)]

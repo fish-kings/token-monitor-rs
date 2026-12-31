@@ -786,6 +786,7 @@ struct Generation {
     step: Option<u64>,
     timestamp: String,
     tokens: Tok,
+    model: String,
 }
 
 fn parse_generation(bytes: &[u8]) -> Option<Generation> {
@@ -810,7 +811,22 @@ fn parse_generation(bytes: &[u8]) -> Option<Generation> {
         step,
         timestamp: iso_timestamp(&msg(&msg(&model, 9), 4)),
         tokens: [input, output, cache_read, cache_write, reasoning],
+        model: text(&model, 19),
     })
+}
+
+/// The model of a conversation's last request with usage. A subagent has a
+/// conversation of its own.
+pub(super) fn latest_model(conn: &rusqlite::Connection, _: &str) -> rusqlite::Result<Option<String>> {
+    let mut stmt = conn.prepare("SELECT data FROM gen_metadata WHERE length(data) <= ? ORDER BY idx DESC")?;
+    let mut rows = stmt.query([MAX_RECORD_BYTES])?;
+    while let Some(row) = rows.next()? {
+        let model = row.get_ref(0)?.as_blob().ok().and_then(parse_generation).map(|g| g.model);
+        if let Some(model) = model.filter(|model| !model.is_empty()) {
+            return Ok(Some(model));
+        }
+    }
+    Ok(None)
 }
 
 fn user_prompt(payload: &HashMap<u64, Field>) -> String {
@@ -1080,6 +1096,15 @@ pub(crate) mod tests {
         varint(n * 8 + 2, out);
         varint(b.len() as u64, out);
         out.extend_from_slice(b);
+    }
+    /// A `gen_metadata` record that names its model.
+    pub(crate) fn generation(name: &str, input: u64) -> Vec<u8> {
+        let (mut usage, mut model, mut root) = (Vec::new(), Vec::new(), Vec::new());
+        field_int(2, input, &mut usage);
+        field_bytes(4, &usage, &mut model);
+        field_bytes(19, name.as_bytes(), &mut model);
+        field_bytes(1, &model, &mut root);
+        root
     }
 
     #[test]

@@ -304,7 +304,7 @@ pub struct SessionRow {
     pub session_id: String,
     /// The session is listed from its tool's own store (`meta.native_row`).
     pub native_row: bool,
-    /// `sessionModelLabel` (latest model `+N`, the single model or `N models`).
+    /// `sessionModelLabel` ([`model_label_from`]).
     pub model_label: String,
     pub model_tooltip: Vec<TooltipEntry>,
     /// Raw per-model tokens, so a group can rebuild its label and tooltip.
@@ -867,8 +867,11 @@ fn model_tokens(session: &Session) -> BTreeMap<String, u64> {
 }
 
 /// `sessionModelTooltipEntries`: every model behind the label, heaviest
-/// first, with tokens and share; the latest model leads; tokens no model
-/// claimed close the list.
+/// first, with tokens and share, below the model the label names; tokens no
+/// model claimed close the list.
+///
+/// Unlike upstream the first line is always there: without a known latest
+/// model it names the most used one, and says that it is only that.
 pub fn model_tooltip_entries(models: &BTreeMap<String, u64>, total: u64, latest: Option<&str>) -> Vec<TooltipEntry> {
     let mut entries: Vec<(&str, u64)> = models.iter().filter(|(_, t)| **t > 0).map(|(m, t)| (m.as_str(), *t)).collect();
     let latest = latest.map(str::trim).filter(|l| !l.is_empty());
@@ -885,9 +888,12 @@ pub fn model_tooltip_entries(models: &BTreeMap<String, u64>, total: u64, latest:
     let named: Vec<&(&str, u64)> = entries.iter().filter(|(m, _)| !m.is_empty()).collect();
     let mut rows: Vec<TooltipEntry> =
         named.iter().map(|(m, t)| TooltipEntry::Row(m.to_string(), format::number(*t), share(*t))).collect();
-    if let Some(latest) = latest {
-        let label = crate::l10n::tr("session.latestModel", "Last used", &[]);
-        rows.insert(0, TooltipEntry::Full(format!("{label}: {latest}")));
+    let lead = match latest {
+        Some(latest) => Some((crate::l10n::tr("session.latestModel", "Last used", &[]), latest)),
+        None => top_model(models).map(|top| (crate::l10n::tr("session.rsTopModel", "Most used", &[]), top)),
+    };
+    if let Some((label, model)) = lead {
+        rows.insert(0, TooltipEntry::Full(format!("{label}: {model}")));
     }
     let unlabeled = attributed - named.iter().map(|(_, t)| t).sum::<u64>();
     let unattributed = unlabeled + total.saturating_sub(attributed);
@@ -1404,24 +1410,28 @@ pub fn bar_fraction(value: u64, max: u64) -> f32 {
 
 // ------------------------------------------------------------------ labels
 
-/// `sessionModelLabel`: the latest model (`+N` others), else the single
-/// model, else "N models".
+/// `sessionModelLabel` of a session ([`model_label_from`]).
 pub fn model_label(session: &Session) -> String {
     let models: BTreeMap<String, u64> = session.models.iter().map(|(m, t)| (m.clone(), t.tokens)).collect();
     model_label_from(&models, session.meta.latest_model.as_deref())
 }
 
+/// The latest model, else the most used one, and `+N` for the others.
+///
+/// Upstream says "N models" when it does not know the latest of several, as
+/// for an archived session. The user chose one style for every row instead;
+/// the tooltip says which of the two the label names.
 pub fn model_label_from(models: &BTreeMap<String, u64>, latest: Option<&str>) -> String {
-    let names: Vec<&String> = models.iter().filter(|(_, t)| **t > 0).map(|(m, _)| m).collect();
-    if let Some(latest) = latest.map(str::trim).filter(|l| !l.is_empty()) {
-        let others = names.iter().filter(|m| m.as_str() != latest).count();
-        return if others > 0 { format!("{latest} +{others}") } else { latest.to_string() };
-    }
-    match names.len() {
-        0 => String::new(),
-        1 => names[0].clone(),
-        n => format!("{n} models"),
-    }
+    let latest = latest.map(str::trim).filter(|l| !l.is_empty());
+    let Some(lead) = latest.or_else(|| top_model(models)) else { return String::new() };
+    let others = models.iter().filter(|(m, t)| **t > 0 && m.as_str() != lead).count();
+    if others > 0 { format!("{lead} +{others}") } else { lead.to_string() }
+}
+
+/// The named model with the most tokens; of several, the first by name.
+fn top_model(models: &BTreeMap<String, u64>) -> Option<&str> {
+    let named = models.iter().filter(|(m, t)| !m.is_empty() && **t > 0);
+    named.max_by(|a, b| a.1.cmp(b.1).then_with(|| b.0.cmp(a.0))).map(|(m, _)| m.as_str())
 }
 
 /// `messageLabel`: Tokscale's usage-bearing replies, shown as calls.
@@ -1702,12 +1712,69 @@ mod tests {
     }
 
     #[test]
-    fn model_label_counts_models() {
+    fn model_label_counts_the_other_models() {
         let mut s = session("claude", "x", 10, NOW);
         assert_eq!(model_label(&s), "model-a");
         s.models.insert("model-b".into(), Totals { tokens: 3, ..Default::default() });
         s.models.insert("model-c".into(), Totals::default());
-        assert_eq!(model_label(&s), "2 models");
+        assert_eq!(model_label(&s), "model-a +1");
+        s.models.insert("model-b".into(), Totals { tokens: 30, ..Default::default() });
+        assert_eq!(model_label(&s), "model-b +1");
+        s.meta.latest_model = Some("model-a".into());
+        assert_eq!(model_label(&s), "model-a +1");
+    }
+
+    #[test]
+    fn a_label_and_its_tooltip_name_the_same_model() {
+        let of = |models: &[(&str, u64)], latest: Option<&str>| {
+            let models: BTreeMap<String, u64> = models.iter().map(|(m, t)| (m.to_string(), *t)).collect();
+            let total = models.values().sum();
+            let lead = match model_tooltip_entries(&models, total, latest).into_iter().next() {
+                Some(TooltipEntry::Full(text)) => text,
+                None => String::new(),
+                Some(row) => panic!("{row:?} leads"),
+            };
+            (model_label_from(&models, latest), lead)
+        };
+        let pair = |label: &str, lead: &str| (label.to_string(), lead.to_string());
+        let several = [("model-a", 5), ("model-b", 90), ("model-c", 5)];
+        assert_eq!(of(&several, Some("model-a")), pair("model-a +2", "Last used: model-a"));
+        // Not known: the most used one, which is not said to be the last.
+        assert_eq!(of(&several, None), pair("model-b +2", "Most used: model-b"));
+        assert_eq!(of(&several, Some(" ")), pair("model-b +2", "Most used: model-b"));
+        // Of equals the first by name.
+        assert_eq!(of(&[("z", 7), ("b", 7), ("a", 1)], None), pair("b +2", "Most used: b"));
+        // A single model says it all.
+        assert_eq!(of(&[("model-a", 5)], Some("model-a")), pair("model-a", ""));
+        assert_eq!(of(&[("model-a", 5)], None), pair("model-a", ""));
+        // Tokens without a model's name are never what the label names.
+        assert_eq!(of(&[("", 9), ("model-a", 5)], None), pair("model-a +1", "Most used: model-a"));
+        assert_eq!(of(&[("", 9)], None), pair("", ""));
+        assert_eq!(of(&[], None), pair("", ""));
+    }
+
+    #[test]
+    fn a_group_names_its_main_session_s_latest_model() {
+        let with = |mut s: Session, model: &str, tokens: u64| {
+            s.models = [(model.to_string(), Totals { tokens, ..Default::default() })].into();
+            s
+        };
+        let mut parent = with(session("claude", "root", 50, NOW), "model-b", 50);
+        let kid = with(child("claude", "kid", "root", 200, NOW), "model-a", 200);
+        let group = |parent: &Session| {
+            let sessions = period(vec![parent.clone(), kid.clone()]);
+            let rows = list_rows(&sessions, &ListOptions::new(clock(), SortOrder::Newest));
+            (rows[0].model_label.clone(), rows[0].model_tooltip.clone())
+        };
+        let (label, tooltip) = group(&parent);
+        assert_eq!(label, "model-a +1");
+        assert_eq!(tooltip[0], TooltipEntry::Full("Most used: model-a".into()));
+        assert_eq!(tooltip[1], TooltipEntry::Row("model-a".into(), "200".into(), "80%".into()));
+        parent.meta.latest_model = Some("model-b".into());
+        let (label, tooltip) = group(&parent);
+        assert_eq!(label, "model-b +1");
+        assert_eq!(tooltip[0], TooltipEntry::Full("Last used: model-b".into()));
+        assert_eq!(tooltip.len(), 3);
     }
 
     #[test]

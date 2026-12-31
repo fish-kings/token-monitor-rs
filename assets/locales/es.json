@@ -854,6 +854,7 @@
   "session.rsCopied": "Copiado",
   "session.rsCopyCommand": "Haz clic para copiar el comando de inicio",
   "session.rsCopyPath": "Haz clic para copiar la ruta",
+  "session.rsTopModel": "Más utilizado",
   "session.running": "En ejecución",
   "session.sourceUnknown": "Origen desconocido",
   "session.waiting": "Esperándote",

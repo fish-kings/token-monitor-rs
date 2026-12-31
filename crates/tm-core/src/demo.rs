@@ -387,6 +387,17 @@ const SUBAGENTS: &[DemoSession] = &[
 /// The session the [`SUBAGENTS`] belong to.
 const SUBAGENT_PARENT: &str = "329ae81f-4df1-4631-a8ce-4095bd74bc1b";
 
+/// Sessions that used a second model: `(session id, the second model, its
+/// share in percent, the model used last)`. No last model is what is left of
+/// a session whose tool never said which one it was.
+const SECOND_MODELS: &[(&str, &str, u64, Option<&str>)] = &[
+    (SUBAGENT_PARENT, "claude-sonnet-5", 18, Some("claude-fable-5-2")),
+    ("agent-b81e04d6", "claude-haiku-5", 30, Some("claude-haiku-5")),
+    ("ses_4b6942587b49784285dae29282", "kimi-k3", 36, Some("kimi-k3")),
+    ("c6653611-4690-4998-afed-15f521dc211e", "gpt-6.2-astra", 12, None),
+    ("T-c4ee37f4-ce4c-4b44-aaa6-9231edcd9eb6", "gpt-6.2-astra", 41, None),
+];
+
 fn demo_session(row: &DemoSession, now_ms: i64) -> Session {
     let &(client, id, title, project, model, tokens, cost, calls, cache, rate, ago) = row;
     let output = tokens / 80;
@@ -408,8 +419,41 @@ fn demo_session(row: &DemoSession, now_ms: i64) -> Session {
         timed_duration_ms: (output * 1000).checked_div(rate).unwrap_or(0),
         ..Default::default()
     };
-    session.models.insert(model.into(), totals);
+    match SECOND_MODELS.iter().find(|second| second.0 == id) {
+        Some(&(_, second, percent, latest)) => {
+            let part = share(&totals, percent);
+            session.models.insert(model.into(), less(&totals, &part));
+            session.models.insert(second.into(), part);
+            session.meta.latest_model = latest.map(Into::into);
+        }
+        None => {
+            session.models.insert(model.into(), totals);
+        }
+    }
     session
+}
+
+/// `percent` of what a demo session used.
+fn share(totals: &Totals, percent: u64) -> Totals {
+    let of = |v: u64| v * percent / 100;
+    Totals {
+        tokens: of(totals.tokens),
+        cost_usd: totals.cost_usd * percent as f64 / 100.,
+        cache_read: of(totals.cache_read),
+        output: of(totals.output),
+        ..Default::default()
+    }
+}
+
+/// `totals` without `part`.
+fn less(totals: &Totals, part: &Totals) -> Totals {
+    Totals {
+        tokens: totals.tokens - part.tokens,
+        cost_usd: totals.cost_usd - part.cost_usd,
+        cache_read: totals.cache_read - part.cache_read,
+        output: totals.output - part.output,
+        ..Default::default()
+    }
 }
 
 /// Adds the demo sessions active in each period: Today, this calendar month
@@ -441,4 +485,28 @@ pub fn summary_at(now_ms: i64) -> UsageSummary {
         UsageSummary { today: period(0.0764), month: period(1.0), all_time: period(3.42), ..Default::default() };
     add_sessions(&mut summary, now_ms);
     summary
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sessions::model_label;
+
+    #[test]
+    fn sessions_use_one_model_or_several() {
+        let summary = summary_at(1_766_000_000_000);
+        let sessions: Vec<&Session> = summary.all_time.sessions.values().collect();
+        for (id, ..) in SECOND_MODELS {
+            assert!(sessions.iter().any(|s| s.session_id == *id), "{id}");
+        }
+        // The models of a session add up to it.
+        for s in &sessions {
+            assert_eq!(s.models.values().map(|t| t.tokens).sum::<u64>(), s.totals.tokens, "{}", s.session_id);
+        }
+        let label = |id: &str| model_label(sessions.iter().find(|s| s.session_id == id).unwrap());
+        assert_eq!(label(SUBAGENT_PARENT), "claude-fable-5-2 +1");
+        assert_eq!(label("ses_4b6942587b49784285dae29282"), "kimi-k3 +1", "the last one, not the most used");
+        assert_eq!(label("T-c4ee37f4-ce4c-4b44-aaa6-9231edcd9eb6"), "claude-sonnet-5 +1");
+        assert_eq!(label("agent-7f3a9c21"), "claude-fable-5-2");
+    }
 }

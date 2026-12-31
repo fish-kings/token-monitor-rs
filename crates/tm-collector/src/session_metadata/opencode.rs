@@ -25,11 +25,29 @@ pub fn db_paths(home: &Path) -> Vec<PathBuf> {
     {
         return vec![PathBuf::from(db)];
     }
-    let data = env_nonempty("XDG_DATA_HOME")
-        .map(|d| PathBuf::from(d).join("opencode"))
-        .unwrap_or_else(|| home.join(".local/share/opencode"));
-    let re = regex::Regex::new(r"^opencode(?:-[A-Za-z0-9._-]+)?\.db$").expect("regex");
-    let mut names: Vec<String> = std::fs::read_dir(&data)
+    named_dbs(&data_dir(home, "opencode"), "opencode")
+}
+
+/// Kilo's CLI, a fork of OpenCode that keeps its tables.
+pub fn kilo_db_paths(home: &Path) -> Vec<PathBuf> {
+    named_dbs(&data_dir(home, "kilo"), "kilo")
+}
+
+/// MiMo Code, another fork: its own store, then the one it has under Orca.
+pub fn mimo_db_paths(home: &Path) -> Vec<PathBuf> {
+    let mut out = named_dbs(&data_dir(home, "mimocode"), "mimocode");
+    out.extend(named_dbs(&home.join("Library/Application Support/orca/mimocode-hooks/shared/data"), "mimocode"));
+    out
+}
+
+fn data_dir(home: &Path, app: &str) -> PathBuf {
+    env_nonempty("XDG_DATA_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".local/share")).join(app)
+}
+
+/// `<name>.db` and `<name>-<channel>.db`.
+fn named_dbs(data: &Path, name: &str) -> Vec<PathBuf> {
+    let re = regex::Regex::new(&format!(r"^{name}(?:-[A-Za-z0-9._-]+)?\.db$")).expect("regex");
+    let mut names: Vec<String> = std::fs::read_dir(data)
         .into_iter()
         .flatten()
         .flatten()
@@ -309,6 +327,43 @@ pub fn resolve(ctx: &Ctx<'_>, sessions: &[Due]) -> HashMap<String, ResolvedMeta>
         }
     }
     out
+}
+
+/// The model of the last reply with usage. The agents that sum up and name
+/// sessions are no replies, nor is, in the legacy tables, a subagent's to a
+/// command that runs one.
+pub(super) fn latest_model(conn: &Connection, session: &str) -> rusqlite::Result<Option<String>> {
+    for shape in shapes(conn) {
+        let c = &shape.message_columns;
+        if !shape.reads_messages || !c.contains("id") || !c.contains("time_created") {
+            continue;
+        }
+        let (table, newest) = (shape.message_table, if shape.content_in_row { "seq" } else { "time_created" });
+        let subtask = if !shape.content_in_row && table_columns(conn, "part").contains("message_id") {
+            "AND NOT EXISTS (SELECT 1 FROM part WHERE part.message_id = json_extract(message.data,'$.parentID')
+                AND json_valid(part.data) AND json_extract(part.data,'$.type') = 'subtask')"
+        } else {
+            ""
+        };
+        // The newest rows come first by the index; reading stops at the first
+        // that fits.
+        let mut stmt = conn.prepare(&format!(
+            "SELECT COALESCE(json_extract(data,'$.model.id'), json_extract(data,'$.modelID')), {USAGE_COLUMNS}
+             FROM {table} WHERE session_id = ? AND json_valid(data) AND {} = 'assistant'
+               AND COALESCE(json_extract(data,'$.agent'), '') NOT IN ('compaction', 'summary', 'title')
+               AND json_extract(data,'$.summary') IS NOT 1 {subtask}
+             ORDER BY {newest} DESC, id DESC",
+            shape.role
+        ))?;
+        let mut rows = stmt.query([session])?;
+        while let Some(row) = rows.next()? {
+            let model = row_text(row, 0).trim().to_string();
+            if !model.is_empty() && usage_of(row, 1).1.iter().any(|tokens| *tokens > 0) {
+                return Ok(Some(model));
+            }
+        }
+    }
+    Ok(None)
 }
 
 // ------------------------------------------------------------------ events

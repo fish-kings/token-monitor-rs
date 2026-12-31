@@ -245,4 +245,64 @@ mod tests {
             assert_eq!(back.sessions[key].client, session.client);
         }
     }
+
+    /// This device's sessions as another one shows them: record, upload,
+    /// Hub ingress, aggregate, usage model.
+    #[::core::prelude::v1::test]
+    fn a_synced_session_keeps_its_latest_model_and_effort() {
+        use tm_sync::payload::{PayloadOptions, serialize_sync_payload};
+        use tm_sync::record::{RecordContext, device_record};
+
+        let now = 1_767_225_600_000;
+        let session = |client: &str, id: &str, at: i64, model: Option<&str>, effort: Option<&str>| {
+            let mut s = Session {
+                client: client.into(),
+                session_id: id.into(),
+                project_path: "/Users/demo/Projects/app".into(),
+                last_active_ms: Some(at),
+                totals: Totals { tokens: 10, ..Default::default() },
+                ..Default::default()
+            };
+            s.models.insert("model-a".into(), Totals { tokens: 9, ..Default::default() });
+            s.models.insert("model-b".into(), Totals { tokens: 1, ..Default::default() });
+            s.meta.latest_model = model.map(Into::into);
+            s.meta.reasoning_effort = effort.map(Into::into);
+            (format!("{client}:{id}"), s)
+        };
+        let upload = |device: &str, sessions: Vec<(String, Session)>| {
+            let month = Period { sessions: sessions.into_iter().collect(), ..Default::default() };
+            let updated_at = "2026-01-01T00:00:00.000Z";
+            let ctx = RecordContext { device_id: device, updated_at, ..Default::default() };
+            let record = device_record(&UsageSummary { month, ..Default::default() }, &ctx);
+            let body = serialize_sync_payload(&record, &PayloadOptions::default()).body;
+            assert!(!body.contains("/Users/demo"));
+            tm_sync::merge::merge_sync_device_record(None, &serde_json::from_str(&body).unwrap(), false, now)
+        };
+        let sender = upload(
+            "sender",
+            vec![
+                session("claude", "both", now, Some("model-b"), Some("high")),
+                session("opencode", "model", now, Some("model-b"), Some("high")),
+                session("codex", "none", now, None, None),
+                session("codex", "shared", now, Some("model-b"), Some("low")),
+            ],
+        );
+        // An older version sends neither field; its older reading of the
+        // same session does not clear them.
+        let older = upload("older", vec![session("codex", "shared", now - 1000, None, None)]);
+        for devices in [[sender.clone(), older.clone()], [older, sender]] {
+            let stats = tm_sync::aggregate::aggregate_devices(&devices, 0, now);
+            let sessions = summary_from_stats(&stats).month.sessions;
+            let read = |key: &str| {
+                let meta = &sessions[key].meta;
+                (meta.latest_model.as_deref(), meta.reasoning_effort.as_deref())
+            };
+            assert_eq!(read("claude:both"), (Some("model-b"), Some("high")));
+            assert_eq!(read("opencode:model"), (Some("model-b"), None));
+            assert_eq!(read("codex:none"), (None, None));
+            assert_eq!(read("codex:shared"), (Some("model-b"), Some("low")));
+            assert_eq!(tm_core::sessions::model_label(&sessions["claude:both"]), "model-b +1");
+            assert!(sessions.values().all(|s| s.project_path.is_empty()));
+        }
+    }
 }

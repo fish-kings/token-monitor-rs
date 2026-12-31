@@ -854,6 +854,7 @@
   "session.rsCopied": "已复制",
   "session.rsCopyCommand": "点击复制启动命令",
   "session.rsCopyPath": "点击复制路径",
+  "session.rsTopModel": "用量最多",
   "session.running": "运行中",
   "session.sourceUnknown": "来源不明",
   "session.waiting": "等待你回复",

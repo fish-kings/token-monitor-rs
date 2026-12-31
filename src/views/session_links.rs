@@ -1,9 +1,10 @@
-//! The folder and the id beside a session in the Sessions list and on the
-//! dashboard: clicking the folder copies its path, clicking the id the
-//! command that opens the session again. Upstream shows neither.
+//! What a session's row links to, in the Sessions list and on the dashboard:
+//! its models, listed on hover, its folder and its id. Clicking the folder
+//! copies its path, clicking the id the command that opens the session again.
+//! Upstream shows neither of the two.
 //!
-//! Both give way to what the row already says: they take the room that is
-//! left on their line and are not shown without enough of it.
+//! Folder and id give way to what the row already says: they take the room
+//! that is left on their line and are not shown without enough of it.
 //!
 //! Paths stay on this device: they are shown and put on the clipboard, never
 //! synced or logged.
@@ -15,7 +16,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 use tm_collector::session_metadata::common::{env_nonempty, home_dir};
 use tm_core::session_resume::{absolute_path, short_session_id, tool_session_id};
-use tm_core::sessions::SessionRow;
+use tm_core::sessions::{SessionRow, TooltipEntry};
 
 use super::limits::nodes::Entry;
 use super::limits::render::with_tooltip;
@@ -190,6 +191,64 @@ impl TokenMonitor {
     }
 }
 
+/// `label`, the models of a session, with every one of them on hover
+/// (`sessionModelMetadataNode`). A single model says it all.
+pub(crate) fn models(id: String, label: &str, tooltip: &[TooltipEntry]) -> impl IntoElement + Styled + use<> {
+    let entries = if tooltip.len() > 1 { models_tooltip(tooltip) } else { Vec::new() };
+    with_tooltip(div().id(SharedString::from(id)).child(label.to_string()), entries, None, false).test_support()
+}
+
+/// `sessionModelTooltipEntries` → the detail tooltip's rows.
+fn models_tooltip(entries: &[TooltipEntry]) -> Vec<Entry> {
+    entries
+        .iter()
+        .map(|e| match e {
+            TooltipEntry::Full(text) => Entry::full(text.clone()),
+            TooltipEntry::Row(a, b, c) => Entry::row(&[a, b, c]),
+        })
+        .collect()
+}
+
+/// What is before and after the models of `row` at the end of `text`, where
+/// only the reasoning effort can follow them. `None` without several models.
+fn around_models<'a>(text: &'a str, row: &SessionRow) -> Option<(&'a str, String)> {
+    if row.model_label.is_empty() || row.model_tooltip.len() < 2 {
+        return None;
+    }
+    let effort = row.shown_effort().map(|effort| format!("{SEPARATOR}{effort}"));
+    [effort.unwrap_or_default(), String::new()].into_iter().find_map(|after| {
+        let before = text.strip_suffix(after.as_str())?.strip_suffix(row.model_label.as_str())?;
+        Some((before, after))
+    })
+}
+
+/// `text` about `row`: when it ends with the session's models they are
+/// [`models`]. One line, cut off from the end; the plain text takes that from
+/// the element it is in.
+pub(crate) fn text_with_models(id: String, text: &str, row: &SessionRow) -> AnyElement {
+    let Some((before, after)) = around_models(text, row) else { return text.to_string().into_any_element() };
+    div()
+        .flex()
+        .min_w_0()
+        .when(!before.is_empty(), |el| el.child(div().min_w_0().truncate().child(before.to_string())))
+        .child(models(id, &row.model_label, &row.model_tooltip).min_w_0().truncate().flex_shrink(1e3))
+        .when(!after.is_empty(), |el| el.child(div().min_w_0().truncate().flex_shrink(1e6).child(after)))
+        .into_any_element()
+}
+
+/// [`text_with_models`] where long text goes on in the next line.
+pub(crate) fn wrapped_with_models(id: String, text: &str, row: &SessionRow) -> AnyElement {
+    let Some((before, after)) = around_models(text, row) else { return text.to_string().into_any_element() };
+    div()
+        .flex()
+        .flex_wrap()
+        .min_w_0()
+        .when(!before.is_empty(), |el| el.child(div().child(before.to_string())))
+        .child(models(id, &row.model_label, &row.model_tooltip))
+        .when(!after.is_empty(), |el| el.child(div().child(after)))
+        .into_any_element()
+}
+
 /// A line of `height` that ends with `extra` when `main` leaves room for it.
 /// `main` keeps the whole line otherwise: `extra` wraps below it, where the
 /// line is cut off.
@@ -224,23 +283,40 @@ pub(crate) fn trailing_id(id: AnyElement, lead: bool) -> AnyElement {
     div().flex().flex_none().whitespace_nowrap().when(lead, |el| el.child(SEPARATOR)).child(id).into_any_element()
 }
 
-/// `before · folder · after`, as the dashboard describes a session: cut off
-/// from the end like one text. `None` when there is nothing to say.
-fn description(before: Vec<String>, folder: Option<AnyElement>, after: Vec<String>) -> Option<Div> {
+/// `before · folder · models · after`, as the dashboard describes a session:
+/// cut off from the end like one text. `None` when there is nothing to say.
+fn description(
+    before: Vec<String>,
+    folder: Option<AnyElement>,
+    models: Option<impl IntoElement + Styled>,
+    after: Vec<String>,
+) -> Option<Div> {
     let (before, after) = (before.join(SEPARATOR), after.join(SEPARATOR));
-    if before.is_empty() && folder.is_none() && after.is_empty() {
+    if before.is_empty() && folder.is_none() && models.is_none() && after.is_empty() {
         return None;
     }
     let first = if folder.is_none() || before.is_empty() { "" } else { SEPARATOR };
-    let second = if after.is_empty() || (folder.is_none() && before.is_empty()) { "" } else { SEPARATOR };
+    let lead = folder.is_some() || !before.is_empty();
+    let second = if after.is_empty() || !(lead || models.is_some()) { "" } else { SEPARATOR };
     Some(
         div()
             .flex()
             .min_w_0()
             .when(!before.is_empty(), |el| el.child(div().min_w_0().truncate().child(format!("{before}{first}"))))
             .children(folder.map(|folder| div().flex().min_w_0().flex_shrink(1e3).child(folder)))
+            .children(models.map(|models| {
+                let separator = div().flex_none().whitespace_nowrap().child(SEPARATOR);
+                let models = models.min_w_0().truncate();
+                div()
+                    .flex()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .flex_shrink(1e6)
+                    .when(lead, |el| el.child(separator))
+                    .child(models)
+            }))
             .when(!after.is_empty(), |el| {
-                el.child(div().min_w_0().truncate().flex_shrink(1e6).child(format!("{second}{after}")))
+                el.child(div().min_w_0().truncate().flex_shrink(1e9).child(format!("{second}{after}")))
             }),
     )
 }
@@ -251,10 +327,11 @@ pub(crate) fn session_line(
     height: Pixels,
     before: Vec<String>,
     folder: Option<AnyElement>,
+    models: Option<impl IntoElement + Styled>,
     after: Vec<String>,
     id: Option<AnyElement>,
 ) -> Div {
-    let main = description(before, folder, after);
+    let main = description(before, folder, models, after);
     let id = id.map(|id| trailing_id(id, main.is_some()));
     line_with(height, main.unwrap_or_else(div), id)
 }
@@ -268,7 +345,7 @@ pub(crate) fn session_heading(
     after: Vec<String>,
     id: Option<AnyElement>,
 ) -> Div {
-    let Some(main) = description(before, folder, after) else {
+    let Some(main) = description(before, folder, None::<Div>, after) else {
         return div().line_height(height).children(id);
     };
     // The separator is part of the id's box. At the start of a line it falls
@@ -309,6 +386,52 @@ mod tests {
         assert_eq!(copies(&row("claude", "agent-7f3a9c21"), "/srv/app"), ("agent-7f3a9c21".into(), "session.copyId"));
         let archived = SessionRow { archived: true, ..claude };
         assert_eq!(copies(&archived, "/srv/app"), (UUID.into(), "session.copyId"));
+    }
+
+    fn several(label: &str, effort: Option<&str>) -> SessionRow {
+        SessionRow {
+            model_label: label.into(),
+            model_tooltip: vec![
+                TooltipEntry::Full("Last used: opus".into()),
+                TooltipEntry::Row("opus".into(), "80".into(), "80%".into()),
+                TooltipEntry::Row("haiku".into(), "20".into(), "20%".into()),
+            ],
+            reasoning_effort: effort.map(Into::into),
+            ..row("claude", UUID)
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn only_the_models_of_a_text_open_the_list() {
+        let plain = several("opus +1", None);
+        assert_eq!(around_models("Claude · opus +1", &plain), Some(("Claude · ", String::new())));
+        assert_eq!(around_models("opus +1", &plain), Some(("", String::new())));
+        assert_eq!(around_models("Fix tests", &plain), None);
+        let effort = several("opus +1", Some("high"));
+        assert_eq!(around_models("Claude · opus +1 · high", &effort), Some(("Claude · ", " · high".into())));
+        // A member's line leaves the effort out.
+        assert_eq!(around_models("31 Dec · opus +1", &effort), Some(("31 Dec · ", String::new())));
+        // One model has no list.
+        let single = SessionRow { model_label: "opus".into(), ..row("claude", UUID) };
+        assert_eq!(around_models("Claude · opus", &single), None);
+    }
+
+    #[::core::prelude::v1::test]
+    fn the_list_keeps_its_first_line_and_columns() {
+        let entries = models_tooltip(&several("opus +1", None).model_tooltip);
+        assert!(matches!(&entries[0], Entry::Full { text, caption: false, .. } if text == "Last used: opus"));
+        assert!(matches!(&entries[1], Entry::Row(cells) if *cells == ["opus", "80", "80%"]));
+        assert_eq!(entries.len(), 3);
+    }
+
+    #[::core::prelude::v1::test]
+    fn every_language_tells_most_used_from_last_used() {
+        for locale in ["en", "es", "ja", "ko", "pt-BR", "zh-CN", "zh-TW"] {
+            let of = |key: &str| crate::i18n::translate(locale, key, &[], None).to_string();
+            let (most, last) = (of("session.rsTopModel"), of("session.latestModel"));
+            assert!(!most.is_empty() && most != "session.rsTopModel" && most != last, "{locale}: {most}");
+            assert_eq!(most == "Most used", locale == "en", "{locale}");
+        }
     }
 
     #[::core::prelude::v1::test]

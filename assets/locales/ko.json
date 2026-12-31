@@ -854,6 +854,7 @@
   "session.rsCopied": "복사됨",
   "session.rsCopyCommand": "클릭하여 실행 명령 복사",
   "session.rsCopyPath": "클릭하여 경로 복사",
+  "session.rsTopModel": "가장 많이 사용",
   "session.running": "실행 중",
   "session.sourceUnknown": "출처 알 수 없음",
   "session.waiting": "응답 대기 중",

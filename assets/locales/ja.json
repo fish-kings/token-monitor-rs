@@ -854,6 +854,7 @@
   "session.rsCopied": "コピー済み",
   "session.rsCopyCommand": "クリックして起動コマンドをコピー",
   "session.rsCopyPath": "クリックしてパスをコピー",
+  "session.rsTopModel": "最も多く使用",
   "session.running": "実行中",
   "session.sourceUnknown": "出所不明",
   "session.waiting": "応答待ち",

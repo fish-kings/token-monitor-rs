@@ -15,6 +15,7 @@ use std::sync::{Mutex, OnceLock};
 use serde_json::Value;
 
 use super::common::{env_nonempty, mtime_ms, should_read_context};
+use super::latest_model::model_name;
 use super::{Ctx, Due, ResolvedMeta};
 
 /// `resolveDshSessionsDir`
@@ -103,15 +104,35 @@ pub struct DshState {
     pub context_window: u64,
     pub context_tokens: u64,
     pub turn_ended: Option<bool>,
+    /// The model of the last reply with usage.
+    pub latest_model: Option<String>,
 }
 
 fn positive(v: Option<&Value>) -> u64 {
     v.and_then(Value::as_f64).filter(|f| f.is_finite() && *f > 0.0).map_or(0, |f| f.round() as u64)
 }
 
+/// The model of a reply with usage, which is in the message or in the last
+/// chunk that has one; attempts and compactions are records of other kinds.
+fn reply_model(event: &Value) -> Option<&str> {
+    let data = event.get("data").filter(|_| event.get("type").and_then(Value::as_str) == Some("assistant/message"))?;
+    let chunks = data.get("stream").and_then(Value::as_array).into_iter().flatten().rev();
+    let usage = std::iter::once(data.get("usage"))
+        .chain(chunks.map(|entry| entry.pointer("/chunk/usage")))
+        .flatten()
+        .find(|usage| usage.is_object())?;
+    let used = ["inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens"]
+        .iter()
+        .any(|field| positive(usage.get(*field)) > 0);
+    model_name(data.pointer("/message/source/model")).filter(|_| used)
+}
+
 pub fn fold_state(records: &[Value]) -> DshState {
     let mut s = DshState::default();
     for event in records {
+        if let Some(model) = reply_model(event) {
+            s.latest_model = Some(model.to_string());
+        }
         let data = event.get("data");
         match event.get("type").and_then(Value::as_str) {
             Some("session/title") => {
@@ -249,6 +270,7 @@ pub fn resolve(ctx: &Ctx<'_>, sessions: &[Due]) -> HashMap<String, ResolvedMeta>
                 project_path: entry.cwd.clone().unwrap_or_default(),
                 started_ms: started,
                 last_used_ms: last.or(started),
+                latest_model: entry.state.latest_model.clone().map(Some),
                 turn_ended: entry.state.turn_ended,
                 context: live.then_some((entry.state.context_tokens, entry.state.context_window)),
                 ..Default::default()
@@ -285,8 +307,30 @@ mod tests {
         let s = fold_state(&records);
         assert_eq!(
             s,
-            DshState { title: "DSH work".into(), context_window: 1000, context_tokens: 320, turn_ended: Some(true) }
+            DshState {
+                title: "DSH work".into(),
+                context_window: 1000,
+                context_tokens: 320,
+                turn_ended: Some(true),
+                ..Default::default()
+            }
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_last_reply_with_usage_names_the_model() {
+        let reply = |model: &str, tokens: u64| {
+            serde_json::json!({"type":"assistant/message",
+                "data":{"message":{"source":{"provider":"p","model":model}},"usage":{"inputTokens":tokens}}})
+        };
+        let streamed = serde_json::json!({"type":"assistant/message","data":{
+            "message":{"source":{"model":"b"}},"stream":[{"chunk":{"type":"usage","usage":{"outputTokens":3}}},{"chunk":{"type":"end"}}]}});
+        let attempt = serde_json::json!({"type":"assistant/attempt",
+            "data":{"message":{"source":{"model":"a"}},"usage":{"inputTokens":9}}});
+        let latest = |records: &[Value]| fold_state(records).latest_model;
+        assert_eq!(latest(&[reply("a", 5), reply("b", 5), reply("a", 5)]).as_deref(), Some("a"));
+        assert_eq!(latest(&[reply("a", 5), streamed, attempt, reply("a", 0)]).as_deref(), Some("b"));
+        assert_eq!(latest(&[reply("", 5), serde_json::json!({"type":"assistant/message"})]), None);
     }
 }

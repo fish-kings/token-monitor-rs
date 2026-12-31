@@ -15,7 +15,9 @@ use tm_core::UsageSummary;
 use tm_core::device::LocalDevice;
 use tm_core::history::{Bucket, History};
 use tm_core::limits::model::{LimitsSummary, shared_limits};
-use tm_core::usage::{Period, Session, Totals};
+use tm_core::session_live::normalize_reasoning_effort;
+use tm_core::sessions::is_reasoning_effort_client;
+use tm_core::usage::{Period, Session, Totals, normalize_latest_model};
 
 /// `agentRuntime` the desktop app reports (upstream's widget runtime, so
 /// hubs and peers label it "Widget").
@@ -104,6 +106,15 @@ pub fn session_json(session: &Session) -> Value {
     }
     if m.t3_parent_link {
         s.insert("t3ParentLink".into(), json!(true));
+    }
+    // Only what `normalizeSession` admits, and nothing when unknown.
+    if let Some(model) = m.latest_model.as_deref().and_then(|v| normalize_latest_model(v, &session.client)) {
+        s.insert("latestModel".into(), json!(model));
+    }
+    if is_reasoning_effort_client(&session.client)
+        && let Some(effort) = normalize_reasoning_effort(m.reasoning_effort.as_deref())
+    {
+        s.insert("reasoningEffort".into(), json!(effort));
     }
     s.insert("models".into(), token_map(&session.models, |m| m.tokens as f64));
     s.insert("modelCosts".into(), token_map(&session.models, |m| round6(m.cost_usd)));
@@ -377,6 +388,85 @@ mod tests {
         assert_eq!(v["parentSessionId"], "root");
         assert_eq!(v["nativeSessionId"], "n-1");
         assert!(v.get("parentClient").is_none() && v.get("t3ParentLink").is_none());
+    }
+
+    fn with_model(client: &str, model: Option<&str>, effort: Option<&str>) -> Session {
+        let mut session = Session { client: client.into(), session_id: "s1".into(), ..Default::default() };
+        session.meta.latest_model = model.map(Into::into);
+        session.meta.reasoning_effort = effort.map(Into::into);
+        session
+    }
+
+    #[test]
+    fn session_json_names_the_latest_model_and_effort() {
+        let of = |client: &str, model: Option<&str>, effort: Option<&str>| {
+            let sent = session_json(&with_model(client, model, effort));
+            // The reader takes over exactly what was sent.
+            let read = crate::normalize::normalize_session(&sent, "").unwrap();
+            for field in ["latestModel", "reasoningEffort"] {
+                assert_eq!(read.get(field), sent.get(field), "{client} {field}");
+            }
+            let text = |field: &str| sent.get(field).map(|v| v.as_str().unwrap().to_string());
+            (text("latestModel"), text("reasoningEffort"))
+        };
+        let pair = |model: Option<&str>, effort: Option<&str>| (model.map(String::from), effort.map(String::from));
+        assert_eq!(of("claude", Some("claude-fable-5-2"), Some("high")), pair(Some("claude-fable-5-2"), Some("high")));
+        assert_eq!(of("codex", Some(" GPT-5.5 "), Some(" xhigh ")), pair(Some("gpt-5.5"), Some("xhigh")));
+        // Spelled like the session's `models` keys.
+        assert_eq!(of("antigravity", Some("model_placeholder_m669"), None), pair(Some("gemini-4-hydrogen"), None));
+        // Unknown: left off, not sent as null.
+        assert_eq!(of("claude", None, None), pair(None, None));
+        assert_eq!(of("claude", Some("  "), Some("unknown")), pair(None, None));
+        // Only Claude and Codex state an effort.
+        assert_eq!(of("opencode", Some("kimi-k3"), Some("high")), pair(Some("kimi-k3"), None));
+        // Over the reader's limits.
+        let (longest, too_long) = ("m".repeat(256), "m".repeat(257));
+        assert_eq!(of("claude", Some(&longest), Some(&"e".repeat(32))).0, Some(longest.clone()));
+        assert_eq!(of("claude", Some(&too_long), Some(&"e".repeat(33))), pair(None, None));
+    }
+
+    /// The upload budget counts the two fields, and a change of either is a
+    /// change of the record.
+    #[test]
+    fn model_and_effort_count_in_size_and_change_detection() {
+        let record = |model: &str, effort: &str| {
+            let mut summary = UsageSummary::default();
+            for i in 0..200 {
+                let mut session = with_model("claude", Some(model), Some(effort));
+                session.session_id = format!("s{i:03}");
+                session.project_path = "/Users/demo/Projects/app".into();
+                session.totals.tokens = 1;
+                session.last_active_ms = Some(1_767_225_600_000 + i);
+                summary.month.sessions.insert(format!("claude:s{i:03}"), session);
+            }
+            device_record(&summary, &RecordContext { device_id: "a", ..Default::default() })
+        };
+        let long = "m".repeat(256);
+        let full = serialize_sync_payload(&record(&long, "high"), &PayloadOptions::default());
+        assert!(!full.body.contains("/Users/demo") && !full.body.contains("projectPath"));
+        let max = full.bytes / 2;
+        let fit = serialize_sync_payload(
+            &record(&long, "high"),
+            &PayloadOptions { max_bytes: Some(max), ..Default::default() },
+        );
+        let kept = fit.payload["month"]["sessions"].as_object().unwrap();
+        assert!(fit.bytes <= max && fit.bytes == fit.body.len());
+        assert_eq!(fit.payload["sessionDetailsOmitted"]["month"], 200 - kept.len());
+        assert!(!kept.is_empty() && kept.values().all(|s| s["latestModel"] == long.as_str()));
+
+        let wire = |model: &str, effort: &str| {
+            crate::icloud::to_wire_record(&record(model, effort), 1_767_225_600_000).unwrap()
+        };
+        let print = |v: &Value| crate::icloud::semantic_device_fingerprint(v);
+        let base = wire("model-a", "high");
+        let session = &base["month"]["sessions"]["claude:s000"];
+        assert_eq!((&session["latestModel"], &session["reasoningEffort"]), (&json!("model-a"), &json!("high")));
+        assert_eq!(print(&base), print(&wire("model-a", "high")));
+        assert_ne!(print(&base), print(&wire("model-b", "high")));
+        assert_ne!(print(&base), print(&wire("model-a", "low")));
+        let patch = crate::delta::stats_patch(&base, &wire("model-b", "high"));
+        assert_eq!(patch.len(), 200, "one replaced row per session");
+        assert_eq!(crate::delta::apply_stats_patch(&base, &json!(patch)).unwrap(), wire("model-b", "high"));
     }
 
     fn sample() -> UsageSummary {

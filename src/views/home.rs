@@ -22,6 +22,7 @@ use crate::theme::{self, alpha};
 use crate::ui::{tabular_nums, vendor_fill};
 use crate::views::View;
 use crate::views::devices::{local_device, now_ms, you_badge};
+use crate::views::session_links::models;
 
 #[path = "home_heatmap.rs"]
 mod home_heatmap;
@@ -648,26 +649,9 @@ impl TokenMonitor {
             let age = age_short(row.last_ms, now);
             let model = row.row.model_label.clone();
             let effort = row.row.shown_effort().map(str::to_string);
-            let tooltip = row.row.model_tooltip.clone();
             let mut description: Vec<AnyElement> = Vec::new();
             if !model.is_empty() {
-                let el = div().id(SharedString::from(format!("home-session-models-{index}"))).child(model.clone());
-                let el = if tooltip.len() > 1 {
-                    let entries = tooltip
-                        .iter()
-                        .map(|e| match e {
-                            tm_core::sessions::TooltipEntry::Full(text) => {
-                                crate::views::limits::nodes::Entry::full(text.clone())
-                            }
-                            tm_core::sessions::TooltipEntry::Row(a, b, c) => {
-                                crate::views::limits::nodes::Entry::row(&[a, b, c])
-                            }
-                        })
-                        .collect();
-                    crate::views::limits::render::with_tooltip(el, entries, None, false)
-                } else {
-                    el
-                };
+                let el = models(format!("home-session-models-{index}"), &model, &row.row.model_tooltip);
                 description.push(el.into_any_element());
             }
             let mut texts: Vec<String> = Vec::new();

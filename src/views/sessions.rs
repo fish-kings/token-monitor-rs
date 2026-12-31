@@ -25,7 +25,7 @@ use gpui_kit::*;
 use tm_collector::session_context::{ContextPart, SessionContext, read_session_context};
 use tm_collector::session_detail::{self as detail_api, DetailPeriod, ExchangeRow, SessionDetail, TurnRow};
 use tm_core::session_live::{ActivityState, ContextReading, LiveFactsMap};
-use tm_core::sessions::{self as rules, Clock, ListOptions, RowKind, SessionRow, SortOrder, TooltipEntry};
+use tm_core::sessions::{self as rules, Clock, ListOptions, RowKind, SessionRow, SortOrder};
 use tm_core::usage::{Period, Session, Totals};
 use tm_core::{PeriodKind, catalog, format};
 
@@ -36,7 +36,7 @@ use crate::theme::{self, alpha};
 use crate::ui::{empty_message, tabular_nums, vendor_fill};
 use crate::views::limits::nodes::Entry;
 use crate::views::limits::render::with_tooltip;
-use crate::views::session_links::{CopiedLink, line_with, trailing_folder, trailing_id};
+use crate::views::session_links::{CopiedLink, line_with, models, trailing_folder, trailing_id};
 
 /// How often the live evidence is re-read while a session surface is open.
 const LIVE_READ_MS: u64 = 2000;
@@ -201,17 +201,6 @@ struct ListModel {
     tools: Vec<String>,
     /// Rows before search, for the subtotal fallback.
     tool_rows: Vec<SessionRow>,
-}
-
-/// `sessionModelTooltipEntries` → the detail tooltip's rows.
-fn tooltip_entries(entries: &[TooltipEntry]) -> Vec<Entry> {
-    entries
-        .iter()
-        .map(|e| match e {
-            TooltipEntry::Full(text) => Entry::full(text.clone()),
-            TooltipEntry::Row(a, b, c) => Entry::row(&[a, b, c]),
-        })
-        .collect()
 }
 
 /// `setSessionTooltip`: the context size, then the cache estimate.
@@ -645,12 +634,7 @@ impl TokenMonitor {
         let id_base = format!("{group_tag}-{index}");
         let with_metadata = |text: &str, id: &str| -> AnyElement {
             let start = text.len() - metadata_label.len();
-            let model_el = div().id(SharedString::from(format!("{id}-models"))).child(row.model_label.clone());
-            let model_el = if row.model_tooltip.len() > 1 {
-                with_tooltip(model_el, tooltip_entries(&row.model_tooltip), None, false)
-            } else {
-                model_el
-            };
+            let model_el = models(format!("{id}-models"), &row.model_label, &row.model_tooltip);
             div()
                 .flex()
                 .min_w_0()

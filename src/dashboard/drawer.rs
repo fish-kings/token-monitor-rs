@@ -5,11 +5,11 @@
 //! in-drawer switchers (related rows, related sessions, group members, the
 //! workspace axis) of the `els.drawerBody` click handlers.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use gpui_kit::prelude::*;
 use gpui_kit::*;
-use tm_core::sessions::SessionRow;
+use tm_core::sessions::{SessionRow, TooltipEntry, model_label_from, model_tooltip_entries};
 
 use super::context_window::{ContextWindow, pending_section};
 use super::model::{self, AnatomyInput, Axis};
@@ -21,12 +21,12 @@ use crate::app::TokenMonitor;
 use crate::i18n::{t, t_with};
 use crate::theme::{self, alpha, ts};
 use crate::ui::tabular_nums;
-use crate::views::session_links::{LINE, session_heading};
+use crate::views::session_links::{LINE, models, session_heading, text_with_models, wrapped_with_models};
 use crate::views::sessions::merge_subagent_rows;
 
 /// What the drawer head and body show.
 pub(super) struct DrawerContent {
-    pub title: String,
+    pub title: AnyElement,
     pub subtitle: AnyElement,
     pub icon: Option<AnyElement>,
     pub sections: Vec<AnyElement>,
@@ -151,11 +151,25 @@ impl Tree {
     }
 }
 
-/// `row` less what `nested` used inside it. A running session's transcript
-/// can be ahead of the last scan, so nothing goes below zero.
+/// `row` less what `nested` used inside it, models too. A running session's
+/// transcript can be ahead of the last scan, so nothing goes below zero.
 fn without(row: &SessionRow, nested: &[SessionRow]) -> SessionRow {
+    if nested.is_empty() {
+        return row.clone();
+    }
+    let value = row.value.saturating_sub(nested.iter().map(|n| n.value).sum());
+    let mut model_tokens = row.model_tokens.clone();
+    for (model, tokens) in nested.iter().flat_map(|n| &n.model_tokens) {
+        if let Some(left) = model_tokens.get_mut(model) {
+            *left = left.saturating_sub(*tokens);
+        }
+    }
+    let latest = row.latest_model.as_deref();
     SessionRow {
-        value: row.value.saturating_sub(nested.iter().map(|n| n.value).sum()),
+        value,
+        model_label: model_label_from(&model_tokens, latest),
+        model_tooltip: model_tooltip_entries(&model_tokens, value, latest),
+        model_tokens,
         cost: (row.cost - nested.iter().map(|n| n.cost).sum::<f64>()).max(0.),
         unpriced: row.unpriced.saturating_sub(nested.iter().map(|n| n.unpriced).sum()),
         ..row.clone()
@@ -163,9 +177,12 @@ fn without(row: &SessionRow, nested: &[SessionRow]) -> SessionRow {
 }
 
 /// What a group's members have in common, said once above them.
+#[derive(Default)]
 struct Shared {
     project: String,
     model: String,
+    /// Every model behind `model`, for all of the members.
+    models: Vec<TooltipEntry>,
     day: String,
 }
 
@@ -176,18 +193,40 @@ fn member_facts(row: &SessionRow) -> (String, Option<(String, String)>) {
     (model, member_day_time(row.sort_time))
 }
 
+/// Whether the labels of `a` and `b` stand for the same models: "opus +1"
+/// can have another one behind it.
+fn same_models(a: &SessionRow, b: &SessionRow) -> bool {
+    let used = |row: &SessionRow| -> Vec<String> {
+        row.model_tokens.iter().filter(|(_, t)| **t > 0).map(|(m, _)| m.clone()).collect()
+    };
+    member_facts(a).0 == member_facts(b).0 && used(a) == used(b)
+}
+
+/// The models of a group whose own row names none, such as the background
+/// reviews: those of its members together.
+fn members_models(rows: &[SessionRow]) -> Vec<TooltipEntry> {
+    let mut tokens: BTreeMap<String, u64> = BTreeMap::new();
+    for (model, n) in rows.iter().flat_map(|r| &r.model_tokens) {
+        *tokens.entry(model.clone()).or_default() += n;
+    }
+    let latest = rows.first().and_then(|r| r.latest_model.as_deref());
+    let latest = latest.filter(|l| rows.iter().all(|r| r.latest_model.as_deref() == Some(l)));
+    model_tooltip_entries(&tokens, rows.iter().map(|r| r.value).sum(), latest)
+}
+
 impl Shared {
-    fn of<'a>(project: &str, rows: impl IntoIterator<Item = &'a SessionRow>) -> Self {
-        let facts: Vec<(String, String)> = rows
-            .into_iter()
-            .map(member_facts)
-            .map(|(model, at)| (model, at.map(|(day, _)| day).unwrap_or_default()))
-            .collect();
-        let common = |of: fn(&(String, String)) -> &String| match facts.first() {
-            Some(first) if facts.iter().all(|f| of(f) == of(first)) => of(first).clone(),
-            _ => String::new(),
+    /// What `rows`, the members of `s`, share.
+    fn of<'a>(s: &SessionRow, rows: impl IntoIterator<Item = &'a SessionRow>) -> Self {
+        let rows: Vec<&SessionRow> = rows.into_iter().collect();
+        let day = |row: &SessionRow| member_facts(row).1.map(|(day, _)| day).unwrap_or_default();
+        let Some(first) = rows.first() else {
+            return Shared { project: s.project_label.clone(), ..Default::default() };
         };
-        Shared { project: project.to_string(), model: common(|f| &f.0), day: common(|f| &f.1) }
+        let model = if rows.iter().all(|r| same_models(r, first)) { member_facts(first).0 } else { String::new() };
+        let models = if s.model_tooltip.is_empty() { members_models(&s.group_rows) } else { s.model_tooltip.clone() };
+        let first_day = day(first);
+        let day = if rows.iter().all(|r| day(r) == first_day) { first_day } else { String::new() };
+        Shared { project: s.project_label.clone(), model, models, day }
     }
 
     /// What `row` says beside its title: the day, project and model it does
@@ -214,7 +253,7 @@ impl Shared {
                 .mb(px(14.))
                 .text_size(ts(12.))
                 .font_weight(FontWeight(560.))
-                .child(div().min_w_0().child(self.model.clone()))
+                .child(div().min_w_0().child(models("dash-drawer-shared-models".into(), &self.model, &self.models)))
                 .child(
                     div()
                         .flex_none()
@@ -287,7 +326,10 @@ fn back_button(top: Option<&SessionRow>, group: String, cx: &mut Context<TokenMo
             this.dashboard.drawer_scroll.set_offset(offset);
             cx.notify();
         }))
-        .child(div().truncate().child(format!("← {label}")))
+        .child(div().truncate().child(match top {
+            Some(top) => text_with_models("dash-drawer-back-models".into(), &format!("← {label}"), top),
+            None => format!("← {label}").into_any_element(),
+        }))
         .into_any_element()
 }
 
@@ -341,9 +383,14 @@ fn member_row(
                 .flex()
                 .flex_col()
                 .gap(px(4.))
-                .children(title.map(|v| div().child(v)))
+                .children(title.map(|v| {
+                    let id = format!("dash-drawer-member-{index}-title-models");
+                    div().child(wrapped_with_models(id, &v, row))
+                }))
                 .when(!meta.is_empty(), |el| {
-                    el.child(div().text_size(ts(11.)).text_color(theme::readable_muted()).child(meta.join(" · ")))
+                    let id = format!("dash-drawer-member-{index}-models");
+                    let meta = wrapped_with_models(id, &meta.join(" · "), row);
+                    el.child(div().text_size(ts(11.)).text_color(theme::readable_muted()).child(meta))
                 })
                 .child(
                     // `.dash-member-activity`
@@ -460,7 +507,7 @@ impl TokenMonitor {
         let period = self.dashboard_period(self.dashboard.period).cloned().unwrap_or_default();
         let icons = self.settings.show_tool_icons;
         let mut c = DrawerContent {
-            title: String::new(),
+            title: Empty.into_any_element(),
             subtitle: Empty.into_any_element(),
             icon: None,
             sections: Vec::new(),
@@ -493,7 +540,7 @@ impl TokenMonitor {
     ) {
         let rows = if axis == Axis::Client { &o.tools } else { &o.models };
         let Some(item) = rows.iter().find(|r| r.id == id) else { return };
-        c.title = item.label.clone();
+        c.title = item.label.clone().into_any_element();
         c.subtitle =
             t(if axis == Axis::Client { "dashboard.stack.client" } else { "dashboard.stack.model" }).into_any_element();
         c.icon =
@@ -591,7 +638,11 @@ impl TokenMonitor {
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                             this.switch_drawer(Drawer::session(key.clone()), cx);
                         }))
-                        .child(div().flex_1().min_w_0().truncate().child(s.name.clone()))
+                        .child(div().flex_1().min_w_0().truncate().child(text_with_models(
+                            format!("dash-related-session-{i}-models"),
+                            &s.name,
+                            s,
+                        )))
                         .child(div().font_features(tabular_nums()).opacity(0.88).child(compact(tokens as f64)))
                         .into_any_element()
                 })
@@ -647,7 +698,7 @@ impl TokenMonitor {
             .filter(|d| !d.ambiguous && !d.device_id.is_empty())
             .map(|d| d.name.clone())
             .unwrap_or_default();
-        c.title = s.name.clone();
+        c.title = text_with_models("dash-drawer-title-models".into(), &s.name, &s);
         let known = |mut parts: Vec<String>| {
             parts.retain(|p| !p.is_empty());
             parts
@@ -743,7 +794,7 @@ impl TokenMonitor {
     fn group_members(&mut self, s: &SessionRow, cx: &mut Context<Self>) -> AnyElement {
         let rows = &s.group_rows;
         let max = rows.iter().map(|r| r.value).max().unwrap_or(1).max(1);
-        let shared = Shared::of(&s.project_label, &s.group_rows);
+        let shared = Shared::of(s, &s.group_rows);
         let columns = Columns { tokens: relative(0.2), cost: relative(0.24) };
         member_section()
             .children(shared.head())
@@ -755,11 +806,7 @@ impl TokenMonitor {
     /// A session with subagents: the main session, then a folder of them,
     /// folded until it is clicked.
     fn subagent_tree(&mut self, s: &SessionRow, tree: Tree, cx: &mut Context<Self>) -> AnyElement {
-        let shared = if s.group_rows.is_empty() {
-            Shared::of(&s.project_label, tree.rows())
-        } else {
-            Shared::of(&s.project_label, &s.group_rows)
-        };
+        let shared = if s.group_rows.is_empty() { Shared::of(s, tree.rows()) } else { Shared::of(s, &s.group_rows) };
         // The folder indents its rows, so the columns keep a fixed width.
         let columns = Columns { tokens: ts(75.).into(), cost: ts(90.).into() };
         let max = tree.rows().map(|r| r.value).max().unwrap_or(1).max(1);
@@ -814,7 +861,7 @@ impl TokenMonitor {
         c: &mut DrawerContent,
         cx: &mut Context<Self>,
     ) {
-        c.title = ws.name.clone();
+        c.title = ws.name.clone().into_any_element();
         c.subtitle = t("dashboard.work.workspaces").into_any_element();
         c.icon = Some(
             svg()
@@ -920,7 +967,7 @@ impl TokenMonitor {
     /// `machineUsageHtml(m)`
     fn machine_drawer(&mut self, o: &Overview, id: &str, c: &mut DrawerContent, cx: &mut Context<Self>) {
         let Some(m) = o.machines.iter().find(|m| m.device_id == id) else { return };
-        c.title = m.name.clone();
+        c.title = m.name.clone().into_any_element();
         c.subtitle =
             if m.platform_label.is_empty() { m.device_id.clone() } else { m.platform_label.clone() }.into_any_element();
         c.icon = Some(svg().path(m.kind.icon_path()).size(px(16.)).text_color(theme::text()).into_any_element());
@@ -976,7 +1023,7 @@ impl TokenMonitor {
 
     /// The `day` branch of `openDrawer`: a stat grid and the day's split.
     fn day_drawer(&mut self, date: &str, axis: Axis, c: &mut DrawerContent) {
-        c.title = long_date(date);
+        c.title = long_date(date).into_any_element();
         c.subtitle = date.to_string().into_any_element();
         let Some(day) = self.trends.history.as_ref().and_then(|h| h.daily.iter().find(|d| d.date == date)).cloned()
         else {
@@ -1527,13 +1574,59 @@ mod tests {
         let member = |model: &str| SessionRow { model_label: model.into(), ..row("a", "claude", 1, &[]) };
         group.project_label = "p".into();
         group.group_rows = vec![member("m1"), member("m1")];
-        let shared = Shared::of(&group.project_label, &group.group_rows);
+        let shared = Shared::of(&group, &group.group_rows);
         assert_eq!((shared.model.as_str(), shared.day.as_str()), ("m1", ""));
         assert!(shared.differs(&member("m1"), None).is_empty());
         assert_eq!(shared.differs(&SessionRow { project_label: "q".into(), ..member("m2") }, None), ["q", "m2"]);
         assert_eq!(shared.differs(&member("m2"), Some("m2")), Vec::<String>::new(), "the title says it");
         group.group_rows = vec![member("m1"), member("m2")];
-        assert_eq!(Shared::of(&group.project_label, &group.group_rows).model, "");
+        assert_eq!(Shared::of(&group, &group.group_rows).model, "");
+    }
+
+    #[::core::prelude::v1::test]
+    fn a_main_row_leaves_out_the_models_used_inside_it() {
+        let of = |mut s: tm_core::usage::Session, models: &[(&str, u64)], latest: Option<&str>| {
+            let totals = |tokens| tm_core::usage::Totals { tokens, ..Default::default() };
+            s.models = models.iter().map(|(m, t)| (m.to_string(), totals(*t))).collect();
+            s.meta.latest_model = latest.map(Into::into);
+            s
+        };
+        let main = of(session("main", "", 100, 9), &[("haiku", 30), ("opus", 70)], Some("opus"));
+        let rows = list(&[main]);
+        assert_eq!((rows[0].model_label.as_str(), rows[0].model_tooltip.len()), ("opus +1", 3));
+        let nested = list(&[of(session("agent-2", "", 30, 7), &[("haiku", 30)], None)]);
+        let tree = Tree::of(&rows[0], &rows[0], nested);
+        assert_eq!((tree.mains[0].model_label.as_str(), tree.mains[0].model_tooltip.len()), ("opus", 0));
+        // One that used the main session's model too leaves the rest of it.
+        let nested = list(&[of(session("agent-2", "", 20, 7), &[("haiku", 10), ("opus", 10)], None)]);
+        let main = &Tree::of(&rows[0], &rows[0], nested).mains[0];
+        assert_eq!((main.value, main.model_label.as_str()), (80, "opus +1"));
+        let row = |m: &str, t: &str, p: &str| TooltipEntry::Row(m.into(), t.into(), p.into());
+        assert_eq!(main.model_tooltip[1..], [row("opus", "60", "75%"), row("haiku", "20", "25%")]);
+    }
+
+    #[::core::prelude::v1::test]
+    fn members_share_a_label_only_for_the_same_models() {
+        let member = |key: &str, other: &str, latest: Option<&str>| SessionRow {
+            model_label: "opus +1".into(),
+            latest_model: latest.map(Into::into),
+            ..row(key, "codex", 100, &[("opus", 80), (other, 20)])
+        };
+        let mut group = row("session-group:reviews", "codex", 200, &[]);
+        group.group_rows = vec![member("a", "haiku", Some("opus")), member("b", "haiku", Some("opus"))];
+        let shared = Shared::of(&group, &group.group_rows);
+        assert_eq!(shared.model, "opus +1");
+        assert_eq!(shared.models[0], TooltipEntry::Full("Last used: opus".into()));
+        assert_eq!(shared.models[1], TooltipEntry::Row("opus".into(), "160".into(), "80%".into()));
+        // Not all of them say which model was the last.
+        group.group_rows[1].latest_model = None;
+        let shared = Shared::of(&group, &group.group_rows);
+        assert_eq!(shared.models[0], TooltipEntry::Full("Most used: opus".into()));
+        // "+1" is another model in each: every row lists its own.
+        group.group_rows[1] = member("b", "sonnet", Some("opus"));
+        let shared = Shared::of(&group, &group.group_rows);
+        assert_eq!(shared.model, "");
+        assert_eq!(shared.differs(&group.group_rows[1], None), ["opus +1"]);
     }
 
     #[::core::prelude::v1::test]

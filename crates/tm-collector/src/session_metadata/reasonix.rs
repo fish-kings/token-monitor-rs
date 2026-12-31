@@ -852,6 +852,8 @@ fn native_session(meta_path: &Path, telemetry: Option<&Path>, events: Option<&Pa
             session_ref: session_file_ref(meta_path),
             token_data_unavailable: usage.is_none(),
             parent_session_id: String::new(),
+            // A branch has one model.
+            latest_model: Some(model).filter(|model| !model.is_empty() && usage.is_some()),
             ..Default::default()
         },
         ..Default::default()

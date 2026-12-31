@@ -13,7 +13,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
-use rusqlite::OptionalExtension;
+use rusqlite::{Connection, OptionalExtension};
 use serde_json::Value;
 use sha2::Digest;
 
@@ -21,6 +21,7 @@ use super::common::{
     clean_title_cut, clean_title_ellipsis, db_stamp, env_nonempty, iso_ms, json_num, json_time_ms, normalize_context,
     open_ro, read_json, row_f64, row_text, should_read_context, table_columns,
 };
+use super::latest_model::model_name;
 use super::{Ctx, Due, ResolvedMeta};
 
 fn cache<T: Default>(cell: &'static OnceLock<Mutex<T>>) -> std::sync::MutexGuard<'static, T> {
@@ -162,7 +163,7 @@ struct CursorDb {
 }
 
 /// `readTurnEnds`: `composerData:<id>` status (+ `unfinishedRunAt`).
-fn cursor_turn(conn: &rusqlite::Connection, id: &str, now_ms: i64) -> Option<(bool, Option<i64>)> {
+fn cursor_turn(conn: &Connection, id: &str, now_ms: i64) -> Option<(bool, Option<i64>)> {
     let row = conn
         .query_row(
             "SELECT json_extract(value, '$.composerId'), json_extract(value, '$.status'),
@@ -319,7 +320,7 @@ pub fn resolve_cursor(ctx: &Ctx<'_>, sessions: &[Due]) -> HashMap<String, Resolv
 // ------------------------------------------------------------------- devin
 
 /// `devinCliDbPaths`
-fn devin_db_paths(home: &Path) -> Vec<PathBuf> {
+pub(super) fn devin_db_paths(home: &Path) -> Vec<PathBuf> {
     let xdg = env_nonempty("XDG_DATA_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".local/share"));
     let mut dirs = vec![xdg.join("devin/cli")];
     if cfg!(windows)
@@ -396,6 +397,31 @@ pub fn resolve_devin(ctx: &Ctx<'_>, sessions: &[Due]) -> HashMap<String, Resolve
         }
     }
     out
+}
+
+/// The model of the last reply with usage in Devin's message log; one that
+/// names none used the session's.
+pub(super) fn devin_latest_model(conn: &Connection, session: &str) -> rusqlite::Result<Option<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT m.chat_message, s.model FROM message_nodes m JOIN sessions s ON s.id = m.session_id
+         WHERE m.session_id = ? ORDER BY m.row_id DESC",
+    )?;
+    let mut rows = stmt.query([session])?;
+    while let Some(row) = rows.next()? {
+        let Ok(message) = serde_json::from_str::<Value>(&row_text(row, 0)) else { continue };
+        // `num_tokens` is all there is without metrics.
+        let used = ["metrics/input_tokens", "metrics/output_tokens", "metrics/cache_read_tokens"]
+            .into_iter()
+            .chain(["metrics/cache_creation_tokens", "num_tokens"])
+            .any(|field| json_num(message.pointer(&format!("/metadata/{field}"))) > 0.0);
+        if !used || message.get("role").and_then(Value::as_str) != Some("assistant") {
+            continue;
+        }
+        let session_model = Value::String(row_text(row, 1));
+        let model = model_name(message.pointer("/metadata/generation_model")).or(model_name(Some(&session_model)));
+        return Ok(model.map(str::to_string));
+    }
+    Ok(None)
 }
 
 // ------------------------------------------------------------------- droid
@@ -620,30 +646,35 @@ fn kimi_roots(home: &Path) -> Vec<PathBuf> {
     roots
 }
 
-/// Kimi's per-session `state.json`: generated / custom titles, workspace
-/// and bounds.
-pub fn resolve_kimi(ctx: &Ctx<'_>, sessions: &[Due]) -> HashMap<String, ResolvedMeta> {
-    let wanted: HashMap<&str, &str> = sessions.iter().map(|(k, id, _)| (id.as_str(), k.as_str())).collect();
+/// `file` in the folder of each wanted session that has it, by session id.
+pub(super) fn kimi_session_files(home: &Path, file: &str, wanted: impl Fn(&str) -> bool) -> HashMap<String, PathBuf> {
     let mut found: HashMap<String, PathBuf> = HashMap::new();
-    for root in kimi_roots(ctx.home) {
+    for root in kimi_roots(home) {
         for workspace in std::fs::read_dir(&root).into_iter().flatten().flatten() {
             if !workspace.file_type().is_ok_and(|t| t.is_dir()) {
                 continue;
             }
             for session in std::fs::read_dir(workspace.path()).into_iter().flatten().flatten() {
                 let name = session.file_name().to_string_lossy().into_owned();
-                if !wanted.contains_key(name.as_str()) || found.contains_key(&name) {
+                if !wanted(&name) || found.contains_key(&name) {
                     continue;
                 }
-                let state = session.path().join("state.json");
-                if state.is_file() {
-                    found.insert(name, state);
+                let path = session.path().join(file);
+                if path.is_file() {
+                    found.insert(name, path);
                 }
             }
         }
     }
+    found
+}
+
+/// Kimi's per-session `state.json`: generated / custom titles, workspace
+/// and bounds.
+pub fn resolve_kimi(ctx: &Ctx<'_>, sessions: &[Due]) -> HashMap<String, ResolvedMeta> {
+    let wanted: HashMap<&str, &str> = sessions.iter().map(|(k, id, _)| (id.as_str(), k.as_str())).collect();
     let mut out = HashMap::new();
-    for (id, path) in found {
+    for (id, path) in kimi_session_files(ctx.home, "state.json", |id| wanted.contains_key(id)) {
         let Some(state) = read_json(&path, 16 * 1024 * 1024).filter(Value::is_object) else { continue };
         let text = |v: Option<&Value>| v.and_then(Value::as_str).unwrap_or("").trim().to_string();
         let custom = state.get("custom");
@@ -682,11 +713,30 @@ pub fn resolve_kimi(ctx: &Ctx<'_>, sessions: &[Due]) -> HashMap<String, Resolved
 
 // ------------------------------------------------------------------- zcode
 
+pub(super) fn zcode_db(home: &Path) -> PathBuf {
+    home.join(".zcode/cli/db/db.sqlite")
+}
+
+/// The model of ZCode's last request with usage, but for those that sum up or
+/// name the session. A subagent has a session of its own.
+pub(super) fn zcode_latest_model(conn: &Connection, session: &str) -> rusqlite::Result<Option<String>> {
+    let agent = if table_columns(conn, "model_usage").contains("agent") { "COALESCE(agent, '')" } else { "''" };
+    let sql = format!(
+        "SELECT TRIM(model_id) FROM model_usage
+         WHERE session_id = ? AND TRIM(COALESCE(model_id, '')) <> ''
+           AND {agent} NOT IN ('compaction', 'summary', 'title')
+           AND COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0) + COALESCE(reasoning_tokens, 0)
+             + COALESCE(cache_read_input_tokens, 0) + COALESCE(cache_creation_input_tokens, 0) > 0
+         ORDER BY COALESCE(completed_at, started_at, 0) DESC, id DESC LIMIT 1"
+    );
+    conn.query_row(&sql, [session], |row| Ok(row_text(row, 0))).optional()
+}
+
 /// ZCode CLI's `session` table: title and the subagent / workflow parent.
 pub fn resolve_zcode(ctx: &Ctx<'_>, sessions: &[Due]) -> HashMap<String, ResolvedMeta> {
     type Row = (String, String);
     static CACHE: OnceLock<Mutex<(String, HashMap<String, Row>, HashSet<String>)>> = OnceLock::new();
-    let db = ctx.home.join(".zcode/cli/db/db.sqlite");
+    let db = zcode_db(ctx.home);
     let stamp = db_stamp(&db);
     let mut out = HashMap::new();
     if stamp.is_empty() {

@@ -7,7 +7,8 @@
 //! titles and parent threads ([`t3`]). An OMP subagent is titled by its task.
 //!
 //! Every collected session is decorated with what its own records say beyond
-//! the accounting row: title, project path, activity bounds, latest model,
+//! the accounting row: title, project path, activity bounds, latest model
+//! ([`latest_model`], which upstream has for Claude, Codex and Grok only),
 //! reasoning effort (Claude / Codex), session kind (Codex guardian reviews),
 //! Codex native id, parent links, and for the providers the live readers do
 //! not cover the turn boundary and context pair. The scan's own parent links
@@ -43,6 +44,7 @@ pub mod buddy;
 pub mod common;
 pub mod cursor_chats;
 pub mod dsh;
+pub mod latest_model;
 pub mod opencode;
 pub mod providers;
 pub mod reasonix;
@@ -63,6 +65,7 @@ pub struct ResolvedMeta {
     pub title_only: bool,
     /// `catalogOnly` (Antigravity): only title, turn and a missing project.
     pub catalog_only: bool,
+    /// The model of the last reply, spelled as in the tool's record.
     /// `Some(None)`: the record explicitly carries no latest model.
     pub latest_model: Option<Option<String>>,
     pub reasoning_effort: Option<Option<String>>,
@@ -114,6 +117,10 @@ pub type Due = (String, String, i64);
 struct Cached {
     last_used_ms: i64,
     meta: Option<ResolvedMeta>,
+    /// Whether a resolver answered; `meta` may hold just the latest model.
+    answered: bool,
+    /// Whether the last reply was looked up for its model.
+    model_read: bool,
 }
 
 #[derive(Default)]
@@ -121,6 +128,8 @@ struct State {
     cache: HashMap<String, Cached>,
     claude_files: HashMap<String, PathBuf>,
     omp_files: HashMap<String, PathBuf>,
+    /// Where [`latest_model`] found a session's records, by session key.
+    reply_files: HashMap<String, PathBuf>,
 }
 
 /// The collector hook that folds session metadata into every period.
@@ -156,11 +165,16 @@ impl SessionMetadataHook {
         let previous: HashMap<String, ResolvedMeta> =
             state.cache.iter().filter_map(|(k, c)| c.meta.clone().map(|m| (k.clone(), m))).collect();
         let ctx = Ctx { roots, home, now_ms, last_used: &last_used, previous: &previous };
+        let undecided = latest_model::undecided(summary);
         let mut due: BTreeMap<String, Vec<Due>> = BTreeMap::new();
         for (key, (client, id, last)) in &refs {
             let recent = *last > 0 && now_ms - *last <= CONTEXT_READ_WINDOW_MS;
             let fresh = match state.cache.get(key) {
-                Some(c) => c.last_used_ms == *last && !recent && (c.meta.is_some() || !retry_misses),
+                Some(c) => {
+                    let named = c.meta.as_ref().is_some_and(|m| m.latest_model.is_some());
+                    let model = !undecided.contains(key) || (c.model_read && (named || !retry_misses));
+                    c.last_used_ms == *last && !recent && (c.answered || !retry_misses) && model
+                }
                 None => false,
             };
             if !fresh && is_safe_session_id(id) {
@@ -195,16 +209,29 @@ impl SessionMetadataHook {
                 "zcode" => providers::resolve_zcode(&ctx, &sessions),
                 _ => HashMap::new(),
             };
+            let unnamed: Vec<Due> = sessions
+                .iter()
+                .filter(|(key, _, _)| undecided.contains(key))
+                .filter(|(key, _, _)| resolved.get(key).is_none_or(|m| m.latest_model.is_none()))
+                .cloned()
+                .collect();
+            let mut models = latest_model::read(&ctx, &client, &unnamed, &mut state.reply_files);
             for (key, id, last) in sessions {
                 // The id-timestamp fallback for sessions no resolver answered.
-                let meta = resolved.remove(&key).or_else(|| {
+                let mut meta = resolved.remove(&key).or_else(|| {
                     timestamp_from_session_id(&id).map(|ms| ResolvedMeta {
                         started_ms: Some(ms),
                         last_used_ms: Some(ms),
                         ..Default::default()
                     })
                 });
-                state.cache.insert(key, Cached { last_used_ms: last, meta });
+                let answered = meta.is_some();
+                if let Some(model) = models.remove(&key) {
+                    meta.get_or_insert_with(|| ResolvedMeta { title_only: true, ..Default::default() }).latest_model =
+                        Some(Some(model));
+                }
+                let model_read = undecided.contains(&key);
+                state.cache.insert(key, Cached { last_used_ms: last, meta, answered, model_read });
             }
         }
         let metadata: HashMap<&str, &ResolvedMeta> =
@@ -217,6 +244,7 @@ impl SessionMetadataHook {
             apply_to_period(period, &metadata, true, now_ms);
         }
         drop(state);
+        latest_model::infer(summary, &undecided);
         t3::apply_t3_session_parents(summary, roots);
     }
 }
@@ -386,7 +414,11 @@ pub fn file_session_metadata(id: &str, path: &Path) -> ResolvedMeta {
 /// past-day ranges: `PAST_DAY_IDENTITY_FIELDS`).
 pub fn apply_to_period(period: &mut Period, metadata: &HashMap<&str, &ResolvedMeta>, identity_only: bool, now_ms: i64) {
     for (key, session) in period.sessions.iter_mut() {
-        let Some(meta) = metadata.get(key.as_str()) else { continue };
+        let meta = metadata.get(key.as_str());
+        if !identity_only {
+            latest_model::settle(session, meta.and_then(|m| m.latest_model.as_ref()?.as_deref()));
+        }
+        let Some(meta) = meta else { continue };
         if !meta.parent_session_id.is_empty()
             && meta.parent_session_id != session.session_id
             && session.meta.parent_session_id.is_empty()
@@ -454,7 +486,9 @@ pub fn apply_to_period(period: &mut Period, metadata: &HashMap<&str, &ResolvedMe
         if !meta.session_kind.is_empty() {
             session.meta.session_kind.clone_from(&meta.session_kind);
         }
-        if let Some(model) = &meta.latest_model {
+        if latest_model::is_stated(&session.client)
+            && let Some(model) = &meta.latest_model
+        {
             session.meta.latest_model = model.as_deref().and_then(|m| normalize_latest_model(m, &session.client));
         }
         if is_reasoning_effort_client(&session.client)

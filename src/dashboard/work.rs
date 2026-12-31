@@ -23,7 +23,7 @@ use crate::theme::{self, alpha, ts};
 use crate::ui::tabular_nums;
 use crate::views::limits::nodes::Entry;
 use crate::views::limits::render::with_tooltip;
-use crate::views::session_links::{LINE, session_line};
+use crate::views::session_links::{LINE, models, session_line, text_with_models};
 
 /// `accountingStatus`
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -903,15 +903,10 @@ impl TokenMonitor {
         let device: Vec<String> =
             s.source_device.as_ref().filter(|_| show_device).map(|d| d.name.clone()).into_iter().collect();
         let folder = (s.project_label != s.name).then(|| self.session_folder(&row_id, s, cx)).flatten();
-        let mut meta: Vec<String> = Vec::new();
         let model =
             if s.model_label.is_empty() { s.latest_model.clone().unwrap_or_default() } else { s.model_label.clone() };
-        if !model.is_empty() {
-            meta.push(model);
-        }
-        if let Some(effort) = s.shown_effort() {
-            meta.push(effort.to_string());
-        }
+        let model = (!model.is_empty()).then(|| models(format!("{row_id}-models"), &model, &s.model_tooltip));
+        let effort = s.shown_effort().map(str::to_string).into_iter().collect();
         let group_badge = if s.subagent_group && s.subagent_count > 0 {
             Some(s.subagent_count_label.clone())
         } else if s.session_group.is_some() && s.group_rows.len() > 1 {
@@ -919,7 +914,8 @@ impl TokenMonitor {
         } else {
             None
         };
-        let line = session_line(ts(10.5 * LINE), device, folder, meta, self.session_id(&row_id, s, cx));
+        let line = session_line(ts(10.5 * LINE), device, folder, model, effort, self.session_id(&row_id, s, cx));
+        let title = text_with_models(format!("{row_id}-title-models"), &s.name, s);
         work_row(SharedString::from(row_id), index > 0)
             .child(
                 div()
@@ -931,7 +927,7 @@ impl TokenMonitor {
                     .children(state_glyph(s.activity_state)),
             )
             .child(
-                work_body().child(work_title(s.name.clone()).children(started.map(|d| start_date(index, d)))).child(
+                work_body().child(work_title(title).children(started.map(|d| start_date(index, d)))).child(
                     work_sub()
                         .child(line)
                         .children(group_badge.map(badge))
@@ -1298,7 +1294,7 @@ fn work_body() -> Div {
 }
 
 /// `.dash-session-title`
-fn work_title(text: impl Into<SharedString>) -> Div {
+fn work_title(text: impl IntoElement) -> Div {
     div()
         .flex()
         .items_center()
@@ -1306,7 +1302,7 @@ fn work_title(text: impl Into<SharedString>) -> Div {
         .min_w_0()
         .text_size(ts(12.))
         .font_weight(FontWeight::MEDIUM)
-        .child(div().min_w_0().truncate().child(text.into()))
+        .child(div().min_w_0().truncate().child(text))
 }
 
 /// The start of a session whose title repeats, after the title.
