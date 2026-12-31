@@ -23,6 +23,7 @@ use crate::theme::{self, alpha, ts};
 use crate::ui::tabular_nums;
 use crate::views::limits::nodes::Entry;
 use crate::views::limits::render::with_tooltip;
+use crate::views::session_links::{LINE, session_line};
 
 /// `accountingStatus`
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -853,6 +854,7 @@ impl TokenMonitor {
                                     i,
                                     o.fleet_mode && self.dashboard.device == "all",
                                     icons,
+                                    cx,
                                 )
                                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                     this.dashboard.drawer = Some(Drawer::session(key.clone()));
@@ -895,14 +897,13 @@ impl TokenMonitor {
         index: usize,
         show_device: bool,
         icons: bool,
+        cx: &mut Context<Self>,
     ) -> ui::IconButton {
+        let row_id = format!("dash-session-row-{index}");
+        let device: Vec<String> =
+            s.source_device.as_ref().filter(|_| show_device).map(|d| d.name.clone()).into_iter().collect();
+        let folder = (s.project_label != s.name).then(|| self.session_folder(&row_id, s, cx)).flatten();
         let mut meta: Vec<String> = Vec::new();
-        if show_device && let Some(d) = s.source_device.as_ref() {
-            meta.push(d.name.clone());
-        }
-        if !s.project_label.is_empty() && s.project_label != s.name {
-            meta.push(s.project_label.clone());
-        }
         let model =
             if s.model_label.is_empty() { s.latest_model.clone().unwrap_or_default() } else { s.model_label.clone() };
         if !model.is_empty() {
@@ -918,7 +919,8 @@ impl TokenMonitor {
         } else {
             None
         };
-        work_row(SharedString::from(format!("dash-session-row-{index}")), index > 0)
+        let line = session_line(ts(10.5 * LINE), device, folder, meta, self.session_id(&row_id, s, cx));
+        work_row(SharedString::from(row_id), index > 0)
             .child(
                 div()
                     .flex()
@@ -931,7 +933,7 @@ impl TokenMonitor {
             .child(
                 work_body().child(work_title(s.name.clone()).children(started.map(|d| start_date(index, d)))).child(
                     work_sub()
-                        .child(div().min_w_0().truncate().child(meta.join(" · ")))
+                        .child(line)
                         .children(group_badge.map(badge))
                         .children(s.context.as_ref().map(|c| {
                             let pct = (c.percent_used.min(100) as f32) / 100.;

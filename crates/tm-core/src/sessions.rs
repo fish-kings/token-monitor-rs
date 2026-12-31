@@ -27,6 +27,7 @@ use regex::Regex;
 use crate::catalog;
 use crate::format;
 use crate::session_live::{self, ActivityState, ContextReading, LiveFacts, LiveFactsMap, SessionRef};
+use crate::session_resume;
 use crate::usage::{Period, Session, TokenBreakdown, Totals};
 
 /// `SESSION_BREAKDOWN_PAGE_SIZE`
@@ -296,6 +297,13 @@ pub struct SessionRow {
     pub session_title: String,
     pub titled: bool,
     pub project_label: String,
+    /// The session's folder; empty for a synced session (paths never leave
+    /// their device), an archived one and one the scan knows no folder of.
+    pub project_path: String,
+    /// The session's id; empty for a group without a main session.
+    pub session_id: String,
+    /// The session is listed from its tool's own store (`meta.native_row`).
+    pub native_row: bool,
     /// `sessionModelLabel` (latest model `+N`, the single model or `N models`).
     pub model_label: String,
     pub model_tooltip: Vec<TooltipEntry>,
@@ -370,6 +378,19 @@ impl SessionRow {
         let mut mains = self.group_rows.iter().filter(|r| r.group_role == Some("main"));
         let main = mains.next()?;
         (mains.next().is_none() && main.detail_available()).then_some(main)
+    }
+
+    /// The command that opens the session again from the folder `path`, for
+    /// its own tool. `None` when no command does: the id is all there is.
+    pub fn resume_command(&self, path: &str) -> Option<String> {
+        // Only the usage of an archived session is left.
+        if self.archived {
+            return None;
+        }
+        // Grok's native rows are the Cursor CLI's chats.
+        let cursor = self.client == "grok" && self.native_row;
+        let client = if cursor { session_resume::CURSOR } else { &self.client };
+        session_resume::resume_command(client, &self.session_id, path)
     }
 
     /// `sessionSubtitleForDisplay`: a row that shows the tool's icon drops the
@@ -713,6 +734,9 @@ fn session_row(key: &str, session: &Session, options: &ListOptions<'_>, bots: &B
         session_title,
         titled,
         project_label: session.project_label.trim().to_string(),
+        project_path: session.project_path.clone(),
+        session_id: session_id.to_string(),
+        native_row: session.meta.native_row || options.native_sessions.is_some_and(|n| n.contains_key(key)),
         model_tooltip: model_tooltip_entries(&model_tokens(session), value, session.meta.latest_model.as_deref()),
         model_tokens: model_tokens(session),
         model_label,
@@ -829,6 +853,9 @@ fn native_session_row(key: &str, session: &Session, options: &ListOptions<'_>) -
         background_review,
         session_detail_available: session.meta.detail_available,
         project_label: session.project_label.trim().to_string(),
+        project_path: session.project_path.clone(),
+        session_id: session_id.to_string(),
+        native_row: true,
         token_data_unavailable: unavailable,
         session_ref: session.meta.session_ref.clone(),
         ..Default::default()
@@ -1788,12 +1815,12 @@ mod tests {
         assert_eq!(rows[0].name, "Migrate checkout to server actions");
         assert_eq!(rows[0].activity, "19:55 · 85 calls · 93% · 141 tok/s");
         let audit = rows.iter().find(|r| r.client == "grok").unwrap();
-        assert_eq!(audit.shown_detail(), "audit-warehouse-schema");
+        assert_eq!(audit.shown_detail(), "0193f7b4-cd5d-71d3-a385-afdc7f2cc583");
         // The two demo subagents fold under their parent.
         let listed = list_rows(&demo.today, &ListOptions::new(clock(), SortOrder::Newest));
         assert_eq!(listed.len(), rows.len() - 2);
         let group = listed.iter().find(|r| r.subagent_group).expect("demo subagent group");
-        assert_eq!(group.key, "session-group:subagents:claude:migrate-checkout-server-actions");
+        assert_eq!(group.key, "session-group:subagents:claude:329ae81f-4df1-4631-a8ce-4095bd74bc1b");
         assert_eq!(group.group_rows.len(), 3);
         assert_eq!(group.group_rows[0].group_role, Some("main"));
     }
@@ -1853,6 +1880,47 @@ mod tests {
         assert_eq!(filter_by_tool(rows.clone(), Some("claude")).len(), 2);
         let sub = tool_subtotal(&Period::default(), &rows, "claude");
         assert_eq!(sub.tokens, 750);
+    }
+
+    #[test]
+    fn rows_open_their_own_session_again() {
+        const ROOT: &str = "0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b";
+        let at = |mut s: Session, path: &str| {
+            s.project_path = path.into();
+            s
+        };
+        let root = at(session("claude", ROOT, 500, NOW - HOUR), "/srv/app");
+        let kid = at(child("claude", "agent-7f3a9c21", ROOT, 200, NOW), "/srv/app");
+        let mut review = at(session("codex", "rev", 30, NOW - 2 * HOUR), "/srv/app");
+        review.meta.session_kind = "background-review".into();
+        let mut review2 = review.clone();
+        review2.session_id = "rev2".into();
+        let mut chat = at(session("grok", ROOT, 0, NOW - 3 * HOUR), "/srv/app");
+        chat.meta.native_row = true;
+        chat.meta.detail_available = true;
+        let natives = BTreeMap::from([(format!("grok:{ROOT}"), chat)]);
+        let mut options = ListOptions::new(clock(), SortOrder::Newest);
+        options.native_sessions = Some(&natives);
+        let rows = list_rows(&period(vec![root, kid, review, review2]), &options);
+
+        // A group stands for its main session.
+        let group = &rows[0];
+        assert!(group.subagent_group);
+        assert_eq!((group.session_id.as_str(), group.project_path.as_str()), (ROOT, "/srv/app"));
+        let command = format!("cd /srv/app && claude --resume {ROOT}");
+        assert_eq!(group.resume_command(&group.project_path), Some(command));
+        let kid = &group.group_rows[1];
+        assert_eq!((kid.session_id.as_str(), kid.resume_command("/srv/app")), ("agent-7f3a9c21", None));
+        // The reviews are no session.
+        let reviews = rows.iter().find(|r| r.kind == RowKind::Summary && !r.subagent_group).unwrap();
+        assert_eq!((reviews.session_id.as_str(), reviews.project_path.as_str()), ("", ""));
+        assert_eq!(reviews.resume_command("/srv/app"), None);
+        // A row from the Cursor CLI's chats opens there, not in Grok.
+        let chat = rows.iter().find(|r| r.client == "grok").unwrap();
+        assert_eq!(chat.resume_command("/srv/app"), Some(format!("cd /srv/app && cursor-agent --resume {ROOT}")));
+        // An archived session has no files left to open.
+        let archived = SessionRow { archived: true, ..group.clone() };
+        assert_eq!(archived.resume_command("/srv/app"), None);
     }
 
     #[test]

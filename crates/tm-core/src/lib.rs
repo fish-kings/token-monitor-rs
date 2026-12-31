@@ -16,6 +16,7 @@ pub mod model_vendor;
 pub mod projects;
 pub mod ranges;
 pub mod session_live;
+pub mod session_resume;
 pub mod sessions;
 pub mod subscription;
 pub mod theme_presets;

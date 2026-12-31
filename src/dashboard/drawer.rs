@@ -21,12 +21,13 @@ use crate::app::TokenMonitor;
 use crate::i18n::{t, t_with};
 use crate::theme::{self, alpha, ts};
 use crate::ui::tabular_nums;
+use crate::views::session_links::{LINE, session_heading};
 use crate::views::sessions::merge_subagent_rows;
 
 /// What the drawer head and body show.
 pub(super) struct DrawerContent {
     pub title: String,
-    pub subtitle: String,
+    pub subtitle: AnyElement,
     pub icon: Option<AnyElement>,
     pub sections: Vec<AnyElement>,
 }
@@ -458,7 +459,12 @@ impl TokenMonitor {
         let o = self.dashboard_overview();
         let period = self.dashboard_period(self.dashboard.period).cloned().unwrap_or_default();
         let icons = self.settings.show_tool_icons;
-        let mut c = DrawerContent { title: String::new(), subtitle: String::new(), icon: None, sections: Vec::new() };
+        let mut c = DrawerContent {
+            title: String::new(),
+            subtitle: Empty.into_any_element(),
+            icon: None,
+            sections: Vec::new(),
+        };
         match drawer {
             Drawer::Attribution { kind, id } => self.attribution_drawer(&o, &period, *kind, id, icons, &mut c, cx),
             Drawer::Session { key, back } => self.session_drawer(&o, &period, key, back.as_ref(), icons, &mut c, cx),
@@ -489,7 +495,7 @@ impl TokenMonitor {
         let Some(item) = rows.iter().find(|r| r.id == id) else { return };
         c.title = item.label.clone();
         c.subtitle =
-            t(if axis == Axis::Client { "dashboard.stack.client" } else { "dashboard.stack.model" }).to_string();
+            t(if axis == Axis::Client { "dashboard.stack.client" } else { "dashboard.stack.model" }).into_any_element();
         c.icon =
             Some(if axis == Axis::Client { ui::client_mark(id, 16., icons) } else { ui::model_mark(id, 16., icons) });
         // `attributionAnatomy(period, kind, id)`
@@ -642,19 +648,19 @@ impl TokenMonitor {
             .map(|d| d.name.clone())
             .unwrap_or_default();
         c.title = s.name.clone();
-        c.subtitle = [
-            if s.background_review { String::new() } else { s.client_label.clone() },
-            s.project_label.clone(),
-            match tree.subagents.len() {
-                0 => group_badge(&s),
-                count => t_with("sessions.subagentCount", &[("count", &count.to_string())]).to_string(),
-            },
-            device,
-        ]
-        .into_iter()
-        .filter(|p| !p.is_empty())
-        .collect::<Vec<_>>()
-        .join(" · ");
+        let known = |mut parts: Vec<String>| {
+            parts.retain(|p| !p.is_empty());
+            parts
+        };
+        let client = if s.background_review { String::new() } else { s.client_label.clone() };
+        let members = match tree.subagents.len() {
+            0 => group_badge(&s),
+            count => t_with("sessions.subagentCount", &[("count", &count.to_string())]).to_string(),
+        };
+        let folder = self.session_folder("dash-drawer-session", &s, cx);
+        let id = self.session_id("dash-drawer-session", &s, cx);
+        c.subtitle = session_heading(ts(11. * LINE), known(vec![client]), folder, known(vec![members, device]), id)
+            .into_any_element();
         c.icon = Some(ui::client_mark(&s.client, 16., icons));
         // The session's own usage: a member's is in the period, or in the
         // transcript of the main session it is counted inside.
@@ -725,6 +731,7 @@ impl TokenMonitor {
             .map(|row| SessionRow {
                 subagent: true,
                 project_label: main.project_label.clone(),
+                project_path: self.session_path(main).to_string(),
                 source_device: main.source_device.clone(),
                 ..row
             })
@@ -808,7 +815,7 @@ impl TokenMonitor {
         cx: &mut Context<Self>,
     ) {
         c.title = ws.name.clone();
-        c.subtitle = t("dashboard.work.workspaces").to_string();
+        c.subtitle = t("dashboard.work.workspaces").into_any_element();
         c.icon = Some(
             svg()
                 .path(crate::assets::ui_icon("views", "project-row"))
@@ -914,7 +921,8 @@ impl TokenMonitor {
     fn machine_drawer(&mut self, o: &Overview, id: &str, c: &mut DrawerContent, cx: &mut Context<Self>) {
         let Some(m) = o.machines.iter().find(|m| m.device_id == id) else { return };
         c.title = m.name.clone();
-        c.subtitle = if m.platform_label.is_empty() { m.device_id.clone() } else { m.platform_label.clone() };
+        c.subtitle =
+            if m.platform_label.is_empty() { m.device_id.clone() } else { m.platform_label.clone() }.into_any_element();
         c.icon = Some(svg().path(m.kind.icon_path()).size(px(16.)).text_color(theme::text()).into_any_element());
         // `liveTokPerSec` from the Dashboard's per-device live readings.
         let live = self
@@ -969,7 +977,7 @@ impl TokenMonitor {
     /// The `day` branch of `openDrawer`: a stat grid and the day's split.
     fn day_drawer(&mut self, date: &str, axis: Axis, c: &mut DrawerContent) {
         c.title = long_date(date);
-        c.subtitle = date.to_string();
+        c.subtitle = date.to_string().into_any_element();
         let Some(day) = self.trends.history.as_ref().and_then(|h| h.daily.iter().find(|d| d.date == date)).cloned()
         else {
             return;

@@ -36,6 +36,7 @@ use crate::theme::{self, alpha};
 use crate::ui::{empty_message, tabular_nums, vendor_fill};
 use crate::views::limits::nodes::Entry;
 use crate::views::limits::render::with_tooltip;
+use crate::views::session_links::{CopiedLink, line_with, trailing_folder, trailing_id};
 
 /// How often the live evidence is re-read while a session surface is open.
 const LIVE_READ_MS: u64 = 2000;
@@ -152,6 +153,8 @@ pub struct SessionsState {
     pub open_session: Option<OpenSession>,
     /// The id the copy button last copied (shows ✓ until the page changes).
     copied: Option<String>,
+    /// The folder or id last copied from a row, here or on the dashboard.
+    pub(crate) copied_link: CopiedLink,
     /// Live session evidence by key (shared with Home).
     pub live: Rc<LiveFactsMap>,
     live_reading: bool,
@@ -609,15 +612,17 @@ impl TokenMonitor {
         let now = now_ms();
 
         // `.row-mark`: the tool's icon, or a coloured dot without one.
-        let mark = match vendor.filter(|_| self.settings.show_tool_icons) {
+        let vendor = vendor.filter(|_| self.settings.show_tool_icons);
+        let mark_size = px(if vendor.is_some() { 11. } else { 8. });
+        let mark = match vendor {
             Some(v) => svg()
                 .path(brand_icon(v.icon))
-                .size(px(11.))
+                .size(mark_size)
                 .mt(px(2.))
                 .flex_none()
                 .text_color(theme::text())
                 .into_any_element(),
-            None => div().size(px(8.)).mt(px(3.)).flex_none().rounded_full().bg(fill).into_any_element(),
+            None => div().size(mark_size).mt(px(3.)).flex_none().rounded_full().bg(fill).into_any_element(),
         };
         // `.row-activity` / `.row-device` / `.row-detail` (`bindHoverMarquee`).
         let line = |key: &str, text: String| {
@@ -670,35 +675,45 @@ impl TokenMonitor {
                 .text_color(theme::text())
                 .into_any_element()
         };
-        let subtitle_el: Option<AnyElement> =
-            (!subtitle_text.is_empty() || !row.subagent_count_label.is_empty()).then(|| {
-                let text_el = if subtitle_shows_model {
-                    with_metadata(&subtitle_text, &format!("{id_base}-subtitle"))
-                } else {
-                    // `.row-subtitle` / `.session-subtitle-identity` (`bindHoverMarquee`)
-                    crate::shell::marquee(format!("{id_base}-subtitle"), subtitle_text.clone())
-                        .min_w_0()
-                        .into_any_element()
-                };
-                let count = (!row.subagent_count_label.is_empty()).then(|| {
-                    let sep = if subtitle_text.is_empty() { "" } else { " · " };
-                    div().flex_none().child(format!("{sep}{}", row.subagent_count_label))
-                });
-                div()
-                    .flex()
-                    .min_w_0()
-                    .text_size(theme::ts(10.))
-                    .line_height(theme::ts(12.))
-                    .text_color(theme::muted())
-                    .child(text_el)
-                    .children(count)
-                    .into_any_element()
+        // The folder ends the second line and the id the third. A row that
+        // spells its id out below has no second one: that line is the link.
+        // The rows inside Session Details show neither.
+        let links = group.is_none_or(|(page, _)| page.group);
+        let detail = row.shown_detail().to_string();
+        let folder = links.then(|| self.session_folder(&id_base, &row, cx)).flatten();
+        let id_link = (links && detail.is_empty()).then(|| self.session_id(&id_base, &row, cx)).flatten();
+        let (small, small_line) = (theme::ts(10.), theme::ts(12.));
+        let has_subtitle = !subtitle_text.is_empty() || !row.subagent_count_label.is_empty();
+        let subtitle_el: Option<AnyElement> = (has_subtitle || folder.is_some()).then(|| {
+            let text_el = if subtitle_shows_model {
+                with_metadata(&subtitle_text, &format!("{id_base}-subtitle"))
+            } else {
+                // `.row-subtitle` / `.session-subtitle-identity` (`bindHoverMarquee`)
+                crate::shell::marquee(format!("{id_base}-subtitle"), subtitle_text.clone()).min_w_0().into_any_element()
+            };
+            let count = (!row.subagent_count_label.is_empty()).then(|| {
+                let sep = if subtitle_text.is_empty() { "" } else { " · " };
+                div().flex_none().child(format!("{sep}{}", row.subagent_count_label))
             });
+            let folder = folder.map(|folder| trailing_folder(&row, folder, small, has_subtitle));
+            line_with(small_line, div().flex().min_w_0().child(text_el).children(count), folder)
+                .text_size(small)
+                .text_color(theme::muted())
+                .into_any_element()
+        });
         // A confirmed remote source adds its own line (`.row-device`).
         let remote =
             rules::remote_session_device(row.source_device.as_ref(), &self.local_device_id().unwrap_or_default())
                 .cloned();
-        let detail = row.shown_detail().to_string();
+        // `.row-detail`: the id, or how many runs a group has.
+        let detail_el = (!detail.is_empty()).then(|| {
+            if links {
+                let text = crate::shell::marquee(format!("{id_base}-detail"), detail);
+                self.session_id_line(&id_base, &row, text, cx)
+            } else {
+                line("detail", detail).into_any_element()
+            }
+        });
 
         // `.row-live`: a green dot while running, the attention mark while
         // waiting; quiet rows show nothing.
@@ -787,6 +802,22 @@ impl TokenMonitor {
             }
             _ => None,
         };
+        // `.row-activity`
+        let has_id = id_link.is_some();
+        let activity_el = (!row.activity.is_empty() || has_id).then(|| {
+            let id_link = id_link.map(|id| trailing_id(id, !row.activity.is_empty()));
+            line_with(small_line, line("activity", row.activity.clone()), id_link)
+                .text_size(small)
+                .text_color(theme::muted())
+        });
+        let device_el =
+            remote.map(|device| line("device", device.name.clone()).line_height(theme::ts(12.)).into_any_element());
+        // With an id the lines from the third on use the whole row: the
+        // numbers leave the room below them empty unless there is a gauge.
+        let mut lines: Vec<AnyElement> = activity_el.map(IntoElement::into_any_element).into_iter().collect();
+        lines.extend(device_el);
+        let below =
+            if has_id && subtitle_el.is_some() && gauge.is_none() { std::mem::take(&mut lines) } else { Vec::new() };
 
         let key = row.key.clone();
         let session_group = row.session_group.clone();
@@ -912,13 +943,18 @@ impl TokenMonitor {
                                     .gap(px(1.))
                                     .child(title_el)
                                     .children(subtitle_el)
-                                    .when(!row.activity.is_empty(), |el| {
-                                        el.child(line("activity", row.activity.clone()))
-                                    })
-                                    .when_some(remote, |el, device| {
-                                        el.child(line("device", device.name.clone()).line_height(theme::ts(12.)))
-                                    })
-                                    .when(!detail.is_empty(), |el| el.child(line("detail", detail).opacity(0.84))),
+                                    .children(lines)
+                                    .children(detail_el.map(|el| {
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .min_w_0()
+                                            .text_size(small)
+                                            .line_height(small_line)
+                                            .text_color(theme::muted())
+                                            .opacity(0.84)
+                                            .child(el)
+                                    })),
                             ),
                     )
                     .child(
@@ -952,6 +988,12 @@ impl TokenMonitor {
                             .children(gauge),
                     ),
             )
+            .when(!below.is_empty(), |el| {
+                // Right below the head, not at the bar's distance, and under
+                // the title: `.row-name`'s gap after the mark.
+                let place = div().mt(px(-4.)).pl(mark_size + px(7.));
+                el.child(place.flex().flex_col().gap(px(1.)).children(below))
+            })
             .child(
                 // `.shell.session-mode .bar`
                 div()
@@ -2021,16 +2063,30 @@ fn demo_detail(session: &Session) -> SessionDetail {
 /// minutes before its last activity)`: demo subagents counted inside their
 /// session.
 const DEMO_SUBAGENTS: [(&str, &str, &str, &str, f64, i64); 3] = [
-    ("migrate-checkout-server-actions", "agent-3d92c0aa", "Find cart hydration warnings", "claude-sonnet-5", 0.015, 6),
     (
-        "refactor-billing-calendar",
+        "329ae81f-4df1-4631-a8ce-4095bd74bc1b",
+        "agent-3d92c0aa",
+        "Find cart hydration warnings",
+        "claude-sonnet-5",
+        0.015,
+        6,
+    ),
+    (
+        "4f9fbdae-1a90-47b0-a8ef-8e7a23c18bdf",
         "agent-c41b7e90",
         "List every caller of the calendar state",
         "claude-sonnet-5",
         0.08,
         4,
     ),
-    ("refactor-billing-calendar", "agent-19fe5d37", "Check time zone edge cases", "claude-haiku-5", 0.03, 11),
+    (
+        "4f9fbdae-1a90-47b0-a8ef-8e7a23c18bdf",
+        "agent-19fe5d37",
+        "Check time zone edge cases",
+        "claude-haiku-5",
+        0.03,
+        11,
+    ),
 ];
 
 fn demo_subagents(session: &Session) -> Vec<Session> {

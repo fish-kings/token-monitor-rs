@@ -7,6 +7,7 @@ pub mod home;
 pub mod limits;
 pub mod models;
 pub mod projects;
+pub mod session_links;
 pub mod sessions;
 pub mod status;
 pub mod subscriptions;

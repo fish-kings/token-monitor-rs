@@ -63,7 +63,7 @@ const DAY_MINUTES: i64 = 24 * 60;
 const SESSIONS: &[DemoSession] = &[
     (
         "claude",
-        "migrate-checkout-server-actions",
+        "329ae81f-4df1-4631-a8ce-4095bd74bc1b",
         "Migrate checkout to server actions",
         "checkout-web",
         "claude-fable-5-2",
@@ -89,7 +89,7 @@ const SESSIONS: &[DemoSession] = &[
     ),
     (
         "antigravity",
-        "profile-android-cold-starts",
+        "286da724-0180-4ada-aa9c-4ed4c5be9f9a",
         "Profile Android cold starts",
         "android-app",
         "gemini-4-neon",
@@ -102,7 +102,7 @@ const SESSIONS: &[DemoSession] = &[
     ),
     (
         "grok",
-        "audit-warehouse-schema",
+        "0193f7b4-cd5d-71d3-a385-afdc7f2cc583",
         "Audit warehouse schema",
         "warehouse",
         "grok-4.7",
@@ -115,7 +115,7 @@ const SESSIONS: &[DemoSession] = &[
     ),
     (
         "opencode",
-        "verify-checkout-rollback",
+        "ses_4b6942587b49784285dae29282",
         "Verify checkout rollback",
         "checkout-web",
         "deepseek-v4.1-flash",
@@ -128,7 +128,7 @@ const SESSIONS: &[DemoSession] = &[
     ),
     (
         "claude",
-        "refactor-billing-calendar",
+        "4f9fbdae-1a90-47b0-a8ef-8e7a23c18bdf",
         "Refactor billing calendar state",
         "billing",
         "claude-sonnet-5",
@@ -141,7 +141,7 @@ const SESSIONS: &[DemoSession] = &[
     ),
     (
         "codex",
-        "optimize-sqlite-archive-replay",
+        "rollout-2026-12-18T18-47-26-4c90089e-44dd-7a95-a0f5-92a98eaacf9a",
         "Optimize SQLite archive replay",
         "token-monitor",
         "gpt-6.2-astra",
@@ -152,11 +152,23 @@ const SESSIONS: &[DemoSession] = &[
         96,
         26,
     ),
-    ("kimi", "kimi-0f3a9c", "", "token-monitor-rs", "kimi-k3", 12_400_000, 5.10, 60, 86, 38, 41),
-    ("copilot", "copilot-7d21", "", "", "claude-sonnet-5", 8_013_500, 4.22, 23, 88, 0, 95),
+    (
+        "kimi",
+        "99a9af4a-32d0-4884-ae7b-8f641fefc500",
+        "",
+        "token-monitor-rs",
+        "kimi-k3",
+        12_400_000,
+        5.10,
+        60,
+        86,
+        38,
+        41,
+    ),
+    ("copilot", "c6653611-4690-4998-afed-15f521dc211e", "", "", "claude-sonnet-5", 8_013_500, 4.22, 23, 88, 0, 95),
     (
         "amp",
-        "draft-release-notes",
+        "T-c4ee37f4-ce4c-4b44-aaa6-9231edcd9eb6",
         "Draft release notes",
         "token-monitor",
         "claude-sonnet-5",
@@ -170,7 +182,7 @@ const SESSIONS: &[DemoSession] = &[
     // Earlier this month.
     (
         "claude",
-        "port-sessions-view",
+        "73d0b8b6-7576-4ba8-a1fd-1498b12b19c4",
         "Port the sessions view to GPUI",
         "token-monitor-rs",
         "claude-fable-5-2",
@@ -184,7 +196,7 @@ const SESSIONS: &[DemoSession] = &[
     // Today's session of the same title goes on with this one.
     (
         "claude",
-        "refactor-billing-calendar-1",
+        "b15493af-8887-4a31-abf7-5657f7776705",
         "Refactor billing calendar state",
         "billing",
         "claude-sonnet-5",
@@ -210,7 +222,7 @@ const SESSIONS: &[DemoSession] = &[
     ),
     (
         "antigravity",
-        "trace-gesture-jank",
+        "df530a54-b4a7-4782-a092-ada02c726e39",
         "Trace gesture jank on Pixel",
         "android-app",
         "gemini-4-neon",
@@ -221,10 +233,22 @@ const SESSIONS: &[DemoSession] = &[
         69,
         3 * DAY_MINUTES + 40,
     ),
-    ("grok", "grok-8812", "", "warehouse", "cursor-auto", 96_115_300, 61.80, 44, 89, 0, 4 * DAY_MINUTES + 500),
+    (
+        "grok",
+        "0193e0cd-e3bc-7ca2-a914-2c44ca1b1d74",
+        "",
+        "warehouse",
+        "cursor-auto",
+        96_115_300,
+        61.80,
+        44,
+        89,
+        0,
+        4 * DAY_MINUTES + 500,
+    ),
     (
         "opencode",
-        "batch-export-csv",
+        "ses_05ff68d36cac484feb5a6c1df0",
         "Batch CSV export",
         "billing",
         "deepseek-v4.1-flash",
@@ -237,7 +261,7 @@ const SESSIONS: &[DemoSession] = &[
     ),
     (
         "kimi",
-        "kimi-1b7e02",
+        "0f4f3be8-4687-4c32-aa24-cd4ff2a2b166",
         "Summarize incident timeline",
         "",
         "kimi-k3",
@@ -250,7 +274,7 @@ const SESSIONS: &[DemoSession] = &[
     ),
     (
         "copilot",
-        "copilot-41aa",
+        "12a04a05-bc89-407b-adc5-67fdf6cb51fb",
         "",
         "android-app",
         "claude-sonnet-5",
@@ -263,7 +287,7 @@ const SESSIONS: &[DemoSession] = &[
     ),
     (
         "claude",
-        "billing-webhooks",
+        "fc9161cf-71b1-48dd-af71-a971bcd46726",
         "Retry billing webhooks",
         "billing",
         "claude-sonnet-5",
@@ -277,7 +301,7 @@ const SESSIONS: &[DemoSession] = &[
     // Older (All Time only).
     (
         "claude",
-        "initial-widget-shell",
+        "b22348fc-3647-487d-a3de-1dee64f07726",
         "Initial widget shell",
         "token-monitor",
         "claude-fable-5-2",
@@ -303,7 +327,7 @@ const SESSIONS: &[DemoSession] = &[
     ),
     (
         "antigravity",
-        "android-onboarding",
+        "b2ea9ac3-22fa-4f26-a123-43816fcf0c26",
         "Android onboarding flow",
         "android-app",
         "gemini-4-neon",
@@ -316,7 +340,7 @@ const SESSIONS: &[DemoSession] = &[
     ),
     (
         "opencode",
-        "sqlite-wal-tuning",
+        "ses_9703bdddfcb77a6df86c7f693f",
         "SQLite WAL tuning",
         "warehouse",
         "deepseek-v4.1-flash",
@@ -361,7 +385,7 @@ const SUBAGENTS: &[DemoSession] = &[
 ];
 
 /// The session the [`SUBAGENTS`] belong to.
-const SUBAGENT_PARENT: &str = "migrate-checkout-server-actions";
+const SUBAGENT_PARENT: &str = "329ae81f-4df1-4631-a8ce-4095bd74bc1b";
 
 fn demo_session(row: &DemoSession, now_ms: i64) -> Session {
     let &(client, id, title, project, model, tokens, cost, calls, cache, rate, ago) = row;
@@ -375,6 +399,7 @@ fn demo_session(row: &DemoSession, now_ms: i64) -> Session {
         title: title.into(),
         project_key: project.into(),
         project_label: project.into(),
+        project_path: if project.is_empty() { String::new() } else { format!("/Users/demo/Projects/{project}") },
         totals: totals.clone(),
         message_count: calls,
         first_active_ms: Some(last - (calls as i64) * 45_000),
