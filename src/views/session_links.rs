@@ -21,6 +21,7 @@ use tm_core::sessions::{SessionRow, TooltipEntry};
 use super::limits::nodes::Entry;
 use super::limits::render::with_tooltip;
 use crate::app::TokenMonitor;
+use crate::assets::ui_icon;
 use crate::i18n::t;
 use crate::theme;
 
@@ -267,15 +268,150 @@ pub(crate) fn line_with(height: Pixels, main: impl IntoElement, extra: Option<An
 /// `folder` at the end of a line: cut off when it is long, but never down to
 /// nothing. `lead` is whether something is before it.
 pub(crate) fn trailing_folder(row: &SessionRow, folder: AnyElement, size: Pixels, lead: bool) -> AnyElement {
-    let chars = columns(&row.project_label).min(FOLDER_MIN_CHARS) + if lead { SEPARATOR.len() } else { 0 };
     div()
         .flex()
         .flex_grow_1()
-        .flex_basis(size * (chars as f32 * 0.6))
+        .flex_basis(folder_room(row, size, lead))
         .min_w_0()
         .when(lead, |el| el.child(div().flex_none().whitespace_nowrap().child(SEPARATOR)))
         .child(folder)
         .into_any_element()
+}
+
+/// The room the folder at the end of a line needs, without which
+/// [`trailing_folder`] is not shown.
+pub(crate) fn folder_room(row: &SessionRow, size: Pixels, lead: bool) -> Pixels {
+    let chars = columns(&row.project_label).min(FOLDER_MIN_CHARS) + if lead { SEPARATOR.chars().count() } else { 0 };
+    size * (chars as f32 * 0.6)
+}
+
+/// How a line says how many subagents a session has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CountForm {
+    /// "3 subagents"
+    Words,
+    /// An icon and the number.
+    Short,
+}
+
+/// The number of subagents of `row` in one form, for text of `size` in
+/// `color`.
+pub(crate) fn subagent_count(row: &SessionRow, form: CountForm, size: Pixels, color: Rgba) -> Div {
+    let el = div().flex().flex_none().items_center().whitespace_nowrap();
+    match form {
+        CountForm::Words => el.child(row.subagent_count_label.clone()),
+        // Not the folder the subagents are listed in: beside the name of a
+        // folder it would count folders.
+        CountForm::Short => el
+            .gap(size * 0.1)
+            .child(svg().path(ui_icon("views", "tool")).size(size * 1.05).flex_none().text_color(color))
+            .child(row.subagent_count.to_string()),
+    }
+}
+
+/// [`subagent_count`] in its short form, with the words on hover.
+pub(crate) fn short_subagent_count(id: String, row: &SessionRow, size: Pixels, color: Rgba) -> AnyElement {
+    let label = row.subagent_count_label.clone();
+    let el = subagent_count(row, CountForm::Short, size, color).id(SharedString::from(id)).aria_label(label.clone());
+    with_tooltip(el, vec![Entry::full(label)], None, false).test_support().into_any_element()
+}
+
+/// One line in several forms, the longest first: the first that leaves `room`
+/// for the folder in it. Only the one shown is part of the window.
+pub(crate) struct FirstFit {
+    height: Pixels,
+    room: Pixels,
+    forms: Vec<Form>,
+    /// Whether the folder goes when it has no room, rather than shrink.
+    hides: bool,
+    shown: Option<AnyElement>,
+}
+
+/// `text`: as wide as the parts of `line` that keep their size.
+pub(crate) struct Form {
+    pub text: AnyElement,
+    pub line: Div,
+}
+
+impl FirstFit {
+    /// A line of `height` whose folder goes when no form leaves its room.
+    pub(crate) fn new(height: Pixels, room: Pixels, forms: Vec<Form>) -> Self {
+        // The boxes of a line are rounded one by one.
+        FirstFit { height, room: room + px(1.), forms, hides: true, shown: None }
+    }
+
+    /// The folder shrinks instead.
+    pub(crate) fn shrinking(self) -> Self {
+        FirstFit { hides: false, ..self }
+    }
+}
+
+/// The first of `widths` that leaves `room` in `available`. When none does and
+/// what the room is for `hides`, the first that fits without it; else the last.
+fn fitting(widths: &[Pixels], room: Pixels, available: Pixels, hides: bool) -> usize {
+    let first = |room: Pixels| widths.iter().position(|width| *width + room <= available);
+    first(room).or_else(|| first(px(0.)).filter(|_| hides)).unwrap_or(widths.len().saturating_sub(1))
+}
+
+impl Element for FirstFit {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        let mut style = Style::default();
+        style.size.width = relative(1.).into();
+        style.size.height = self.height.into();
+        style.flex_shrink = 0.;
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        rect: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let natural = size(AvailableSpace::MaxContent, AvailableSpace::MaxContent);
+        let widths: Vec<Pixels> =
+            self.forms.iter_mut().map(|form| form.text.layout_as_root(natural, window, cx).width).collect();
+        let index = fitting(&widths, self.room, rect.size.width, self.hides);
+        // On its own a line is only as wide as it needs to be.
+        let mut line = self.forms.swap_remove(index).line.w(rect.size.width).into_any_element();
+        line.prepaint_as_root(rect.origin, rect.size.map(AvailableSpace::Definite), window, cx);
+        self.shown = Some(line);
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if let Some(line) = &mut self.shown {
+            line.paint(window, cx);
+        }
+    }
 }
 
 /// `id` at the end of a line, whole or not at all.
@@ -484,6 +620,29 @@ mod tests {
             let rows = list_rows(&received, &ListOptions::new(clock, SortOrder::Newest));
             assert_eq!((rows[0].session_id.as_str(), rows[0].project_path.as_str()), (UUID, ""));
         }
+    }
+
+    #[::core::prelude::v1::test]
+    fn the_longest_form_that_fits_is_shown() {
+        let widths = [px(180.), px(130.)];
+        let hiding = |available: f32| fitting(&widths, px(60.), px(available), true);
+        let shrinking = |available: f32| fitting(&widths, px(60.), px(available), false);
+        assert_eq!((hiding(400.), hiding(240.)), (0, 0));
+        assert_eq!((hiding(239.), hiding(190.)), (1, 1), "in short, so that the folder has its room");
+        assert_eq!((hiding(189.), hiding(180.)), (0, 0), "no room for the folder, enough for the words");
+        assert_eq!((hiding(179.), hiding(50.)), (1, 1));
+        assert_eq!((shrinking(240.), shrinking(190.), shrinking(185.)), (0, 1, 1), "all it can get");
+    }
+
+    #[::core::prelude::v1::test]
+    fn a_folder_needs_room_for_eight_characters() {
+        let room = |label: &str, lead: bool| {
+            f32::from(folder_room(&SessionRow { project_label: label.into(), ..Default::default() }, px(10.), lead))
+                .round()
+        };
+        assert_eq!((room("app", false), room("app", true)), (18., 36.));
+        assert_eq!(room("token-monitor-rs", false), 48.);
+        assert_eq!(room("项目", false), 24., "wide characters count twice");
     }
 
     #[::core::prelude::v1::test]

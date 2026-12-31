@@ -28,7 +28,8 @@ struct SessionRead {
     running: u8,
     /// `None` until the first read ends.
     context: Option<Option<SessionContext>>,
-    subagents: Vec<Session>,
+    /// `None` until the first read ends.
+    subagents: Option<Vec<Session>>,
     /// Dropped with the entry, so a closed drawer's results go nowhere.
     _tasks: Vec<Task<()>>,
 }
@@ -48,7 +49,13 @@ impl DrawerReads {
 
     /// The subagents counted inside session `key`, as far as they are read.
     pub fn subagents(&self, key: &str) -> &[Session] {
-        self.get(key).map_or(&[], |r| &r.subagents)
+        self.get(key).and_then(|r| r.subagents.as_deref()).unwrap_or_default()
+    }
+
+    /// Whether [`Self::subagents`] is what the transcript of `key` lists, not
+    /// just nothing yet.
+    pub fn subagents_read(&self, key: &str) -> bool {
+        self.get(key).is_some_and(|r| r.subagents.is_some())
     }
 
     /// What fills the context window of session `key`, as far as it is read.
@@ -87,7 +94,7 @@ impl DrawerReads {
                 stamp,
                 running: reads,
                 context: None,
-                subagents: Vec::new(),
+                subagents: None,
                 _tasks: Vec::new(),
             }),
         }
@@ -99,7 +106,7 @@ impl DrawerReads {
     }
 
     fn set_subagents(&mut self, key: &str, subagents: Vec<Session>) {
-        self.end(key, |read| read.subagents = subagents);
+        self.end(key, |read| read.subagents = Some(subagents));
     }
 
     /// Stores the result of one read, unless the drawer has moved on.
@@ -199,10 +206,12 @@ mod tests {
         assert!(reads.context_pending("claude:a"));
         reads.set_context("claude:a", Some(SessionContext { used: 7, ..Default::default() }));
         assert!(!reads.begin("claude:a", stamp(2), 2), "the subagents are still read");
+        assert!(!reads.subagents_read("claude:a"));
         reads.set_subagents("claude:a", vec![agent("agent-1")]);
         assert!(!reads.begin("claude:a", stamp(1), 2), "nothing changed");
         assert!(reads.begin("claude:a", stamp(2), 2), "new activity");
         assert_eq!(reads.subagents("claude:a").len(), 1, "kept while it is read again");
+        assert!(reads.subagents_read("claude:a"));
         assert_eq!(reads.context("claude:a").map(|c| c.used), Some(7));
         assert!(!reads.context_pending("claude:a"));
         reads.set_subagents("claude:a", vec![agent("agent-1"), agent("agent-2")]);

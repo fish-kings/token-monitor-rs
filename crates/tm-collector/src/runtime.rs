@@ -229,6 +229,9 @@ pub trait CollectorHook: Send + Sync {
     /// The restored anchor's summary before the first scan: read-only
     /// projection (no capture).
     fn preview(&self, _summary: &mut UsageSummary) {}
+    /// After every hook's `after_scan` or `preview`: what depends on the rows
+    /// the others added.
+    fn finish(&self, _summary: &mut UsageSummary) {}
     /// Extra watch roots (custom scan paths).
     fn watch_roots(&self, _roots: &mut WatchRoots) {}
     /// The normalized custom scan paths (`custom-scan-path` health checks).
@@ -809,6 +812,9 @@ impl Control {
                 for hook in self.hooks.iter() {
                     hook.preview(&mut summary);
                 }
+                for hook in self.hooks.iter() {
+                    hook.finish(&mut summary);
+                }
                 self.emit(CollectorEvent::Preview { summary, full_scan_at });
                 // `archivedHistory`: the archive alone until the first graph.
                 if self.config.history_enabled
@@ -1298,6 +1304,9 @@ impl Control {
                 }
                 for hook in hooks.iter() {
                     hook.after_scan(&info, &mut summary);
+                }
+                for hook in hooks.iter() {
+                    hook.finish(&mut summary);
                 }
                 if let Some(archive) = &daily_archive {
                     // Watch ticks update the in-memory maximum; full,

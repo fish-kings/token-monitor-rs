@@ -149,6 +149,7 @@ impl EdgeDock {
                 live_rate: rate.sample.as_ref(),
                 rate_burn: m.token_rate_burn(),
                 rate_history: &rate.history,
+                titles_enabled: s.home.session_titles_enabled,
             };
             let own =
                 if cfg!(target_os = "windows") { &s.edge_dock.windows_backdrop } else { &s.edge_dock.mac_backdrop };

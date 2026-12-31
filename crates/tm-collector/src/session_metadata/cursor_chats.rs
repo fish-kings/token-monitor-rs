@@ -178,7 +178,12 @@ fn parse_prompt_time(value: &str) -> Option<String> {
     Some(at.with_timezone(&chrono::Utc).to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
 }
 
-fn content_text(content: &Value) -> String {
+/// When a user message was sent, by the `<timestamp>` in it.
+pub(crate) fn prompt_time(text: &str) -> Option<String> {
+    tagged(text, "timestamp").and_then(parse_prompt_time)
+}
+
+pub(crate) fn content_text(content: &Value) -> String {
     match content {
         Value::String(s) => s.clone(),
         Value::Array(items) => items
@@ -196,7 +201,7 @@ fn content_text(content: &Value) -> String {
 fn prompt_event(content: &Value) -> Option<ChatEvent> {
     let text = content_text(content);
     let query = tagged(&text, "user_query")?;
-    let timestamp = tagged(&text, "timestamp").and_then(parse_prompt_time).unwrap_or_default();
+    let timestamp = prompt_time(&text).unwrap_or_default();
     Some(ChatEvent::Prompt { timestamp, text: cut(query, PREVIEW_CHARS) })
 }
 

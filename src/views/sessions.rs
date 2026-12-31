@@ -36,7 +36,10 @@ use crate::theme::{self, alpha};
 use crate::ui::{empty_message, tabular_nums, vendor_fill};
 use crate::views::limits::nodes::Entry;
 use crate::views::limits::render::with_tooltip;
-use crate::views::session_links::{CopiedLink, line_with, models, trailing_folder, trailing_id};
+use crate::views::session_links::{
+    CopiedLink, CountForm, FirstFit, Form, folder_room, line_with, models, short_subagent_count, subagent_count,
+    trailing_folder, trailing_id,
+};
 
 /// How often the live evidence is re-read while a session surface is open.
 const LIVE_READ_MS: u64 = 2000;
@@ -391,8 +394,27 @@ impl TokenMonitor {
         }
     }
 
+    /// The accounting period the list reads.
+    fn listed_period(&self) -> Period {
+        let mut period = self.aliased_period().into_owned();
+        self.fill_nested_subagents(self.period, &mut period);
+        period
+    }
+
+    /// A synced period does not carry how many subagents are counted inside a
+    /// session: this device's own reading of `kind` has it for its own.
+    pub(crate) fn fill_nested_subagents(&self, kind: PeriodKind, period: &mut Period) {
+        if !self.sync.active() {
+            return;
+        }
+        let own = if kind.is_range() { self.native_range(kind) } else { Some(self.summary.period(kind)) };
+        if let (Some(own), Some(device)) = (own, self.local_device_id()) {
+            nested_subagents_from(own, &device, period);
+        }
+    }
+
     fn sessions_list_model(&mut self) -> ListModel {
-        let period = self.aliased_period().into_owned();
+        let period = self.listed_period();
         let natives = self.reasonix_sessions();
         let mut options = self.session_list_options();
         options.native_sessions = natives.as_deref().and_then(|n| Self::native_for_period(n, self.period));
@@ -667,24 +689,42 @@ impl TokenMonitor {
         let folder = links.then(|| self.session_folder(&id_base, &row, cx)).flatten();
         let id_link = (links && detail.is_empty()).then(|| self.session_id(&id_base, &row, cx)).flatten();
         let (small, small_line) = (theme::ts(10.), theme::ts(12.));
-        let has_subtitle = !subtitle_text.is_empty() || !row.subagent_count_label.is_empty();
-        let subtitle_el: Option<AnyElement> = (has_subtitle || folder.is_some()).then(|| {
+        let has_count = !row.subagent_count_label.is_empty();
+        let has_subtitle = !subtitle_text.is_empty() || has_count;
+        let subtitle = |count: Option<AnyElement>, folder: Option<AnyElement>| {
             let text_el = if subtitle_shows_model {
                 with_metadata(&subtitle_text, &format!("{id_base}-subtitle"))
             } else {
                 // `.row-subtitle` / `.session-subtitle-identity` (`bindHoverMarquee`)
                 crate::shell::marquee(format!("{id_base}-subtitle"), subtitle_text.clone()).min_w_0().into_any_element()
             };
-            let count = (!row.subagent_count_label.is_empty()).then(|| {
-                let sep = if subtitle_text.is_empty() { "" } else { " · " };
-                div().flex_none().child(format!("{sep}{}", row.subagent_count_label))
-            });
             let folder = folder.map(|folder| trailing_folder(&row, folder, small, has_subtitle));
             line_with(small_line, div().flex().min_w_0().child(text_el).children(count), folder)
                 .text_size(small)
                 .text_color(theme::muted())
-                .into_any_element()
-        });
+        };
+        let sep = if subtitle_text.is_empty() { "" } else { " · " };
+        let after_text = |count: AnyElement| div().flex().flex_none().child(sep).child(count).into_any_element();
+        let subtitle_el: Option<AnyElement> = if folder.is_some() && has_count {
+            // The folder's name is shown rather than the word "subagents".
+            let folders = [folder, self.session_folder(&id_base, &row, cx)];
+            let forms = [CountForm::Words, CountForm::Short].into_iter().zip(folders).map(|(form, folder)| {
+                let count = || subagent_count(&row, form, small, theme::muted()).into_any_element();
+                let shown = match form {
+                    CountForm::Words => count(),
+                    CountForm::Short => short_subagent_count(format!("{id_base}-count"), &row, small, theme::muted()),
+                };
+                let text = div().flex().whitespace_nowrap().text_size(small).child(subtitle_text.clone());
+                Form {
+                    text: text.child(after_text(count())).into_any_element(),
+                    line: subtitle(Some(after_text(shown)), folder),
+                }
+            });
+            Some(FirstFit::new(small_line, folder_room(&row, small, true), forms.collect()).into_any_element())
+        } else {
+            let count = || after_text(subagent_count(&row, CountForm::Words, small, theme::muted()).into_any_element());
+            (has_subtitle || folder.is_some()).then(|| subtitle(has_count.then(count), folder).into_any_element())
+        };
         // A confirmed remote source adds its own line (`.row-device`).
         let remote =
             rules::remote_session_device(row.source_device.as_ref(), &self.local_device_id().unwrap_or_default())
@@ -1307,7 +1347,7 @@ impl TokenMonitor {
 
     /// The group row a page key names, from the current list.
     fn session_group_row(&self, key: &str) -> Option<SessionRow> {
-        let period = self.aliased_period().into_owned();
+        let period = self.listed_period();
         rules::list_rows(&period, &self.session_list_options()).into_iter().find(|r| r.key == key)
     }
 
@@ -1392,8 +1432,7 @@ impl TokenMonitor {
                     index += 1;
                 }
                 if !children.is_empty() {
-                    body =
-                        body.child(heading(format!("{} · {}", t("sessions.subagent"), summary.subagent_count), false));
+                    body = body.child(heading(format!("{} · {}", t("sessions.subagent"), children.len()), false));
                     for row in children {
                         body = body.child(run(self, index, row, cx));
                         index += 1;
@@ -1611,11 +1650,7 @@ impl TokenMonitor {
         }
         let mut period = Period::default();
         for session in nested {
-            let mut session = session.clone();
-            if !self.settings.home.session_titles_enabled {
-                session.title.clear();
-            }
-            period.sessions.insert(format!("{}:{}", session.client, session.session_id), session);
+            period.sessions.insert(format!("{}:{}", session.client, session.session_id), session.clone());
         }
         if aliased {
             let resolver = self.model_alias_resolver();
@@ -1807,16 +1842,19 @@ impl TokenMonitor {
                             .child(div().text_size(theme::ts(10.)).text_color(theme::muted()).child(cost)),
                     ),
             )
-            .child(
-                div()
-                    .mt(px(4.))
-                    .ml(px(20.))
-                    .h(px(3.))
-                    .rounded(px(3.))
-                    .overflow_hidden()
-                    .bg(alpha(theme::sunken_rgb(), 0.46))
-                    .child(div().h_full().w(relative(fraction)).rounded(px(3.)).bg(theme::blue())),
-            )
+            // Without tokens there is nothing to compare: an empty bar reads as 0.
+            .when(row.tokens_available, |el| {
+                el.child(
+                    div()
+                        .mt(px(4.))
+                        .ml(px(20.))
+                        .h(px(3.))
+                        .rounded(px(3.))
+                        .overflow_hidden()
+                        .bg(alpha(theme::sunken_rgb(), 0.46))
+                        .child(div().h_full().w(relative(fraction)).rounded(px(3.)).bg(theme::blue())),
+                )
+            })
             .when(expanded, |el| {
                 // `.detail-turns`
                 el.child(
@@ -1844,6 +1882,18 @@ pub(crate) fn merge_subagent_rows(mut listed: Vec<SessionRow>, nested: Vec<Sessi
     listed.extend(nested.into_iter().filter(|r| !keys.contains(&r.key)));
     listed.sort_by_key(|row| std::cmp::Reverse(row.sort_time));
     listed
+}
+
+/// Gives the sessions of `device` in the synced `period` the count of the
+/// subagents inside them, which only its `own` reading has. A session several
+/// devices report has none: its Details cannot tell whose they are.
+fn nested_subagents_from(own: &Period, device: &str, period: &mut Period) {
+    for (key, session) in &mut period.sessions {
+        let local = session.meta.source_device.as_ref().is_some_and(|d| !d.ambiguous && d.device_id == device);
+        if local && let Some(own) = own.sessions.get(key) {
+            session.meta.nested_subagents = own.meta.nested_subagents;
+        }
+    }
 }
 
 /// `sessionGroupRunNode`'s member presentation.
@@ -2236,5 +2286,55 @@ impl TokenMonitor {
     pub(crate) fn sessions_shows_total(&self) -> bool {
         // Session Details keeps the TOTAL TOKENS panel above its head.
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tm_core::sessions::SourceDevice;
+
+    /// The demo's folder holds as many subagents as its row says.
+    #[::core::prelude::v1::test]
+    fn demo_folders_match_the_list() {
+        let summary = tm_core::demo::summary_at(1_766_000_000_000);
+        let sessions = &summary.all_time.sessions;
+        assert!(sessions.values().any(|s| s.meta.nested_subagents > 0));
+        for (key, session) in sessions {
+            assert_eq!(demo_subagents(session).len(), session.meta.nested_subagents as usize, "{key}");
+        }
+    }
+
+    /// A synced period says nothing about the subagents inside a session; the
+    /// device's own reading does, for the sessions that are its own.
+    #[::core::prelude::v1::test]
+    fn a_synced_period_takes_the_count_from_this_device() {
+        let session = |id: &str, device: Option<(&str, bool)>, nested: u32| {
+            let mut s = Session { client: "claude".into(), session_id: id.into(), ..Default::default() };
+            s.totals.tokens = 10;
+            s.meta.nested_subagents = nested;
+            s.meta.source_device =
+                device.map(|(id, ambiguous)| SourceDevice { device_id: id.into(), ambiguous, ..Default::default() });
+            (format!("claude:{id}"), s)
+        };
+        let period = |sessions: Vec<(String, Session)>| Period {
+            sessions: sessions.into_iter().collect(),
+            ..Default::default()
+        };
+        let ids = ["mine", "theirs", "both", "listed"];
+        let own = period(ids.map(|id| session(id, None, 2)).to_vec());
+        let mut synced = period(vec![
+            session("mine", Some(("a", false)), 0),
+            session("theirs", Some(("b", false)), 0),
+            session("both", Some(("", true)), 0),
+            session("listed", Some(("a", false)), 0),
+        ]);
+        let (key, mut agent) = session("agent-1", Some(("a", false)), 0);
+        agent.meta.parent_session_id = "listed".into();
+        synced.sessions.insert(key, agent);
+        nested_subagents_from(&own, "a", &mut synced);
+        let rows = rules::list_rows(&synced, &ListOptions::new(clock(), SortOrder::Newest));
+        let count = |id: &str| rows.iter().find(|r| r.session_id == id).unwrap().subagent_count;
+        assert_eq!(ids.map(count), [2, 0, 0, 3]);
     }
 }

@@ -22,7 +22,9 @@ use super::common::{
     open_ro, read_json, row_f64, row_text, should_read_context, table_columns,
 };
 use super::latest_model::model_name;
-use super::{Ctx, Due, ResolvedMeta};
+use super::{Ctx, Due, ResolvedMeta, last_jsonl_timestamp};
+use crate::claude_replies::{Stamp, stamp};
+use crate::session_detail::{droid, newest_files};
 
 fn cache<T: Default>(cell: &'static OnceLock<Mutex<T>>) -> std::sync::MutexGuard<'static, T> {
     cell.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
@@ -426,7 +428,9 @@ pub(super) fn devin_latest_model(conn: &Connection, session: &str) -> rusqlite::
 
 // ------------------------------------------------------------------- droid
 
-/// `sessionIndexPaths`: the discovery cache, then the legacy index.
+/// `sessionIndexPaths`: the discovery cache, then the legacy index. What
+/// neither has comes from the session's own record; upstream stops at the
+/// indexes, which Droid does not always write.
 pub fn resolve_droid(ctx: &Ctx<'_>, sessions: &[Due]) -> HashMap<String, ResolvedMeta> {
     let wanted: HashMap<&str, &str> = sessions.iter().map(|(k, id, _)| (id.as_str(), k.as_str())).collect();
     let mut out: HashMap<String, ResolvedMeta> = HashMap::new();
@@ -445,7 +449,7 @@ pub fn resolve_droid(ctx: &Ctx<'_>, sessions: &[Due]) -> HashMap<String, Resolve
             let Some(key) = wanted.get(id.as_str()) else { continue };
             let started = json_time_ms(entry.get("createdTimeMs"));
             let meta = ResolvedMeta {
-                title: text("title"),
+                title: Some(text("title")).filter(|title| !droid::is_placeholder(title)).unwrap_or_default(),
                 project_path: text("cwd"),
                 started_ms: started,
                 last_used_ms: json_time_ms(entry.get("modifiedTimeMs").or_else(|| entry.get("mtime"))).or(started),
@@ -471,13 +475,53 @@ pub fn resolve_droid(ctx: &Ctx<'_>, sessions: &[Due]) -> HashMap<String, Resolve
             }
         }
     }
+    let incomplete = |meta: &ResolvedMeta| {
+        meta.title.is_empty()
+            || meta.project_path.is_empty()
+            || meta.started_ms.is_none()
+            || meta.last_used_ms.is_none()
+    };
+    let ids: HashSet<&str> =
+        wanted.iter().filter(|(_, k)| out.get(**k).is_none_or(incomplete)).map(|(id, _)| *id).collect();
+    if ids.is_empty() {
+        return out;
+    }
+    for (id, path) in newest_files(&ctx.home.join(".factory/sessions"), &ids) {
+        let Some(opening) = droid_opening(&path) else { continue };
+        let meta = out.entry(wanted[id.as_str()].to_string()).or_default();
+        if meta.title.is_empty() {
+            meta.title = clean_title_ellipsis(&opening.title);
+        }
+        if meta.project_path.is_empty() {
+            meta.project_path = opening.folder;
+        }
+        meta.started_ms = meta.started_ms.or(opening.started_ms);
+        meta.last_used_ms = meta.last_used_ms.or_else(|| last_jsonl_timestamp(&path)).or(meta.started_ms);
+    }
+    out.retain(|_, meta| *meta != ResolvedMeta::default());
     out
+}
+
+/// [`droid::opening`], read again when the file has changed.
+fn droid_opening(path: &Path) -> Option<droid::Opening> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, (Stamp, Option<droid::Opening>)>>> = OnceLock::new();
+    let now = stamp(&std::fs::metadata(path).ok()?);
+    let mut known = cache(&CACHE);
+    if let Some((_, opening)) = known.get(path).filter(|(then, _)| *then == now) {
+        return opening.clone();
+    }
+    if known.len() > 4096 {
+        known.clear();
+    }
+    let opening = droid::opening(path);
+    known.insert(path.to_path_buf(), (now, opening.clone()));
+    opening
 }
 
 // -------------------------------------------------------------------- grok
 
 /// `grokSessionsRoot` + custom scan roots (`TOKSCALE_EXTRA_DIRS` `grok:`).
-fn grok_roots(home: &Path) -> Vec<PathBuf> {
+pub(crate) fn grok_roots(home: &Path) -> Vec<PathBuf> {
     let mut roots = vec![match env_nonempty("GROK_HOME") {
         Some(h) => PathBuf::from(h).join("sessions"),
         None => home.join(".grok/sessions"),
@@ -958,6 +1002,7 @@ mod tests {
         .unwrap();
         let dr = resolve_droid(&c, &[("droid:d1".into(), "d1".into(), 0)]);
         assert_eq!(dr["droid:d1"].title, "Droid run");
+        assert_eq!((dr["droid:d1"].started_ms, dr["droid:d1"].last_used_ms), (Some(7), Some(7)));
         // Grok
         let gdir = home.join(".grok/sessions/ws/g1");
         std::fs::create_dir_all(&gdir).unwrap();
@@ -969,6 +1014,75 @@ mod tests {
         let g = resolve_grok(&c, &[("grok:g1".into(), "g1".into(), 0)]);
         assert_eq!(g["grok:g1"].title, "Grok it");
         assert_eq!(g["grok:g1"].latest_model, Some(Some("grok-4".into())));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_droid_session_the_indexes_do_not_have_is_titled_by_its_record() {
+        let home = tmp("droid");
+        let r = roots(&home);
+        let last = HashMap::new();
+        let c = ctx(&r, &home, &last);
+        let sessions = home.join(".factory/sessions/-srv-app");
+        std::fs::create_dir_all(&sessions).unwrap();
+        std::fs::create_dir_all(home.join(".factory/cache")).unwrap();
+        let record = |id: &str, title: &str| {
+            let ask = |day: u32| {
+                serde_json::json!({"type":"message","id":day,"timestamp":format!("2025-03-0{day}T04:00:00Z"),
+                    "message":{"role":"user","content":[{"type":"text","text":format!("{} {day}", "word ".repeat(30))}]}})
+            };
+            let start = serde_json::json!({"type":"session_start","id":id,"title":title,"cwd":"/srv/app"});
+            std::fs::write(sessions.join(format!("{id}.jsonl")), format!("{start}\n{}\n{}\n", ask(1), ask(2))).unwrap();
+        };
+        let resolve = |id: &str| {
+            let key = format!("droid:{id}");
+            resolve_droid(&c, &[(key.clone(), id.to_string(), 0)]).remove(&key)
+        };
+        let (day1, day2) = (1_740_801_600_000, 1_740_888_000_000);
+        let is = |title: &str, project: &str, started: i64, last: i64| {
+            Some(ResolvedMeta {
+                title: title.into(),
+                project_path: project.into(),
+                started_ms: Some(started),
+                last_used_ms: Some(last),
+                ..Default::default()
+            })
+        };
+
+        for id in ["both", "folder", "waiting", "alone"] {
+            record(id, "From the record");
+        }
+        std::fs::write(
+            home.join(".factory/cache/session-discovery-index.json"),
+            r#"{"entries":[{"id":"both","title":"From the index","cwd":"/d","createdTimeMs":7,"modifiedTimeMs":9},
+                {"id":"folder","cwd":"/d"},{"id":"waiting","title":"New Session","modifiedTimeMs":9},
+                {"id":"lost","title":"New Session"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(resolve("both"), is("From the index", "/d", 7, 9));
+        assert_eq!(resolve("folder"), is("From the record", "/d", day1, day2));
+        assert_eq!(resolve("waiting"), is("From the record", "/srv/app", day1, 9));
+        assert_eq!(resolve("alone"), is("From the record", "/srv/app", day1, day2));
+        assert_eq!((resolve("lost"), resolve("gone")), (None, None));
+        let legacy = r#"{"entries":[{"sessionId":"lost","title":"From the older index"}]}"#;
+        std::fs::write(home.join(".factory/sessions-index.json"), legacy).unwrap();
+        assert_eq!(resolve("lost").unwrap().title, "From the older index");
+
+        // A title that changes, and one that is only a placeholder.
+        record("alone", "Renamed by the user");
+        assert_eq!(resolve("alone").unwrap().title, "Renamed by the user");
+        record("alone", "New Session");
+        let title = resolve("alone").unwrap().title;
+        assert!(title.starts_with("word word") && title.ends_with('…') && title.chars().count() == 96);
+
+        // The copy written last counts, as in the details.
+        std::fs::write(home.join(".factory/sessions/both.jsonl"), "").unwrap();
+        std::fs::write(home.join(".factory/sessions/alone.jsonl"), "").unwrap();
+        assert!(resolve("alone").unwrap().title.starts_with("word"));
+        for damaged in ["", "{\"type\":\"session_start\",\"ti", "[]\n\n{\"type\":\"message\"}\n"] {
+            std::fs::write(sessions.join("alone.jsonl"), damaged).unwrap();
+            assert_eq!(resolve("alone"), None, "{damaged}");
+        }
         let _ = std::fs::remove_dir_all(&home);
     }
 

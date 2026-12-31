@@ -407,9 +407,16 @@ pub fn collect_wsl_usage(
         match failed {
             Some(error) => usage.failures.push((home, error)),
             None => {
-                today.push(period_from_report(&reports[0]));
-                month.push(period_from_report(&reports[1]));
-                all_time.push(period_from_report(&reports[2]));
+                let mut scanned = UsageSummary {
+                    today: period_from_report(&reports[0]),
+                    month: period_from_report(&reports[1]),
+                    all_time: period_from_report(&reports[2]),
+                    ..Default::default()
+                };
+                crate::session_metadata::subagents::count_in_home(std::path::Path::new(&home), &mut scanned);
+                today.push(scanned.today);
+                month.push(scanned.month);
+                all_time.push(scanned.all_time);
             }
         }
     }

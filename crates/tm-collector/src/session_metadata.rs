@@ -12,7 +12,8 @@
 //! reasoning effort (Claude / Codex), session kind (Codex guardian reviews),
 //! Codex native id, parent links, and for the providers the live readers do
 //! not cover the turn boundary and context pair. The scan's own parent links
-//! come from Tokscale's `sessions` list (`tm_core::usage`).
+//! come from Tokscale's `sessions` list (`tm_core::usage`). A Claude session
+//! also gets the number of subagents inside it ([`subagents`]).
 //!
 //! Runs as a [`CollectorHook`] before publication (and before the project
 //! root and archive hooks), so project paths resolve to identities and the
@@ -48,6 +49,7 @@ pub mod latest_model;
 pub mod opencode;
 pub mod providers;
 pub mod reasonix;
+pub(crate) mod subagents;
 pub mod t3;
 
 use common::{CONTEXT_READ_WINDOW_MS, should_read_context};
@@ -128,6 +130,7 @@ struct State {
     cache: HashMap<String, Cached>,
     claude_files: HashMap<String, PathBuf>,
     omp_files: HashMap<String, PathBuf>,
+    subagents: subagents::Known,
     /// Where [`latest_model`] found a session's records, by session key.
     reply_files: HashMap<String, PathBuf>,
 }
@@ -257,6 +260,15 @@ impl CollectorHook for SessionMetadataHook {
 
     fn preview(&self, summary: &mut UsageSummary) {
         self.apply(summary, chrono::Utc::now().timestamp_millis(), false);
+    }
+
+    /// The archive can add a row for a subagent, which then no longer counts
+    /// as one inside its session.
+    fn finish(&self, summary: &mut UsageSummary) {
+        let Some(roots) = &self.roots else { return };
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let State { claude_files, subagents, .. } = &mut *state;
+        subagents.count(roots, claude_files, summary);
     }
 }
 

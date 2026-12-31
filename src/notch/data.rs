@@ -5,14 +5,14 @@
 use std::collections::BTreeMap;
 
 use tm_core::limits::model::{LimitProvider, LimitStatus, LimitWindow, LimitsSummary, WindowKind};
-use tm_core::sessions::{Clock, SortOrder};
+use tm_core::sessions::{Clock, ListOptions, SortOrder};
 use tm_core::usage::Period;
 use tm_core::{PeriodKind, UsageSummary};
 
 use super::settings::NotchSettings;
 use crate::edge_dock::cells::remaining_severity;
 use crate::native::tray_text;
-use tm_core::session_live::{self, ActivityState, ContextReading, LiveFactsMap, SessionRef, activity_state};
+use tm_core::session_live::{self, ActivityState, ContextReading, LiveFactsMap};
 
 /// `NOTCH_WEEK_DAYS`
 pub const NOTCH_WEEK_DAYS: i64 = 7;
@@ -196,9 +196,10 @@ pub fn fit_summary_items(
 
 // ------------------------------------------------------------------ panel
 
-/// One session row the panel lists.
+/// One session row the panel lists: a main session with its subagents.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SessionModel {
+    /// The main session's key.
     pub key: String,
     pub client: String,
     pub title: String,
@@ -213,6 +214,8 @@ pub struct SessionModel {
     pub context: Option<ContextReading>,
     /// `sessionPromptCacheForRow`: minutes of Claude prompt cache left.
     pub cache_minutes: Option<i64>,
+    /// `sessionMembers`: the tool and state of each session in this row.
+    pub members: Vec<(String, ActivityState)>,
 }
 
 impl SessionModel {
@@ -436,6 +439,8 @@ pub struct NotchInputs<'a> {
     pub today_key: String,
     /// Live session evidence (`tm_collector::session_activity`).
     pub live: &'a LiveFactsMap,
+    /// `sessionTitlesEnabled`
+    pub titles_enabled: bool,
 }
 
 fn window_label(window: &LimitWindow) -> String {
@@ -466,39 +471,29 @@ fn ordered_windows(record: &LimitProvider) -> Vec<&LimitWindow> {
     lead.into_iter().chain(rest).collect()
 }
 
-fn session_models(usage: &UsageSummary, live: &LiveFactsMap, now_ms: i64, utc_offset_secs: i32) -> Vec<SessionModel> {
-    let period = usage.period(PeriodKind::Month);
-    let clock = Clock { now_ms, utc_offset_secs };
-    tm_core::sessions::rows_for_period(period, clock, SortOrder::Newest)
+fn session_models(input: &NotchInputs) -> Vec<SessionModel> {
+    let now_ms = input.now_ms;
+    let mut options = ListOptions::new(Clock { now_ms, utc_offset_secs: input.utc_offset_secs }, SortOrder::Newest);
+    options.live = input.live;
+    options.titles_enabled = input.titles_enabled;
+    tm_core::sessions::compact_rows(input.usage.period(PeriodKind::Month), &options)
         .into_iter()
-        .filter_map(|row| {
-            let session = period.sessions.get(&row.key)?;
-            let last = session.last_active_ms.unwrap_or(0);
-            let models: Vec<&str> =
-                session.models.iter().filter(|(_, t)| t.tokens > 0).map(|(m, _)| m.as_str()).collect();
-            let reference = SessionRef {
-                client: &session.client,
-                session_id: &session.session_id,
-                last_used_ms: last,
-                archived: session.archived,
-                models: &models,
-                ..Default::default()
-            };
-            let facts = live.get(&row.key).copied().unwrap_or_default();
-            let state = activity_state(&reference, &facts, now_ms);
-            Some(SessionModel {
-                key: row.key.clone(),
-                client: row.client.clone(),
-                title: row.name.clone(),
-                model: row.model_label.clone(),
-                cache_hit: tm_core::sessions::cache_hit_label(session),
+        .map(|row| {
+            let last = row.sort_time;
+            SessionModel {
+                key: row.status_row().key.clone(),
+                cache_hit: row.usage.cache_hit_label(),
                 age_short: if last > 0 { tm_core::sessions::age_short(last, now_ms) } else { String::new() },
                 last_ms: last,
                 tokens: row.value,
-                state,
-                context: session_live::context_for_row(&reference, &facts, now_ms),
-                cache_minutes: session_live::prompt_cache_for_row(&reference, &facts, now_ms).map(|c| c.2),
-            })
+                state: row.activity_state,
+                context: row.context,
+                cache_minutes: row.prompt_cache.map(|c| c.2),
+                members: row.members().iter().map(|m| (m.client.clone(), m.activity_state)).collect(),
+                client: row.client,
+                title: row.name,
+                model: row.model_label,
+            }
         })
         .collect()
 }
@@ -658,15 +653,18 @@ fn tokens_text(value: f64) -> String {
 
 /// `activitySummary`: running (and waiting) sessions with up to three marks.
 fn activity_summary(sessions: &[SessionModel], session_only: bool) -> Option<Summary> {
-    let (running, waiting, running_clients) =
-        session_live::activity_summary(sessions.iter().map(|s| (s.client.as_str(), s.state)));
+    let (running, waiting, _) = session_live::activity_summary(sessions.iter().map(|s| (s.client.as_str(), s.state)));
     if running == 0 && waiting == 0 {
         return None;
     }
-    // Waiting tools first, then running ones (`notchActivity`).
+    // Waiting tools first, then running ones (`notchActivity`): the tools at
+    // work, which may be a subagent's and not its main session's.
+    let at_work = |state: ActivityState| {
+        let rows = sessions.iter().filter(move |s| s.state == state);
+        rows.flat_map(|s| &s.members).filter(move |m| m.1 == state).map(|m| m.0.to_lowercase())
+    };
     let mut clients: Vec<String> = Vec::new();
-    let waiting_clients = sessions.iter().filter(|s| s.waiting()).map(|s| s.client.to_lowercase());
-    for id in waiting_clients.chain(running_clients) {
+    for id in at_work(ActivityState::Waiting).chain(at_work(ActivityState::Running)) {
         if !id.is_empty() && !clients.contains(&id) {
             clients.push(id);
         }
@@ -904,7 +902,7 @@ fn custom_summary(input: &NotchInputs, layout: &serde_json::Value) -> Option<Sum
 
 /// `buildNotchData`
 pub fn build_notch_data(input: &NotchInputs) -> NotchData {
-    let sessions = session_models(input.usage, input.live, input.now_ms, input.utc_offset_secs);
+    let sessions = session_models(input);
     let (columns, fuel) = limit_columns(input);
     let today = PeriodModel::from_period(input.usage.period(PeriodKind::Today));
     let month = PeriodModel::from_period(input.usage.period(PeriodKind::Month));
@@ -1029,6 +1027,7 @@ mod tests {
             utc_offset_secs: 0,
             today_key: "2023-11-14".into(),
             live: &live,
+            titles_enabled: true,
         };
         let summary = build_notch_data(&input).summary.expect("summary");
         assert!(matches!(&summary.items[0], SummaryItem::Icon { provider, .. } if provider == "app"));
@@ -1121,6 +1120,105 @@ mod tests {
         assert!(!notch_week("2026-12-22", Some(&today), None).available);
     }
 
+    /// The panel lists main sessions: their subagents are part of them.
+    #[::core::prelude::v1::test]
+    fn subagents_belong_to_their_main_session() {
+        use tm_core::session_live::LiveFacts;
+        use tm_core::usage::{Session, Totals};
+        const NOW: i64 = 1_700_000_000_000;
+        const HOUR: i64 = 3_600_000;
+        let session = |client: &str, id: &str, parent: &str, tokens: u64, ago: i64| {
+            let totals = Totals { tokens, cache_read: tokens / 2, ..Default::default() };
+            Session {
+                client: client.into(),
+                session_id: id.into(),
+                title: format!("Title of {id}"),
+                last_active_ms: Some(NOW - ago),
+                models: BTreeMap::from([("model-a".to_string(), totals.clone())]),
+                totals,
+                meta: tm_core::sessions::SessionMeta { parent_session_id: parent.into(), ..Default::default() },
+                ..Default::default()
+            }
+        };
+        let mut other_tool = session("claude", "helper", "chat", 5, 2 * HOUR);
+        other_tool.meta.parent_client = "opencode".into();
+        let mut review = session("codex", "review", "", 3, 4 * HOUR);
+        review.meta.session_kind = "background-review".into();
+        let review_2 =
+            Session { session_id: "review-2".into(), last_active_ms: Some(NOW - 5 * HOUR), ..review.clone() };
+        let mut usage = UsageSummary::default();
+        for s in [
+            session("claude", "main", "", 100, HOUR),
+            session("claude", "agent-1", "main", 20, 60_000),
+            session("claude", "agent-2", "main", 10, 2 * HOUR),
+            session("opencode", "chat", "", 50, 2 * HOUR),
+            other_tool,
+            session("codex", "alone", "not-this-month", 7, 3 * HOUR),
+            review,
+            review_2,
+        ] {
+            usage.month.sessions.insert(format!("{}:{}", s.client, s.session_id), s);
+        }
+        let live = LiveFactsMap::from([(
+            "claude:agent-1".to_string(),
+            LiveFacts { context_tokens: 50, context_window: 100, ..Default::default() },
+        )]);
+        let ended = LiveFactsMap::from([(
+            "opencode:chat".to_string(),
+            LiveFacts { turn_ended: Some(true), ..Default::default() },
+        )]);
+        let limits = LimitsSummary::default();
+        let settings = NotchSettings::default();
+        let tray_layout = serde_json::Value::Null;
+        let mut input = NotchInputs {
+            settings: &settings,
+            usage: &usage,
+            limits: &limits,
+            limits_enabled: false,
+            limit_providers: None,
+            show_used: false,
+            tray_content: "tokens",
+            tray_custom_layout: &tray_layout,
+            history: None,
+            live_rate: PanelRate::default(),
+            summary_rates: Default::default(),
+            now_ms: NOW,
+            utc_offset_secs: 0,
+            today_key: "2023-11-14".into(),
+            live: &live,
+            titles_enabled: true,
+        };
+        let rows = session_models(&input);
+        let keys: Vec<&str> = rows.iter().map(|r| r.key.as_str()).collect();
+        // A subagent stands alone without its main session; reviews are not
+        // folded here.
+        assert_eq!(keys, ["claude:main", "opencode:chat", "codex:alone", "codex:review", "codex:review-2"]);
+        let main = &rows[0];
+        assert_eq!((main.tokens, main.last_ms, main.title.as_str()), (130, NOW - 60_000, "Title of main"));
+        assert_eq!((main.age_short.as_str(), main.cache_hit.as_str()), ("1m", "50%"));
+        assert!(main.running(), "its subagent runs");
+        assert_eq!(main.context, None, "the subagent's window is not the main session's");
+        let summary = activity_summary(&rows, true).unwrap();
+        assert_eq!(
+            summary.items,
+            [icon("claude"), SummaryItem::Activity { running: 1, waiting: 0, provider: "claude".into() }]
+        );
+
+        // The mark is the tool at work, the subagent's.
+        input.now_ms = NOW - 2 * HOUR + 60_000;
+        input.live = &ended;
+        let rows = session_models(&input);
+        let chat = rows.iter().find(|r| r.key == "opencode:chat").unwrap();
+        assert!(chat.running());
+        assert_eq!(activity_summary(std::slice::from_ref(chat), true).unwrap().items[0], icon("claude"));
+
+        // Hidden titles: no project here, so the start of the id.
+        input.titles_enabled = false;
+        let rows = session_models(&input);
+        assert!(rows.iter().all(|r| !r.title.contains("Title")));
+        assert_eq!(rows.iter().find(|r| r.key == "codex:alone").unwrap().title, "alone");
+    }
+
     // notchPanel.test.js: sessions-only stays quiet without live work.
     #[::core::prelude::v1::test]
     fn sessions_summary_is_quiet_without_running_work() {
@@ -1136,6 +1234,7 @@ mod tests {
             age_short: String::new(),
             last_ms: 0,
             tokens: 1,
+            members: vec![(client.into(), if running { ActivityState::Running } else { ActivityState::Idle })],
         };
         assert!(activity_summary(&[row("codex", false)], true).is_none());
         let s = activity_summary(&[row("codex", true), row("claude", true), row("codex", true)], true).unwrap();
@@ -1145,6 +1244,7 @@ mod tests {
         // notchSessionSummary.test.js: a waiting tool leads and is counted.
         let mut waiting = row("claude", false);
         waiting.state = ActivityState::Waiting;
+        waiting.members[0].1 = ActivityState::Waiting;
         let s = activity_summary(&[row("codex", true), waiting.clone()], true).unwrap();
         assert_eq!(s.items[0], icon("claude"));
         assert_eq!(s.items[2], SummaryItem::Activity { running: 1, waiting: 1, provider: "claude".into() });

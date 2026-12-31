@@ -43,6 +43,7 @@ pub struct Scalars {
     tray_content: String,
     tray_custom_layout: serde_json::Value,
     appearance: AppearanceSettings,
+    session_titles_enabled: bool,
 }
 
 impl Scalars {
@@ -81,6 +82,7 @@ impl Scalars {
             tray_content: s.window.tray_content.clone(),
             tray_custom_layout: s.window.tray_custom_layout.clone(),
             appearance: s.appearance.clone(),
+            session_titles_enabled: s.home.session_titles_enabled,
         }
     }
 }
@@ -173,6 +175,7 @@ mod tests {
     use super::*;
 
     struct Fake {
+        titles: bool,
         usage_revision: u64,
         rate_tick: crate::live_rate::TickState,
         limits: LimitsSummary,
@@ -203,6 +206,7 @@ mod tests {
                 tray_content: String::new(),
                 tray_custom_layout: serde_json::Value::Null,
                 appearance: AppearanceSettings::default(),
+                session_titles_enabled: self.titles,
             }
         }
         fn local_limits(&self) -> &LimitsSummary {
@@ -221,6 +225,7 @@ mod tests {
 
     fn fake() -> Fake {
         Fake {
+            titles: true,
             usage_revision: 1,
             rate_tick: None,
             limits: LimitsSummary::default(),
@@ -249,6 +254,10 @@ mod tests {
         assert!(gate.should_sync(&m, &1, false));
         m.rates.insert("EUR".into(), 0.9);
         assert!(gate.should_sync(&m, &1, false));
+        // Hiding the session titles does not wait for the next collection.
+        m.titles = false;
+        assert!(gate.should_sync(&m, &1, false));
+        assert!(!gate.should_sync(&m, &1, false));
         // The clock always re-projects.
         assert!(gate.should_sync(&m, &1, true));
     }

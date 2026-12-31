@@ -149,6 +149,7 @@ impl Notch {
                 utc_offset_secs: local.offset().local_minus_utc(),
                 today_key: local.format("%Y-%m-%d").to_string(),
                 live: &self.live,
+                titles_enabled: s.home.session_titles_enabled,
             };
             build_notch_data(&input)
         };

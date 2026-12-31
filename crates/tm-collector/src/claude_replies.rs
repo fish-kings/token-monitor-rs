@@ -13,7 +13,7 @@
 //! replies only if the first reply of one is in the other. The first replies
 //! are cheap to read, and only the files they point to are read in full.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
@@ -22,13 +22,14 @@ use std::time::SystemTime;
 use serde_json::Value;
 
 use crate::session_activity::{Roots, claude_probe_dirs, is_claude_probe_project};
-use crate::session_detail::Tokens;
+use crate::session_detail::{DetailPeriod, Tokens};
 
 /// The usage of each reply in one transcript, by [`reply_key`].
 pub(crate) type Replies = HashMap<String, Tokens>;
 
 /// How far a file's modification time may trail the replies in it.
 const CLOCK_SLACK_MS: i64 = 60 * 1000;
+const QUARTER_MS: i64 = 15 * 60 * 1000;
 const MAX_FIRST_REPLIES: usize = 20_000;
 const MAX_REPLY_MAPS: usize = 16;
 
@@ -50,6 +51,7 @@ struct Record {
 #[derive(serde::Deserialize)]
 struct Message {
     id: Option<String>,
+    model: Option<String>,
     usage: Option<Value>,
 }
 
@@ -73,10 +75,22 @@ fn parse_reply(line: &[u8]) -> Option<Reply> {
     })
 }
 
+/// The lines of a transcript that can record a reply.
+fn usage_lines(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let mut at = 0;
+    std::iter::from_fn(move || {
+        let hit = USAGE.find_at(bytes, at)?;
+        let start = bytes[at..hit.start()].iter().rposition(|b| *b == b'\n').map_or(at, |n| at + n + 1);
+        let end = bytes[hit.end()..].iter().position(|b| *b == b'\n').map_or(bytes.len(), |n| hit.end() + n);
+        at = end;
+        Some(&bytes[start..end])
+    })
+}
+
 /// Only replies carry usage; most of a transcript is tool output.
 static USAGE: LazyLock<regex::bytes::Regex> = LazyLock::new(|| regex::bytes::Regex::new("\"usage\"").expect("regex"));
 
-type Stamp = (u64, Option<SystemTime>);
+pub(crate) type Stamp = (u64, Option<SystemTime>);
 
 /// Values read from files, kept until the file changes. In memory only.
 struct Cache<T>(LazyLock<Mutex<HashMap<PathBuf, (Stamp, T)>>>);
@@ -127,17 +141,76 @@ fn all_replies(file: &Transcript) -> Option<Arc<Replies>> {
     CACHE.get(file, MAX_REPLY_MAPS, |path| {
         let bytes = std::fs::read(path)?;
         let mut replies = Replies::new();
-        let mut at = 0;
-        while let Some(hit) = USAGE.find_at(&bytes, at) {
-            let start = bytes[at..hit.start()].iter().rposition(|b| *b == b'\n').map_or(at, |n| at + n + 1);
-            let end = bytes[hit.end()..].iter().position(|b| *b == b'\n').map_or(bytes.len(), |n| hit.end() + n);
-            if let Some(reply) = parse_reply(&bytes[start..end]) {
-                replies.entry(reply.key).or_default().raise_to(&reply.tokens);
-            }
-            at = end;
+        for reply in usage_lines(&bytes).filter_map(parse_reply) {
+            replies.entry(reply.key).or_default().raise_to(&reply.tokens);
         }
         Ok(Arc::new(replies))
     })
+}
+
+/// When the replies of one transcript used tokens.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct Uses {
+    /// In quarters of an hour since 1970, which no time zone splits between
+    /// two days.
+    quarters: BTreeSet<i64>,
+    /// Whether one that used tokens has no readable time.
+    undated: bool,
+    /// Whether a reply is there without its usage, which another transcript
+    /// may still have.
+    pub(crate) unwritten: bool,
+}
+
+impl Uses {
+    /// As [`crate::session_detail`] reads the transcript: a reply has the time
+    /// of its first record.
+    pub(crate) fn read(path: &Path) -> Option<Self> {
+        let bytes = std::fs::read(path).ok()?;
+        let mut uses = Uses::default();
+        let mut replies: HashMap<String, (Option<i64>, bool)> = HashMap::new();
+        for line in usage_lines(&bytes) {
+            let Ok(record) = serde_json::from_slice::<Record>(line) else { continue };
+            let Some(message) = record.message.filter(|_| record.kind.as_deref() == Some("assistant")) else {
+                continue;
+            };
+            let Some(usage) = message.usage else { continue };
+            let used = Tokens::claude(&usage).total > 0;
+            let at_ms = record.timestamp.as_deref().and_then(crate::session_metadata::common::iso_ms);
+            match message.id.filter(|id| !id.is_empty()) {
+                // Claude Code's own messages never had a request.
+                Some(_) if message.model.as_deref() == Some("<synthetic>") && !used => {}
+                Some(id) => {
+                    let reply = replies.entry(reply_key(&id, record.request_id.as_deref())).or_insert((at_ms, false));
+                    reply.1 |= used;
+                }
+                None if used => uses.add(at_ms),
+                None => {}
+            }
+        }
+        for (at_ms, used) in replies.into_values() {
+            if used {
+                uses.add(at_ms);
+            } else {
+                uses.unwritten = true;
+            }
+        }
+        Some(uses)
+    }
+
+    pub(crate) fn add(&mut self, at_ms: Option<i64>) {
+        match at_ms {
+            Some(ms) => drop(self.quarters.insert(ms.div_euclid(QUARTER_MS))),
+            None => self.undated = true,
+        }
+    }
+
+    /// Whether any of them is in `period`.
+    pub(crate) fn within(&self, period: &DetailPeriod, now: (i32, u32, u32)) -> bool {
+        if *period == DetailPeriod::Total {
+            return self.undated || !self.quarters.is_empty();
+        }
+        self.quarters.iter().any(|quarter| period.includes(Some(quarter * QUARTER_MS), now))
+    }
 }
 
 #[derive(Clone)]
@@ -146,9 +219,13 @@ struct Transcript {
     stamp: Stamp,
 }
 
+pub(crate) fn stamp(meta: &std::fs::Metadata) -> Stamp {
+    (meta.len(), meta.modified().ok())
+}
+
 impl Transcript {
     fn new(path: PathBuf, meta: &std::fs::Metadata) -> Self {
-        Transcript { path, stamp: (meta.len(), meta.modified().ok()) }
+        Transcript { path, stamp: stamp(meta) }
     }
 
     /// Whether the file was still being written at `at_ms`.

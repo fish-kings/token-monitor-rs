@@ -62,6 +62,10 @@ pub struct SessionMeta {
     /// `parentSessionId` / `parentClient` (empty = same client).
     pub parent_session_id: String,
     pub parent_client: String,
+    /// Subagents whose usage in this period is already part of this session
+    /// and that have no row of their own (0 = none, or not known: a synced
+    /// session does not carry it).
+    pub nested_subagents: u32,
     /// T3 Code's thread id and whether the parent link came from T3.
     pub t3_thread_id: String,
     pub t3_parent_link: bool,
@@ -117,6 +121,9 @@ impl SessionMeta {
             self.context_tokens = other.context_tokens;
             self.context_window = other.context_window;
         }
+        // Two readings of one session may name the same subagents: the larger
+        // count, never their sum.
+        self.nested_subagents = self.nested_subagents.max(other.nested_subagents);
     }
 
     /// The metadata of one `applyPeriodDelta` session: the fresh Today
@@ -340,13 +347,18 @@ pub struct SessionRow {
     /// A group row's id (`sessionGroup`).
     pub session_group: Option<String>,
     pub subagent_group: bool,
+    /// The subagents a click leads to: the members of a group, and those
+    /// counted inside the main session (`nested_subagents`), which make no
+    /// group of their own. A subagent has none: its main session lists them.
     pub subagent_count: usize,
     pub subagent_count_label: String,
     pub group_detail: String,
     /// A member's role in a subagent group (`main` / `subagent`).
     pub group_role: Option<&'static str>,
     pub group_rows: Vec<SessionRow>,
-    /// `sessionDetailAvailable` (Reasonix native rows).
+    /// `sessionDetailAvailable`, for the clients [`detail_available`] leaves
+    /// out: set on Reasonix rows and Cursor chats (native `grok` rows) with a
+    /// transcript, and on every session of Grok's own.
     pub session_detail_available: bool,
     /// `tokenDataUnavailable`
     pub token_data_unavailable: bool,
@@ -396,7 +408,7 @@ impl SessionRow {
     /// `sessionSubtitleForDisplay`: a row that shows the tool's icon drops the
     /// tool name the icon already says.
     pub fn display_subtitle(&self, keep_client: bool) -> String {
-        let text = if self.subagent_count_label.is_empty() { &self.subtitle } else { &self.subtitle_identity };
+        let text = if self.subagent_group { &self.subtitle_identity } else { &self.subtitle };
         subtitle_for_display(&self.client_label, text, keep_client)
     }
 
@@ -435,7 +447,12 @@ impl SessionRow {
         self.group_rows.first().unwrap_or(self)
     }
 
-    fn haystack_fields(&self) -> [&str; 13] {
+    /// `sessionMembers`: the sessions behind this row, itself without a group.
+    pub fn members(&self) -> &[SessionRow] {
+        if self.group_rows.is_empty() { std::slice::from_ref(self) } else { &self.group_rows }
+    }
+
+    fn haystack_fields(&self) -> [&str; 14] {
         [
             &self.name,
             &self.title,
@@ -449,6 +466,7 @@ impl SessionRow {
             &self.model_label,
             &self.group_detail,
             &self.subagent_label,
+            &self.subagent_count_label,
             &self.archived_label,
         ]
     }
@@ -466,12 +484,23 @@ impl SessionRow {
     }
 }
 
-/// `sessionRowDetailAvailable` (Reasonix needs a per-session flag we do not
-/// collect, so it stays closed).
+/// `sessionRowDetailAvailable`: the clients whose sessions all open. Reasonix
+/// and Grok go by the row ([`SessionRow::session_detail_available`]). Upstream
+/// does not read Droid.
 pub fn detail_available(client: &str) -> bool {
     matches!(
         client,
-        "antigravity" | "claude" | "codebuddy" | "codex" | "opencode" | "dsh" | "workbuddy" | "pi" | "omp" | "senpi"
+        "antigravity"
+            | "claude"
+            | "codebuddy"
+            | "codex"
+            | "droid"
+            | "opencode"
+            | "dsh"
+            | "workbuddy"
+            | "pi"
+            | "omp"
+            | "senpi"
     )
 }
 
@@ -502,7 +531,8 @@ pub struct ListOptions<'a> {
     pub live: &'a LiveFactsMap,
     /// Other periods' sessions, for Grok Bot identity (`sourcePeriods`).
     pub history: Vec<&'a Period>,
-    /// `sessionTitlesEnabled`
+    /// `sessionTitlesEnabled`: off, every session reads as if it had no title
+    /// (`withoutSessionTitleStats`).
     pub titles_enabled: bool,
     /// `reasonixSessions`: native rows for this period (`nativeSessionRow`).
     pub native_sessions: Option<&'a BTreeMap<String, Session>>,
@@ -523,13 +553,39 @@ impl<'a> ListOptions<'a> {
     }
 }
 
-/// `sessionRowsForPeriod` + project naming (titles on), ungrouped, sorted by
-/// `order`. The compact surfaces (notch, edge dock) read this.
-pub fn rows_for_period(period: &Period, clock: Clock, order: SortOrder) -> Vec<SessionRow> {
-    let options = ListOptions::new(clock, order);
-    let mut rows: Vec<SessionRow> = session_rows(period, &options).into_iter().map(project_named).collect();
-    sort_rows(&mut rows, order);
+/// The rows of the compact surfaces (notch, edge dock), sorted by the order of
+/// `options`: subagents are part of their main session as in [`list_rows`].
+/// Unlike there, background reviews and Grok Bot runs are rows of their own.
+pub fn compact_rows(period: &Period, options: &ListOptions<'_>) -> Vec<SessionRow> {
+    let grouped = group_subagent_rows(session_rows(period, options));
+    let mut rows: Vec<SessionRow> = grouped.into_iter().map(project_named).collect();
+    for row in rows.iter_mut().filter(|r| r.subagent_group && !r.titled && !r.project_label.is_empty()) {
+        row.name.clone_from(&row.project_label);
+    }
+    if !options.titles_enabled {
+        name_by_project_or_id(&mut rows, COMPACT_ID_CHARS);
+    }
+    sort_rows(&mut rows, options.order);
     rows
+}
+
+/// `sessionId.slice(0, 12)`: how much of an id names a session on the compact
+/// surfaces.
+const COMPACT_ID_CHARS: usize = 12;
+
+/// Names untitled sessions, group members too, by their project or the start
+/// of their id (`title || projectLabel || sessionId`): what every surface but
+/// the Sessions list shows while titles are off. A subagent group goes by its
+/// main session; the other groups keep their label.
+pub fn name_by_project_or_id(rows: &mut [SessionRow], id_chars: usize) {
+    for row in rows {
+        name_by_project_or_id(&mut row.group_rows, id_chars);
+        if row.titled || !(row.kind == RowKind::Session || row.subagent_group) {
+            continue;
+        }
+        let id = || row.session_id.trim().chars().take(id_chars).collect::<String>();
+        row.name = Some(row.project_label.clone()).filter(|p| !p.is_empty()).unwrap_or_else(id);
+    }
 }
 
 /// `sessionListSnapshot().rows`: session rows grouped (subagents under their
@@ -683,7 +739,7 @@ fn session_row(key: &str, session: &Session, options: &ListOptions<'_>, bots: &B
         None
     };
     let title_parts = join(&[&client_label, &model_label, effort.as_deref().unwrap_or("")]);
-    let session_title = title_for_display(&client, &session.title);
+    let session_title = if options.titles_enabled { title_for_display(&client, &session.title) } else { String::new() };
     let sort_time = session.last_active_ms.or(session.first_active_ms).unwrap_or(0);
     let archived = session.archived;
     let archived_label =
@@ -720,6 +776,7 @@ fn session_row(key: &str, session: &Session, options: &ListOptions<'_>, bots: &B
     let grok_bot = session_live::is_grok_bot_session(&reference)
         || (client == "cursor" && bots.contains(session_id.trim_start_matches("cursor:")));
     let context_snapshot = session_live::context_row(&facts);
+    let subagent_count = if subagent { 0 } else { session.meta.nested_subagents as usize };
     Some(SessionRow {
         key: key.to_string(),
         kind: RowKind::Session,
@@ -762,6 +819,11 @@ fn session_row(key: &str, session: &Session, options: &ListOptions<'_>, bots: &B
         parent_key: subagent.then(|| format!("{parent_client}:{parent_id}")),
         background_review,
         grok_bot,
+        // Usage on record comes from Grok itself, whose records are read; the
+        // Cursor chats listed under it have none (`native_session_row`).
+        session_detail_available: client == "grok",
+        subagent_count,
+        subagent_count_label: subagent_count_label(subagent_count),
         ..Default::default()
     })
 }
@@ -797,7 +859,7 @@ fn native_session_row(key: &str, session: &Session, options: &ListOptions<'_>) -
     let cache = if unavailable { String::new() } else { usage.cache_hit_label() };
     let rate = usage.token_rate_label();
     let parts = join(&[&activity_time, &message, &cache, &rate]);
-    let session_title = if matches!(client.as_str(), "reasonix" | "grok") {
+    let session_title = if options.titles_enabled && matches!(client.as_str(), "reasonix" | "grok") {
         title_for_display(&client, &session.title)
     } else {
         String::new()
@@ -860,6 +922,14 @@ fn native_session_row(key: &str, session: &Session, options: &ListOptions<'_>) -
         session_ref: session.meta.session_ref.clone(),
         ..Default::default()
     })
+}
+
+/// `subagentCountLabel`; empty without subagents.
+fn subagent_count_label(count: usize) -> String {
+    if count == 0 {
+        return String::new();
+    }
+    crate::l10n::tr("sessions.subagentCount", "{count} subagents", &[("count", &count.to_string())])
 }
 
 fn model_tokens(session: &Session) -> BTreeMap<String, u64> {
@@ -1060,7 +1130,9 @@ fn subagent_group_row(
     let (mut main, mut ordered): (Vec<SessionRow>, Vec<SessionRow>) = all.into_iter().partition(|r| same(r));
     main.sort_by_key(|r| std::cmp::Reverse(r.sort_time));
     ordered.sort_by_key(|r| std::cmp::Reverse(r.sort_time));
-    let subagent_count = ordered.iter().map(conversation_identity).collect::<BTreeSet<_>>().len();
+    // As many as the main session's folder lists: every row, also two of one
+    // conversation, and those counted inside the main session.
+    let subagent_count = ordered.len() + main.iter().map(|r| r.subagent_count).sum::<usize>();
     let group_rows: Vec<SessionRow> = main
         .into_iter()
         .map(|r| SessionRow { group_role: Some("main"), ..r })
@@ -1073,11 +1145,7 @@ fn subagent_group_row(
         .into_iter()
         .find(|s| group_rows.iter().any(|r| r.activity_state == *s))
         .unwrap_or(parent.activity_state);
-    let count_label = if subagent_count == 0 {
-        String::new()
-    } else {
-        crate::l10n::tr("sessions.subagentCount", "{count} subagents", &[("count", &subagent_count.to_string())])
-    };
+    let count_label = subagent_count_label(subagent_count);
     let mut id = conversation_identity(&parent).trim_start_matches("session:").to_string();
     id = format!("subagents:{id}");
     if split_identity {
@@ -1801,7 +1869,7 @@ mod tests {
         let mut project = session("codex", "p", 200, NOW - HOUR);
         project.project_label = "token-monitor".into();
         let bare = session("gemini", "b", 100, NOW - 2 * HOUR);
-        let rows = rows_for_period(&period(vec![titled, project, bare]), clock(), SortOrder::Newest);
+        let rows = list_rows(&period(vec![titled, project, bare]), &ListOptions::new(clock(), SortOrder::Newest));
         assert_eq!(rows.len(), 3);
 
         assert_eq!(rows[0].name, "Migrate checkout");
@@ -1829,9 +1897,9 @@ mod tests {
             session("claude", "mid", 500, NOW - HOUR),
         ]);
         let ids = |rows: &[SessionRow]| rows.iter().map(|r| r.detail.clone()).collect::<Vec<_>>();
-        let newest = rows_for_period(&p, clock(), SortOrder::Newest);
+        let newest = list_rows(&p, &ListOptions::new(clock(), SortOrder::Newest));
         assert_eq!(ids(&newest), ["new-small", "mid", "old-big"]);
-        let tokens = rows_for_period(&p, clock(), SortOrder::MostTokens);
+        let tokens = list_rows(&p, &ListOptions::new(clock(), SortOrder::MostTokens));
         assert_eq!(ids(&tokens), ["old-big", "mid", "new-small"]);
         assert_eq!(SortOrder::Newest.toggled(), SortOrder::MostTokens);
 
@@ -1878,18 +1946,18 @@ mod tests {
         let (today, month, all) = (&demo.today.sessions, &demo.month.sessions, &demo.all_time.sessions);
         assert!(today.len() >= 8 && month.len() > today.len() && all.len() > month.len());
         assert!(today.keys().all(|k| month.contains_key(k)) && month.keys().all(|k| all.contains_key(k)));
-        let rows = rows_for_period(&demo.today, clock(), SortOrder::Newest);
-        assert_eq!(rows[0].name, "Migrate checkout to server actions");
-        assert_eq!(rows[0].activity, "19:55 · 85 calls · 93% · 141 tok/s");
+        let rows = list_rows(&demo.today, &ListOptions::new(clock(), SortOrder::Newest));
         let audit = rows.iter().find(|r| r.client == "grok").unwrap();
-        assert_eq!(audit.shown_detail(), "0193f7b4-cd5d-71d3-a385-afdc7f2cc583");
-        // The two demo subagents fold under their parent.
-        let listed = list_rows(&demo.today, &ListOptions::new(clock(), SortOrder::Newest));
-        assert_eq!(listed.len(), rows.len() - 2);
-        let group = listed.iter().find(|r| r.subagent_group).expect("demo subagent group");
+        assert_eq!((audit.shown_detail(), audit.detail_available()), ("", true));
+        // The two demo subagents fold under their parent, which counts one
+        // more inside itself.
+        assert_eq!(rows.len(), today.len() - 2);
+        let group = rows.iter().find(|r| r.subagent_group).expect("demo subagent group");
+        assert_eq!(group.name, "Migrate checkout to server actions");
         assert_eq!(group.key, "session-group:subagents:claude:329ae81f-4df1-4631-a8ce-4095bd74bc1b");
-        assert_eq!(group.group_rows.len(), 3);
+        assert_eq!((group.group_rows.len(), group.subagent_count), (3, 3));
         assert_eq!(group.group_rows[0].group_role, Some("main"));
+        assert_eq!(group.group_rows[0].activity, "19:55 · 85 calls · 93% · 141 tok/s");
     }
 
     fn child(client: &str, id: &str, parent: &str, tokens: u64, last: i64) -> Session {
@@ -1947,6 +2015,123 @@ mod tests {
         assert_eq!(filter_by_tool(rows.clone(), Some("claude")).len(), 2);
         let sub = tool_subtotal(&Period::default(), &rows, "claude");
         assert_eq!(sub.tokens, 750);
+    }
+
+    #[test]
+    fn a_row_counts_every_subagent_its_folder_lists() {
+        let nested = |mut s: Session, count: u32| {
+            s.meta.nested_subagents = count;
+            s
+        };
+        let kids = |parent: &str| {
+            [
+                child("claude", &format!("{parent}-k1"), parent, 20, NOW),
+                child("claude", &format!("{parent}-k2"), parent, 10, NOW),
+            ]
+        };
+        let mut sessions = vec![
+            session("claude", "none", 100, NOW),
+            session("claude", "listed", 100, NOW),
+            nested(session("claude", "inside", 100, NOW), 3),
+            nested(session("claude", "both", 100, NOW), 3),
+        ];
+        sessions.extend(kids("listed"));
+        // What a subagent counts inside itself is in no folder.
+        sessions.extend(kids("both").map(|kid| nested(kid, 5)));
+        for titles_enabled in [true, false] {
+            let options = ListOptions { titles_enabled, ..ListOptions::new(clock(), SortOrder::Newest) };
+            let rows = list_rows(&period(sessions.clone()), &options);
+            assert_eq!(rows.len(), 4);
+            let of = |id: &str| rows.iter().find(|r| r.session_id == id).unwrap();
+            let count = |id: &str| (of(id).subagent_count, of(id).subagent_count_label.as_str());
+            assert_eq!(count("none"), (0, ""));
+            assert_eq!(count("listed"), (2, "2 subagents"));
+            assert_eq!(count("inside"), (3, "3 subagents"));
+            assert_eq!(count("both"), (5, "5 subagents"));
+            // Without rows of their own there is no group: the row opens
+            // its session, and says the rest as before.
+            let inside = of("inside");
+            assert_eq!((inside.kind, inside.key.as_str()), (RowKind::Session, "claude:inside"));
+            assert_eq!(inside.display_subtitle(true), inside.subtitle);
+            let members = &of("both").group_rows;
+            assert_eq!(members.iter().map(|r| r.subagent_count).collect::<Vec<_>>(), [3, 0, 0]);
+            assert_eq!(filter_by_query(rows.clone(), "subagents").len(), 3);
+        }
+        // A subagent without its main session in the period is no folder.
+        let lost = nested(child("claude", "lost", "gone", 50, NOW), 2);
+        let rows = list_rows(&period(vec![lost]), &ListOptions::new(clock(), SortOrder::Newest));
+        assert_eq!((rows[0].subagent, rows[0].subagent_count), (true, 0));
+    }
+
+    #[test]
+    fn hidden_titles_leave_no_trace() {
+        let titled = |mut s: Session, project: &str| {
+            s.title = "Secret plan".into();
+            s.project_label = project.into();
+            s
+        };
+        let root = titled(session("claude", "0199a1b2-c3d4-7e5f", 100, NOW), "app");
+        let kid = titled(child("claude", "agent-7f3a9c21d0", "0199a1b2-c3d4-7e5f", 20, NOW), "");
+        let solo = titled(session("codex", "0288b2c3-d4e5-8f60", 50, NOW - HOUR), "");
+        let mut native = titled(session("grok", "chat", 0, NOW - 2 * HOUR), "site");
+        native.meta.detail_available = true;
+        let natives = BTreeMap::from([("grok:chat".to_string(), native)]);
+        let p = period(vec![root, kid, solo]);
+        let mut options = ListOptions::new(clock(), SortOrder::Newest);
+        options.native_sessions = Some(&natives);
+        options.titles_enabled = false;
+
+        // The Sessions list keeps the tool and model.
+        let mut rows = list_rows(&p, &options);
+        let names = |rows: &[SessionRow]| rows.iter().map(|r| r.name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&rows), ["Claude · model-a", "Codex · model-a", "Grok Build"]);
+        assert!(filter_by_query(rows.clone(), "secret").is_empty());
+        assert!(rows.iter().flat_map(|r| &r.group_rows).all(|m| m.session_title.is_empty() && !m.titled));
+
+        // The Dashboard names the project, else the id.
+        name_by_project_or_id(&mut rows, usize::MAX);
+        assert_eq!(names(&rows), ["app", "0288b2c3-d4e5-8f60", "site"]);
+        assert_eq!(names(&rows[0].group_rows), ["app", "agent-7f3a9c21d0"]);
+
+        // The compact surfaces cut the id.
+        assert_eq!(names(&compact_rows(&p, &options))[..2], ["app", "0288b2c3-d4e"]);
+        options.titles_enabled = true;
+        assert_eq!(names(&compact_rows(&p, &options)), ["Secret plan"; 3]);
+    }
+
+    #[test]
+    fn compact_rows_fold_subagents_only() {
+        let mut root = session("claude", "root", 500, NOW - HOUR);
+        root.project_label = "app".into();
+        let kid = child("claude", "kid", "root", 200, NOW);
+        let orphan = child("codex", "lost", "gone", 50, NOW - 2 * HOUR);
+        let mut reviews = [session("codex", "rev", 30, NOW - 3 * HOUR), session("codex", "rev2", 20, NOW - 4 * HOUR)];
+        reviews.iter_mut().for_each(|r| r.meta.session_kind = "background-review".into());
+        let bot = session("cursor", "sand-subagent-1", 40, NOW - 5 * HOUR);
+        let bot2 = session("cursor", "sand-subagent-2", 40, NOW - 6 * HOUR);
+        let p = period([vec![root, kid, orphan, bot, bot2], reviews.to_vec()].concat());
+        let live = LiveFactsMap::from([(
+            "claude:root".to_string(),
+            LiveFacts { context_tokens: 75, context_window: 100, turn_ended: Some(true), ..Default::default() },
+        )]);
+        let mut options = ListOptions::new(clock(), SortOrder::Newest);
+        options.live = &live;
+        let rows = compact_rows(&p, &options);
+        let keys: Vec<&str> = rows.iter().map(|r| r.status_row().key.as_str()).collect();
+        let expected = ["claude:root", "codex:lost", "codex:rev", "codex:rev2", "cursor:sand-subagent-1"];
+        assert_eq!(keys[..5], expected);
+        assert_eq!(rows.len(), 6);
+
+        // The main session's row, as the Sessions list has it.
+        let listed = list_rows(&p, &options).into_iter().find(|r| r.subagent_group).unwrap();
+        let group = &rows[0];
+        assert_eq!((group.value, group.cost), (listed.value, listed.cost));
+        assert_eq!((group.value, group.sort_time), (700, NOW));
+        assert_eq!(group.activity_state, ActivityState::Running, "its subagent is at work");
+        assert_eq!(group.context, listed.context);
+        assert_eq!(group.name, "app", "an untitled one goes by its project");
+        assert!(rows[1].subagent, "its main session has no usage in the period");
+        assert!(rows[2..4].iter().all(|r| r.name == "Codex · model-a"));
     }
 
     #[test]
@@ -2098,6 +2283,38 @@ mod tests {
         let mut closed = rows[0].clone();
         closed.session_detail_available = false;
         assert!(!closed.detail_available());
+    }
+
+    #[test]
+    fn rows_open_when_their_client_s_records_are_read() {
+        let mut archived = session("droid", "old", 10, NOW);
+        archived.archived = true;
+        let p = period(vec![
+            session("droid", "d", 10, NOW),
+            archived,
+            session("grok", "g", 10, NOW),
+            child("grok", "g-sub", "g", 10, NOW),
+            session("cursor", "c", 10, NOW),
+            session("reasonix", "r", 10, NOW),
+        ]);
+        let chat = |id: &str, readable: bool| {
+            let mut s = session("grok", id, 0, NOW);
+            (s.meta.native_row, s.meta.detail_available, s.meta.token_data_unavailable) = (true, readable, true);
+            (format!("grok:{id}"), s)
+        };
+        let natives = BTreeMap::from([chat("chat", true), chat("empty", false)]);
+        let mut options = ListOptions::new(clock(), SortOrder::Newest);
+        options.native_sessions = Some(&natives);
+        let rows = list_rows(&p, &options);
+        let row = |id: &str| rows.iter().find(|r| r.session_id == id).unwrap();
+        for (id, opens) in [("d", true), ("old", true), ("chat", true), ("empty", false), ("c", false), ("r", false)] {
+            assert_eq!((row(id).detail_available(), row(id).interactive()), (opens, opens), "{id}");
+        }
+        // Grok's own sessions, one with subagents too: it opens its main one.
+        let group = row("g");
+        assert_eq!(group.folder_main().map(|m| m.key.as_str()), Some("grok:g"));
+        assert!(group.group_rows.iter().all(SessionRow::detail_available));
+        assert!(detail_available("droid") && !detail_available("grok") && !detail_available("cursor"));
     }
 
     #[test]

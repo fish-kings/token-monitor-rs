@@ -1,5 +1,5 @@
 //! OpenCode: the total is the last reply's tokens, the window size the model's
-//! limit from OpenCode's own global configuration or model list.
+//! limit from OpenCode's own global configuration or model list ([`catalog`]).
 //!
 //! OpenCode 2 keeps a session in `session_message`, with the content of newer
 //! replies in `session_part`. Its window starts at the last completed
@@ -14,11 +14,15 @@
 //! table, marked with the time. Both tables hold a session that OpenCode 2 took
 //! over; until it goes on, the old ones say more.
 
+use std::path::PathBuf;
+
 use rusqlite::Connection;
 
 use super::*;
 use crate::session_metadata::common::{env_nonempty, normalize_context, open_ro, row_f64, row_text, table_columns};
 use crate::session_metadata::opencode::db_paths;
+
+mod catalog;
 
 /// The built-in prompt's part of what `instruction_state` does not hold: about
 /// 2 100 of 5 200 tokens in version 2.6.
@@ -42,15 +46,19 @@ pub(super) fn read(home: &Path, id: &str) -> Option<SessionContext> {
     if id.is_empty() {
         return None;
     }
-    let (conn, last) = db_paths(home).iter().find_map(|db| {
+    let mut databases = db_paths(home);
+    let (own, conn, last) = databases.iter().enumerate().find_map(|(i, db)| {
         let conn = open_ro(db)?;
         let last = last_reply(&conn, id)?;
-        Some((conn, last))
+        Some((i, conn, last))
     })?;
+    // The model list beside the session goes first.
+    databases[..=own].rotate_right(1);
     if last.compacted {
         return None; // nothing says how much the summary left
     }
-    let (used, window) = normalize_context(last.used, window_size(home, &last.provider, &last.model)? as f64)?;
+    let (used, window) =
+        normalize_context(last.used, window_size(home, &databases, &last.provider, &last.model)? as f64)?;
     let rates = Rates::of_model(&last.model);
     let parts = legacy_parts(&conn, id, &last, rates);
     let parts = parts.or_else(|| last.current.then(|| current_parts(&conn, id, &last, rates)).flatten());
@@ -526,7 +534,9 @@ impl Log {
 
 // ------------------------------------------------------------- window size
 
-fn window_size(home: &Path, provider: &str, model: &str) -> Option<u64> {
+/// The user's configuration, the model list in the database, then the file that
+/// had it before version 2.6.
+fn window_size(home: &Path, databases: &[PathBuf], provider: &str, model: &str) -> Option<u64> {
     let dir = |variable: &str, default: &str| {
         env_nonempty(variable).map_or_else(|| home.join(default), std::path::PathBuf::from).join("opencode")
     };
@@ -538,7 +548,7 @@ fn window_size(home: &Path, provider: &str, model: &str) -> Option<u64> {
         // Version 2 calls it `providers` and prefers that to the older name.
         ["providers", "provider"].iter().find_map(|key| json_number_at(&text, &[&[*key], &limit[..]].concat()))
     });
-    configured.or_else(|| {
+    configured.or_else(|| catalog::window(databases, provider, model)).or_else(|| {
         let models = std::fs::read(dir("XDG_CACHE_HOME", ".cache").join("models.json")).ok()?;
         json_number_at(&models, &limit)
     })
@@ -749,7 +759,7 @@ mod tests {
                     None => drop(std::fs::remove_file(home.0.join(&file))),
                 }
             }
-            window_size(&home.0, "p", "m")
+            window_size(&home.0, &[], "p", "m")
         };
         let set = |key: &str, tokens: u64| {
             format!(
@@ -778,6 +788,34 @@ mod tests {
         assert_eq!(window(None, Some(cut)), Some(128_000));
         assert_eq!(window(Some(&old), Some(cut)), Some(1000));
         assert_eq!(window(Some("[]"), Some("")), Some(128_000));
+    }
+
+    #[test]
+    fn the_window_comes_from_the_database_before_the_file() {
+        use super::catalog::tests::{list, put};
+        let Some((home, conn)) = store("catalog", OLD) else { return };
+        let window = |id: &str| read(&home.0, id).map(|context| context.window);
+        old(&conn, "s1", 1, old_reply(12_000, 100), &[]);
+        assert_eq!(window("s1"), Some(128_000), "no model list in the database");
+        put(&conn, "v9", Some("a"), &list(&[("m", 200_000)]), 1);
+        assert_eq!(window("s1"), Some(200_000), "the file has another number");
+        put(&conn, "v9", Some("b"), &list(&[("new", 300_000)]), 2);
+        assert_eq!(window("s1"), Some(128_000), "only the file has the model");
+
+        // Each session goes by the list in its own database, then the others'.
+        let beta = Connection::open(home.0.join(".local/share/opencode/opencode-beta.db")).unwrap();
+        beta.execute_batch(OLD).unwrap();
+        put(&beta, "v9", Some("c"), &list(&[("m", 400_000)]), 1);
+        old(&beta, "s2", 1, old_reply(12_000, 100), &[]);
+        assert_eq!((window("s1"), window("s2")), (Some(400_000), Some(400_000)));
+        put(&conn, "v9", Some("d"), &list(&[("m", 500_000)]), 3);
+        assert_eq!((window("s1"), window("s2")), (Some(500_000), Some(400_000)));
+
+        home.write(
+            ".config/opencode/opencode.json",
+            r#"{"provider":{"p":{"models":{"m":{"limit":{"context":64000}}}}}}"#,
+        );
+        assert_eq!((window("s1"), window("s2")), (Some(64_000), Some(64_000)), "the user's own number");
     }
 
     #[test]

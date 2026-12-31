@@ -23,7 +23,10 @@ use crate::theme::{self, alpha, ts};
 use crate::ui::tabular_nums;
 use crate::views::limits::nodes::Entry;
 use crate::views::limits::render::with_tooltip;
-use crate::views::session_links::{LINE, models, session_line, text_with_models};
+use crate::views::session_links::{
+    CountForm, FirstFit, Form, LINE, folder_room, models, session_line, short_subagent_count, subagent_count,
+    text_with_models,
+};
 
 /// `accountingStatus`
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -341,6 +344,7 @@ impl TokenMonitor {
         let models = scoped.as_ref().map(|p| model::build_model_rows(p, tokens)).unwrap_or_default();
 
         // Sessions in scope.
+        let titles_enabled = self.settings.home.session_titles_enabled;
         let rows_of = |selected: Option<&DeviceRecord>| -> Vec<SessionRow> {
             let Some(period) = aggregate else { return Vec::new() };
             {
@@ -360,16 +364,20 @@ impl TokenMonitor {
                     }
                     filtered.sessions.insert(key.clone(), s.clone());
                 }
+                self.fill_nested_subagents(kind, &mut filtered);
                 let mut options = ListOptions::new(clock(), SortOrder::Newest);
                 options.live = &self.sessions.live;
                 options.history = vec![&self.summary.today, &self.summary.month, &self.summary.all_time];
-                tm_core::sessions::list_rows(&filtered, &options)
+                options.titles_enabled = titles_enabled;
+                session_rows(&filtered, &options)
             }
         };
         let sessions = rows_of(selected);
         // The start in All Time, which no period changes.
         let all_time = [Some(&self.summary.all_time), self.synced_period(PeriodKind::AllTime), aggregate];
-        let start_dates = session_dates::start_dates(&sessions, |key| {
+        // Without titles there is no repeated one to tell apart.
+        let titled: &[SessionRow] = if titles_enabled { &sessions } else { &[] };
+        let start_dates = session_dates::start_dates(titled, |key| {
             all_time.iter().flatten().find_map(|p| p.sessions.get(key)?.first_active_ms)
         });
         // `summarizeSessionRows`
@@ -902,19 +910,42 @@ impl TokenMonitor {
         let row_id = format!("dash-session-row-{index}");
         let device: Vec<String> =
             s.source_device.as_ref().filter(|_| show_device).map(|d| d.name.clone()).into_iter().collect();
-        let folder = (s.project_label != s.name).then(|| self.session_folder(&row_id, s, cx)).flatten();
         let model =
             if s.model_label.is_empty() { s.latest_model.clone().unwrap_or_default() } else { s.model_label.clone() };
-        let model = (!model.is_empty()).then(|| models(format!("{row_id}-models"), &model, &s.model_tooltip));
-        let effort = s.shown_effort().map(str::to_string).into_iter().collect();
-        let group_badge = if s.subagent_group && s.subagent_count > 0 {
-            Some(s.subagent_count_label.clone())
-        } else if s.session_group.is_some() && s.group_rows.len() > 1 {
-            Some(s.group_rows.len().to_string())
-        } else {
-            None
+        let has_folder = s.project_label != s.name && self.session_folder(&row_id, s, cx).is_some();
+        let mut sub = |badge: Option<Div>| {
+            let folder = has_folder.then(|| self.session_folder(&row_id, s, cx)).flatten();
+            let model = (!model.is_empty()).then(|| models(format!("{row_id}-models"), &model, &s.model_tooltip));
+            let effort = s.shown_effort().map(str::to_string).into_iter().collect();
+            let id = self.session_id(&row_id, s, cx);
+            let line = session_line(ts(10.5 * LINE), device.clone(), folder, model, effort, id);
+            work_sub().child(line).children(badge).children(session_status(s))
         };
-        let line = session_line(ts(10.5 * LINE), device, folder, model, effort, self.session_id(&row_id, s, cx));
+        let sub = if s.subagent_count > 0 && has_folder {
+            // The folder's name is shown rather than the word "subagents".
+            let (size, color) = (ts(9.5), theme::readable_muted());
+            let forms = [CountForm::Words, CountForm::Short].map(|form| {
+                let count = || badge(subagent_count(s, form, size, color));
+                let shown = match form {
+                    CountForm::Words => count(),
+                    CountForm::Short => badge(short_subagent_count(format!("{row_id}-count"), s, size, color)),
+                };
+                let device = div().whitespace_nowrap().child(device.concat());
+                let text = work_sub().child(device).child(count()).children(session_status(s)).into_any_element();
+                Form { text, line: sub(Some(shown)) }
+            });
+            let height = ts(10.5 * LINE).max(BADGE_HEIGHT);
+            let room = folder_room(s, ts(10.5), !device.is_empty());
+            FirstFit::new(height, room, forms.into()).shrinking().into_any_element()
+        } else {
+            let members = s.session_group.is_some() && s.group_rows.len() > 1;
+            let count = if s.subagent_count > 0 {
+                Some(s.subagent_count_label.clone())
+            } else {
+                members.then(|| s.group_rows.len().to_string())
+            };
+            sub(count.map(badge)).into_any_element()
+        };
         let title = text_with_models(format!("{row_id}-title-models"), &s.name, s);
         work_row(SharedString::from(row_id), index > 0)
             .child(
@@ -926,43 +957,7 @@ impl TokenMonitor {
                     .child(ui::client_mark(&s.client, 14., icons))
                     .children(state_glyph(s.activity_state)),
             )
-            .child(
-                work_body().child(work_title(title).children(started.map(|d| start_date(index, d)))).child(
-                    work_sub()
-                        .child(line)
-                        .children(group_badge.map(badge))
-                        .children(s.context.as_ref().map(|c| {
-                            let pct = (c.percent_used.min(100) as f32) / 100.;
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(4.))
-                                .flex_none()
-                                .child(
-                                    div()
-                                        .w(px(22.))
-                                        .h(px(3.))
-                                        .rounded_full()
-                                        .bg(alpha(theme::overlay_rgb(), 0.1))
-                                        .child(
-                                            div()
-                                                .h_full()
-                                                .w(relative(super::motion::bar(&format!("ctx/{}", s.key), pct)))
-                                                .rounded_full()
-                                                .bg(theme::readable_muted()),
-                                        ),
-                                )
-                                .child(div().text_size(ts(10.)).child(format!("{}%", c.percent_used)))
-                        }))
-                        .when(s.context.is_none(), |el| {
-                            el.children(s.prompt_cache.map(|(_, _, minutes)| {
-                                badge(t_with("session.cacheEstimate", &[("minutes", &minutes.to_string())]))
-                                    .text_color(theme::success())
-                                    .bg(alpha(0x34d399, 0.14))
-                            }))
-                        }),
-                ),
-            )
+            .child(work_body().child(work_title(title).children(started.map(|d| start_date(index, d)))).child(sub))
             .child(metrics(compact(s.value as f64), cost(s.cost, s.unpriced)))
     }
 
@@ -1215,6 +1210,16 @@ impl TokenMonitor {
     }
 }
 
+/// The rows `buildSessionList` makes of `period`. While titles are off they
+/// go by project, else by id (`title || projectLabel || sessionId`).
+fn session_rows(period: &Period, options: &ListOptions<'_>) -> Vec<SessionRow> {
+    let mut rows = tm_core::sessions::list_rows(period, options);
+    if !options.titles_enabled {
+        tm_core::sessions::name_by_project_or_id(&mut rows, usize::MAX);
+    }
+    rows
+}
+
 /// A device's accounting as a period (totals and per-client tokens).
 pub(super) fn device_period(p: &DevicePeriod) -> Period {
     let mut period = Period {
@@ -1330,18 +1335,41 @@ fn line() -> Div {
     div().flex().items_center().justify_between().gap(px(10.)).min_w_0()
 }
 
+/// What a session's line ends with: how full its context window is, or how
+/// long its prompt cache lasts.
+fn session_status(s: &SessionRow) -> Option<Div> {
+    let Some(c) = &s.context else {
+        return s.prompt_cache.map(|(_, _, minutes)| {
+            badge(t_with("session.cacheEstimate", &[("minutes", &minutes.to_string())]))
+                .text_color(theme::success())
+                .bg(alpha(0x34d399, 0.14))
+        });
+    };
+    let filled = relative(super::motion::bar(&format!("ctx/{}", s.key), (c.percent_used.min(100) as f32) / 100.));
+    let bar = div()
+        .w(px(22.))
+        .h(px(3.))
+        .rounded_full()
+        .bg(alpha(theme::overlay_rgb(), 0.1))
+        .child(div().h_full().w(filled).rounded_full().bg(theme::readable_muted()));
+    let percent = div().text_size(ts(10.)).child(format!("{}%", c.percent_used));
+    Some(div().flex().items_center().gap(px(4.)).flex_none().child(bar).child(percent))
+}
+
+const BADGE_HEIGHT: Pixels = px(15.);
+
 /// `.dash-session-badge`
-fn badge(text: impl Into<SharedString>) -> Div {
+fn badge(content: impl IntoElement) -> Div {
     div()
         .flex()
         .flex_none()
         .items_center()
         .px(px(5.))
-        .h(px(15.))
+        .h(BADGE_HEIGHT)
         .rounded_full()
         .text_size(ts(9.5))
         .bg(alpha(theme::overlay_rgb(), 0.06))
-        .child(text.into())
+        .child(content)
 }
 
 /// `.dash-live-chip`
@@ -1510,6 +1538,40 @@ fn ghost_list(reason: SharedString) -> AnyElement {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[::core::prelude::v1::test]
+    fn hidden_titles_leave_the_project_or_the_id() {
+        use tm_core::usage::{Session, Totals};
+        let session = |id: &str, project: &str, parent: &str| Session {
+            client: "claude".into(),
+            session_id: id.into(),
+            title: "Secret plan".into(),
+            project_label: project.into(),
+            totals: Totals { tokens: 10, ..Default::default() },
+            last_active_ms: Some(if parent.is_empty() { 50 } else { 40 }),
+            meta: tm_core::sessions::SessionMeta { parent_session_id: parent.into(), ..Default::default() },
+            ..Default::default()
+        };
+        let id = "4f9fbdae-1a90-47b0-a8ef-8e7a23c18bdf";
+        let mut period = Period::default();
+        for s in [session("main", "app", ""), session("agent-1", "", "main"), session(id, "", "")] {
+            period.sessions.insert(format!("claude:{}", s.session_id), s);
+        }
+        let mut options =
+            ListOptions::new(tm_core::sessions::Clock { now_ms: 100, utc_offset_secs: 0 }, SortOrder::Newest);
+        let names = |rows: &[SessionRow]| {
+            let mut names: Vec<String> = rows.iter().map(|r| r.name.clone()).collect();
+            names.sort();
+            names
+        };
+        assert_eq!(names(&session_rows(&period, &options)), ["Secret plan"; 2]);
+        options.titles_enabled = false;
+        let rows = session_rows(&period, &options);
+        assert_eq!(names(&rows), [id, "app"]);
+        let group = rows.iter().find(|r| r.subagent_group).unwrap();
+        assert_eq!(names(&group.group_rows), ["agent-1", "app"]);
+        assert_eq!(active_workspace(&rows.iter().collect::<Vec<_>>()), id, "no title on the device card either");
+    }
 
     #[::core::prelude::v1::test]
     fn synced_accounting_status() {

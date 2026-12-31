@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use gpui_kit::prelude::*;
 use gpui_kit::*;
-use tm_core::sessions::{SessionRow, TooltipEntry, model_label_from, model_tooltip_entries};
+use tm_core::sessions::{SessionRow, TooltipEntry, model_label_from, model_tooltip_entries, name_by_project_or_id};
 
 use super::context_window::{ContextWindow, pending_section};
 use super::model::{self, AnatomyInput, Axis};
@@ -148,6 +148,17 @@ impl Tree {
 
     fn rows(&self) -> impl Iterator<Item = &SessionRow> {
         self.mains.iter().chain(&self.subagents)
+    }
+
+    /// How many subagents `s` has: the folder's, once the transcript was
+    /// `read`. Until then the folder can lack some, and the list's count holds.
+    fn badge(&self, s: &SessionRow, read: bool) -> String {
+        match self.subagents.len() {
+            count if read && count > 0 => {
+                t_with("sessions.subagentCount", &[("count", &count.to_string())]).to_string()
+            }
+            _ => group_badge(s),
+        }
     }
 }
 
@@ -704,10 +715,7 @@ impl TokenMonitor {
             parts
         };
         let client = if s.background_review { String::new() } else { s.client_label.clone() };
-        let members = match tree.subagents.len() {
-            0 => group_badge(&s),
-            count => t_with("sessions.subagentCount", &[("count", &count.to_string())]).to_string(),
-        };
+        let members = tree.badge(&s, self.dashboard.drawer_reads.subagents_read(main_key));
         let folder = self.session_folder("dash-drawer-session", &s, cx);
         let id = self.session_id("dash-drawer-session", &s, cx);
         c.subtitle = session_heading(ts(11. * LINE), known(vec![client]), folder, known(vec![members, device]), id)
@@ -777,7 +785,8 @@ impl TokenMonitor {
     /// No period lists them, so they take what the scan knows of `main`.
     fn nested_rows(&self, main: &SessionRow) -> Vec<SessionRow> {
         let nested = self.dashboard.drawer_reads.subagents(&main.key);
-        self.nested_subagent_rows(nested, false)
+        let mut rows: Vec<SessionRow> = self
+            .nested_subagent_rows(nested, false)
             .into_iter()
             .map(|row| SessionRow {
                 subagent: true,
@@ -786,7 +795,11 @@ impl TokenMonitor {
                 source_device: main.source_device.clone(),
                 ..row
             })
-            .collect()
+            .collect();
+        if !self.settings.home.session_titles_enabled {
+            name_by_project_or_id(&mut rows, usize::MAX);
+        }
+        rows
     }
 
     /// `drawerGroupMembers(session)`: one row per member (opens it, with a
@@ -1530,6 +1543,29 @@ mod tests {
         assert_eq!(total(&tree.mains), (45, 45.));
         assert_eq!(tree.mains[0].sort_time, top.sort_time);
         assert_adds_up(top, &tree);
+    }
+
+    #[::core::prelude::v1::test]
+    fn the_heading_counts_the_same_before_and_after_the_read() {
+        // The number alone: other tests switch the language.
+        let count = |label: String| label.chars().filter(char::is_ascii_digit).collect::<String>().parse().unwrap_or(0);
+        let mut main = session("main", "", 100, 9);
+        main.meta.nested_subagents = 2;
+        let inside = || list(&[session("agent-2", "", 30, 7), session("agent-3", "", 25, 8)]);
+        for listed in [vec![], vec![session("agent-1", "main", 20, 5)]] {
+            let expected = 2 + listed.len();
+            let rows = list(&[vec![main.clone()], listed].concat());
+            let top = top_row(&rows, "claude:main").unwrap();
+            assert_eq!((top.subagent_count, count(top.subagent_count_label.clone())), (expected, expected));
+            assert_eq!(count(Tree::of(top, top, Vec::new()).badge(top, false)), expected);
+            assert_eq!(count(Tree::of(top, top, inside()).badge(top, true)), expected);
+            // The main session of the group has a page of its own.
+            let page = main_session(top).unwrap();
+            assert_eq!(count(Tree::of(page, top, Vec::new()).badge(page, false)), 2);
+            assert_eq!(count(Tree::of(page, top, inside()).badge(page, true)), 2);
+        }
+        let rows = list(&[session("main", "", 100, 9)]);
+        assert_eq!(Tree::of(&rows[0], &rows[0], Vec::new()).badge(&rows[0], true), "");
     }
 
     #[::core::prelude::v1::test]

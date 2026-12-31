@@ -387,6 +387,11 @@ const SUBAGENTS: &[DemoSession] = &[
 /// The session the [`SUBAGENTS`] belong to.
 const SUBAGENT_PARENT: &str = "329ae81f-4df1-4631-a8ce-4095bd74bc1b";
 
+/// Demo sessions with subagents counted inside them, and how many
+/// ([`SessionMeta::nested_subagents`](crate::sessions::SessionMeta)): what
+/// their Details list beside the [`SUBAGENTS`].
+const NESTED_SUBAGENTS: &[(&str, u32)] = &[(SUBAGENT_PARENT, 1), ("4f9fbdae-1a90-47b0-a8ef-8e7a23c18bdf", 2)];
+
 /// Sessions that used a second model: `(session id, the second model, its
 /// share in percent, the model used last)`. No last model is what is left of
 /// a session whose tool never said which one it was.
@@ -419,6 +424,7 @@ fn demo_session(row: &DemoSession, now_ms: i64) -> Session {
         timed_duration_ms: (output * 1000).checked_div(rate).unwrap_or(0),
         ..Default::default()
     };
+    session.meta.nested_subagents = NESTED_SUBAGENTS.iter().find(|nested| nested.0 == id).map_or(0, |nested| nested.1);
     match SECOND_MODELS.iter().find(|second| second.0 == id) {
         Some(&(_, second, percent, latest)) => {
             let part = share(&totals, percent);

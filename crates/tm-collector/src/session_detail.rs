@@ -12,6 +12,8 @@
 //! (`readOpenCodeSessionDetail`), Antigravity and DSH
 //! (`providers/antigravity|dsh/sessionDetail.js`), with the Windows WSL home
 //! fallback of `sessionDetailResolver.js` (`resolveSessionDetailForPlatform`).
+//! Upstream has none for Droid ([`droid`]), Grok ([`grok`]) and an Antigravity
+//! session that is only in the scanner's cache ([`antigravity_cache`]).
 //!
 //! Reasonix branches (`providers/reasonix/sessionDetail.js`) open from the
 //! native rows `session_metadata::reasonix` lists, by their session ref.
@@ -27,10 +29,14 @@ use chrono::{Datelike, Local, TimeZone};
 use serde_json::Value;
 use tm_core::usage::{Session, Totals};
 
-use crate::claude_replies::{self, Replies, reply_key};
+use crate::claude_replies::{self, Replies, Uses, reply_key};
 use crate::session_activity::{
     Roots, claude_session_files, claude_subagent_files, claude_subagents_of, codex_session_file, is_safe_session_id,
 };
+
+mod antigravity_cache;
+pub(crate) mod droid;
+mod grok;
 
 const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
 
@@ -233,7 +239,33 @@ fn claude_prompt_text(content: Option<&Value>) -> Option<String> {
 }
 
 fn ts(obj: &Value) -> String {
-    obj.get("timestamp").and_then(Value::as_str).unwrap_or("").to_string()
+    str_of(obj, "timestamp").to_string()
+}
+
+/// A text field, empty when there is none.
+fn str_of<'a>(value: &'a Value, field: &str) -> &'a str {
+    value.get(field).and_then(Value::as_str).unwrap_or("")
+}
+
+/// A user's text without the reminders a tool adds; `None` when nothing else
+/// is in it.
+fn typed(text: &str) -> Option<String> {
+    static REMINDER: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let reminder =
+        REMINDER.get_or_init(|| regex::Regex::new(r"(?s)<system-reminder>.*?</system-reminder>").expect("regex"));
+    let text = reminder.replace_all(text, " ");
+    if is_synthetic_claude_prompt(&text) {
+        return None;
+    }
+    Some(clean_prompt_text(&text)).filter(|text| !text.is_empty())
+}
+
+/// The tools called in a message's content blocks.
+fn tool_names(content: Option<&Value>) -> Vec<String> {
+    let blocks = content.and_then(Value::as_array).into_iter().flatten();
+    let calls = blocks.filter(|block| matches!(str_of(block, "type"), "tool_use" | "tool_call" | "tool-call"));
+    let name = |block| Some(str_of(block, "name")).filter(|name| !name.is_empty()).unwrap_or(str_of(block, "toolName"));
+    uniq(calls.map(|block| name(block).trim().to_string()).collect())
 }
 
 /// One Claude transcript's events, and where each reply is among them.
@@ -637,27 +669,33 @@ fn group_events(events: Vec<Event>) -> Vec<Exchange> {
     exchanges
 }
 
-fn local_day(timestamp: &str) -> Option<(i32, u32, u32)> {
-    let at = chrono::DateTime::parse_from_rfc3339(timestamp).ok()?;
-    let local = Local.from_utc_datetime(&at.naive_utc());
+fn local_day(at_ms: i64) -> Option<(i32, u32, u32)> {
+    let local = Local.timestamp_millis_opt(at_ms).single()?;
     Some((local.year(), local.month(), local.day()))
 }
 
-/// `withinPeriod`
-fn within_period(timestamp: &str, period: &DetailPeriod, now: (i32, u32, u32)) -> bool {
-    if *period == DetailPeriod::Total {
-        return true;
-    }
-    let Some(day) = local_day(timestamp) else { return false };
-    match period {
-        DetailPeriod::Total => true,
-        DetailPeriod::Today => day == now,
-        DetailPeriod::Month => day.0 == now.0 && day.1 == now.1,
-        DetailPeriod::Range(start, end) => {
-            let key = format!("{:04}-{:02}-{:02}", day.0, day.1, day.2);
-            key.as_str() >= start.as_str() && key.as_str() <= end.as_str()
+impl DetailPeriod {
+    /// `withinPeriod`: whether something at `at_ms` belongs to this period,
+    /// `now` being today.
+    pub(crate) fn includes(&self, at_ms: Option<i64>, now: (i32, u32, u32)) -> bool {
+        if *self == DetailPeriod::Total {
+            return true;
+        }
+        let Some(day) = at_ms.and_then(local_day) else { return false };
+        match self {
+            DetailPeriod::Total => true,
+            DetailPeriod::Today => day == now,
+            DetailPeriod::Month => day.0 == now.0 && day.1 == now.1,
+            DetailPeriod::Range(start, end) => {
+                let key = format!("{:04}-{:02}-{:02}", day.0, day.1, day.2);
+                key.as_str() >= start.as_str() && key.as_str() <= end.as_str()
+            }
         }
     }
+}
+
+fn within_period(timestamp: &str, period: &DetailPeriod, now: (i32, u32, u32)) -> bool {
+    period.includes(chrono::DateTime::parse_from_rfc3339(timestamp).ok().map(|at| at.timestamp_millis()), now)
 }
 
 /// `filterExchangesByPeriod`
@@ -743,6 +781,42 @@ fn find_timestamped(root: &Path, id: &str) -> Option<PathBuf> {
     None
 }
 
+/// The file `<id>.jsonl` under `root` written last.
+fn newest_named(root: &Path, id: &str) -> Option<PathBuf> {
+    newest_files(root, &HashSet::from([id])).remove(id)
+}
+
+/// The file `<id>.jsonl` under `root` written last, for each of `ids`. A copy
+/// that is still empty does not hide another one.
+pub(crate) fn newest_files(root: &Path, ids: &HashSet<&str>) -> HashMap<String, PathBuf> {
+    let mut newest: HashMap<String, ((bool, std::time::SystemTime), PathBuf)> = HashMap::new();
+    let mut stack = vec![root.to_path_buf()];
+    let mut budget = 100_000usize;
+    'walk: while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for entry in entries.flatten() {
+            if budget == 0 {
+                break 'walk;
+            }
+            budget -= 1;
+            let Ok(kind) = entry.file_type() else { continue };
+            if kind.is_dir() {
+                stack.push(entry.path());
+            } else if kind.is_file()
+                && let Some(id) = entry.file_name().to_string_lossy().strip_suffix(".jsonl")
+                && ids.contains(id)
+                && let Ok(meta) = entry.metadata()
+            {
+                let rank = (meta.len() > 0, meta.modified().unwrap_or(std::time::UNIX_EPOCH));
+                if newest.get(id).is_none_or(|(best, _)| rank > *best) {
+                    newest.insert(id.to_string(), (rank, entry.path()));
+                }
+            }
+        }
+    }
+    newest.into_iter().map(|(id, (_, path))| (id, path)).collect()
+}
+
 /// `resolveSessionFile` for the clients this reader parses.
 pub fn resolve_session_file(roots: &Roots, home: &Path, client: &str, id: &str) -> Option<PathBuf> {
     if !is_safe_session_id(id) {
@@ -763,6 +837,7 @@ pub fn resolve_session_file(roots: &Roots, home: &Path, client: &str, id: &str) 
             })
         }
         "senpi" => find_timestamped(&home.join(".senpi/agent/sessions"), id),
+        "droid" => newest_named(&home.join(".factory/sessions"), id),
         "codebuddy" => {
             let ids: HashSet<String> = [id.to_string()].into_iter().collect();
             crate::session_metadata::common::find_session_files(&home.join(".codebuddy/projects"), &ids).remove(id)
@@ -838,9 +913,9 @@ pub fn read_session_detail(
     read_session_detail_with(&env, client, session_id, period, session_cost)
 }
 
-/// `WSL_FALLBACK_CLIENTS`
-const WSL_FALLBACK_CLIENTS: [&str; 9] =
-    ["antigravity", "claude", "codebuddy", "codex", "dsh", "omp", "pi", "senpi", "workbuddy"];
+/// `WSL_FALLBACK_CLIENTS`, and the clients only this app reads.
+const WSL_FALLBACK_CLIENTS: [&str; 11] =
+    ["antigravity", "claude", "codebuddy", "codex", "droid", "dsh", "grok", "omp", "pi", "senpi", "workbuddy"];
 
 /// `resolveSessionDetailForPlatform`: the native home, then (Windows) every
 /// running WSL distro's home holding client data, with no host env roots.
@@ -896,7 +971,7 @@ fn wsl_fallback(_: &DetailEnv<'_>, _: &str, _: &str, _: &DetailPeriod, _: f64) -
     None
 }
 
-fn now_day() -> (i32, u32, u32) {
+pub(crate) fn now_day() -> (i32, u32, u32) {
     let now = Local::now();
     (now.year(), now.month(), now.day())
 }
@@ -923,6 +998,11 @@ fn finish(events: Vec<Event>, period: &DetailPeriod, session_cost: f64, real_cos
     SessionDetail { found: true, exchanges, ..Default::default() }
 }
 
+/// The detail of a session whose replies have no usage on record.
+fn without_costs(events: Vec<Event>, period: &DetailPeriod) -> SessionDetail {
+    SessionDetail { token_data_unavailable: true, ..finish(events, period, 0.0, true) }
+}
+
 fn read_one(env: &DetailEnv<'_>, client: &str, id: &str, period: &DetailPeriod, session_cost: f64) -> SessionDetail {
     match client {
         "opencode" => return read_opencode(env.home, id, period),
@@ -930,9 +1010,9 @@ fn read_one(env: &DetailEnv<'_>, client: &str, id: &str, period: &DetailPeriod, 
         "dsh" => return read_dsh(env.home, id, period, session_cost),
         "reasonix" => return read_reasonix(env, id, period),
         "grok" => {
-            if let Some(detail) = read_cursor_chat(env.home, id, period) {
-                return detail;
-            }
+            return grok::read(env.home, id, period, session_cost)
+                .or_else(|| read_cursor_chat(env.home, id, period))
+                .unwrap_or_default();
         }
         _ => {}
     }
@@ -941,6 +1021,7 @@ fn read_one(env: &DetailEnv<'_>, client: &str, id: &str, period: &DetailPeriod, 
     }
     match resolve_session_file(env.roots, env.home, client, id) {
         Some(path) if client == "claude" => read_claude(env, &path, period, session_cost),
+        Some(path) if client == "droid" => droid::read(&path, period),
         Some(path) => read_session_detail_file(&path, client, period, session_cost),
         None if client == "codebuddy" => read_codebuddy_extension(env.home, id, period, session_cost),
         None if client == "codex" => read_codex_dots(env, id, period).unwrap_or_default(),
@@ -1097,9 +1178,7 @@ fn read_cursor_chat(home: &Path, id: &str, period: &DetailPeriod) -> Option<Sess
             }
         })
         .collect();
-    let mut detail = finish(events, period, 0.0, true);
-    detail.token_data_unavailable = true;
-    Some(detail)
+    Some(without_costs(events, period))
 }
 
 /// `readOpenCodeSessionDetail`: OpenCode's real per-message costs.
@@ -1140,11 +1219,16 @@ fn read_opencode(home: &Path, id: &str, period: &DetailPeriod) -> SessionDetail 
     finish(events, period, 0.0, true)
 }
 
-/// Antigravity: decoded conversation steps; the session subtotal split by
-/// tokens; no token data at all reads as unavailable.
+/// Antigravity: decoded conversation steps, else the usage alone from the
+/// scanner's cache; the session subtotal split by tokens; no token data at all
+/// reads as unavailable.
 fn read_antigravity(env: &DetailEnv<'_>, id: &str, period: &DetailPeriod, session_cost: f64) -> SessionDetail {
     use crate::session_metadata::antigravity::{AgEvent, read_session_events};
-    let events = match read_session_events(env.home, &env.roots.t3_home, id, env.antigravity_roots) {
+    let recorded = match read_session_events(env.home, &env.roots.t3_home, id, env.antigravity_roots) {
+        Ok(None) => antigravity_cache::read(env.home, id),
+        recorded => recorded,
+    };
+    let events = match recorded {
         Ok(Some(events)) => events,
         Ok(None) => return SessionDetail::default(),
         Err(error) => return SessionDetail { error: Some(error), ..Default::default() },
@@ -1429,16 +1513,7 @@ fn read_claude(env: &DetailEnv<'_>, path: &Path, period: &DetailPeriod, session_
         .into_iter()
         .filter(|(id, _)| !env.listed_subagents.contains(id))
         .collect();
-    // A session can hold hundreds of megabytes of subagent transcripts.
-    let (main, subagents, candidates) = std::thread::scope(|scope| {
-        let main = scope.spawn(|| read_lines(path).map(|lines| parse_claude(&lines)));
-        let candidates = scope.spawn(|| {
-            let shown: Vec<PathBuf> = files.iter().map(|(_, file)| file.clone()).collect();
-            claude_replies::candidates(env.roots, path, &shown)
-        });
-        let subagents = claude_replies::parallel(&files, |(id, file)| ClaudeSubagent::read(id, file));
-        (main.join().unwrap_or(Err("read-failed")), subagents, candidates.join().unwrap_or_default())
-    });
+    let (main, subagents, candidates) = read_claude_files(env.roots, path, &files);
     let mut main = match main {
         Ok(main) => main,
         Err(error) => return unreadable(error),
@@ -1463,6 +1538,53 @@ fn read_claude(env: &DetailEnv<'_>, path: &Path, period: &DetailPeriod, session_
         subagent.models.values_mut().for_each(|m| m.cost_usd = cost);
     }
     SessionDetail { found: true, exchanges, subagents, ..Default::default() }
+}
+
+/// A session's transcript, those of `files`, its subagents, and the ones
+/// elsewhere that may share replies with them.
+fn read_claude_files<'a>(
+    roots: &Roots,
+    path: &Path,
+    files: &'a [(String, PathBuf)],
+) -> (Result<ClaudeTranscript, &'static str>, Vec<ClaudeSubagent<'a>>, Vec<claude_replies::Candidate>) {
+    // A session can hold hundreds of megabytes of subagent transcripts.
+    std::thread::scope(|scope| {
+        let main = scope.spawn(|| read_lines(path).map(|lines| parse_claude(&lines)));
+        let candidates = scope.spawn(|| {
+            let shown: Vec<PathBuf> = files.iter().map(|(_, file)| file.clone()).collect();
+            claude_replies::candidates(roots, path, &shown)
+        });
+        let subagents = claude_replies::parallel(files, |(id, file)| ClaudeSubagent::read(id, file));
+        (main.join().unwrap_or(Err("read-failed")), subagents, candidates.join().unwrap_or_default())
+    })
+}
+
+/// When each subagent in `files` used tokens, those included that are only on
+/// record in the transcript its reply was copied from. As slow as the details.
+pub(crate) fn settled_uses(roots: &Roots, path: &Path, files: &[(String, PathBuf)]) -> HashMap<PathBuf, Uses> {
+    let (main, subagents, candidates) = read_claude_files(roots, path, files);
+    let main = main.unwrap_or_default();
+    let shown: Vec<(&Path, Replies)> =
+        subagents.iter().map(|s| (s.path, s.transcript.usage())).chain([(path, main.usage())]).collect();
+    let counted = claude_replies::settle(&shown, &candidates);
+    let mut found: HashMap<PathBuf, Uses> = HashMap::new();
+    for subagent in subagents {
+        let mut transcript = subagent.transcript;
+        let uses = found.entry(subagent.path.to_path_buf()).or_default();
+        for settled in [false, true] {
+            if settled {
+                transcript.settle(subagent.path, &counted);
+            }
+            for event in &transcript.events {
+                if let Event::Turn(turn) = event
+                    && turn.tokens.total > 0
+                {
+                    uses.add(crate::session_metadata::common::iso_ms(&turn.timestamp));
+                }
+            }
+        }
+    }
+    found
 }
 
 /// A subagent's transcript, as far as its row needs it.
@@ -1670,14 +1792,14 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn write(dir: &Path, name: &str, lines: &[Value]) -> PathBuf {
+    pub(super) fn write(dir: &Path, name: &str, lines: &[Value]) -> PathBuf {
         std::fs::create_dir_all(dir).unwrap();
         let path = dir.join(name);
         std::fs::write(&path, lines.iter().map(|l| format!("{l}\n")).collect::<String>()).unwrap();
         path
     }
 
-    fn temp(name: &str) -> PathBuf {
+    pub(super) fn temp(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("tm-detail-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         dir
@@ -1800,7 +1922,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
     }
 
-    fn claude_roots(home: &Path) -> Roots {
+    pub(super) fn claude_roots(home: &Path) -> Roots {
         Roots { codex_home: home.join(".codex"), claude_config: home.join(".claude"), t3_home: home.join(".t3") }
     }
 

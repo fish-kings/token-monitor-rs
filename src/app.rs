@@ -593,7 +593,7 @@ impl TokenMonitor {
     }
 
     /// A collector range is used only for the window this calendar would draw.
-    fn native_range(&self, kind: PeriodKind) -> Option<&Period> {
+    pub(crate) fn native_range(&self, kind: PeriodKind) -> Option<&Period> {
         let today = tm_collector::graph::local_today_key();
         let expected = ranges::range_for(kind, &today, self.week_starts_on)?;
         (self.summary.range_windows.get(&kind) == Some(&expected)).then(|| self.summary.range(kind)).flatten()

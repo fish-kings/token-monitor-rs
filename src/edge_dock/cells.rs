@@ -6,7 +6,7 @@
 
 use serde_json::Value;
 use tm_core::limits::model::{LimitProvider, LimitWindow, LimitsSummary, WindowKind};
-use tm_core::sessions::{Clock, SortOrder};
+use tm_core::sessions::{Clock, ListOptions, SessionRow, SortOrder};
 use tm_core::usage::Period;
 use tm_core::{PeriodKind, UsageSummary};
 
@@ -42,7 +42,8 @@ pub struct CardAccount {
     pub subscription: Vec<crate::views::limits::nodes::Entry>,
 }
 
-/// One session row on a card (`.edge-dock-session`).
+/// One session row on a card (`.edge-dock-session`): a main session with its
+/// subagents.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SessionLine {
     pub client: String,
@@ -51,6 +52,8 @@ pub struct SessionLine {
     pub meta: String,
     pub tokens: String,
     pub running: bool,
+    /// The tools at work in it, which may be a subagent's.
+    pub running_clients: Vec<String>,
 }
 
 /// What a card shows below its head.
@@ -175,6 +178,8 @@ pub struct CellInputs<'a> {
     pub rate_history: &'a [crate::live_rate::tracker::HistoryPoint],
     /// M8c: the widget's subscription records, for the plan hover card.
     pub subscriptions: Option<&'a crate::subscriptions::limits_card::SubscriptionCards>,
+    /// `sessionTitlesEnabled`
+    pub titles_enabled: bool,
 }
 
 impl CellInputs<'_> {
@@ -217,30 +222,29 @@ impl CellInputs<'_> {
         }
     }
 
-    /// Every session, newest first, with its running state (month detail).
-    fn session_rows(&self) -> Vec<(SessionLine, i64)> {
-        let period = self.usage.period(PeriodKind::Month);
+    /// Every main session, newest first, with its running state (month detail).
+    fn session_rows(&self) -> Vec<SessionLine> {
         let clock = Clock { now_ms: self.now_ms, utc_offset_secs: self.utc_offset_secs };
-        tm_core::sessions::rows_for_period(period, clock, SortOrder::Newest)
-            .into_iter()
-            .filter_map(|row| {
-                let session = period.sessions.get(&row.key)?;
-                let last = session.last_active_ms.unwrap_or(0);
-                let running = !session.archived && last > 0 && self.now_ms - last <= RUNNING_WINDOW_MS;
-                let age = if last > 0 { tm_core::sessions::age_short(last, self.now_ms) } else { String::new() };
-                let meta = [row.model_label.clone(), age].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>();
-                Some((
-                    SessionLine {
-                        client: row.client.clone(),
-                        title: row.name.clone(),
-                        meta: meta.join(" · "),
-                        tokens: self.tokens(row.value as f64),
-                        running,
-                    },
-                    last,
-                ))
-            })
-            .collect()
+        let mut options = ListOptions::new(clock, SortOrder::Newest);
+        options.titles_enabled = self.titles_enabled;
+        let rows = tm_core::sessions::compact_rows(self.usage.period(PeriodKind::Month), &options);
+        rows.into_iter().map(|row| self.session_line(row)).collect()
+    }
+
+    fn session_line(&self, row: SessionRow) -> SessionLine {
+        let last = row.sort_time;
+        let recent = |m: &&SessionRow| !m.archived && m.sort_time > 0 && self.now_ms - m.sort_time <= RUNNING_WINDOW_MS;
+        let running_clients: Vec<String> = row.members().iter().filter(recent).map(|m| m.client.clone()).collect();
+        let age = if last > 0 { tm_core::sessions::age_short(last, self.now_ms) } else { String::new() };
+        let meta = [row.model_label, age].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>();
+        SessionLine {
+            client: row.client,
+            title: row.name,
+            meta: meta.join(" · "),
+            tokens: self.tokens(row.value as f64),
+            running: !running_clients.is_empty(),
+            running_clients,
+        }
     }
 }
 
@@ -256,9 +260,9 @@ fn recent(rows: Vec<SessionLine>, cap: usize, running_only: bool) -> Vec<Session
 
 fn running_clients(rows: &[SessionLine]) -> Vec<String> {
     let mut clients: Vec<String> = Vec::new();
-    for row in rows.iter().filter(|r| r.running) {
-        if !clients.contains(&row.client) {
-            clients.push(row.client.clone());
+    for client in rows.iter().flat_map(|r| &r.running_clients) {
+        if !clients.contains(client) {
+            clients.push(client.clone());
         }
     }
     clients
@@ -278,7 +282,7 @@ fn provider_usage(period: &Period, provider: &str) -> Option<(u64, f64)> {
     seen.then_some((tokens, cost))
 }
 
-fn limit_cell(item: &Value, input: &CellInputs, sessions: &[(SessionLine, i64)]) -> DockCell {
+fn limit_cell(item: &Value, input: &CellInputs, sessions: &[SessionLine]) -> DockCell {
     let provider = item.get("provider").and_then(Value::as_str).unwrap_or("");
     let hidden: Vec<&str> =
         item.get("hiddenAccounts").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
@@ -356,8 +360,8 @@ fn limit_cell(item: &Value, input: &CellInputs, sessions: &[(SessionLine, i64)])
         .collect();
     let own: Vec<SessionLine> = sessions
         .iter()
-        .filter(|(s, _)| tm_core::limits::catalog::provider_for_client(&s.client) == Some(provider))
-        .map(|(s, _)| s.clone())
+        .filter(|s| tm_core::limits::catalog::provider_for_client(&s.client) == Some(provider))
+        .cloned()
         .collect();
     let running = own.iter().filter(|s| s.running).count();
     let show_sessions = item.get("showSessions") != Some(&Value::Bool(false));
@@ -395,7 +399,7 @@ fn limit_cell(item: &Value, input: &CellInputs, sessions: &[(SessionLine, i64)])
     }
 }
 
-fn stat_cell(item: &Value, input: &CellInputs, sessions: &[(SessionLine, i64)]) -> DockCell {
+fn stat_cell(item: &Value, input: &CellInputs, sessions: &[SessionLine]) -> DockCell {
     let metric = item.get("metric").and_then(Value::as_str).unwrap_or("");
     let mut cell = DockCell {
         id: format!("stat:{metric}"),
@@ -437,7 +441,7 @@ fn stat_cell(item: &Value, input: &CellInputs, sessions: &[(SessionLine, i64)]) 
         }
         "sessions" => {
             let running_only = item.get("runningOnly") == Some(&Value::Bool(true));
-            let rows: Vec<SessionLine> = sessions.iter().map(|(s, _)| s.clone()).collect();
+            let rows: Vec<SessionLine> = sessions.to_vec();
             cell.running = rows.iter().filter(|r| r.running).count();
             cell.running_clients = running_clients(&rows);
             cell.dim = cell.running == 0;
@@ -597,6 +601,7 @@ mod tests {
             rate_burn: false,
             rate_history: &[],
             subscriptions: None,
+            titles_enabled: true,
         }
     }
 
@@ -650,6 +655,68 @@ mod tests {
         let cell = &build_cells(&input(&l, &u, Some(&hidden)))[0];
         assert_eq!(cell.accounts.len(), 1);
         assert_eq!(cell.value, "60%");
+    }
+
+    /// The cards list main sessions: their subagents are part of them.
+    #[::core::prelude::v1::test]
+    fn subagents_belong_to_their_main_session() {
+        use tm_core::usage::{Session, Totals};
+        const NOW: i64 = 1_700_000_000_000;
+        const HOUR: i64 = 3_600_000;
+        let session = |client: &str, id: &str, parent: &str, tokens: u64, ago: i64| Session {
+            client: client.into(),
+            session_id: id.into(),
+            title: format!("Title of {id}"),
+            project_label: if id == "main" { "app".into() } else { String::new() },
+            last_active_ms: Some(NOW - ago),
+            totals: Totals { tokens, ..Default::default() },
+            models: [("model-a".to_string(), Totals { tokens, ..Default::default() })].into(),
+            meta: tm_core::sessions::SessionMeta { parent_session_id: parent.into(), ..Default::default() },
+            ..Default::default()
+        };
+        let mut helper = session("codex", "helper", "main", 40, 60_000);
+        helper.meta.parent_client = "claude".into();
+        let mut review = session("codex", "review", "", 3, 4 * HOUR);
+        review.meta.session_kind = "background-review".into();
+        let review_2 =
+            Session { session_id: "review-2".into(), last_active_ms: Some(NOW - 5 * HOUR), ..review.clone() };
+        let mut u = UsageSummary::default();
+        for s in [
+            session("claude", "main", "", 100, HOUR),
+            helper,
+            session("claude", "agent-1", "main", 60, 2 * HOUR),
+            session("codex", "0199a1b2-c3d4-7e5f", "not-this-month", 7, 3 * HOUR),
+            review,
+            review_2,
+        ] {
+            u.month.sessions.insert(format!("{}:{}", s.client, s.session_id), s);
+        }
+        let l = limits();
+        let items = [
+            serde_json::json!({ "type": "stat", "metric": "sessions" }),
+            serde_json::json!({ "type": "limit", "provider": "claude" }),
+            serde_json::json!({ "type": "limit", "provider": "codex" }),
+        ];
+        let mut i = input(&l, &u, Some(&items));
+        i.now_ms = NOW;
+        let titles = |cell: &DockCell| cell.sessions.iter().map(|s| s.title.clone()).collect::<Vec<_>>();
+        let cells = build_cells(&i);
+        // A subagent stands alone without its main session; reviews are not
+        // folded here.
+        assert_eq!(cells[0].sessions.len(), 4);
+        assert_eq!(titles(&cells[0])[..2], ["Title of main", "Title of 0199a1b2-c3d4-7e5f"]);
+        let main = &cells[0].sessions[0];
+        assert_eq!((main.client.as_str(), main.tokens.as_str(), main.meta.as_str()), ("claude", "200", "model-a · 1m"));
+        // One session runs, though it is the subagent's tool that works.
+        assert!(main.running);
+        assert_eq!((cells[0].value.as_str(), cells[0].running), ("1", 1));
+        assert_eq!(cells[0].running_clients, ["codex"]);
+        // It is on the card of its main session's tool.
+        assert_eq!((titles(&cells[1]), cells[1].running), (vec!["Title of main".to_string()], 1));
+        assert_eq!((cells[2].sessions.len(), cells[2].running), (3, 0));
+
+        i.titles_enabled = false;
+        assert_eq!(titles(&build_cells(&i)[0]), ["app", "0199a1b2-c3d", "review", "review-2"]);
     }
 
     #[::core::prelude::v1::test]
